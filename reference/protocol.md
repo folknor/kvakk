@@ -1,0 +1,1102 @@
+# The sender contract
+
+The wire contract between kvakk and everything that posts to it: the sender
+on the Windows servers (built and deployed separately from kvakk) and
+kvakk's own watcher on the watcher host. It fixes every decision two independent
+implementations could otherwise make differently: what a client may delete,
+when a sender may move its cursor, what makes a heartbeat count, and how a
+log-cleared event alerts.
+What kvakk does inside (dedup windows, delivery, the digest, its evaluation
+schedule) is `requirements.md` and kvakk's own business.
+
+Points cited as R1 and so on are the numbered receiver requirements in
+`requirements.md`.
+
+## Transport
+
+- One base URL on the receiver, `https://<kvakk domain>/v1/`, served by a
+  TLS-terminating proxy (Caddy, as deploy sets it up) and proxied to kvakk.
+  Every path below is relative to it. A later incompatible contract gets a
+  new prefix; `/v1/` keeps its meaning.
+- HTTPS only. TLS 1.3 where the client has it, TLS 1.2 accepted (Windows
+  Server 2019 has nothing newer). The certificate is the proxy's, from a
+  public CA; clients verify it against the system store and pin nothing.
+- Requests are `POST` with `Content-Type: application/json` and a UTF-8
+  JSON body of at most 1 MiB. Clients keep their posts to 512 KiB, so a
+  proxy limit tightened somewhat does not strand them.
+- Clients bound every request: 30 seconds for the whole request is the
+  recommended value.
+- kvakk's own bounds: a request's headers must arrive within 30 seconds.
+  From then on one 15-second deadline covers kvakk's waits: for room to
+  buffer the body, for the body itself, for room in the store's queue, and
+  for the store's answer or its acknowledgement of a refusal. A body that
+  has not fully arrived by then, or breaks off, gets no answer: the
+  connection is dropped. Composing the answer (parsing and checking the
+  body included) and delivering it are not timed by that deadline and can
+  run past it, as can synchronous diagnostic logging. A client whose
+  headers are slow to arrive can therefore give
+  up before kvakk answers; it has then had no answer, and the post stays
+  queued like any other timeout ("The answers").
+
+## Authentication
+
+Every request carries
+
+    Authorization: Bearer <token>
+
+A token is an opaque string of at least 32 random bytes, written as
+hex (at least 64 digits) or unpadded base64url (at least 43 characters).
+A token made only of hex digits is read as hex, whatever was meant, so it
+needs 64 of them. The owner issues, replaces and revokes tokens by hand in
+kvakk's config and on the client; kvakk has no endpoint for it.
+
+Each token is bound to exactly one configured host name, and may post
+`events` and `heartbeat` for that host only. No other client posts to
+kvakk: a log archiver has no token and no path (see "Log-cleared events").
+
+The ntfy subscriber's read-only token (R1, R6) is the only other kind; it
+is no part of this contract and is refused on every path here. Its paths
+are `delivery.md`'s; a host token on them is refused the same way.
+
+A host name is a configured kvakk identifier. The sender takes it from
+its own config. kvakk compares the envelope's `host` with the token's
+configured name, case-insensitively for ASCII letters (`SERVER-01` and
+`server-01` are the same host). Windows computer names and event metadata
+such as `System/Computer` play no part in that comparison. kvakk reports
+the configured spelling.
+
+## Times
+
+Times are RFC 3339 in UTC with a `Z` suffix and zero to nine fractional
+digits. kvakk truncates them to 100 ns (Windows' resolution) and compares
+instants, so `...03.6568712Z`, `...03.656871200Z` and `...03.65687120Z`
+are the same time. A Windows event's time is copied from its XML as it
+stands.
+
+## The envelope
+
+Every post body is a JSON object with:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string, 1 to 64 chars of `A-Za-z0-9-_` | The post's identity, chosen by the client when it first writes the post (a GUID). Never reused for another post |
+| `host` | string | The host the post is about. It must equal the token's host |
+| `sent` | time | When the client built this post, by its own clock |
+| `sender` | string | The client's name and version, e.g. `kvakk-sender 1.4.0`. Stored and shown, never interpreted |
+
+The envelope is what kvakk needs to route, store and acknowledge a post.
+Everything else in the body is content. Fields kvakk does not know, in the
+envelope or the content, are stored with the post and otherwise ignored,
+so a newer client can add fields without a new contract.
+
+## The answers
+
+A request is handled in this order, and the first failing step answers:
+
+1. **Token.** None, or one kvakk does not know: 401. Logged and counted in
+   the daily digest, not alerted: the receiver is on the internet,
+   unauthenticated noise is constant, and an unauthenticated caller can
+   write any host name it likes.
+2. **Path.** A known token on a path it may not use (the ntfy token on
+   any path here, a host token on a path that does not exist, or with a
+   method other than `POST`): 403, alerts. `Content-Type` is not checked.
+3. **Size and JSON.** Over 1 MiB: 413. Not a JSON object, or an object
+   (at any depth) with a member name twice, nesting 128 or more arrays and
+   objects (the body's own object counted), or a number beyond the range
+   of a 64-bit float (`1e400`): 400. Two parsers must never read different
+   `host` or `id` values out of one body. Before reading a body kvakk
+   admits it: at most two bodies under one host's token and eight in all are in
+   flight, each until the store is done with it. A post takes its host's
+   room first and then waits in line for room in all, each wait first come
+   first served, so while all eight are taken a host may hold one of its
+   two places while it waits. A post that waits more
+   than 10 seconds for room gets 503 and is not stored; it stays queued
+   as for any 5xx.
+4. **Host.** `host` missing or not a string, or not the token's host: 403,
+   and it alerts at once (R1, R4). This is the meaning of R4's "unknown host posting":
+   tokens exist only for configured hosts, so a name kvakk does not know
+   can only arrive under a known token claiming it.
+5. **Store.** The body is appended to kvakk's append-only store (R7) as
+   received and made durable, with kvakk's clock at that moment: the
+   post's **arrival**. Appends are one sequence, and that sequence alone
+   is the store's order; arrival is kvakk's clock as it read, uncorrected,
+   so a clock step shows in it and can make it go backwards. Every
+   decision made by time is judged against the clock as it reads, and one
+   anchored under a clock since set back far enough does not wait for the
+   clock to catch up (see `delivery.md` for the digest and "Fresh" below
+   for liveness and current state). If the append's write fails with
+   `ENOSPC` or `EDQUOT`, kvakk cuts the store back to its last synced end
+   and syncs the rollback. Once the rollback succeeds, kvakk stays up and
+   answers the post with 503. Nothing was stored, and the client keeps the
+   post queued as for any 5xx. Health reports "kvakk cannot store posts"
+   until an append succeeds. Any other write failure, any sync failure,
+   a failed rollback, or a panic in the store's writer ends kvakk. The
+   post gets no answer of kvakk's (a dropped connection or Caddy's 502),
+   and its outcome is unknown. The append may have left a complete frame,
+   which the next start recovers and publishes, so the resend is then a
+   retry. If the record fails kvakk's own check before the append, kvakk
+   answers 503, nothing is stored, and later posts that require an append
+   get 503 until a restart. A post whose body and decisions together
+   would exceed the store's frame limit is answered 413 with kvakk's refusal
+   body; nothing is stored, kvakk logs it, and the store stays writable.
+   A body under 1 MiB comes near that limit only in pathological cases.
+   The client splits or quarantines it as for any 413 below, and the
+   quarantine reaches the owner through its heartbeats' `rejected` count.
+   Alerting runs from the store: every alert decision is written with the
+   record, and what reaches the owner is rendered from the stored record,
+   so a crash after this step loses no alert decision. After a restart
+   kvakk publishes the stored alerts of its replay window again, within
+   the limits `delivery.md` states. The internal store format is independent
+   of the sender API version. A 503 or other 5xx that kvakk sends because
+   its 15-second request deadline ran out while waiting for the store's
+   answer leaves the outcome unknown: the post may still be stored, and
+   its resend is then a retry.
+6. **Envelope.** `id`, `sent` or `sender` missing or malformed: 400, and
+   an alert at critical naming the stored record, since this post can
+   never be acknowledged.
+7. **Content.** The content is checked against this contract. A post, or
+   an event in it, that does not conform is still stored and still answered
+   200; kvakk alerts at critical that the client sent something it cannot
+   read, naming the post and what is wrong. The rest of the post is used as
+   far as it conforms. Holding a malformed post on the client would block
+   everything queued behind it, and the disagreement is a human's to
+   resolve either way.
+
+An authenticated post with a valid envelope, under 1 MiB, that kvakk could
+store, is answered 200. What a client that queues its posts (every Windows
+sender) does; the watcher keeps no queue and only reads the answer (see
+"The answer carries kvakk's health"):
+
+| Answer | Client action |
+|---|---|
+| 200 with a JSON body `{"ok": true, "id": <this post's id>, ...}` | Stored. Remove the post from the queue |
+| 413 with kvakk's refusal body, on an `events` post of more than one event | Split its events in two, write each half durably as a new post with a new `id`, then remove the original. A crash in between leaves both halves and the original queued; the events they share are repeats kvakk absorbs |
+| 400 with kvakk's refusal body, or 413 with it on anything else | Move it to a `rejected` folder beside the queue (same ACL), keep it, count it in heartbeats |
+| Anything else: 401, 403, 429, 5xx, a 400 or 413 or 200 without kvakk's body, a timeout, a dropped connection | Not known to be stored. Keep it queued; resend at the next run |
+
+kvakk's refusal body is `{"ok": false, "refused": "<why, in words>"}`, sent
+with every 400 and 413 it answers. Only kvakk's own answers move a post:
+a proxy in the way can produce a 200, a 400 or a 413 of its own, and none
+of those may dequeue a post or quarantine it. A 401 or 403 leaves the
+post queued, because the cause (a wrong token, an edited config) is fixed
+by a human and the post is then deliverable.
+
+Everything kvakk decides from posts (what alerts, which heartbeat is
+fresh) is decided in store order, at arrival, and is decided the same way
+when kvakk replays the store after a restart.
+
+The alerts of steps 2, 4 and 7 fall under R5 like events do: the first
+of its kind from a token (a path refusal; a host refusal per claimed
+name, or for a missing one; a content problem per path) alerts at once,
+and repeats within kvakk's window are counted into a summary. A refused
+envelope (step 6) and an `id` reused for a different body each alert
+every time.
+
+**Retries.** A resent post is recognised by (host, path, `id`), the host
+being the token's, keyed case-insensitively. If its
+body is byte-identical to one already stored under that key, it is a
+retry: it gets the same storage answer as before (the 200 echoing its
+`id`), nothing is stored again, and nothing alerts again. A body that
+differs from every body stored under its key is stored as a separate
+record and alerts at critical once (a correct client never reuses an
+`id`); its own exact resends are then retries like any other. A post whose
+envelope was refused at step 6, for whatever field, is recognised by
+(host, path, body bytes) instead, so its retries are answered 400
+again without a new alert.
+
+What a retry's answer says beyond storage is what is true now, where a
+path says so: a retried heartbeat carries kvakk's health as it is now.
+
+## `POST events`
+
+One or more Windows events, in the order the sender read them, at most 500.
+
+```json
+{
+  "id": "6f1d2c3a-1b7e-4c1d-9a54-0c2f3e9d8a11",
+  "host": "server-01",
+  "sender": "kvakk-sender 1.0.0",
+  "sent": "2026-12-10T20:14:05Z",
+  "events": [
+    {
+      "channel": "Microsoft-Windows-Windows Defender/Operational",
+      "provider": "Microsoft-Windows-Windows Defender",
+      "id": 1116,
+      "record": 48213,
+      "time": "2026-12-10T20:14:03.1234567Z",
+      "level": 3,
+      "message": "Microsoft Defender Antivirus has detected malware ...",
+      "fields": [
+        ["Threat ID", "2147735505"],
+        ["Threat Name", "Exploit:Win32/..."],
+        ["Path", "file:_C:\\inetpub\\..."]
+      ]
+    }
+  ]
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `channel` | string | The log's name as Windows spells it |
+| `provider` | string | `System/Provider/@Name` |
+| `id` | integer | `System/EventID` |
+| `record` | integer | `System/EventRecordID` |
+| `time` | time | `System/TimeCreated/@SystemTime`, from the event's XML (`ToXml()`), never from the localised `TimeCreated` property |
+| `level` | integer | `System/Level` |
+| `message` | string, optional | The rendered message, if Windows could render it |
+| `fields` | array of `[name, value]` string pairs | Every `EventData` `Data` element, or for `UserData` every leaf element, in the XML's order: `name` the `Name` attribute (`Data`) or the element name (`UserData`), `""` for a `Data` without one; `value` the element's text. Repeated names stay repeated. Taken from the XML, not from the rendered message |
+
+kvakk alerts on the events the senders send (R2), except those the
+sections below count in the digest without alerting (staff logons, known
+processes, routine settings families) or store only (excluded logons,
+IPBan rule rewrites already seen). The sender chooses what to send. Severity is kvakk's, from `channel`,
+`provider` and `id`; a combination kvakk does not recognise alerts at
+critical, so a trigger added on the sender side is never quiet.
+
+An event's alert names what it is from the stored decision (the kind, the
+event ID and channel, the threat) and adds named fields from the stored
+body where the event has them: `Threat Name`, `Path` and `Process Name`
+for a Defender detection or action (1006, 1015, 1116-1119), with `Action
+Name` and `Error Description` after `Threat Name` for 1117 and 1118 (an
+action taken, or one that failed); `ID` (the ASR
+rule), `Path` and `Process Name` for a 1121; `Product Name` and `Product
+Version` for a protection-disabled event (5001, 5010, 5012). An
+unrecognised event has no reviewed schema, so its alert shows none of its
+content, neither `message` nor any field name or value, since any of them
+may carry a command line or a secret: only where it came from and how to
+find it in the store, its `channel`, `id` and `provider`, its `record`,
+its `time` and how many `fields` pairs it has. `channel` and `provider`
+are the sender's text all the same, escaped and bounded like every shown
+value. An R5 summary of unrecognised events names only that origin and
+the count. The sections below state what their events show.
+
+**The threat** in the dedup key (R5) is, outside "Logons", the first field named `Threat ID`
+when there is one, else the first named `Threat Name`, else none (the key is then host and event ID).
+Defender writes both fields under those names in 1006, 1015 and 1116-1119;
+the sender sends them as the XML names them. A System 104 log-cleared event
+(see "Log-cleared events") is the exception: its threat is the first field
+named `Channel`, the log that was cleared, compared exactly as Windows
+spells it, so each cleared log is its own R5 bucket; a 104 with that
+field missing or empty has no threat and is critical all the same. A
+recognised Security 1102 has no threat at all, even when it carries
+`Threat ID` or `Threat Name`: its event ID already names the cleared log. A
+collection gap (see "Collection gaps") is another exception: its threat
+is its first field named `channel`, the log the gap is in, so gaps in
+different logs never share a bucket; missing or empty means none. An
+unrecognised event has no threat at all, whatever it carries: its
+`Threat ID` or `Threat Name` is sender text of an unknown schema, so its
+bucket is host, `channel`, `provider` and `id`, and repeats are counted
+across it whatever their fields. The events of "Sysmon and services" and of "Security settings" take the
+threats those sections state.
+
+Every event threat, here and in the sections below, is also subject to a
+storage bound. After applying the event's threat rules, kvakk replaces a threat longer than 1,024 UTF-8
+bytes or starting with the reserved literal `sha256:` with `sha256:`
+followed by the 64 lowercase hexadecimal digits of the SHA-256 of the
+whole threat's UTF-8 bytes. The replacement is the threat stored, used
+for R5 and shown in alert headlines and summaries. The stored event body,
+fields shown from it and severity are unaffected.
+
+**Duplicate events.** An event is a repeat of one already stored from the
+same host when `channel`, `record`, `time`, `provider`, `id`, `level` and
+`fields` all match; `message` and unknown fields are not compared, since
+rendering depends on the locale and installed message files. A repeat is
+stored with its post and not alerted again. The record ID alone does not
+identify an event: it may restart when a channel is cleared. Where all of the compared fields match but are not the
+same event (a VM restored to an earlier state), the repeat is suppressed;
+this is accepted, as the original already alerted.
+
+The 200 says how much of the post was new:
+
+```json
+{"ok": true, "id": "6f1d2c3a-...", "new": 3, "known": 1}
+```
+
+### What the sender owes
+
+The sender's delivery is at least once: every selected event reaches kvakk,
+and kvakk's duplicate rule absorbs a repeat.
+
+- **Cursor.** Per channel, the sender keeps an anchor: the `record` and
+  `time` of the last record it processed, including records it filtered out,
+  or none. It reads records above the anchor's record.
+- **Queue before cursor.** The anchor moves only after every selected event
+  through that record is durably queued. A crash between queueing and moving
+  the anchor re-reads and re-queues those events; kvakk absorbs the repeat.
+- **One reader.** Capture (reading channels, writing posts to the queue,
+  moving anchors) runs under one lock shared by every run. The lock is
+  never held across network I/O, and no run's sending (draining the
+  queue, a heartbeat) ever waits for another run: a stuck send cannot keep
+  a later run from capturing or from sending its heartbeat.
+- **Continuity.** Record IDs within a channel run one by one. The sender
+  reads every record of the channel, unfiltered, and chooses afterwards
+  which to send, so the record numbers it sees have no gaps of its own
+  making. Before reading, the sender checks that the record with the
+  anchor's number is still in the channel with the anchor's time. While
+  reading, it checks that the records it gets continue one by one from the
+  anchor. After reading, it checks the anchor again the same way. Windows
+  offers no read of a channel as one consistent view, so the check after
+  the read is what catches a clear between the first check and the read:
+  the record with the anchor's number is then gone, or is a different
+  record with a different time. If all three hold, the read stands. If either fails, the channel was cleared, wrapped
+  past the anchor, or renumbered before or during the read, and events
+  after the anchor may have gone unread: the sender reports a gap (below)
+  unless the oldest record now in the channel is exactly the anchor's
+  record plus one (the log wrapped and nothing unread was lost). It then
+  reads the channel again from its oldest record, inclusive, under the
+  same check against no anchor. An empty channel with an anchor is a gap.
+  A gap report is queued durably before the anchor is replaced or cleared,
+  so a crash cannot turn a detected gap into a quiet start.
+- **No anchor.** A channel with no anchor (a new install, or a channel
+  newly configured) is read from its newest record onward. That is not a
+  gap: the sender cannot know whether anything went unread before it
+  started, and does not claim to.
+
+What escapes the continuity check: a channel cleared and refilled between
+the checks so that the new record with the anchor's number has the
+anchor's time to the 100 ns. That is accepted.
+
+### Collection gaps
+
+The sender reports anything that means events may have gone unread, as an
+event in an `events` post with `channel` and `provider` `kvakk-sender`,
+`record` 0, `level` 1, and `time` the moment it noticed:
+
+| `id` | When | `fields` |
+|---|---|---|
+| 1 | The continuity check failed | `channel`, `anchor record`, `anchor time`, `oldest`, `newest` (empty when the channel is empty) |
+| 2 | The sender could not read a channel | `channel`, `error` |
+
+Id 3 is a file activity report and id 4 a 7036 the sender could not read
+(both in "Sysmon and services"), not gaps.
+
+kvakk alerts both at critical: a gap is the situation in which a detection
+could have been missed. A gap that coincides with a log-cleared event for
+that channel is still a gap, alerted on its own: events may have been
+cleared before the sender read them, and whatever backup the clear made,
+if any, is then the only copy.
+
+### Logons
+
+The sender sends every Security event 4624 from provider
+`Microsoft-Windows-Security-Auditing` whose `LogonType` field is `2`, `10`
+or `11` (console, RDP, cached), and no other 4624, and no 4625. It selects
+them from the Security channel's unfiltered read under that channel's
+existing anchor, by the raw XML value, on event-triggered and periodic runs
+alike, and sends their fields as for any event, preserving the raw
+`TargetUserSid` string from the event XML. A sender that starts
+selecting logons does so from its anchor at that moment; records it read
+before are not revisited. The host must audit successful logons (Audit
+Policy, Logon/Logoff, "Audit Logon", Success); without it Windows writes no
+4624 and nothing tells kvakk so.
+
+kvakk sorts each such event, once, when it is stored:
+
+- **A logon** (exactly one `LogonType`, written `2`, `10` or `11`) notifies
+  the owner at its own priority below a warning, as a message of its own,
+  every one of them: R5 does not fold logons. The message shows every
+  `TargetUserName` (the first three if the name repeats, and how many
+  more), `TargetDomainName`, `IpAddress`, `WorkstationName`, the logon type
+  and the event's own `time`.
+- **An excluded logon** is stored and neither alerts nor counts in the
+  digest. Either of these conditions is sufficient:
+  - Exactly one `TargetUserSid` identifies SYSTEM (`S-1-5-18`), LOCAL
+    SERVICE (`S-1-5-19`), NETWORK SERVICE (`S-1-5-20`), Window Manager
+    (`S-1-5-90-0-<RID>`) or Font Driver Host (`S-1-5-96-0-<RID>`). The RID
+    is an unsigned 32-bit decimal integer without leading zeros.
+    Built-in exclusions depend only on this field.
+  - Its account is in the config's `[logins] exclude`, on every host.
+- **A staff logon** is stored, never notifies, and is counted in the
+  digest per account: its account is in the `staff` list of the host it
+  came from (for servers such as RDP servers, where staff log on and
+  reconnect many times a day). A staff member logging on to a
+  host whose list does not name them notifies as usual.
+
+The config's accounts, in both lists, are exact and domain-qualified,
+`DOMAIN\name` (exactly one backslash, both sides non-empty, no wildcard,
+at most 256 bytes; at most 100 staff per host). A logon's account is its
+one non-empty `TargetDomainName` and one non-empty `TargetUserName`; a
+missing, empty or repeated one matches neither list, and the logon
+notifies. Windows writes the NetBIOS domain there (`EXAMPLE`, not
+`example.local`), and on a standalone server the computer name. A
+bare name would match across domains, where the same name can be an
+active staff account in one and an offboarded, blocked one in another,
+which must notify. Domain and name match without regard to case, each
+character uppercased on its own where Unicode maps it to one character,
+with no trimming or normalisation (the project's rule; for ASCII names it
+is Windows'). An account may not be both excluded and staff on a host:
+the config is refused. A staff logon stores the matching `staff` entry as
+written, which the digest shows as its row, so case variants of one
+account share a row and a later config edit does not rewrite it.
+- **Any other 4624** (another logon type, or a `LogonType` missing,
+  repeated or not written as a plain decimal number) is a sender defect and
+  critical. Its threat is `type N` for another type, else `LogonType
+  missing`, `LogonType repeated` or `LogonType invalid`, so one defect does
+  not hide another.
+
+An administrator's interactive logon on a host with UAC writes two 4624s,
+one per token (`TargetLinkedLogonId` linking them); both are sent and both
+notify. The exclusions in force when an event is stored decide it; an
+edit to them applies to what arrives afterwards.
+
+**Session reconnects.** Reconnecting to a disconnected session writes no
+4624 of a selected type (Windows writes one of `LogonType` 7, which is
+not sent) but a Security **4778** (a session reconnected). The sender also
+sends every 4778 from `Microsoft-Windows-Security-Auditing`, selected the
+same way; the host must audit it (Logon/Logoff, "Audit Other Logon/Logoff
+Events", Success). Without it, a reconnect to a session left disconnected
+(an Administrator's, say) would send nothing. kvakk treats a 4778
+as a logon: a notice of its own, never folded by R5, counted with logons
+in the digest. It is called a session reconnect, not RDP: Windows also
+writes it for Fast User Switching. The message shows every `AccountName`
+(the first three if it repeats), `AccountDomain`, `SessionName`,
+`ClientName`, `ClientAddress` and the event's own `time`. A 4778 carries no
+SID, so the built-in exclusions cannot apply; its account for the config's
+lists is its one non-empty `AccountDomain` and `AccountName`, as above, so
+a staff reconnect is counted in the digest (as a reconnect, apart from
+logons) and an excluded one stored. The 4624 of type 7 that comes with it stays unselected; one sent
+anyway is a sender defect, as any other 4624 type is.
+
+### Sysmon and services
+
+On the hosts where the operator enables this collection (aimed at an IIS
+web-shell kit that loads a payload in memory and has `MSBuild.exe`
+encrypt files to `*.sorry`), the sender reads `Microsoft-Windows-Sysmon/Operational`
+(provider `Microsoft-Windows-Sysmon`) under the rules of "What the sender
+owes", unfiltered, and selects from it. Sysmon's own configuration decides
+what is written at all; the continuity check cannot see an event Sysmon
+was configured not to log, so the hosts' Sysmon rules must log process
+creation and file creation for the cases below. Paths are compared by
+their final component (after the last `\` or `/`), ASCII case-insensitively.
+
+The sender sends:
+
+- **Sysmon 1** (process create) whose `ParentImage` is `w3wp.exe` and whose
+  `Image` is `msbuild.exe`, `cmd.exe`, `powershell.exe` or `pwsh.exe`, or
+  whose `OriginalFileName` is `MSBuild.exe`, `Cmd.Exe`, `PowerShell.EXE`,
+  `pwsh.dll` or `pwsh.exe` (compared the same way). `vbc.exe` and `csc.exe`
+  under `w3wp.exe` are ASP.NET compiling and are not sent.
+- **Sysmon 1** whose `Image` is `msbuild.exe` or whose `OriginalFileName`
+  is `MSBuild.exe`, under any parent: a production server builds nothing.
+  An event matching both rules is sent once.
+- **Sysmon 11** (file create) whose `TargetFilename` ends in `.sorry`.
+- **System 7036** from provider `Service Control Manager` when SQL Server
+  stops: its `EventData/Binary` element, hex-decoded as UTF-16LE up to the
+  first NUL, reads `MSSQLSERVER/1` (the default instance) or
+  `MSSQL$<name>/1` (a named instance, `<name>` non-empty and without `/`),
+  compared ASCII case-insensitively; state 1 is `SERVICE_STOPPED`. The
+  companion services (`MSSQLFDLauncher`, `MSSQLLaunchpad$<name>`,
+  `SQLAgent$<name>`) are not SQL Server and are not sent. A 7036 whose
+  `Binary` decodes to anything else is not sent. Only the code units
+  before the first NUL are decoded, strictly: an unpaired surrogate there
+  counts as cannot be decoded. `Binary` is not a `Data` element and is not
+  in `fields`. A System 7036 on the wire therefore always means a SQL
+  Server stop.
+- **A 7036 the sender cannot read.** One whose `Binary` is missing or
+  cannot be decoded is not sent as a 7036: the sender cannot tell whether
+  it was a SQL Server stop, so it reports that about itself, so a changed
+  payload is seen rather than silently missed. It is an event with
+  `channel` and `provider` `kvakk-sender`, `id` 4, `record` 0, `level` 1,
+  `time` the source 7036's own time, and `fields` in this order: `record`
+  (the source 7036's record number), `reason` (`missing` or
+  `undecodable`), then the source's first `param1` and first `param2`
+  where it has them, as written; a value it lacks is left out. A re-read
+  of the same 7036 is therefore the same event, and a duplicate.
+
+Each is sent as any event is. kvakk recognises them by `channel`,
+`provider` and `id` and does not re-judge the predicate; it shows the
+fields named here. Sysmon 1, Sysmon 11 and System 7036 use the first
+occurrence of each named field:
+
+| Event | Severity | R5 threat | Shown |
+|---|---|---|---|
+| Sysmon 1, a known process configured for its host (below) | counted, not alerted | none (no R5 key) | nothing |
+| Sysmon 1, other | critical | `Image`'s final component, lowercased, prefixed `w3wp.exe > ` when `ParentImage`'s is `w3wp.exe`; none without an `Image`; `defect: Image invalid` for a nonempty `Image` ending in a separator | `Image`, `OriginalFileName`, `ParentImage`, `CommandLine` as the word `redacted` when present (a command line can carry credentials), `User` |
+| Sysmon 11 | critical | the lowercased extension of `TargetFilename`'s final component (`.sorry`), or the whole name if it has no dot; none without a `TargetFilename`; `defect: TargetFilename invalid` for a nonempty one ending in a separator | `Image`, `TargetFilename`, `User` |
+| System 7036 | warning | `param1` (the service's display name, which names a named instance); none if missing or empty | `param1`, `param2` |
+| `kvakk-sender` 4 | critical | none: one bucket per host | `record`, `reason`, `param1`, `param2` |
+| `kvakk-sender` 3 | critical | see below | `Image`, `User`, `first`, `record`, `target` |
+
+A 7036 is shown as "SQL Server stopped", with the display name and the
+state as Windows rendered it in `param2`, which kvakk shows but does not
+interpret. No maintenance window suppresses it; R5 folds a restart's
+repeats per display name. A `kvakk-sender` 4 is critical like a collection
+gap: a SQL Server stop may have gone unrecognised. Being its own event,
+it never shares an R5 bucket with a stop, so an unreadable record cannot
+spend a stop's warning; and having no threat, every one on a host shares
+one bucket, so a payload change that makes every service change
+unreadable pages once and counts the rest. R5 bounds the notifications,
+not the posts: each such record is still sent, stored and counted in the
+digest.
+
+**Known processes.** A site may have a routine job that a selected
+predicate catches every day, such as an application's IIS pool running
+`NET SHARE`. The receiver's config lists such processes per host
+(`known_process` under a `[[host]]`, each with `parent_name`, `user`,
+`image` and `command_line`, all required). A Sysmon 1 from that host
+(the authenticated host) is counted in the digest and never alerted when
+it matches one entry: each of `ParentImage`, `User`, `Image` and
+`CommandLine` present exactly once, `ParentImage`'s final component equal
+to `parent_name` ASCII case-insensitively (as the threat reads it, so any
+directory qualifies), and the other three byte for byte. Any other
+command line, account, image or parent, a missing or repeated field, or
+the same event from a host without the entry stays critical. The time of
+day plays no part. The sender sends it as any Sysmon 1. Like every
+classification, the match is decided when the event is stored: a config
+edit changes only what arrives afterwards.
+
+**File activity reports.** Pattern rules miss the next family, so the
+sender also counts, from the same unfiltered read, every Sysmon 11 per
+`ProcessGuid`, in record order:
+
+- `files`: the Sysmon 11 records of that process (creates and overwrites;
+  not distinct files);
+- `notes`: the distinct directories, as logged (`TargetFilename` up to its
+  last `\`, ASCII lowercased), in which that process created or overwrote
+  a file whose final component is `README.md`, case-insensitively.
+
+When a count reaches a milestone (`files`: 500, 5000, 50000 and every
+further tenfold; `notes`: 20, 200, 2000 and so on), the sender queues one
+event with `channel` and `provider` `kvakk-sender`, `id` 3, `record` 0,
+`level` 1, `time` the `UtcTime` of the record that reached it as an RFC
+3339 time, and these `fields`, each exactly once:
+
+| Field | Value |
+|---|---|
+| `reason` | `files` or `notes` |
+| `ProcessGuid` | as Sysmon wrote it |
+| `Image` | the reaching record's |
+| `User` | the reaching record's |
+| `count` | the milestone, a plain decimal |
+| `record` | the reaching record's `EventRecordID`, a plain decimal |
+| `first` | the `UtcTime` of the first record counted for this process, as an RFC 3339 time |
+| `target` | the reaching record's `TargetFilename` |
+
+The counts are state the sender keeps. The anchor, the counts and the
+reports a read queues are written together, under the capture lock, once
+the read's checks hold; a read whose checks fail contributes nothing to
+the counts. A gap (see "Collection gaps") empties all counts. A process
+not counted in any committed read for 24 hours of the sender's own run
+clock is forgotten. Counts therefore run since the sender's state for that
+process began, and a process that keeps writing after it is forgotten, or
+after a gap, can report a milestone again. A report, once queued, is
+resent as written like any post.
+
+kvakk takes the R5 threat of a report as `<reason> <count> <guid>`, the
+GUID without braces and lowercased, so each milestone of each process
+alerts on its own and shows its count: an encryption run of 46,000 files
+pages at 500 and at 5000. A report whose `reason`, `ProcessGuid` (a GUID,
+braces optional, not all zeros), `count` (a milestone of its reason),
+`record` (plain decimal) or `first` (a time) is missing, repeated or
+invalid is still critical, with the threat `burst <field> missing`,
+`repeated` or `invalid` for the first such field.
+
+Reports are made on whatever run reads the records, so a file storm is
+reported within one periodic run (5 minutes). A shown field that appears
+more than once in a report is shown as `<field> repeated`, not as its first
+value. The sender must not trigger
+a run on every Sysmon 11; which selected events trigger a run of their own
+is its choice.
+
+### Security settings
+
+On every host, the sender sends every event below, selected from the
+channel's unfiltered read under its anchor, on event-triggered and periodic
+runs alike, with its fields as for any event:
+
+- **Defender 5007** (configuration changed) and **5013** (Tamper Protection
+  blocked a change), from the Defender channel it already reads.
+- **Security 4719** (audit policy changed) from
+  `Microsoft-Windows-Security-Auditing`. Windows writes it only when "Audit
+  Audit Policy Change" (Policy Change, Success) is on.
+- From `Microsoft-Windows-Windows Firewall With Advanced Security/Firewall`,
+  provider `Microsoft-Windows-Windows Firewall With Advanced Security`:
+  2003 (a profile setting changed), 2004, 2071 and 2097 (a rule added),
+  2005, 2073 and 2099 (a rule changed), 2006 and 2052 (a rule deleted).
+  Windows builds differ in which of these numbers they write for one
+  operation, so the sender selects all of them. Server 2022 has
+  been seen writing 2097, 2099 and 2006 for an add, a change and a delete,
+  and Server 2019 2004, 2005 and 2006, one number per operation; other
+  builds can write the others. This channel is new to the
+  sender: it starts with no anchor (see "No anchor") and is then read like
+  any other.
+
+Sysmon registry events are not part of this.
+
+Shown values are cut to 200 characters as everywhere in alerts, with two
+exceptions for 5007, whose meaning sits at the end of a long registry key:
+a side longer than that is shown as the last 200 characters of its key,
+` = `, and the first 200 of its data (a side that cuts no one way, below,
+is shown as is); and a stored 5007 threat longer than that, in an alert
+or an R5 summary, is shown by its last 200 characters. A threat replaced
+by its SHA-256 under "The threat" above is shown in full. However many
+values an alert shows, the alert as a whole is bounded as `delivery.md`
+states (16 KiB); its R5 threat is decided from the whole event all the same.
+
+kvakk decides:
+
+| Event | Severity | R5 threat | Shown |
+|---|---|---|---|
+| 5007, weakening (below) | critical | the setting (below) | `Old Value`, `New Value` |
+| 5007, Defender bookkeeping (below) | counted, not alerted | none (no R5 key) | nothing |
+| 5007, other | warning | the setting | `Old Value`, `New Value` |
+| 5007, unreadable | critical | `defect: 5007 <field> missing`, `repeated` or `invalid`, or `defect: 5007 both values empty` | `Old Value`, `New Value` |
+| 5013 | critical | `value ` and the compact JSON array of `Value` and `Changed Type`, `null` for a missing `Changed Type` (`value ["x = 1",null]`), so no `Value` can impersonate another pair; `defect: Changed Type repeated` for a repeated one | `Value`, `Changed Type` |
+| 4719 | critical | `SubcategoryGuid` lowercased without braces, a space, then the `AuditPolicyChanges` tokens trimmed, sorted, deduplicated and joined by `,`; `defect: SubcategoryGuid invalid` if it is not one GUID, with or without braces, or is all zeros | `SubjectUserName`, `SubjectDomainName`, `SubcategoryGuid`, `AuditPolicyChanges` (its `%%8448` to `%%8451` also in words) |
+| Firewall 2003 | warning | `profile ` and the JSON array of the value lists of `Profiles`, `SettingType`, `SettingValue`, `SettingValueString` | the setting's fields, `ModifyingUser`, `ModifyingApplication` |
+| Firewall rule events, an IPBan block rule (below) | counted, not alerted | none (no R5 key) | nothing |
+| Firewall rule events, a Windows Firewall service rule (below) | counted, not alerted | none (no R5 key) | nothing |
+| Firewall rule events, IPBan's other rules, a property hash already stored for that rule (below) | stored only | none (no R5 key) | nothing |
+| Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | every hashed property (below) in XML order, repeats included, then `RuleId`, `ModifyingUser`, `ModifyingApplication` |
+
+**Counted, not alerted** (each of these is routine and would page many
+times a day): such an event is stored and deduplicated
+like any other and counted in the daily digest by kind, but makes no alert
+and no R5 window, so neither it nor a later summary ever reaches the phone.
+
+- **An IPBan block rule**, on a host whose config says it runs IPBan
+  (`ipban` under its `[[host]]`, the executable's path as the firewall
+  logs it, for example `C:\Program Files\IPBan\DigitalRuby.IPBan.exe`;
+  absent by default, and refused if it names the svchost path below): a
+  rule event (any add, change or delete number above, not 2003) whose
+  `RuleName`, present once, starts with `IPBan_Block_` (case-sensitive)
+  and whose `ModifyingApplication`, present once, is exactly the
+  configured path, byte for byte. IPBan rewrites these on every ban. Its
+  other rules are below. A case variant of the path, or a missing or
+  repeated field, makes it an ordinary rule event; another process
+  touching an `IPBan_Block_` rule is one too, unless it is the Windows
+  Firewall service adding or deleting it (next). On a host without
+  `ipban`, neither IPBan rule applies: its events are ordinary rule events
+  (or Windows Firewall service rules).
+- **A Windows Firewall service rule**: a rule added or deleted (2004,
+  2071, 2097, 2006, 2052; never a change) whose `ModifyingApplication`,
+  present once, is exactly `C:\Windows\System32\svchost.exe` and whose
+  `ModifyingUser`, present once, is exactly
+  `S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052`, with
+  `RuleId` present once and non-empty, whatever the rule's name or scope.
+  In months of observed logs that service only ever added and deleted
+  Windows' own per-app and per-session rules (AppContainer, Edge, Windows
+  App Runtime, Defender's AI host, Office add-ins and `OICE_*`, Acrobat,
+  `Usermode Font Driver Host`), about 200 in three hours on an RDP
+  server, and never changed one. The predicate proves who wrote the rule,
+  not what the rule is: a broad allow written by that service counts too,
+  by design. A
+  change, any other program (an installer or `netsh` reports its own),
+  another service SID, or the SID spelled otherwise is an ordinary rule
+  event and warns. (The first ruling covered only `Usermode Font Driver
+  Host` by any service SID; events stored under it keep that decision.)
+- **Defender bookkeeping**: a 5007 whose `Old Value` and `New Value` both
+  name the same one of these values under `HKLM\SOFTWARE\Microsoft\Windows
+  Defender\` (chosen from captured events): `CoreService\WdConfigHash` (the hash of its configuration), `UX
+  Configuration\ToastOrSsoTrigger` (its flag for showing the user a toast,
+  written around a detection that alerts on its own),
+  `Diagnostics\InitializingComponentProgress` and
+  `Diagnostics\CleanupComponentProgress` (component start and cleanup),
+  `ServiceStartStates` and `IsServiceRunning` (its service's state),
+  `Features\EcsConfigs\ETag\Tag` (the tag of configuration it downloads)
+  and `SpyNet\LastMAPSFailureTimeString` (its last cloud lookup failure).
+  Keys compare ASCII case-insensitively, as all 5007 keys do, and both
+  sides must be ordinary values, never a protective control or an
+  exclusion. Defender writes `Default\<name>` (the bare value name) for a
+  side where it uses its built-in default; for `ServiceStartStates` and
+  `IsServiceRunning`, which were seen flipping that way, a full key on one
+  side and `Default\<name>` on the other is the same value. Two `Default\`
+  sides, or `Default\` for another value, are not. A creation, a removal,
+  a change between two different values (even two listed ones), an
+  unreadable side, and every other value under the same keys (a `UX
+  Configuration` value suppressing notifications, another `Diagnostics`
+  value, `ProductAppDataPath`) are judged as below.
+
+**IPBan's other rules, stored only when seen before** (IPBan rewrites
+its allow-list `IPBan_GlobalWhitelist_0` unchanged every few minutes, and
+even folded under R5 unchanged rewrites would keep notifying, a summary
+each window or, with a window shorter than the rewrites' spacing, an
+alert each time). This covers the static deny list from IPBan's config,
+`IPBan_GlobalBlacklist_0`, rewritten unchanged with the allow-list; it is
+not the ban list (bans go to `IPBan_Block_*`, above), so an edit to it,
+an address removed included, warns. On a host configured with `ipban`, a
+rule event by IPBan on a rule not covered above (`RuleName`,
+present once, starting `IPBan_`; `ModifyingApplication` exactly as for the
+block rules; `RuleId` present once and non-empty) warns the first time its
+threat, `rule <RuleId> <hash>`, is stored for that host. Every later one
+with a threat already stored for that host (in an earlier post, or earlier
+in the same post) is stored only: no alert, no R5 window, not counted. The
+memory is every threat of such events stored, rebuilt from the store on
+restart; a duplicate event never adds to it. "Already stored" is not
+"unchanged": if the allow-list goes from H1 to H2 and back to H1, the
+first H1 and the H2 warn and the return to H1 is stored only, by design. A
+delete reports fewer properties, so its hash usually differs and its first
+occurrence warns. IPBan events stored before this rule (as ordinary rule
+events) are not in the memory: each distinct rule and hash warns once more
+after it took effect. A missing, empty or repeated `RuleId` is an ordinary
+rule event, so malformed events never share the memory. The memory is
+per host and keyed on the threat alone, which does not include
+`ModifyingApplication`: changing a host's `ipban` path, or removing it and
+adding it back, does not make a threat already stored new again.
+
+A threat that cannot be built because its first field is missing or
+repeated is `defect: <field> missing` or `repeated`; no well-formed threat
+begins with `defect:`. A defect never folds into a real setting or rule.
+Outside a firewall rule's hashed properties, a shown field that appears
+more than once in one of these events is shown as `<field> repeated`, not
+as its first value.
+
+For a firewall rule, kvakk hashes the compact JSON array of `[name, value]`
+pairs, sorted by field name with repeated values for a name kept in XML
+order. It omits `RuleId`, which the threat carries as is, and the
+bookkeeping fields `ModifyingUser`, `ModifyingApplication`, `RuleStatus`,
+`ErrorCode`, `SchemaVersion` and `Origin`. An edit that changes a reported property,
+such as `EdgeTraversal` or a remote authorization list, gets its own bucket.
+
+**5007.** Defender writes `Old Value` and `New Value`, each `<key> =
+<data>` (a registry value), or empty when there is none; data may itself be
+empty (`<key> =`). kvakk cuts a side at every ` = ` and before a final `
+=`, and takes the longest key; if the cuts disagree on what the key names
+(an exclusion entry, a list of a given kind, a table control, or none of
+these), the side is invalid. A side
+missing, repeated or invalid, or both sides empty, is unreadable. Keys are
+compared ASCII case-insensitively. A 5007 reports what Defender logged
+changing, not the effective policy (precedence between local, policy and
+Policy Manager values, and fallbacks, are not in the event), so kvakk
+judges the logged value:
+
+- **Exclusion added**: the new key is an exclusion entry and the old key is
+  not the same key. An entry is a key with, after a component `Windows
+  Defender`, `Exclusions\Paths`, `Exclusions\Processes` or
+  `Exclusions\Extensions` and a non-empty rest; or after `Windows Defender
+  Exploit Guard`, `ASR\ASROnlyExclusions` or `Controlled Folder
+  Access\AllowedApplications` and a non-empty rest. A rewrite of the same
+  entry is assumed not to change its coverage, and is a warning; removing
+  an exclusion is a warning.
+- **Exclusion list expanded**: `Windows Defender\Policy Manager\ExcludedPaths`,
+  `ExcludedProcesses` and `ExcludedExtensions` hold lists separated by
+  `|`. Each value directly under `Windows Defender Exploit Guard\ASR\ASROnlyPerRuleExclusions`
+  holds the list for one rule, separated by `>`. The change is critical if
+  the new list contains a nonempty item that was absent from the old list
+  for the same key, comparing items exactly as written. If the old key
+  differs or is missing, the old list is treated as empty.
+- **Weakened**: the new key's value is in the table below and its data,
+  read as `0x` hex or plain decimal, is in the weak state, or cannot be
+  read as a number. Or the new side is empty and the old side's value is in
+  the table with data not in the weak state, or unreadable: a protective
+  value was removed and what replaces it is unknown.
+
+| Value (last key component, or as stated) | Weak when |
+|---|---|
+| `DisableRealtimeMonitoring`, `DisableBehaviorMonitoring`, `DisableIOAVProtection`, `DisableOnAccessProtection`, `DisableScanOnRealtimeEnable`, `DisableScriptScanning`, `DisableAntiSpyware`, `DisableAntiVirus`, `DisableBlockAtFirstSeen`, `DisableArchiveScanning`, `DisableEmailScanning`, `DisableIntrusionPreventionSystem`, `DisableRoutinelyTakingAction` | not 0 |
+| `DisableLocalAdminMerge` | 0 |
+| `AllowRealtimeMonitoring`, `AllowBehaviorMonitoring`, `AllowIOAVProtection`, `AllowScriptScanning`, `AllowCloudProtection` directly under `Windows Defender\Policy Manager` | 0 |
+| `EnableNetworkProtection`, `EnableControlledFolderAccess`, `PUAProtection`, `MpEnablePus` | not 1 |
+| `SpynetReporting`, `MAPSReporting` | 0 |
+| `SubmitSamplesConsent` | 0 or 2 |
+| `MpCloudBlockLevel` | 0, or lower than the old side's for the same key |
+| `TamperProtection` | not 5 (switching it on has been seen writing 0x0 to 0x5) |
+| an ASR rule: any value whose parent components are `ASR\Rules` | not 1 |
+| `LowThreatDefaultAction`, `ModerateThreatDefaultAction`, `HighThreatDefaultAction`, `SevereThreatDefaultAction`, or any value directly under `ThreatIdDefaultAction` or `ThreatSeverityDefaultAction` | 6, 8 or 9 |
+
+The exclusion rules and table define weakening. Other well-formed 5007
+events are warnings. The 5007 threat is the new side as `<key> = <data>`,
+the key lowercased and numeric data as plain decimal, with exclusion list
+data kept as written. When the new side is empty the threat is
+`removed <key>` with the key lowercased.
+
+## `POST heartbeat`
+
+Sent by every configured host every 5 minutes, and by the watcher
+(R9). Each watcher probe is scheduled from the start of the one before:
+2 minutes later while the last answer was healthy and no incident is
+open, 30 seconds later otherwise (a probe that outlasts that starts the
+next as soon as it ends). The watcher keeps no queue of posts: it sends
+`queue` as 0 and no `defender`, and a heartbeat that fails is never sent
+again, since the next one, with a new `id`, is fresher evidence. Its
+`rejected` is always 0 (it has no rejected folder). It reports its mail
+to the owner in `mail` (see "The answer carries kvakk's health"):
+`check-failed` or `send-failed` while that failure is held, restored
+failures included. With none held it reports only what the running
+watcher has proved: `ok` once a send has succeeded, `check-ok` while only
+a login check has, and no `mail` before either, since a watcher whose
+state is new or restored has no evidence that its mail works. Apart from
+how the mail path stands now, it lists in `mail_failed` each kind of
+failure, `check-failed` or `send-failed`, that it observed and kvakk has
+not yet answered a heartbeat reporting: a failure that clears before any
+heartbeat carries it in `mail` is still reported. A watcher that cannot
+mail, or could not for a while, thereby reaches the phone through the
+mail rules below.
+
+```json
+{
+  "id": "b3e4...",
+  "host": "server-01",
+  "sender": "kvakk-sender 1.0.0",
+  "sent": "2026-12-10T20:15:00Z",
+  "queue": 0,
+  "rejected": 0,
+  "defender": {
+    "realtime": true,
+    "behavior": true,
+    "tamper": true,
+    "signatures": "2026-12-10T04:02:11Z",
+    "threats": 0
+  }
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `queue` | integer | Posts in the queue when this heartbeat was built, this one not counted |
+| `rejected` | integer | Posts in the `rejected` folder; 0 from the watcher |
+| `mail` | string, optional | The watcher's mail path: `ok` (a send succeeded), `check-ok` (only a check has), `check-failed` (its check of connect, TLS, login and NOOP failed) or `send-failed` (a send failed); absent from Windows senders |
+| `mail_failed` | array, optional | The watcher's failures not yet acknowledged: `check-failed` and `send-failed`, each at most once; absent or empty when none, and from Windows senders |
+| `defender` | object, optional | Absent on a host without Defender (the watcher) |
+| `defender.realtime` | bool | `Get-MpComputerStatus` `RealTimeProtectionEnabled` |
+| `defender.behavior` | bool | `BehaviorMonitorEnabled` |
+| `defender.tamper` | bool | `IsTamperProtected` |
+| `defender.signatures` | time | `AntivirusSignatureLastUpdated` |
+| `defender.threats` | integer | The number of `Get-MpThreat` results with `IsActive` true; `Get-MpThreat` also returns past, resolved threats |
+| `defender.error` | string | Set when the cmdlets failed, in which case none of the other `defender` fields is present |
+
+**Fresh.** A heartbeat is fresh when its content conforms, it is the first
+copy stored under its `id`, and its `sent` is within two minutes of its
+arrival, either way, by kvakk's clock. The sender sends a fresh heartbeat
+seconds after building it; anything older came from the queue, and
+anything in the future came from a wrong clock. A queued heartbeat that
+happens to arrive within two minutes of being built is fresh too, and
+rightly: it was built by a running sender within those two minutes.
+
+- **Liveness (R4).** Only a fresh heartbeat resets the host's dead-man
+  clock or ends a silence with a "back" message. A resend, or a backlog
+  drained from the queue, proves nothing about now. A sender whose clock is
+  more than two minutes off therefore looks silent; the silence alert says
+  that heartbeats did arrive but were not fresh, and how far the latest
+  one's `sent` was from its arrival (clamped to the range of kvakk's signed
+  tick count, which only a damaged timestamp can reach). A wrong clock, a queue and a slow path all look
+  the same from here. The silence threshold (kvakk's configuration, 15
+  minutes by default) runs either way: a last fresh heartbeat (or start of
+  watching) more than the threshold ahead of kvakk's clock, because that
+  clock was set back, makes the host silent at once, with a text saying
+  so; a step back by less moves the deadline later by the step, to at
+  most almost twice the threshold after the last fresh heartbeat. The
+  silence is committed when kvakk next checks deadlines after that, which
+  its periodic check and its writer's queue can delay further.
+- **Current state** is the fresh heartbeat with the latest `sent`, the
+  later in the store among equals. A current heartbeat whose `sent` lies
+  more than two minutes ahead of kvakk's clock at a later arrival (both
+  clocks were ahead and have been set back) is retired: the next fresh
+  heartbeat becomes current whatever its `sent`. Ordering by `sent` is a
+  tradeoff: a sender clock stepped back while an earlier heartbeat reaches
+  kvakk after a later one can make the older observation current, ending a
+  live alert (a mail one included) while the sender still reports the
+  condition, with no guaranteed time until the alert reopens. A heartbeat whose content does not conform
+  is stored and alerted (see "The answers") but never fresh, so it never
+  becomes current state nor the baseline for "queue growing". It is
+  what the digest shows, and "queue growing" (R3) compares the `queue` of
+  successive current heartbeats. A host removed from the config loses its
+  current state at the next start, so if it is enrolled again it has none,
+  and no baseline for "queue growing", until its first fresh heartbeat.
+- **State rules (R3)** run on every heartbeat stored, fresh or not, in
+  arrival order, so a "protection off" sample that sat in the queue behind
+  a later "on" still alerts. Besides R3's rules, these alert: `defender`
+  absent on a host configured to have Defender; `defender.error`;
+  `signatures` later than kvakk's clock at arrival plus an hour;
+  `rejected` above 0; `mail` `check-failed` and `mail` `send-failed`,
+  each a rule of its own. `ok` ends both; `check-ok` ends only the failed
+  check, since a passing check proves nothing of a send; neither failure
+  ends the other. A `mail` present but not one of the four values is a
+  content alert and judged as absent. Each kind in `mail_failed` is a
+  rule of its own too, a report of a past failure rather than a
+  condition: it alerts unless `mail` reports that kind failing now (whose
+  rule then counts it, perhaps a different failure of the kind), is one R5
+  bucket whether or not its heartbeat became current, never clears, and
+  is never current state, so the digest does not show it. A heartbeat
+  whose answer the watcher lost is resent with the same `mail_failed`
+  under a new `id`, so R5 counts reports, not failures. A `mail_failed`
+  that is not an array of those two values, each at most once, is a
+  content alert and judged as absent.
+  Signature age is measured against kvakk's clock.
+  `tamper` false alerts only on a host whose kvakk config requires Tamper
+  Protection (the default); the sender sends the field either way. Each
+  field is judged on its own where it conforms (a bad `queue` does not
+  hide `rejected`), but a `defender` object that does not conform is
+  judged as a whole and yields only its content alert. Each heartbeat is
+  judged once, at arrival, under the config kvakk had then. A rule that
+  keeps firing alerts once and is then counted (R5); a heartbeat that
+  becomes current state and shows the condition gone ends that count, so
+  a relapse alerts at once, and kvakk says the rule cleared, at the
+  priority of the "back" message, with any repeats the ending window
+  counted. The clearing is owed from the alert on, not from the window:
+  if the window ran out or was summarised first, the heartbeat that shows
+  the condition gone still reports the rule cleared, with no count. A
+  host removed from the config and enrolled again under the same name
+  keeps what it was owed, so its first current heartbeat that shows a
+  condition gone (for a growing queue, its second, which has a baseline)
+  clears the old alert. A rule the config stops checking (Tamper
+  Protection no longer required) is never reported cleared.
+- **Severity.** Real-time protection or behaviour monitoring off, Tamper
+  Protection off where required, active threats, `defender` absent where
+  expected, `defender.error` and either `mail` failure, current or in
+  `mail_failed` (the watcher's mail is the only path that reports the
+  receiver itself failing, and a short failure may have hidden an outage), alert at
+  critical; stale or future
+  signatures, `rejected` above 0 and a growing queue at warning. Among
+  events, Defender 1121 (an ASR block), a SQL Server stop (see
+  "Sysmon and services"), a firewall change and a 5007 that weakens nothing
+  (see "Security settings") are warnings and a logon or session reconnect
+  a notice (see "Logons"); an excluded logon and an IPBan rule event whose
+  hash was stored before are stored only, and a staff logon or reconnect
+  (see "Logons"), a known process (see "Sysmon and services"), an IPBan
+  block rule event, a Windows Firewall service rule event and a Defender
+  bookkeeping update are counted, not alerted (see "Security settings");
+  every other event is critical.
+
+**Order on the wire.** On its periodic run the sender sends the fresh
+heartbeat first, outside the queue, and only if that fails does the
+heartbeat go into the queue; then it drains the queue. On an event-triggered
+run it sends the triggering events first and builds no heartbeat. With the
+rule under "One reader", a stuck queue or an earlier run still sending
+cannot keep the heartbeat out, and a heartbeat cannot delay a detection.
+
+### The answer carries kvakk's health
+
+kvakk exposes no status path to the outside (R1). The watcher
+(R9) learns the receiver's health from the heartbeat it already posts:
+
+```json
+{"ok": true, "id": "b3e4...", "health": "ok", "problems": [], "mail_open": []}
+```
+
+`mail_open` lists the posting host's mail alerts (`check-failed`,
+`send-failed`) that are still open, not yet ended by a `mail` that ends
+them, as the store stands once this heartbeat is committed: one that opens
+an alert lists it, one that ends it does not. Like `health` it is
+evaluated afresh for every answer, a resent heartbeat included. It is
+always present on a heartbeat's answer, `[]` when none is open; an answer
+without it, or with any value but those two in it, is not kvakk's.
+
+`health` is evaluated afresh for every heartbeat answered, a resent one
+included, and is `ok` or `degraded`. `degraded` means kvakk knows it is
+failing at its job: it cannot store posts (a record failed its check
+before the append, reported until restart, or an append was rolled back
+for lack of space, reported until an append succeeds), the last daily
+digest due was too large to store (until a later digest is stored), a
+refusal of steps 2 or 4 is known to have gone unrecorded, and its alert
+with it (it could not be queued for the store, or the store failed to
+commit it; until restart), or
+it is not getting alerts to its subscribers (no subscription held for over
+15 minutes, a stream that stalled or fell behind, or two messages retained
+together with the same id; see `delivery.md`). A queued refusal the store has not
+confirmed by the request's deadline is only logged: the store may still
+commit it. When a fatal store failure or writer panic ends kvakk (step 5),
+the unit deploy writes starts it again. The watcher sees no answer
+meanwhile. Alerts are decided and published inside the store's
+commit, so a writer that is alive but slow to answer gets posts 503 after
+a bounded wait. `problems` names each in words. Dropped and failed
+connections (header and body timeouts, resets, broken requests) are routine
+behind a public proxy and do not affect health; kvakk counts them in its
+own journal only. Health vouches for kvakk's side only; that the phone
+actually receives alerts is what the daily digest proves (R6). How
+promptly kvakk notices each failure is kvakk's to decide.
+
+Only a 200 whose JSON body (no member named twice) has `ok` true, echoes
+the heartbeat's `id`, carries `health` `ok` or `degraded` and a
+well-formed `mail_open` is kvakk's
+answer; anything else, a proxy's 502 during a deploy included, says
+nothing about kvakk's health. The watcher queues one mail to the owner when
+an incident opens: at the first `degraded`, or when heartbeats have had no
+answer of kvakk's for two minutes (a failed heartbeat at or after two
+minutes since the first, with no healthy answer between), so a deploy of
+the receiver shorter than that mails nothing. It queues one more when the
+incident closes, after two consecutive probes get kvakk's answer with
+`health` `ok`. A failed or degraded probe resets that confirmation, and
+a watcher restart requires two fresh healthy answers. The two minutes of
+unanswered heartbeats are counted in memory, so a watcher restart starts
+them afresh, and repeated restarts can keep deferring the opening mail of
+an outage with no answer; a `degraded` answer still opens the incident at
+once. The closing mail
+confirms recovery on the receiver's side. The daily digest proves alerts reach
+the phone. The closing mail lists the incident's first ten distinct
+unhealthy observations, each at the time first seen, then only "and more"
+if there were others, with no count.
+Queued mails are sent in order and retried until the configured SMTP relay accepts them, with a
+wait from 30 seconds doubling after each failure up to 30 minutes. A watcher start tries
+owed mail at once, and a failure then starts the wait at 30 seconds again.
+A send that fails in any way, its worker task included, leaves the same
+mail owed. Past
+20 owed, the oldest not being sent is dropped. A mail fixes the count of
+dropped mails it reports before its first attempt and keeps it on every
+retry, so a resend is the same mail; drops after that are reported by a
+later mail. A mail is retired only once its success is recorded, so a
+watcher that stops between the relay accepting a mail and recording it sends
+it again on its next start: a duplicate with the same `Message-ID`,
+which mail clients may fold.
+
+Every send and every login check uses a fresh SMTP connection, so its
+success proves the login as it stands. The watcher checks the login
+(connect, TLS, authenticate, NOOP, no mail) at start and then daily while
+no mail is owed; owed mail goes first and, sent, counts as the check. A
+failed send or a failed check makes the mail path failing, held in the
+watcher's state across restarts, and every heartbeat then carries
+`mail` `check-failed` or `send-failed`, by the failure held. A failed check is retried on the same 30 seconds to 30
+minutes backoff, on its own schedule, so it never delays owed mail. A
+successful send clears either failure; a successful check clears only a
+failed check, since a working login says nothing about a refused send.
+Evicting or dropping mail clears nothing. Every failure is also counted
+in the watcher's state, and its kind rides `mail_failed` on every
+heartbeat until kvakk answers one that carried it (`ok` or `degraded`:
+the heartbeat was stored); a failure recorded while that heartbeat was in
+flight stays owed.
+
+Only a send that succeeds in the running watcher ends a send alert: `ok`
+is never reported from the watcher's state on disk, since a stale or
+restored file could clear a newer failure. So that an alert is not left
+open with nothing owed to send (a send that recovered just before a
+restart, or a send failure held with the outbox empty), the watcher sends
+a proving mail to the owner whenever no mail is owed and either it holds a
+send failure or kvakk's last answer listed `send-failed` in `mail_open`
+and this run has not yet had a send succeed. It is a short mail saying
+the watcher's mail path is proved; it is not owed, so a failure is held
+and counted like any failed send and retried on its own 30 seconds to 30
+minutes backoff; owed mail goes before it, and only an attempt already in
+flight makes owed mail or a due login check wait. After a recorded
+success, every heartbeat carries `ok` while no failure is held (a later
+failed login check reports `check-failed` instead, and a check that
+passes again restores `ok`), and no second proof is sent in that run,
+whatever a later login check does. A heartbeat that never becomes current
+at kvakk (a clock off by more than two minutes, or a content alert on
+every heartbeat) cannot end the alert, and then costs one successful
+proving mail per watcher start, both conditions being alerted on their
+own. As with any send, an attempt recorded as failed may still have been
+delivered, so the owner can get more proving mails than successes
+recorded. A mistyped recipient that the server accepts and
+later bounces cannot be seen at all.
+Windows senders ignore
+`health`, `problems` and `mail_open`.
+
+## Log-cleared events
+
+A log-cleared event is a Security 1102 or a System 104 from provider
+`Microsoft-Windows-Eventlog` (R8). Every one is critical, whoever cleared
+the log: kvakk makes no exception for anyone, a log archiver included, and has no
+way to be told a clear is expected. It alerts like any other event under
+R5: the first new one in its (host, event ID, cleared log) bucket alerts at
+once, and later ones in the same bucket within the window add to its
+count. A 1102 and a 104 naming `Security` are separate buckets; a 1102's bucket
+has no threat (see "The threat"). A 1102 or
+104 that misses this definition, from another provider for instance, is
+an unrecognised event and critical all the same.
+
+A log archiver should copy without clearing (`requirements.md`, "Log
+archivers and clearing"); a clear during an archiver run that does not
+mean to clear is not routine and means something cleared a log. The
+alert and the digest show, where
+the event has them, the 1102's `SubjectUserName` (the account that
+cleared) and the 104's `Channel` and `BackupPath`; the digest lists at
+most 200 log clears per host and 1,000 in all, and counts the rest. With the archiver's own
+report of when it ran, that is what the owner attributes a clear by;
+kvakk does not try to.
+
+## Resending
+
+Every post is safe to resend, by its `id` (see "The answers"). A queued
+post is resent byte for byte as first written, never rebuilt, so its `id`
+and `sent` stay as they were. The queue is resent in order, oldest first.

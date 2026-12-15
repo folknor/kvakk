@@ -1,0 +1,813 @@
+//! The receiver's configuration: `config.toml` at the receiver's root, a
+//! deploy `config_files` entry (deploy runs kvakk in `current/`, the
+//! receiver's root; [`crate::data::Root`]). It names the configured hosts,
+//! each with its token, and the token of the ntfy subscriber (the owner's
+//! phone, which reads alerts and the digest with it; `reference/delivery.md`).
+//! A log archiver has no token and posts nothing to kvakk. Every log-cleared
+//! event alerts, a log archiver's clears included (`reference/requirements.md`,
+//! point 8). The config is read at startup. A change takes a restart.
+//!
+//! The file holds secrets, so no diagnostic ever prints a value from it:
+//! a parse error is reported by position only (the toml crate's messages
+//! can quote the offending value), and a validation error names the field
+//! and the rule it breaks.
+//!
+//! One binary, two configs (requirements R9): a file with a top-level
+//! `[watcher]` table is a watcher config ([`Watcher`]),
+//! anything else a receiver config ([`Config`]). Each
+//! refuses fields it does not know, so neither is ever read as the other.
+//! The command line names the role, and a config of the other role is
+//! refused rather than run.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    path::Path,
+};
+
+use bifrost_smtp::{Address, message::Mailbox};
+use serde::Deserialize;
+
+use crate::{
+    content::Endpoint,
+    contract::API_PREFIX,
+    logins::LoginRules,
+    settings::SVCHOST,
+    site::{HostSite, SiteRules},
+    sysmon::KnownProcess,
+    timing::{RawTiming, Timing},
+};
+
+/// The config's name under a role's root ([`crate::data::Root::config`]).
+pub(crate) const PATH: &str = "config.toml";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    host: Vec<RawHost>,
+    ntfy: RawToken,
+    #[serde(default)]
+    logins: RawLogins,
+    #[serde(default)]
+    timing: RawTiming,
+}
+
+/// Accounts, exact `DOMAIN\name`, whose interactive logons are stored only
+/// on every host, on top of the built-in Windows identities, which are
+/// matched by SID ([`crate::logins`]).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawLogins {
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHost {
+    name: String,
+    token: String,
+    #[serde(default = "defender_default")]
+    defender: bool,
+    /// Whether Tamper Protection must be on (kvakk#2): false on a host that
+    /// cannot have it or has not had it switched on. Only meaningful with
+    /// Defender; default true.
+    tamper: Option<bool>,
+    /// Staff accounts, exact `DOMAIN\name`, whose logons and reconnects on
+    /// this host are counted in the digest per account and never notify.
+    #[serde(default)]
+    staff: Vec<String>,
+    /// Where IPBan is installed on this host, as the firewall logs its
+    /// `ModifyingApplication`, byte for byte. Absent: the host does not run
+    /// IPBan, and IPBan's rule events are judged as any rule event.
+    ipban: Option<String>,
+    /// Processes known to run on this host, counted instead of alerted
+    /// ([`crate::sysmon::KnownProcess`]).
+    #[serde(default)]
+    known_process: Vec<RawKnownProcess>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKnownProcess {
+    parent_name: String,
+    user: String,
+    image: String,
+    command_line: String,
+}
+
+const fn defender_default() -> bool {
+    true
+}
+
+/// What kvakk expects of a host's Defender, fixed into every heartbeat's
+/// state findings when the heartbeat is committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Defender {
+    /// No Defender (for example, on a watcher host): a heartbeat carries no `defender` object.
+    Absent,
+    /// Defender runs; `tamper` says whether Tamper Protection off alerts.
+    /// Server 2019 cannot have it without Defender for Endpoint, and it is
+    /// switched on only by hand, so this is per host. Real-time protection
+    /// and behaviour monitoring have no such setting: off always alerts.
+    Present { tamper: bool },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawToken {
+    token: String,
+}
+
+/// A bearer token. Opaque: the check at load is a spelling and length guard
+/// (see [`Token::parse`]), not proof of randomness, which is the issuer's.
+/// Its `Debug` never shows the value.
+pub(crate) struct Token(String);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+/// An `Authorization: Bearer` header value. It carries the token, so its
+/// `Debug` never shows the value either.
+pub(crate) struct Bearer(String);
+
+impl fmt::Debug for Bearer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Bearer(..)")
+    }
+}
+
+impl Bearer {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Token {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    /// The header value a client sends this token in.
+    pub(crate) fn bearer_header(&self) -> Bearer {
+        Bearer(format!("Bearer {}", self.0))
+    }
+
+    /// The sender contract asks for at least 32 random bytes written as hex
+    /// or base64url. All-hex strings are interpreted as hex first, since
+    /// hex digits are also base64url characters; this keeps a short hex
+    /// token from passing as a longer base64url token. Otherwise, accept
+    /// unpadded base64url of at least 43 characters, at a length unpadded
+    /// base64url can have (not 1 more than a multiple of 4).
+    fn parse(text: String) -> Result<Self, &'static str> {
+        let hex = text.bytes().all(crate::contract::is_token_hex_byte);
+        let b64 = text.bytes().all(crate::contract::is_base64url_byte);
+        let valid = if hex {
+            text.len() >= 64
+        } else {
+            b64 && text.len() >= 43 && text.len() % 4 != 1
+        };
+        if valid {
+            return Ok(Self(text));
+        }
+        Err("must be at least 64 hex digits or 43+ unpadded base64url chars; all-hex is hex")
+    }
+}
+
+/// A configured host.
+#[derive(Debug)]
+pub(crate) struct Host {
+    /// As the config spells it; what kvakk shows.
+    name: String,
+    /// The normalized identity shared by authentication and host views.
+    key: HostKey,
+    token: Token,
+    defender: Defender,
+}
+
+/// A host identity folded only across ASCII letters, as the sender contract
+/// requires. Configured names are validated before becoming keys; claimed
+/// names use the same folding for comparison and refusal deduplication.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct HostKey(String);
+
+impl HostKey {
+    pub(crate) fn from_name(name: &str) -> Self {
+        Self(name.to_ascii_lowercase())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        self.0.eq_ignore_ascii_case(name)
+    }
+}
+
+impl Host {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The identity kvakk keys a host by: its name in ASCII lowercase, since
+    /// host names compare case-insensitively (the sender contract). Names
+    /// are restricted to ASCII, so this folding is unambiguous.
+    pub(crate) const fn key(&self) -> &HostKey {
+        &self.key
+    }
+
+    pub(crate) const fn token(&self) -> &Token {
+        &self.token
+    }
+
+    pub(crate) const fn defender(&self) -> Defender {
+        self.defender
+    }
+}
+
+/// The validated receiver configuration.
+#[derive(Debug)]
+pub(crate) struct Config {
+    hosts: Vec<Host>,
+    ntfy: Token,
+    rules: SiteRules,
+    timing: Timing,
+}
+
+impl Config {
+    /// The digest slot, dedup window, silence threshold and signature age.
+    pub(crate) const fn timing(&self) -> Timing {
+        self.timing
+    }
+
+    pub(crate) fn hosts(&self) -> &[Host] {
+        &self.hosts
+    }
+
+    /// The ntfy subscriber's read-only token.
+    pub(crate) const fn ntfy(&self) -> &Token {
+        &self.ntfy
+    }
+
+    /// The site's classification rules, per host: logons, known processes
+    /// and IPBan.
+    pub(crate) const fn rules(&self) -> &SiteRules {
+        &self.rules
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let raw: RawConfig = toml::from_str(text).map_err(|e| position(text, &e))?;
+        let mut hosts = Vec::with_capacity(raw.host.len());
+        let mut staff = Vec::new();
+        let mut sites = HashMap::new();
+        for (i, h) in raw.host.into_iter().enumerate() {
+            check_host_name(&h.name).map_err(|e| format!("host {}: name {e}", i + 1))?;
+            let token = Token::parse(h.token).map_err(|e| format!("host {}: token {e}", i + 1))?;
+            let defender = match (h.defender, h.tamper) {
+                (true, tamper) => Defender::Present {
+                    tamper: tamper.unwrap_or(true),
+                },
+                (false, None) => Defender::Absent,
+                (false, Some(_)) => {
+                    return Err(format!("host {}: tamper set without Defender", i + 1));
+                }
+            };
+            let key = HostKey::from_name(&h.name);
+            staff.push((key.clone(), i + 1, h.staff));
+            let site =
+                host_site(h.ipban, h.known_process).map_err(|e| format!("host {}: {e}", i + 1))?;
+            sites.insert(key.clone(), site);
+            hosts.push(Host {
+                name: h.name,
+                key,
+                token,
+                defender,
+            });
+        }
+        let logins =
+            LoginRules::new(&raw.logins.exclude, &staff).map_err(|e| format!("logins: {e}"))?;
+        let ntfy = Token::parse(raw.ntfy.token).map_err(|e| format!("ntfy: token {e}"))?;
+        let timing = raw.timing.validate().map_err(|e| format!("timing: {e}"))?;
+        let config = Self {
+            hosts,
+            ntfy,
+            rules: SiteRules::new(logins, sites),
+            timing,
+        };
+        config.check_unique()?;
+        Ok(config)
+    }
+
+    /// No host is configured twice, and no token opens two principals.
+    fn check_unique(&self) -> Result<(), String> {
+        if self.hosts.is_empty() {
+            return Err("no host configured".to_owned());
+        }
+        let mut keys = HashSet::new();
+        for (i, host) in self.hosts.iter().enumerate() {
+            if !keys.insert(host.key().clone()) {
+                return Err(format!("host {}: name configured twice", i + 1));
+            }
+        }
+        let mut tokens = HashSet::new();
+        let all = self.hosts.iter().map(|h| &h.token).chain([&self.ntfy]);
+        for t in all {
+            if !tokens.insert(t.0.as_str()) {
+                return Err("the same token is configured for two principals".to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One host's IPBan path and known processes, validated. An error names the
+/// field and the entry's place, never a value.
+fn host_site(ipban: Option<String>, known: Vec<RawKnownProcess>) -> Result<HostSite, String> {
+    if let Some(path) = &ipban {
+        // Blank is tested trimmed, but the path is kept as written: it is
+        // compared byte for byte.
+        if path.trim().is_empty() {
+            return Err("ipban must not be empty".to_owned());
+        }
+        if path.eq_ignore_ascii_case(SVCHOST) {
+            return Err("ipban must not name the Windows Firewall service's svchost".to_owned());
+        }
+    }
+    let processes = known
+        .into_iter()
+        .enumerate()
+        .map(|(j, p)| {
+            KnownProcess::new(&p.parent_name, p.user, p.image, p.command_line)
+                .map_err(|e| format!("known_process {}: {e}", j + 1))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(HostSite { processes, ipban })
+}
+
+/// What a config file makes this process.
+pub(crate) enum Mode {
+    Receiver(Config),
+    Watcher(Watcher),
+}
+
+impl Mode {
+    /// Reads the config at `path` and validates it as the mode it declares.
+    pub(crate) fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("{}: cannot read: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let table: toml::Table = toml::from_str(text).map_err(|e| position(text, &e))?;
+        if table.contains_key("watcher") {
+            Watcher::parse(text).map(Self::Watcher)
+        } else {
+            Config::parse(text).map(Self::Receiver)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWatcherConfig {
+    watcher: RawWatcher,
+    mail: RawMail,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWatcher {
+    url: String,
+    host: String,
+    token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMail {
+    server: String,
+    user: String,
+    password: String,
+    to: String,
+}
+
+/// The validated watcher configuration: where the receiver is and who
+/// the watcher posts as there, and how mail reaches the owner.
+pub(crate) struct Watcher {
+    /// The receiver origin, including HTTPS and any configured port.
+    origin: String,
+    /// The watcher's own configured host name at the receiver.
+    host: String,
+    token: Token,
+    mail: Mail,
+}
+
+impl Watcher {
+    pub(crate) fn url(&self) -> String {
+        format!("{}{API_PREFIX}", self.origin)
+    }
+
+    pub(crate) fn heartbeat_url(&self) -> String {
+        format!("{}{}", self.origin, Endpoint::Heartbeat.path())
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) const fn token(&self) -> &Token {
+        &self.token
+    }
+
+    pub(crate) const fn mail(&self) -> &Mail {
+        &self.mail
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let raw: RawWatcherConfig = toml::from_str(text).map_err(|e| position(text, &e))?;
+        let origin = receiver_origin(&raw.watcher.url).map_err(|e| format!("watcher: url {e}"))?;
+        check_host_name(&raw.watcher.host).map_err(|e| format!("watcher: host {e}"))?;
+        let token = Token::parse(raw.watcher.token).map_err(|e| format!("watcher: token {e}"))?;
+        let m = raw.mail;
+        check_server(&m.server).map_err(|e| format!("mail: server {e}"))?;
+        if m.password.is_empty() {
+            return Err("mail: password is empty".to_owned());
+        }
+        // `user` is also the SMTP login, so neither address may have a
+        // display name. Keep the parsed mailboxes for the sender to use.
+        let from = m
+            .user
+            .parse::<Address>()
+            .map(Mailbox::from)
+            .map_err(|_| "mail: user is not a bare mail address".to_owned())?;
+        let to =
+            m.to.parse::<Address>()
+                .map(Mailbox::from)
+                .map_err(|_| "mail: to is not a bare mail address".to_owned())?;
+        Ok(Self {
+            origin: origin.to_owned(),
+            host: raw.watcher.host,
+            token,
+            mail: Mail {
+                server: m.server,
+                user: m.user,
+                password: m.password,
+                from,
+                to,
+            },
+        })
+    }
+}
+
+/// The watcher mails the owner through `server` over implicit TLS, logging
+/// in with `user` and `password` and sending from `user` to `to`.
+/// Its `Debug`, like a token's, never shows a value.
+pub(crate) struct Mail {
+    server: String,
+    user: String,
+    password: String,
+    from: Mailbox,
+    to: Mailbox,
+}
+
+impl fmt::Debug for Mail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Mail(..)")
+    }
+}
+
+impl Mail {
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
+    pub(crate) fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub(crate) fn password(&self) -> &str {
+        &self.password
+    }
+
+    pub(crate) const fn from(&self) -> &Mailbox {
+        &self.from
+    }
+
+    pub(crate) const fn to(&self) -> &Mailbox {
+        &self.to
+    }
+}
+
+/// Returns the origin of a valid sender base URL. The whole path must
+/// be the API prefix, so the appended endpoint routes on the receiver.
+fn receiver_origin(url: &str) -> Result<&str, &'static str> {
+    let origin = url
+        .strip_suffix(API_PREFIX)
+        .ok_or("must use the sender API prefix")?;
+    let authority = origin
+        .strip_prefix("https://")
+        .ok_or("must start with https://")?;
+    let ok = !authority.is_empty()
+        && !authority.contains(['/', '@', '?', '#'])
+        && origin.bytes().all(|b| b.is_ascii_graphic())
+        && url.parse::<hyper::Uri>().is_ok();
+    if ok {
+        Ok(origin)
+    } else {
+        Err("must have a valid HTTPS authority with no user, query or fragment")
+    }
+}
+
+/// An SMTP server host name: letters, digits, dots and hyphens.
+fn check_server(server: &str) -> Result<(), &'static str> {
+    let ok = !server.is_empty()
+        && server.len() <= 253
+        && server.bytes().all(crate::contract::is_server_name_byte);
+    if ok {
+        Ok(())
+    } else {
+        Err("must be a host name")
+    }
+}
+
+/// A configured kvakk host identifier: 1 to 15 ASCII letters, digits or
+/// hyphens. The 15-character cap mirrors Windows computer names: NetBIOS
+/// reserves the 16th byte for the service suffix. Only this check enforces
+/// the cap (others rely on it having run), so it stays here.
+fn check_host_name(name: &str) -> Result<(), &'static str> {
+    let ok = (1..=15).contains(&name.len()) && name.bytes().all(crate::contract::is_host_name_byte);
+    if ok {
+        Ok(())
+    } else {
+        Err("must be 1 to 15 ASCII letters, digits or hyphens")
+    }
+}
+
+/// A parse error by position only; see the module doc for why.
+fn position(text: &str, err: &toml::de::Error) -> String {
+    let Some(span) = err.span() else {
+        return "not a valid config".to_owned();
+    };
+    let before = text.get(..span.start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+    format!("not a valid config at line {line}, column {column}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Not all hex digits, or they would be read as hex and need 64.
+    const T1: &str = "gggggggggggggggggggggggggggggggggggggggggg1";
+    const T2: &str = "gggggggggggggggggggggggggggggggggggggggggg2";
+    const T3: &str = "gggggggggggggggggggggggggggggggggggggggggg3";
+
+    fn text(h1: &str, h2: &str, t2: &str) -> String {
+        format!(
+            "[[host]]\nname = \"{h1}\"\ntoken = \"{T1}\"\n\n\
+             [[host]]\nname = \"{h2}\"\ntoken = \"{t2}\"\ndefender = false\n\n\
+             [ntfy]\ntoken = \"{T3}\"\n"
+        )
+    }
+
+    #[test]
+    fn accepts_a_valid_config() {
+        let c = Config::parse(&text("LAB-02", "watch-01", T2)).expect("valid");
+        assert_eq!(c.hosts().len(), 2);
+        assert_eq!(c.hosts()[0].key().as_str(), "lab-02");
+        assert_eq!(c.hosts()[0].name(), "LAB-02");
+        assert_eq!(c.hosts()[0].defender(), Defender::Present { tamper: true });
+        assert_eq!(c.hosts()[1].defender(), Defender::Absent);
+    }
+
+    #[test]
+    fn tamper_is_per_host_and_needs_defender() {
+        let one = |extra: &str| {
+            Config::parse(&format!(
+                "[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n{extra}\n[ntfy]\ntoken = \"{T3}\"\n"
+            ))
+        };
+        let c = one("tamper = false").expect("valid");
+        assert_eq!(c.hosts()[0].defender(), Defender::Present { tamper: false });
+        let e = one("defender = false\ntamper = true").expect_err("contradiction");
+        assert_eq!(e, "host 1: tamper set without Defender");
+    }
+
+    #[test]
+    fn login_exclusions_are_checked_without_showing_them() {
+        let with = |extra: &str| Config::parse(&format!("{}\n{extra}", text("qa", "lab-02", T2)));
+        let c = with("[logins]\nexclude = [\"DOM\\\\svc-secret\", \"DOM\\\\BackupSecret\"]\n")
+            .expect("valid exclusions");
+        let debug = format!("{c:?}");
+        assert!(!debug.contains("svc-secret"), "{debug}");
+        assert!(!debug.to_lowercase().contains("backupsecret"), "{debug}");
+        let e = with("[logins]\nexclude = [\"sekrit\"]\n").expect_err("bad");
+        assert_eq!(
+            e,
+            "logins: exclude 1: must be DOMAIN\\name, with exactly one backslash"
+        );
+    }
+
+    #[test]
+    fn staff_lists_belong_to_their_host() {
+        let c = Config::parse(&format!(
+            "[[host]]\nname = \"srv002\"\ntoken = \"{T1}\"\nstaff = [\"TESTDOMAIN02\\\\userb\"]\n\n\
+             [[host]]\nname = \"qa\"\ntoken = \"{T2}\"\n\n[ntfy]\ntoken = \"{T3}\"\n"
+        ))
+        .expect("valid");
+        let fields = [
+            ("LogonType", "10"),
+            ("TargetDomainName", "TESTDOMAIN02"),
+            ("TargetUserName", "userb"),
+        ];
+        let kind = |host: &str| {
+            c.rules()
+                .for_host(&HostKey::from_name(host))
+                .logins()
+                .judge(crate::rules::Fields(&fields))
+                .0
+        };
+        assert_eq!(kind("srv002"), crate::rules::Kind::StaffLogon);
+        assert_eq!(kind("qa"), crate::rules::Kind::Logon);
+        let e = Config::parse(&format!(
+            "[[host]]\nname = \"srv002\"\ntoken = \"{T1}\"\nstaff = [\"userb\"]\n\n\
+             [ntfy]\ntoken = \"{T3}\"\n"
+        ))
+        .expect_err("bare");
+        assert!(e.starts_with("logins: host 1: staff 1: "), "{e}");
+        assert!(!e.contains("userb"), "{e}");
+    }
+
+    #[test]
+    fn ipban_and_known_processes_belong_to_their_host() {
+        const APP: &str = "C:\\Program Files\\IPBan\\Example.IPBan.exe";
+        let process = "[[host.known_process]]\nparent_name = \"w3wp.exe\"\n\
+                       user = 'IIS APPPOOL\\Pool'\nimage = 'C:\\Windows\\System32\\cmd.exe'\n\
+                       command_line = '\"cmd.exe\" /c NET SHARE Pool'\n";
+        let with = |first: &str| {
+            Config::parse(&format!(
+                "[[host]]\nname = \"server-01\"\ntoken = \"{T1}\"\n{first}\n\
+                 [[host]]\nname = \"server-02\"\ntoken = \"{T2}\"\n\n\
+                 [ntfy]\ntoken = \"{T3}\"\n"
+            ))
+        };
+        let c = with(&format!("ipban = '{APP}'\n{process}")).expect("valid");
+        let on = |h: &str| c.rules().for_host(&HostKey::from_name(h));
+        assert_eq!(on("server-01").ipban(), Some(APP));
+        assert_eq!(on("server-01").processes().len(), 1);
+        assert_eq!(on("server-02").ipban(), None);
+        assert!(on("server-02").processes().is_empty());
+        let debug = format!("{c:?}");
+        assert!(
+            !debug.contains("IPBan") && !debug.contains("Pool"),
+            "{debug}"
+        );
+        // Errors name the field and the entry, never a value.
+        let e = with("ipban = ' '").expect_err("blank");
+        assert_eq!(e, "host 1: ipban must not be empty");
+        let e = with("ipban = 'c:\\windows\\system32\\SVCHOST.exe'").expect_err("svchost");
+        assert!(e.starts_with("host 1: ipban must not name"), "{e}");
+        let e = with(&process.replace("\"w3wp.exe\"", "'C:\\x\\w3wp.exe'")).expect_err("dir");
+        assert!(
+            e.starts_with("host 1: known_process 1: parent_name "),
+            "{e}"
+        );
+        assert!(!e.contains("w3wp"), "{e}");
+        let e = with(&process.replace("'IIS APPPOOL\\Pool'", "''")).expect_err("empty");
+        assert_eq!(e, "host 1: known_process 1: user must not be empty");
+        // Every field is required.
+        assert!(with(&process.replace("image = 'C:\\Windows\\System32\\cmd.exe'\n", "")).is_err());
+    }
+
+    #[test]
+    fn timing_defaults_and_is_validated() {
+        let with = |extra: &str| Config::parse(&format!("{}\n{extra}", text("qa", "lab-02", T2)));
+        assert_eq!(with("").expect("valid").timing(), Timing::default());
+        let c = with("[timing]\ndigest_at = \"18:30\"\n").expect("valid");
+        assert_eq!(
+            c.timing().digest_at,
+            18 * crate::time::TICKS_PER_HOUR + 30 * crate::time::TICKS_PER_MINUTE
+        );
+        let e = with("[timing]\nsilent_after_minutes = 5\n").expect_err("floor");
+        assert_eq!(e, "timing: silent_after_minutes must be 12 to 1440 minutes");
+        assert!(with("[timing]\nnope = 1\n").is_err());
+    }
+
+    #[test]
+    fn a_whistle_token_is_refused() {
+        let with = format!(
+            "{}\n[whistle]\ntoken = \"{T1}x\"\n",
+            text("qa", "lab-02", T2)
+        );
+        assert!(Config::parse(&with).is_err());
+    }
+
+    #[test]
+    fn host_names_collide_case_insensitively() {
+        let e = Config::parse(&text("LAB-02", "lab-02", T2)).expect_err("dup");
+        assert_eq!(e, "host 2: name configured twice");
+    }
+
+    #[test]
+    fn a_token_opens_one_principal() {
+        let e = Config::parse(&text("qa", "lab-02", T1)).expect_err("dup");
+        assert!(e.contains("two principals"), "{e}");
+    }
+
+    #[test]
+    fn token_guard() {
+        assert!(Token::parse("ab".repeat(32)).is_ok());
+        assert!(Token::parse("ab".repeat(24)).is_err());
+        assert!(Token::parse("x".repeat(43)).is_ok());
+        assert!(Token::parse("x".repeat(44)).is_ok());
+        assert!(Token::parse("x".repeat(42)).is_err());
+        assert!(Token::parse("x".repeat(45)).is_err());
+        assert!(Token::parse(format!("{}=", "x".repeat(43))).is_err());
+    }
+
+    #[test]
+    fn errors_never_show_values() {
+        let secret = "sekritsekritsekrit";
+        let bad = format!("[[host]]\nname = \"qa\"\ntoken = 5\nnope = \"{secret}\"\n");
+        let e = Config::parse(&bad).expect_err("bad");
+        assert!(!e.contains(secret), "{e}");
+        let short = text("qa", "lab-02", secret);
+        let e = Config::parse(&short).expect_err("short");
+        assert!(e.starts_with("host 2: token "), "{e}");
+        assert!(!e.contains("lab-02"), "{e}");
+        assert!(!e.contains(secret), "{e}");
+    }
+
+    fn watcher(url: &str, extra: &str) -> String {
+        format!(
+            "[watcher]\nurl = \"{url}\"\nhost = \"watch-01\"\ntoken = \"{T1}\"\n{extra}\n\
+             [mail]\nserver = \"smtp.gmail.com\"\nuser = \"me@example.org\"\n\
+             password = \"abcd efgh ijkl mnop\"\nto = \"owner@example.org\"\n"
+        )
+    }
+
+    #[test]
+    fn a_watcher_table_makes_a_watcher_config() {
+        let m = Mode::parse(&watcher("https://kvakk.example/v1/", "")).expect("valid");
+        let Mode::Watcher(w) = m else {
+            panic!("not a watcher");
+        };
+        assert_eq!(w.url(), "https://kvakk.example/v1/");
+        let probe = w.heartbeat_url().parse::<hyper::Uri>().expect("probe URI");
+        assert_eq!(probe.path(), "/v1/heartbeat");
+        assert_eq!(
+            crate::ingest::route(&hyper::Method::POST, probe.path()),
+            Some(Endpoint::Heartbeat)
+        );
+        assert_eq!(w.host(), "watch-01");
+        assert_eq!(w.mail().server(), "smtp.gmail.com");
+        assert!(matches!(
+            Mode::parse(&text("qa", "lab-02", T2)),
+            Ok(Mode::Receiver(_))
+        ));
+    }
+
+    #[test]
+    fn modes_never_mix() {
+        let both = format!(
+            "{}\n{}",
+            watcher("https://k.example/v1/", ""),
+            text("qa", "x", T2)
+        );
+        assert!(Mode::parse(&both).is_err());
+        let e = Mode::parse(&watcher("https://k.example/v1/", "logins = 1"))
+            .err()
+            .expect("unknown field");
+        assert!(e.starts_with("not a valid config"), "{e}");
+    }
+
+    #[test]
+    fn watcher_urls_are_checked_without_showing_them() {
+        for bad in [
+            "http://k.example/v1/",
+            "https://k.example/v2/",
+            "https://k.example/nested/v1/",
+            "https://u@k.example/v1/",
+            "https://k.example/v1/?x",
+            "https:///v1/",
+        ] {
+            let e = Mode::parse(&watcher(bad, "")).err().expect(bad);
+            assert!(e.starts_with("watcher: url "), "{e}");
+            assert!(!e.contains("k.example"), "{e}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_host_names() {
+        assert!(check_host_name("").is_err());
+        assert!(check_host_name("a-very-long-hostname").is_err());
+        assert!(check_host_name("qa.local").is_err());
+        assert!(check_host_name("LAB-QA2").is_ok());
+    }
+}

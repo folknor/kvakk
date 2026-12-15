@@ -1,0 +1,2510 @@
+//! The one ordered commit path (the sender contract, "The answers", steps 5
+//! to 7): retry recognition, the decisions written with each record, the
+//! append and its sync, and the arrival time all happen on one thread, one
+//! request at a time, in store order. A live commit checks its frame with
+//! the same check replay runs before it appends, and folds the checked
+//! result in only once the append succeeded; replay after a restart checks
+//! and folds the stored frames the same way ([`Index::apply`]), so kvakk's
+//! view of the past is the same either way and never holds a frame replay
+//! would refuse. Writer state outside the index (the digest's 401
+//! baseline) likewise moves only once its frame is stored.
+//!
+//! An append I/O failure ends the process so the next start can recover
+//! the journal and publish any complete frame left by the failed append;
+//! the unit deploy writes restarts it. The exception is a write the disk had
+//! no room for: the journal rolls it back to its synced end and kvakk stays
+//! up, answering new posts 503 with the store degraded in health until an
+//! append succeeds, and deciding nothing new while a due silence or summary
+//! cannot be stored. A frame that fails the check before
+//! append poisons the store: new posts are answered 503, health is
+//! degraded ([`StoreHealth`]), and stored retries still get their answers.
+//! Oversized frames are refused before I/O and leave the store writable;
+//! an oversized digest is refused once for its slot and degrades health
+//! until a digest is stored.
+//!
+//! The rules' decisions ([`crate::rules`]) are made here too, before the
+//! append, from the index and the host's config at that moment, and written
+//! into the record; the index takes them in only once the append succeeded.
+//!
+//! The dead-man's ([`crate::deadman`]) silences are committed here as well,
+//! before each command is decided, so they take their place in store order
+//! ahead of the post they precede.
+//!
+//! So are R5's ([`crate::dedup`]): each record's dedup decisions are made
+//! as it is committed, and summaries of windows that ended are committed by
+//! the same settling as silences.
+//!
+//! So is R6's daily digest ([`crate::digest`]), committed by the same
+//! settling once its slot is due.
+//!
+//! What a committed frame alerts on is published as it commits
+//! ([`crate::publish`]): rendered from the stored frame, with host keys in
+//! their configured spelling, and pushed to the subscribers' shared log
+//! without waiting on any of them. Replay renders the recent frames'
+//! publications and they are published again when kvakk starts serving, so a frame committed
+//! just before a crash still reaches a reconnecting phone.
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
+
+use crate::{
+    auth::Unauthorized,
+    config::Defender,
+    content::{self, Accepted, Endpoint, EventFacts, Identity, Prepared},
+    deadman::{Beat, Deadman},
+    dedup::{Delta, ReplayError, Windows},
+    digest::{Look, Recent},
+    journal::{AppendError, Journal},
+    publish::{self, Outbox, Replayed},
+    record::{Dedup, Detail, Digest, Frame, Key, Outcome, Post, Principal, Record, Verdict, What},
+    rules::{self, Kind, StateFinding},
+    time::Ticks,
+    timing::Timing,
+};
+
+#[cfg(test)]
+use crate::time::TICKS_PER_MINUTE;
+
+/// How far a heartbeat's `sent` may be from its arrival and still be fresh.
+///
+/// The protocol fixes this at two minutes. Silence records store the late
+/// count and latest offset, not the threshold, and the dead-man's alert
+/// text renders them with this constant, on replay as well. Replay also
+/// rebuilds a host's pending late evidence from stored heartbeat decisions,
+/// so a silence committed after a change would carry late counts judged
+/// under both thresholds and describe them all with the new one. Any change
+/// to the threshold, including making it configurable, must preserve the
+/// threshold used to judge both stored silences and pending evidence.
+pub(crate) const FRESH: Ticks = 2 * crate::time::TICKS_PER_MINUTE;
+
+/// What the writer answers a post.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) enum Answer {
+    /// Stored. `counts` for `events`: new and known. `mail_open` for a
+    /// heartbeat: the host's mail alerts open as the store stands when it
+    /// answers, an exact retry included, so it is never replayed from the
+    /// stored post.
+    Stored {
+        id: String,
+        counts: Option<(u32, u32)>,
+        mail_open: Vec<crate::contract::Mail>,
+    },
+    /// The envelope was refused for these problems; ingress words the
+    /// refusal body ([`crate::text::envelope_refusal`]).
+    Refused(Vec<crate::content::Problem>),
+    /// The encoded record exceeds the journal limit. Nothing was stored.
+    TooLarge,
+    /// Not stored. Answered as a bare 503 whatever the cause, a store out
+    /// of space included: see `watcher::probe::judge` for why the cause is
+    /// not typed for the watcher.
+    Unavailable,
+}
+
+enum CommitError {
+    TooLarge,
+    /// The disk had no room; nothing was stored and a later commit may
+    /// succeed.
+    Full,
+    Unavailable,
+}
+
+/// The store's facts for heartbeat health. Only the writer, in this
+/// module, sets them; ingress reads them through [`Self::problems`].
+#[derive(Default)]
+pub(crate) struct StoreHealth {
+    /// A frame failed the check before append: nothing more is stored
+    /// until restart.
+    poisoned: AtomicBool,
+    /// The last append was refused for want of space and rolled back;
+    /// cleared by the next append that succeeds, whatever its size.
+    full: AtomicBool,
+    /// The last digest due was refused as oversized; cleared when a
+    /// digest is stored.
+    digest_refused: AtomicBool,
+}
+
+impl StoreHealth {
+    /// What the store is failing at now, in the contract's words.
+    pub(crate) fn problems(&self) -> Vec<&'static str> {
+        let mut p = Vec::new();
+        if self.is_poisoned() || self.full.load(Ordering::Relaxed) {
+            p.push(crate::contract::health_problem::STORE);
+        }
+        if self.digest_refused.load(Ordering::Relaxed) {
+            p.push(crate::contract::health_problem::DIGEST);
+        }
+        p
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Relaxed)
+    }
+
+    fn mark_poisoned(&self) {
+        self.poisoned.store(true, Ordering::Relaxed);
+    }
+
+    fn set_full(&self, full: bool) {
+        self.full.store(full, Ordering::Relaxed);
+    }
+
+    fn set_digest_refused(&self, refused: bool) {
+        self.digest_refused.store(refused, Ordering::Relaxed);
+    }
+}
+
+pub(crate) enum Command {
+    Post {
+        host: String,
+        endpoint: Endpoint,
+        body: Vec<u8>,
+        prepared: Prepared,
+        /// The body's buffering permit, released once the writer is done
+        /// with the bytes, whatever became of the request.
+        permit: OwnedSemaphorePermit,
+        reply: oneshot::Sender<Answer>,
+    },
+    /// A refusal to record. The 403 stands either way. The writer confirms
+    /// a durable commit or closes the channel so ingress can mark degraded
+    /// health.
+    Refusal {
+        record: Record,
+        done: oneshot::Sender<()>,
+    },
+    /// kvakk is about to serve: store the publication identity if there is
+    /// none, publish the replayed frames again, and settle the old watch
+    /// before committing a changed watch, then answer.
+    Start {
+        done: oneshot::Sender<Result<(), String>>,
+    },
+    /// Wakes an idle writer to check the dead-man's deadlines.
+    Tick,
+    /// Ends the writer once every command queued before it is done:
+    /// acknowledged, then nothing queued after it is served.
+    Stop { done: oneshot::Sender<()> },
+}
+
+/// The contract's retry key: (host, path, `id`).
+type PostKey = (String, Endpoint, String);
+
+/// Every stored body by (host, path, body digest).
+type BodyKey = (String, Endpoint, [u8; 32]);
+
+/// What kvakk knows from the store, rebuilt by replay.
+pub(crate) struct Index {
+    /// Signatures older than this alert (R3), as configured.
+    signatures_stale: Ticks,
+    /// Every stored post's answer, by its exact body. An identical body is
+    /// a retry whatever its envelope: looked up before the body's envelope
+    /// is judged, so a retry gets the answer stored with the original even
+    /// if a later kvakk would judge that envelope differently. (An accepted
+    /// body's digest fixes its `id`, so this is the contract's (host, path,
+    /// `id`) retry with a byte-identical body.)
+    bodies: HashMap<BodyKey, Answer>,
+    /// Every (host, path, `id`) an accepted post was stored under, for
+    /// "first copy" and `id` reuse.
+    ids: HashSet<PostKey>,
+    /// Every event identity stored, per host.
+    events: HashMap<String, HashSet<Identity>>,
+    /// Per host, the threats (`rule <RuleId> <property hash>`) of every
+    /// stored IPBan rule event ([`Kind::IpBanRuleChanged`] and
+    /// [`Kind::IpBanRewrite`]), from stored kinds in journal order: a new
+    /// one whose threat is here is a rewrite seen before (owner's ruling,
+    /// 2026-12-15). It grows with distinct rules and hashes, like `events`.
+    ipban: HashMap<String, HashSet<String>>,
+    /// Each host's current heartbeat (the contract's "current state"): the
+    /// fresh one with the latest `sent`, the later in the store among
+    /// equals.
+    current: HashMap<String, Current>,
+    /// Each watched host's liveness (R4), from every fresh heartbeat by
+    /// arrival, apart from `current`'s choice by `sent`.
+    deadman: Deadman,
+    /// R5's open windows.
+    windows: Windows,
+    /// The store's publication identity, once written.
+    identity: Option<[u8; 16]>,
+    /// What the daily digest counts.
+    recent: Recent,
+}
+
+/// What "queue growing" compares, and the state a digest shows.
+#[derive(Clone)]
+struct Current {
+    sent: Ticks,
+    queue: u64,
+    findings: Vec<StateFinding>,
+}
+
+/// A configured host as the writer needs it.
+pub(crate) struct HostView {
+    pub(crate) name: String,
+    pub(crate) defender: Defender,
+}
+
+/// A post, decided: a retry's earlier answer, or a record to commit with
+/// the live R5 windows its recovery evidence closes.
+enum Decision {
+    Retry(Answer),
+    Commit(Post, Vec<Key>),
+}
+
+#[cfg(test)]
+impl Default for Index {
+    fn default() -> Self {
+        Self::new(crate::timing::DEFAULT)
+    }
+}
+
+impl Index {
+    /// An empty index deciding under `timing`, which replay needs from the
+    /// first frame: the digest's history is bucketed by its slot.
+    pub(crate) fn new(timing: Timing) -> Self {
+        Self {
+            signatures_stale: timing.signatures_stale,
+            bodies: HashMap::new(),
+            ids: HashSet::new(),
+            events: HashMap::new(),
+            ipban: HashMap::new(),
+            current: HashMap::new(),
+            deadman: Deadman::new(timing.silent_after),
+            windows: Windows::new(timing.dedup_window),
+            identity: None,
+            recent: Recent::new(timing.digest_at),
+        }
+    }
+
+    /// Folds one committed frame in: [`Self::check`], then [`Self::fold`].
+    /// An error changes nothing.
+    pub(crate) fn apply(&mut self, frame: &Frame) -> Result<(), ReplayError> {
+        let delta = self.check(frame)?;
+        self.fold(frame, delta);
+        Ok(())
+    }
+
+    /// Checks a frame's stored decisions against the index, changing
+    /// nothing. The writer runs it before appending, replay before folding,
+    /// so the one check decides both. Only the dedup decisions can fail it.
+    fn check(&self, frame: &Frame) -> Result<Delta, ReplayError> {
+        self.windows.transition(frame)
+    }
+
+    /// Takes in a frame [`Self::check`] passed, with the delta it returned
+    /// against this same state. Never fails.
+    fn fold(&mut self, frame: &Frame, delta: Delta) {
+        self.windows.fold(delta);
+        self.recent.apply(frame);
+        let p = match &frame.record {
+            Record::Post(p) => p,
+            Record::Watch(hosts) => {
+                self.deadman.watch(hosts, frame.arrival);
+                // A re-enrolled host starts with no current heartbeat.
+                // Its first current sample has no queue baseline to prove
+                // recovery from an old queue-growth window. That window
+                // follows normal R5 settlement and expires unless a later
+                // sample proves recovery while it is open. Other live
+                // rules can recover from the first sample alone.
+                self.current.retain(|host, _| hosts.contains(host));
+                return;
+            }
+            Record::Silence(s) => {
+                self.deadman.silence(&s.host);
+                return;
+            }
+            Record::Identity(id) => {
+                self.identity.get_or_insert(*id);
+                return;
+            }
+            Record::PathRefused(_)
+            | Record::HostRefused { .. }
+            | Record::Summaries(_)
+            | Record::Digest(_) => return,
+        };
+        let body_key = (p.host.clone(), p.endpoint, p.digest);
+        // Body identity serves exact retry answers; `ids` separately serves
+        // first-copy and id-reuse decisions. The live path computes this same
+        // answer before commit, and `answer` is pure, so the two agree.
+        self.bodies.entry(body_key).or_insert_with(|| answer(p));
+        match &p.outcome {
+            Outcome::Refused(_) => {}
+            Outcome::Accepted {
+                id,
+                detail,
+                reused,
+                findings,
+            } => {
+                self.ids.insert((p.host.clone(), p.endpoint, id.clone()));
+                if let Detail::Heartbeat { fresh, sent, .. } = detail {
+                    let beat = Beat {
+                        fresh: *fresh,
+                        sent: *sent,
+                        faulty: *reused || !findings.is_empty(),
+                    };
+                    self.deadman.heartbeat(&p.host, frame.arrival, &beat);
+                }
+                match detail {
+                    Detail::Events(verdicts) => {
+                        let known = self.events.entry(p.host.clone()).or_default();
+                        for v in verdicts {
+                            if let Verdict::New(f) = v {
+                                known.insert(f.identity);
+                            }
+                        }
+                        let ipban = self.ipban.entry(p.host.clone()).or_default();
+                        for v in verdicts {
+                            if let Verdict::New(f) = v
+                                && let Some(threat) = ipban_threat(f)
+                            {
+                                ipban.insert(threat.to_owned());
+                            }
+                        }
+                    }
+                    // The stored decision, never decided again.
+                    Detail::Heartbeat {
+                        current: true,
+                        sent,
+                        queue: Some(queue),
+                        findings,
+                        ..
+                    } => {
+                        // A reported past failure is not current state.
+                        let c = Current {
+                            sent: *sent,
+                            queue: *queue,
+                            findings: findings
+                                .iter()
+                                .copied()
+                                .filter(|f| !f.rule().historical())
+                                .collect(),
+                        };
+                        self.current.insert(p.host.clone(), c);
+                    }
+                    Detail::Heartbeat { .. } => {}
+                }
+            }
+        }
+    }
+
+    /// `host`'s current heartbeat as judged at `at`: none once its `sent`
+    /// lies further ahead of kvakk's clock than freshness allows, since it
+    /// then came from a clock that was ahead and has been set back, and
+    /// keeping it would let no correctly dated heartbeat replace it until
+    /// the clock reached it again.
+    fn current_at(&self, host: &str, at: Ticks) -> Option<&Current> {
+        self.current
+            .get(host)
+            .filter(|c| c.sent <= at.saturating_add(FRESH))
+    }
+
+    /// A fresh heartbeat sent at `sent`, arriving at `at`, would become
+    /// current: every later record is later in the store, so equal `sent`
+    /// goes to it.
+    ///
+    /// Order is by the sender's `sent`, not by when it observed what it
+    /// reports. A sender clock stepped back, combined with an earlier
+    /// heartbeat reaching the writer after a later one, can therefore let
+    /// the older observation become current and end a live alert (a
+    /// watcher `ok` ending a newer `send-failed`, or any other state rule)
+    /// while the sender still holds the condition, with no bound on when a
+    /// heartbeat reporting it becomes current again. Accepted rather than
+    /// fixed: arrival order fails under in-flight delay instead, and only a
+    /// sender-side ordered sequence would order both cases, a contract
+    /// change across both senders. Comparing against the opening finding's
+    /// `sent` changes nothing (the stale one is still later), and an
+    /// unfenced fallback from a per-run sequence to `sent` across runs is
+    /// not transitive. The inversion needs a complete heartbeat held before
+    /// the writer queue past the watcher's next probe, which no ordinary
+    /// path does, the original condition having alerted either way.
+    fn becomes_current(&self, host: &str, sent: Ticks, at: Ticks) -> bool {
+        self.current_at(host, at).is_none_or(|c| sent >= c.sent)
+    }
+
+    /// The answer stored with a byte-identical earlier body, if any.
+    fn retry(&self, host: &str, endpoint: Endpoint, body: &[u8]) -> Option<Answer> {
+        self.bodies
+            .get(&(host.to_owned(), endpoint, content::digest(body)))
+            .cloned()
+    }
+
+    fn decide(
+        &self,
+        host: String,
+        endpoint: Endpoint,
+        body: Vec<u8>,
+        prepared: Prepared,
+        at: (Ticks, Defender),
+    ) -> Decision {
+        let (arrival, defender) = at;
+        if let Some(earlier) = self.retry(&host, endpoint, &body) {
+            return Decision::Retry(earlier);
+        }
+        let digest = content::digest(&body);
+        let outcome = match prepared {
+            Prepared::Refused(problems) => Outcome::Refused(problems),
+            Prepared::Accepted(a) => {
+                let first = !self.ids.contains(&(host.clone(), endpoint, a.id.clone()));
+                let detail = self.detail(&host, &a, first, (arrival, defender));
+                let closing = match (&detail, &a.sample) {
+                    (
+                        Detail::Heartbeat {
+                            current: true,
+                            findings,
+                            ..
+                        },
+                        Some(sample),
+                    ) => {
+                        let has_queue_baseline = self.current_at(&host, arrival).is_some();
+                        rules::recovered(sample, findings, has_queue_baseline)
+                            .into_iter()
+                            .map(|rule| {
+                                Key::new(
+                                    Principal::Host(host.clone()),
+                                    What::State { rule, live: true },
+                                )
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let id = a.id;
+                let post = Post {
+                    host,
+                    endpoint,
+                    digest,
+                    outcome: Outcome::Accepted {
+                        id,
+                        reused: !first,
+                        findings: a.findings,
+                        detail,
+                    },
+                    body,
+                };
+                return Decision::Commit(post, closing);
+            }
+        };
+        let post = Post {
+            host,
+            endpoint,
+            digest,
+            outcome,
+            body,
+        };
+        Decision::Commit(post, Vec::new())
+    }
+
+    /// A heartbeat's freshness (only the first copy under an id,
+    /// conforming, with `sent` within [`FRESH`] of arrival) and state
+    /// findings, or each event's verdict.
+    fn detail(&self, host: &str, a: &Accepted, first: bool, at: (Ticks, Defender)) -> Detail {
+        let (arrival, defender) = at;
+        let Some(sample) = &a.sample else {
+            return self.verdicts(host, a);
+        };
+        let fresh =
+            first && a.findings.is_empty() && a.sent.abs_diff(arrival) <= FRESH.unsigned_abs();
+        // A fresh heartbeat conforms, so its `queue` is there and it is
+        // current state exactly as `apply` will take it.
+        let current =
+            fresh && sample.queue.is_some() && self.becomes_current(host, a.sent, arrival);
+        let mut findings = rules::state(sample, defender, arrival, self.signatures_stale);
+        if let (true, Some(to)) = (current, sample.queue)
+            && let Some(c) = self.current_at(host, arrival)
+            && to > c.queue
+        {
+            findings.push(StateFinding::QueueGrowing { from: c.queue, to });
+        }
+        Detail::Heartbeat {
+            fresh,
+            sent: a.sent,
+            back: fresh && self.deadman.silent(host),
+            current,
+            queue: sample.queue,
+            findings,
+        }
+    }
+
+    fn verdicts(&self, host: &str, a: &Accepted) -> Detail {
+        let stored = self.events.get(host);
+        let seen = self.ipban.get(host);
+        let mut here = HashSet::new();
+        let mut seen_here: HashSet<String> = HashSet::new();
+        let verdicts = a
+            .events
+            .iter()
+            .map(|e| match e {
+                None => Verdict::Malformed,
+                // Identity first: a duplicate never teaches or consults the
+                // IPBan memory.
+                Some(f) if stored.is_some_and(|s| s.contains(&f.identity)) => Verdict::Known,
+                Some(f) if !here.insert(f.identity) => Verdict::Known,
+                Some(f) => {
+                    let mut f = f.clone();
+                    if let Some(threat) = ipban_threat(&f).map(str::to_owned) {
+                        // Seen in history, or earlier in this same post.
+                        if seen.is_some_and(|s| s.contains(&threat)) || seen_here.contains(&threat)
+                        {
+                            f.kind = Kind::IpBanRewrite;
+                        }
+                        seen_here.insert(threat);
+                    }
+                    Verdict::New(f)
+                }
+            })
+            .collect();
+        Detail::Events(verdicts)
+    }
+}
+
+/// An IPBan rule event's threat, the key the IPBan memory holds: its rule
+/// and property hash. Only the two IPBan rule kinds have one; their
+/// classification already requires a well-formed `RuleId`.
+fn ipban_threat(f: &EventFacts) -> Option<&str> {
+    matches!(f.kind, Kind::IpBanRuleChanged | Kind::IpBanRewrite)
+        .then_some(f.threat.as_deref())
+        .flatten()
+}
+
+/// The answer a stored post got, and every exact resend of it gets.
+fn answer(p: &Post) -> Answer {
+    match &p.outcome {
+        Outcome::Refused(problems) => Answer::Refused(problems.clone()),
+        Outcome::Accepted { id, detail, .. } => Answer::Stored {
+            id: id.clone(),
+            counts: detail.counts(),
+            mail_open: Vec::new(),
+        },
+    }
+}
+
+/// Delivers a completion value; a caller that stopped waiting is routine.
+fn notify<T>(tx: oneshot::Sender<T>, value: T) {
+    drop(tx.send(value));
+}
+
+/// The writer's state, owned by its thread.
+pub(crate) struct Writer {
+    journal: Journal,
+    index: Index,
+    health: Arc<StoreHealth>,
+    /// The configured hosts by key.
+    hosts: HashMap<String, HostView>,
+    /// When this process started, stored with each silence.
+    started: Ticks,
+    outbox: Arc<Outbox>,
+    unauthorized: Arc<Unauthorized>,
+    /// The 401 total at the last digest and when that was. It is process-local:
+    /// startup resets the baseline to zero at `started`, and each digest's
+    /// `unauthorized_since` names the interval it covers.
+    reported: (u64, Ticks),
+    /// Slots whose digest was refused as oversized, skipped for the rest of
+    /// this run even if the clock goes back to one of them. A later digest
+    /// still counts a missed slot from the durable anchor. At most one entry
+    /// per slot, so it grows by at most one a day of run.
+    oversized_digest_slots: BTreeSet<Ticks>,
+    /// Publications replay kept for publishing again, until [`Self::start`].
+    retained: Replayed,
+    /// kvakk's clock, read for every arrival: [`crate::time::now`], or a
+    /// test's own.
+    clock: Box<dyn FnMut() -> Ticks + Send>,
+}
+
+/// What the writer shares with the rest of kvakk.
+pub(crate) struct Links {
+    pub(crate) health: Arc<StoreHealth>,
+    pub(crate) outbox: Arc<Outbox>,
+    pub(crate) unauthorized: Arc<Unauthorized>,
+}
+
+impl Writer {
+    /// `retained` are the publications of the replayed frames recent enough
+    /// to publish again, given their ids once the store's identity is known.
+    pub(crate) fn new(
+        journal: Journal,
+        index: Index,
+        links: Links,
+        hosts: HashMap<String, HostView>,
+        retained: Replayed,
+    ) -> Self {
+        Self::with_clock(
+            journal,
+            index,
+            links,
+            hosts,
+            retained,
+            Box::new(crate::time::now),
+        )
+    }
+
+    /// [`Self::new`] reading `clock` for every arrival.
+    fn with_clock(
+        journal: Journal,
+        index: Index,
+        links: Links,
+        hosts: HashMap<String, HostView>,
+        retained: Replayed,
+        mut clock: Box<dyn FnMut() -> Ticks + Send>,
+    ) -> Self {
+        let started = clock();
+        Self {
+            journal,
+            index,
+            health: links.health,
+            hosts,
+            started,
+            outbox: links.outbox,
+            unauthorized: links.unauthorized,
+            reported: (0, started),
+            oversized_digest_slots: BTreeSet::new(),
+            retained,
+            clock,
+        }
+    }
+
+    /// Serves commands until every sender is gone or a stop arrives.
+    pub(crate) fn run(mut self, mut rx: mpsc::Receiver<Command>) {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                Command::Post {
+                    host,
+                    endpoint,
+                    body,
+                    prepared,
+                    permit,
+                    reply,
+                } => {
+                    let answer = self.post(host, endpoint, body, prepared);
+                    drop(permit);
+                    // A client that went away still had its post committed.
+                    notify(reply, answer);
+                }
+                Command::Refusal { record, done } => {
+                    // Closing `done` unanswered marks the refusal unrecorded.
+                    let Some(arrival) = self.settle() else {
+                        continue;
+                    };
+                    if let Ok(frame) = self.commit(record, arrival, &[]) {
+                        self.publish(&frame);
+                        // A handler that went away has nothing left to answer.
+                        notify(done, ());
+                    }
+                }
+                Command::Start { done } => {
+                    let started = self.start(crate::entropy::bytes);
+                    // The caller stops waiting only if it is gone itself.
+                    notify(done, started);
+                }
+                Command::Tick => {
+                    // A failed settlement is tried again on the next command.
+                    let _settled = self.settle();
+                }
+                Command::Stop { done } => {
+                    // The caller stops waiting only if it is gone itself.
+                    notify(done, ());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Draws and stores a publication identity only for a store without one.
+    /// Stores the whole configured watch in one frame when it changes.
+    ///
+    /// Either commit refused for space fails the start, and systemd starts
+    /// kvakk again every 5 s until there is room. A restricted mode could
+    /// serve exact retries and replayed publications while deciding nothing
+    /// until the watch is stored; declined for simplicity, since it could
+    /// store nothing new either and the watcher reports an unreachable
+    /// receiver.
+    fn start(
+        &mut self,
+        draw_identity: impl FnOnce() -> Result<[u8; 16], String>,
+    ) -> Result<(), String> {
+        if self.index.identity.is_none() {
+            let bytes = draw_identity()?;
+            let arrival = (self.clock)();
+            self.commit(Record::Identity(bytes), arrival, &[])
+                .map_err(|_| "cannot store the publication identity")?;
+        }
+        if let Some(identity) = self.index.identity {
+            let drafts = std::mem::take(&mut self.retained);
+            self.outbox.replay(
+                drafts
+                    .into_iter()
+                    .map(|(d, deadline)| (d.finish(&identity), deadline))
+                    .collect(),
+            );
+        }
+        let mut keys: Vec<String> = self.hosts.keys().cloned().collect();
+        keys.sort();
+        if self.index.deadman.changed(&keys) {
+            // Settle at the arrival of the replacement, while the old
+            // watch can still record a silence due during downtime.
+            let arrival = self
+                .settle()
+                .ok_or("cannot settle the old watch before storing the new one")?;
+            let previous: HashSet<String> =
+                self.index.recent.watched().map(str::to_owned).collect();
+            let previous_count = previous.len();
+            let added_count = keys.iter().filter(|host| !previous.contains(*host)).count();
+            let removed = self.index.deadman.removed_hosts(&keys);
+            let removed_count = removed.len();
+            let silent_removed = removed
+                .iter()
+                .map(|entry| entry.1)
+                .filter(|silent| *silent)
+                .count();
+            let next_count = keys.len();
+            self.commit(Record::Watch(keys), arrival, &[])
+                .map_err(|_| "cannot store the watched set")?;
+            crate::log::info!(
+                "store",
+                "watch changed from {previous_count} to {next_count} hosts: {added_count} added, {removed_count} removed, {silent_removed} of them silent"
+            );
+            for host in self
+                .index
+                .recent
+                .watched()
+                .filter(|host| !previous.contains(*host))
+            {
+                crate::log::info!("store", "watch added host {host}");
+            }
+            for (host, silent) in removed {
+                if silent {
+                    crate::log::info!(
+                        "store",
+                        "watch removed silent host {host}; its silence ended without a back message"
+                    );
+                } else {
+                    crate::log::info!("store", "watch removed host {host}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits every silence due, then returns the arrival the next
+    /// decision is made at: sampled again after each round of commits, so
+    /// a host that fell due during the syncs is committed first, and no
+    /// decision rests on a sample older than the work before it. Bounded by
+    /// the watched hosts, each of which can go silent once. On a poisoned
+    /// store it returns a fresh sample and commits nothing.
+    ///
+    /// R5 summaries ([`crate::dedup`]) are settled the same way, after the
+    /// silences: one bounded batch per round, so silences fallen due while
+    /// a batch synced go first. Bounded too: a summarised window rolls with
+    /// nothing counted, so it is not due again until a new occurrence.
+    ///
+    /// At most one digest per call: a clock going back and forth across a
+    /// slot would otherwise make digests due again and again within it.
+    /// A silence or summary that fails to commit ends this pass with `None`:
+    /// a later decision reads them (a heartbeat's "back", R5's open
+    /// windows), so nothing new may be decided until they are stored. A
+    /// digest refused as oversized is skipped for its slot, and one refused
+    /// for want of disk space waits for the next pass; either way deadlines
+    /// are checked again and the pass goes on. The durable digest baseline
+    /// stays put.
+    ///
+    /// No disk reserve keeps room for silences while posts are shed: shed
+    /// posts include heartbeats, so the silences it would store on time
+    /// would be kvakk's own refusal reported as hosts gone quiet.
+    fn settle(&mut self) -> Option<Ticks> {
+        if self.health.is_poisoned() {
+            return Some((self.clock)());
+        }
+        let mut digested = false;
+        loop {
+            let arrival = (self.clock)();
+            let due = self.index.deadman.due(arrival, self.started);
+            if due.is_empty() {
+                let windows = self.index.windows.due(arrival);
+                let mut reported = None;
+                let mut summary_count = None;
+                let record = if !windows.is_empty() {
+                    summary_count = Some(windows.len());
+                    Record::Summaries(windows)
+                } else if let Some((slot, skipped)) = self.index.recent.due(arrival)
+                    && !digested
+                    && !self.oversized_digest_slots.contains(&slot)
+                {
+                    digested = true;
+                    let (digest, total) = self.digest(slot, skipped, arrival);
+                    let host_count = digest.hosts.len();
+                    // The store's journal lines are operator diagnostics, not
+                    // owner text, so they stay here rather than in text.rs.
+                    if skipped > 0 {
+                        crate::log::warning!(
+                            "store",
+                            "daily digest for {} has {skipped} earlier slots without a stored digest",
+                            crate::time::show(slot)
+                        );
+                    }
+                    reported = Some((slot, total, host_count));
+                    Record::Digest(digest)
+                } else {
+                    return Some(arrival);
+                };
+                match self.commit(record, arrival, &[]) {
+                    Ok(frame) => {
+                        if let Some(count) = summary_count {
+                            crate::log::info!(
+                                "store",
+                                "committed {count} dedup summaries in one batch"
+                            );
+                        }
+                        // The 401 baseline moves only with a stored digest.
+                        if let Some((slot, total, host_count)) = reported {
+                            self.reported = (total, arrival);
+                            self.health.set_digest_refused(false);
+                            crate::log::info!(
+                                "store",
+                                "committed daily digest for slot {} with {host_count} hosts",
+                                crate::time::show(slot)
+                            );
+                        }
+                        self.publish(&frame);
+                    }
+                    Err(error) => {
+                        let (slot, _, _) = reported?;
+                        match error {
+                            CommitError::TooLarge => {
+                                self.oversized_digest_slots.insert(slot);
+                                self.health.set_digest_refused(true);
+                            }
+                            // No later decision reads the digest, so posts
+                            // go on; it stays due for the next pass. Silences
+                            // and summaries fallen due meanwhile are still
+                            // settled first.
+                            CommitError::Full => {}
+                            CommitError::Unavailable => return None,
+                        }
+                        continue;
+                    }
+                }
+                continue;
+            }
+            for s in due {
+                match self.commit(Record::Silence(s), arrival, &[]) {
+                    Ok(frame) => self.publish(&frame),
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+
+    /// The digest for `slot`, decided now, with the 401 total it was counted
+    /// up to. [`crate::digest`] picks the hosts, their order and their log
+    /// clears; this only looks each one up. Changes nothing; the caller
+    /// moves the baseline to that total once the digest is stored.
+    fn digest(&self, slot: Ticks, skipped: u32, arrival: Ticks) -> (Digest, u64) {
+        let hosts = self.index.recent.hosts(slot, |k| Look {
+            name: self.display_name(k).to_owned(),
+            silent: self.index.deadman.silent(k),
+            // The state shown is the last heartbeat that became current.
+            // After the host's clock steps back, its later fresh heartbeats
+            // carry an earlier `sent` and do not replace it, so the state
+            // shown can predate the last fresh heartbeat until one overtakes
+            // it or it is retired. Considered and kept: a narrow edge, and
+            // the digest says when the host was last heard.
+            state: self
+                .index
+                .current_at(k, arrival)
+                .map(|c| c.findings.clone()),
+        });
+        let total = self.unauthorized.total();
+        let (before, since) = self.reported;
+        let digest = Digest {
+            slot,
+            skipped,
+            unauthorized: total.saturating_sub(before),
+            unauthorized_since: since,
+            hosts,
+        };
+        (digest, total)
+    }
+
+    fn post(
+        &mut self,
+        host: String,
+        endpoint: Endpoint,
+        body: Vec<u8>,
+        prepared: Prepared,
+    ) -> Answer {
+        let principal = host.clone();
+        let mut answer = self.decide_post(host, endpoint, body, prepared);
+        if let (Endpoint::Heartbeat, Answer::Stored { mail_open, .. }) = (endpoint, &mut answer) {
+            *mail_open = self.mail_open(&principal);
+        }
+        answer
+    }
+
+    /// `host`'s mail alerts whose live episode is open: what a watcher
+    /// must still prove (`reference/protocol.md`, "The answer carries
+    /// kvakk's health"). Read after the commit, so a heartbeat that opens
+    /// one lists it and one that clears it does not.
+    fn mail_open(&self, host: &str) -> Vec<crate::contract::Mail> {
+        [
+            (
+                rules::StateRule::MailCheckFailed,
+                crate::contract::Mail::CheckFailed,
+            ),
+            (
+                rules::StateRule::MailSendFailed,
+                crate::contract::Mail::SendFailed,
+            ),
+        ]
+        .into_iter()
+        .filter(|(rule, _)| {
+            self.index.windows.episode_open(&Key::new(
+                Principal::Host(host.to_owned()),
+                What::State {
+                    rule: *rule,
+                    live: true,
+                },
+            ))
+        })
+        .map(|(_, mail)| mail)
+        .collect()
+    }
+
+    fn decide_post(
+        &mut self,
+        host: String,
+        endpoint: Endpoint,
+        body: Vec<u8>,
+        prepared: Prepared,
+    ) -> Answer {
+        // Settled first, at this exact arrival: a heartbeat's "back" reads
+        // the dead-man's silence, so every silence due by now must already
+        // be committed. Only this path decides "back". An exact retry decides
+        // nothing new, so it is answered from the stored post even while
+        // settlement cannot be stored.
+        if let Some(earlier) = self.index.retry(&host, endpoint, &body) {
+            return earlier;
+        }
+        let Some(arrival) = self.settle() else {
+            return Answer::Unavailable;
+        };
+        // Only a configured host's token reaches here; the fallback is the
+        // strictest expectation.
+        let defender = self
+            .hosts
+            .get(&host)
+            .map_or(Defender::Present { tamper: true }, |h| h.defender);
+        let at = (arrival, defender);
+        match self.index.decide(host, endpoint, body, prepared, at) {
+            Decision::Retry(answer) => answer,
+            Decision::Commit(post, closing) => {
+                let answer = answer(&post);
+                match self.commit(Record::Post(post), arrival, &closing) {
+                    Ok(frame) => {
+                        self.publish(&frame);
+                        answer
+                    }
+                    Err(CommitError::TooLarge) => Answer::TooLarge,
+                    Err(CommitError::Full | CommitError::Unavailable) => Answer::Unavailable,
+                }
+            }
+        }
+    }
+
+    /// Appends one record with its R5 dedup decisions. `closing` lists
+    /// the live windows its recovery evidence ends, and `arrival` is when
+    /// the record's decisions were made.
+    fn commit(
+        &mut self,
+        record: Record,
+        arrival: Ticks,
+        closing: &[Key],
+    ) -> Result<Frame, CommitError> {
+        if self.health.is_poisoned() {
+            return Err(CommitError::Unavailable);
+        }
+        let mut frame = Frame {
+            seq: self.journal.next_seq(),
+            arrival,
+            record,
+            dedup: Dedup::default(),
+        };
+        let keys: Vec<Key> = rules::occurrences(&frame)
+            .into_iter()
+            .filter_map(|a| a.key)
+            .collect();
+        frame.dedup = self.index.windows.decide(&keys, closing, arrival);
+        // Checked as replay will check it, before it is durable: a decision
+        // replay would refuse is a kvakk bug, and storing it would refuse
+        // every later start. Poisoned rather than skipped, so it shows as
+        // degraded health and the settling that produced it is not retried
+        // on every command.
+        let delta = match self.index.check(&frame) {
+            Ok(delta) => delta,
+            Err(e) => {
+                crate::log::error!(
+                    "store",
+                    "refusing frame that replay would reject: {e}; storing nothing more until restart"
+                );
+                self.health.mark_poisoned();
+                return Err(CommitError::Unavailable);
+            }
+        };
+        match self.journal.append(&frame) {
+            Ok(()) => self.health.set_full(false),
+            Err(AppendError::Full(e)) => {
+                // The journal is the synced store it was before this
+                // append, so kvakk stays up, degraded, rather than exit
+                // into a restart loop on a disk that is still full. The
+                // record is not lost: a post is answered 503 and its sender
+                // keeps it, and a settlement stays due.
+                crate::log::error!(
+                    "store",
+                    "no room for frame {} ({}): {e}; nothing stored, will try again",
+                    frame.seq,
+                    frame.record.kind()
+                );
+                self.health.set_full(true);
+                return Err(CommitError::Full);
+            }
+            Err(AppendError::TooLarge) => {
+                crate::log::error!(
+                    "store",
+                    "refusing frame {} ({}): encoded payload exceeds the journal size limit",
+                    frame.seq,
+                    frame.record.kind()
+                );
+                return Err(CommitError::TooLarge);
+            }
+            Err(AppendError::Io(e)) => {
+                // A failed sync can leave a complete frame in the journal.
+                // Replay must recover it before we serve again, so its
+                // decisions reach the index and subscribers in store order.
+                // The unit deploy writes has Restart=always (RestartSec=5),
+                // so systemd starts kvakk again; nothing here retries.
+                crate::log::error!(
+                    "store",
+                    "append of frame {} ({}) to {} at offset {} failed: {e}; exiting for journal recovery",
+                    frame.seq,
+                    frame.record.kind(),
+                    crate::data::path(crate::data::DataFile::Store).display(),
+                    self.journal.end()
+                );
+                std::process::exit(1);
+            }
+        }
+        self.index.fold(&frame, delta);
+        Ok(frame)
+    }
+
+    fn display_name<'a>(&'a self, key: &'a str) -> &'a str {
+        self.hosts.get(key).map_or(key, |h| h.name.as_str())
+    }
+
+    /// Publishes what a committed frame alerts on, or its digest, with each
+    /// host in its configured spelling (its stored key if no longer
+    /// configured). Never waits on a subscriber. Before the identity is
+    /// stored nothing is published; [`Self::start`] stores it before any
+    /// post is taken, and publishes what replay kept.
+    fn publish(&self, frame: &Frame) {
+        let Some(identity) = &self.index.identity else {
+            return;
+        };
+        let name = |key: &str| self.display_name(key).to_owned();
+        self.outbox.push(publish::render(frame, identity, &name));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::{
+        content,
+        journal::tests::dir,
+        json::parse_object,
+        time::{TICKS_PER_DAY, ticks_from_seconds},
+    };
+
+    fn links() -> Links {
+        Links {
+            health: Arc::default(),
+            outbox: Arc::default(),
+            unauthorized: Arc::default(),
+        }
+    }
+
+    fn prepared(endpoint: Endpoint, body: &str) -> Prepared {
+        content::prepare(
+            endpoint,
+            &parse_object(body.as_bytes()).expect("object"),
+            &crate::site::HostRules::with(
+                crate::logins::tests::rules(&[], &["TESTDOMAIN02\\userb"]),
+                Vec::new(),
+                Some("C:\\Program Files\\IPBan\\Example.IPBan.exe"),
+            ),
+        )
+    }
+
+    /// The tests' clock: fixed, and far from the 06:00 digest slot, so no
+    /// freshness, dead-man or digest decision depends on when they run.
+    fn noon() -> Ticks {
+        crate::time::parse("2026-12-14T12:00:00Z").expect("time")
+    }
+
+    fn at_noon(
+        journal: Journal,
+        index: Index,
+        hosts: HashMap<String, HostView>,
+        retained: Replayed,
+    ) -> Writer {
+        Writer::with_clock(journal, index, links(), hosts, retained, Box::new(noon))
+    }
+
+    fn writer(name: &str) -> (Writer, std::path::PathBuf) {
+        let d = dir(name);
+        let mut index = Index::default();
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let journal = Journal::open(&store, |f| index.apply(&f)).expect("open");
+        (
+            at_noon(journal, index, HashMap::new(), Replayed::default()),
+            d,
+        )
+    }
+
+    #[test]
+    fn replay_refuses_a_checksummed_mark_without_a_window() {
+        use crate::record::{Mark, Principal, What};
+
+        let d = dir("ledger-damaged-dedup");
+        let mut index = Index::default();
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let mut journal = Journal::open(&store, |f| index.apply(&f)).expect("open");
+        let principal = Principal::Host("qa".to_owned());
+        let frame = Frame {
+            seq: journal.next_seq(),
+            arrival: noon(),
+            record: Record::PathRefused(principal.clone()),
+            dedup: Dedup {
+                marks: vec![Mark {
+                    key: Key::new(principal, What::PathRefused),
+                    opened: None,
+                    counted: 1,
+                }],
+                cleared: Vec::new(),
+            },
+        };
+        journal.append(&frame).expect("append checksummed frame");
+        drop(journal);
+
+        let path = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let stored = std::fs::read(&path).expect("stored bytes");
+        let result = Journal::open(&path, |f| index.apply(&f));
+        let Err(error) = result else {
+            panic!("replay accepted damaged frame")
+        };
+        assert!(error.contains("damaged frame at offset 0: invalid dedup count-only mark"));
+        let seq = frame.seq;
+        let arrival = frame.arrival;
+        assert!(
+            error.contains(&format!(
+                "sequence {seq} arrival_ticks {arrival} record path refusal mark 0)"
+            )),
+            "{error}"
+        );
+        // The key's host never reaches the journal through this error.
+        assert!(
+            !error.contains("qa") && !error.contains("716104"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(path).expect("unchanged store"), stored);
+    }
+
+    fn reopen(d: &std::path::Path) -> Writer {
+        let mut index = Index::default();
+        let store = crate::data::in_dir(d, crate::data::DataFile::Store);
+        let journal = Journal::open(&store, |f| index.apply(&f)).expect("open");
+        at_noon(journal, index, HashMap::new(), Replayed::default())
+    }
+
+    fn send(w: &mut Writer, endpoint: Endpoint, body: &str) -> Answer {
+        let p = prepared(endpoint, body);
+        w.post("qa".to_owned(), endpoint, body.as_bytes().to_vec(), p)
+    }
+
+    fn hb(id: &str, sent: &str, queue: u32) -> String {
+        format!(
+            r#"{{"id":"{id}","host":"qa","sent":"{sent}","sender":"s","queue":{queue},"rejected":0}}"#
+        )
+    }
+
+    fn ev(id: &str, records: &[u32]) -> String {
+        let events: Vec<String> = records
+            .iter()
+            .map(|r| {
+                format!(
+                    r#"{{"channel":"Security","provider":"P","id":1102,"record":{r},"time":"2026-12-10T20:14:03Z","level":4,"fields":[]}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"id":"{id}","host":"qa","sent":"2026-12-10T20:14:05Z","sender":"s","events":[{}]}}"#,
+            events.join(",")
+        )
+    }
+
+    fn stored(id: &str, counts: Option<(u32, u32)>) -> Answer {
+        Answer::Stored {
+            id: id.to_owned(),
+            counts,
+            mail_open: Vec::new(),
+        }
+    }
+
+    fn frames(d: &std::path::Path) -> Vec<Frame> {
+        let mut v = Vec::new();
+        let store = crate::data::in_dir(d, crate::data::DataFile::Store);
+        drop(
+            Journal::open(&store, |f| {
+                v.push(f);
+                Ok(())
+            })
+            .expect("open"),
+        );
+        v
+    }
+
+    #[test]
+    fn retries_store_once_and_answer_the_same() {
+        let (mut w, d) = writer("ledger-retry");
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1, 2, 1])),
+            stored("a", Some((2, 1)))
+        );
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1, 2, 1])),
+            stored("a", Some((2, 1)))
+        );
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("b", &[2, 3])),
+            stored("b", Some((1, 1)))
+        );
+        drop(w);
+        assert_eq!(frames(&d).len(), 2);
+        let mut w = reopen(&d);
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1, 2, 1])),
+            stored("a", Some((2, 1)))
+        );
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("c", &[3, 4])),
+            stored("c", Some((1, 1)))
+        );
+        drop(w);
+        assert_eq!(frames(&d).len(), 3);
+    }
+
+    #[test]
+    fn a_reused_id_stores_each_distinct_body_once() {
+        let (mut w, d) = writer("ledger-reuse");
+        let (a, b) = (ev("x", &[1]), ev("x", &[2]));
+        for body in [&a, &b, &a, &b] {
+            assert!(matches!(
+                send(&mut w, Endpoint::Events, body),
+                Answer::Stored { .. }
+            ));
+        }
+        drop(w);
+        let reused: Vec<bool> = frames(&d)
+            .iter()
+            .map(|f| match &f.record {
+                Record::Post(Post {
+                    outcome: Outcome::Accepted { reused, .. },
+                    ..
+                }) => *reused,
+                _ => panic!("post expected"),
+            })
+            .collect();
+        assert_eq!(reused, vec![false, true]);
+    }
+
+    #[test]
+    fn a_refused_envelope_is_stored_once_and_refused_again() {
+        let (mut w, d) = writer("ledger-refused");
+        let body = r#"{"host":"qa","id":"x","sender":"s"}"#;
+        assert!(matches!(
+            send(&mut w, Endpoint::Heartbeat, body),
+            Answer::Refused(_)
+        ));
+        drop(w);
+        let mut w = reopen(&d);
+        assert!(matches!(
+            send(&mut w, Endpoint::Heartbeat, body),
+            Answer::Refused(_)
+        ));
+        drop(w);
+        assert_eq!(frames(&d).len(), 1);
+    }
+
+    #[test]
+    fn a_retry_gets_the_stored_answer_whatever_the_envelope_reads_now() {
+        let (mut w, d) = writer("ledger-stable");
+        let body = r#"{"host":"qa","id":"x","sender":"s"}"#;
+        assert!(matches!(
+            send(&mut w, Endpoint::Heartbeat, body),
+            Answer::Refused(_)
+        ));
+        // As if a later parser accepted this envelope.
+        let now_valid = Prepared::Accepted(content::Accepted {
+            id: "x".to_owned(),
+            sent: 0,
+            findings: Vec::new(),
+            events: Vec::new(),
+            sample: None,
+        });
+        let again = w.post(
+            "qa".to_owned(),
+            Endpoint::Heartbeat,
+            body.as_bytes().to_vec(),
+            now_valid,
+        );
+        assert!(matches!(again, Answer::Refused(_)));
+        drop(w);
+        assert_eq!(frames(&d).len(), 1);
+    }
+
+    fn fresh(f: &Frame) -> bool {
+        match &f.record {
+            Record::Post(Post {
+                outcome:
+                    Outcome::Accepted {
+                        detail: Detail::Heartbeat { fresh, .. },
+                        ..
+                    },
+                ..
+            }) => *fresh,
+            _ => panic!("heartbeat expected"),
+        }
+    }
+
+    #[test]
+    fn freshness_is_decided_at_commit() {
+        let (mut w, d) = writer("ledger-fresh");
+        let sent = |offset: Ticks| crate::time::rfc3339(noon() + offset);
+        send(&mut w, Endpoint::Heartbeat, &hb("h1", &sent(0), 0));
+        send(&mut w, Endpoint::Heartbeat, &hb("h1", &sent(0), 1));
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &hb("h2", &sent(-10 * TICKS_PER_MINUTE), 0),
+        );
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &format!(
+                r#"{{"id":"h3","host":"qa","sent":"{}","sender":"s"}}"#,
+                sent(0)
+            ),
+        );
+        drop(w);
+        let f: Vec<bool> = frames(&d).iter().map(fresh).collect();
+        assert_eq!(f, vec![true, false, false, false]);
+    }
+
+    fn state_findings(f: &Frame) -> Vec<StateFinding> {
+        match &f.record {
+            Record::Post(Post {
+                outcome:
+                    Outcome::Accepted {
+                        detail: Detail::Heartbeat { findings, .. },
+                        ..
+                    },
+                ..
+            }) => findings.clone(),
+            _ => panic!("heartbeat expected"),
+        }
+    }
+
+    fn now_text(offset: Ticks) -> String {
+        crate::time::rfc3339(noon() + offset)
+    }
+
+    #[test]
+    fn queue_growth_compares_current_heartbeats_across_restarts() {
+        let (mut w, d) = writer("ledger-queue");
+        let s = ticks_from_seconds(1);
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &hb("q1", &now_text(-TICKS_PER_MINUTE), 2),
+        );
+        // Not fresh: no baseline, no comparison.
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &hb("q2", &now_text(-900 * s), 50),
+        );
+        drop(w);
+        let mut w = reopen(&d);
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &hb("q3", &now_text(-30 * s), 5),
+        );
+        // Fresh but older than current: never compared.
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &hb("q4", &now_text(-90 * s), 9),
+        );
+        send(&mut w, Endpoint::Heartbeat, &hb("q5", &now_text(0), 1));
+        drop(w);
+        // These heartbeats carry no defender object, which is its own finding.
+        let all: Vec<Vec<StateFinding>> = frames(&d)
+            .iter()
+            .map(|f| {
+                let mut v = state_findings(f);
+                v.retain(|x| *x != StateFinding::DefenderAbsent);
+                v
+            })
+            .collect();
+        assert_eq!(
+            all,
+            vec![
+                vec![],
+                vec![],
+                vec![StateFinding::QueueGrowing { from: 2, to: 5 }],
+                vec![],
+                vec![],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tamper_expectation_is_fixed_at_commit() {
+        let (mut w, d) = writer("ledger-tamper");
+        let body = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"defender":{{"realtime":true,"behavior":true,"tamper":false,"signatures":"{}","threats":0}}}}"#,
+                now_text(0),
+                now_text(0)
+            )
+        };
+        send(&mut w, Endpoint::Heartbeat, &body("t1"));
+        drop(w);
+        let mut index = Index::default();
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let journal = Journal::open(&store, |f| index.apply(&f)).expect("open");
+        let hosts = HashMap::from([(
+            "qa".to_owned(),
+            HostView {
+                name: "QA".to_owned(),
+                defender: Defender::Present { tamper: false },
+            },
+        )]);
+        let mut w = at_noon(journal, index, hosts, Replayed::default());
+        send(&mut w, Endpoint::Heartbeat, &body("t2"));
+        drop(w);
+        let all: Vec<Vec<StateFinding>> = frames(&d).iter().map(state_findings).collect();
+        assert_eq!(all, vec![vec![StateFinding::TamperOff], vec![]]);
+    }
+
+    #[test]
+    fn new_events_carry_their_kind() {
+        let (mut w, d) = writer("ledger-kind");
+        send(&mut w, Endpoint::Events, &ev("k", &[1]));
+        drop(w);
+        let f = frames(&d);
+        let alerts = crate::text::alerts(&f[0]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, rules::Severity::Critical);
+        assert!(
+            alerts[0].text.contains("unrecognised event"),
+            "{}",
+            alerts[0].text
+        );
+    }
+
+    #[test]
+    fn counted_events_are_stored_but_make_no_alert_and_no_key() {
+        use crate::contract::channels::{
+            DEFENDER_CHANNEL, DEFENDER_PROVIDER, FIREWALL_CHANNEL, FIREWALL_PROVIDER,
+        };
+        use crate::rules::Kind;
+        let hash = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\WdConfigHash";
+        let event = |channel: &str, provider: &str, id: u32, record: u32, fields| {
+            serde_json::json!({
+                "channel": channel, "provider": provider, "id": id, "record": record,
+                "time": "2026-12-10T20:14:03Z", "level": 4, "fields": fields,
+            })
+        };
+        let body = serde_json::json!({
+            "id": "q", "host": "qa", "sent": "2026-12-10T20:14:05Z", "sender": "s",
+            "events": [
+                event(FIREWALL_CHANNEL, FIREWALL_PROVIDER, 2099, 1, serde_json::json!([
+                    ["RuleId", "{r}"],
+                    ["RuleName", "IPBan_Block_0"],
+                    ["ModifyingApplication", "C:\\Program Files\\IPBan\\Example.IPBan.exe"],
+                ])),
+                event(DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5007, 2, serde_json::json!([
+                    ["Old Value", format!("{hash} = 0x1")],
+                    ["New Value", format!("{hash} = 0x2")],
+                ])),
+            ],
+        })
+        .to_string();
+        let (mut w, d) = writer("ledger-counted");
+        send(&mut w, Endpoint::Events, &body);
+        drop(w);
+        let f = frames(&d);
+        assert!(crate::text::alerts(&f[0]).is_empty());
+        assert!(f[0].dedup.marks.is_empty());
+        let kinds: Vec<Kind> = match &f[0].record {
+            Record::Post(p) => match &p.outcome {
+                Outcome::Accepted {
+                    detail: Detail::Events(v),
+                    ..
+                } => v
+                    .iter()
+                    .filter_map(|v| match v {
+                        Verdict::New(e) => Some(e.kind),
+                        _ => None,
+                    })
+                    .collect(),
+                Outcome::Accepted { .. } | Outcome::Refused(_) => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        assert_eq!(kinds, vec![Kind::IpBanBlockRule, Kind::DefenderBookkeeping]);
+    }
+
+    /// An events post of IPBan allow-list rule events, one per (record,
+    /// address list): the list is a hashed property, so it decides the hash.
+    fn ipban_post(id: &str, events: &[(u32, &str)]) -> String {
+        use crate::contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER};
+        let events: Vec<_> = events
+            .iter()
+            .map(|(record, list)| {
+                serde_json::json!({
+                    "channel": FIREWALL_CHANNEL, "provider": FIREWALL_PROVIDER,
+                    "id": 2099, "record": record, "time": "2026-12-10T20:14:03Z",
+                    "level": 4, "fields": [
+                        ["RuleId", "{allow}"],
+                        ["RuleName", "IPBan_GlobalWhitelist_0"],
+                        ["RemoteAddresses", list],
+                        ["ModifyingApplication", "C:\\Program Files\\IPBan\\Example.IPBan.exe"],
+                    ],
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "id": id, "host": "qa", "sent": "2026-12-10T20:14:05Z", "sender": "s",
+            "events": events,
+        })
+        .to_string()
+    }
+
+    fn new_kinds(f: &Frame) -> Vec<Kind> {
+        let Record::Post(p) = &f.record else {
+            return Vec::new();
+        };
+        let Outcome::Accepted {
+            detail: Detail::Events(v),
+            ..
+        } = &p.outcome
+        else {
+            return Vec::new();
+        };
+        v.iter()
+            .filter_map(|v| match v {
+                Verdict::New(e) => Some(e.kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn staff_logons_are_stored_under_their_entry_and_never_notify() {
+        let event = |id: u32, record: u32, fields: serde_json::Value| {
+            serde_json::json!({
+                "channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
+                "id": id, "record": record, "time": "2026-12-15T08:00:00Z", "level": 4,
+                "fields": fields,
+            })
+        };
+        let body = serde_json::json!({
+            "id": "s", "host": "qa", "sent": "2026-12-10T20:14:05Z", "sender": "s",
+            "events": [
+                event(4624, 1, serde_json::json!([
+                    ["LogonType", "10"], ["TargetDomainName", "testdomain02"],
+                    ["TargetUserName", "USERB"],
+                ])),
+                event(4778, 2, serde_json::json!([
+                    ["AccountDomain", "TESTDOMAIN02"], ["AccountName", "userb"],
+                ])),
+                // The same name in another domain notifies.
+                event(4624, 3, serde_json::json!([
+                    ["LogonType", "10"], ["TargetDomainName", "TESTDOMAIN1"],
+                    ["TargetUserName", "userb"],
+                ])),
+            ],
+        })
+        .to_string();
+        let (mut w, d) = writer("ledger-staff");
+        send(&mut w, Endpoint::Events, &body);
+        drop(w);
+        let f = frames(&d);
+        assert_eq!(
+            new_kinds(&f[0]),
+            vec![Kind::StaffLogon, Kind::StaffLogon, Kind::Logon]
+        );
+        let Record::Post(p) = &f[0].record else {
+            panic!("post")
+        };
+        let Outcome::Accepted {
+            detail: Detail::Events(v),
+            ..
+        } = &p.outcome
+        else {
+            panic!("events")
+        };
+        let Verdict::New(first) = &v[0] else {
+            panic!("new")
+        };
+        assert_eq!(first.threat.as_deref(), Some("TESTDOMAIN02\\userb"));
+        let alerts = crate::text::alerts(&f[0]);
+        assert_eq!(alerts.len(), 1);
+        assert!(
+            alerts[0].text.contains("\"TESTDOMAIN1\""),
+            "{}",
+            alerts[0].text
+        );
+    }
+
+    #[test]
+    fn a_session_reconnect_notifies_with_its_account_and_client() {
+        let body = serde_json::json!({
+            "id": "r", "host": "qa", "sent": "2026-12-10T20:14:05Z", "sender": "s",
+            "events": [{
+                "channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
+                "id": 4778, "record": 9, "time": "2026-12-15T11:34:30Z", "level": 4,
+                "fields": [
+                    ["AccountName", "Administrator"], ["AccountDomain", "WIN"],
+                    ["LogonID", "0x1"], ["SessionName", "RDP-Tcp#3"],
+                    ["ClientName", "laptop"], ["ClientAddress", "192.0.2.7"],
+                ],
+            }],
+        })
+        .to_string();
+        let (mut w, d) = writer("ledger-reconnect");
+        send(&mut w, Endpoint::Events, &body);
+        drop(w);
+        let alerts = crate::text::alerts(&frames(&d)[0]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, rules::Severity::Notice);
+        let t = &alerts[0].text;
+        for part in [
+            "session reconnected (\"Security\" 4778)",
+            "AccountName \"Administrator\"",
+            "at \"2026-12-15T11:34:30Z\"",
+            "SessionName \"RDP-Tcp#3\"",
+            "ClientName \"laptop\"",
+            "ClientAddress \"192.0.2.7\"",
+        ] {
+            assert!(t.contains(part), "{part}: {t}");
+        }
+        assert!(!t.contains("LogonType"), "{t}");
+    }
+
+    #[test]
+    fn an_ipban_rule_hash_seen_before_is_stored_only_across_posts_and_restarts() {
+        let (mut w, d) = writer("ledger-ipban");
+        // H1 warns; H1 again in the same post is a rewrite.
+        send(
+            &mut w,
+            Endpoint::Events,
+            &ipban_post("a", &[(1, "h1"), (2, "h1")]),
+        );
+        // H1 in a later post is a rewrite; H2 warns.
+        send(
+            &mut w,
+            Endpoint::Events,
+            &ipban_post("b", &[(3, "h1"), (4, "h2")]),
+        );
+        drop(w);
+        // After a restart the memory is rebuilt: a return to H1 is a rewrite.
+        let mut w = reopen(&d);
+        send(&mut w, Endpoint::Events, &ipban_post("c", &[(5, "h1")]));
+        // A resend of an already stored event is a duplicate, not a rewrite.
+        send(&mut w, Endpoint::Events, &ipban_post("d", &[(1, "h1")]));
+        drop(w);
+        let f = frames(&d);
+        let (warn, quiet) = (Kind::IpBanRuleChanged, Kind::IpBanRewrite);
+        let kinds: Vec<Vec<Kind>> = f.iter().map(new_kinds).collect();
+        assert_eq!(
+            kinds,
+            vec![vec![warn, quiet], vec![quiet, warn], vec![quiet], vec![]]
+        );
+        let shown: Vec<usize> = f.iter().map(|x| crate::text::alerts(x).len()).collect();
+        assert_eq!(shown, vec![1, 1, 0, 0]);
+        // A rewrite never counts toward a window, so no summary follows.
+        assert_eq!(f[2].dedup.marks.len(), 0);
+    }
+
+    #[test]
+    fn repeats_are_counted_across_posts_and_restarts() {
+        let (mut w, d) = writer("ledger-dedup");
+        send(&mut w, Endpoint::Events, &ev("a", &[1, 2]));
+        send(&mut w, Endpoint::Events, &ev("b", &[3]));
+        drop(w);
+        let mut w = reopen(&d);
+        send(&mut w, Endpoint::Events, &ev("c", &[4]));
+        drop(w);
+        let f = frames(&d);
+        let shown: Vec<usize> = f.iter().map(|x| crate::text::alerts(x).len()).collect();
+        assert_eq!(shown, vec![1, 0, 0]);
+        assert_eq!(f[0].dedup.marks[0].counted, 1);
+        assert_eq!(f[2].dedup.marks[0].counted, 1);
+        assert_eq!(f[2].dedup.marks[0].opened, None);
+    }
+
+    #[test]
+    fn a_current_heartbeat_closes_a_live_window() {
+        let (mut w, d) = writer("ledger-dedup-clear");
+        let body = |id: &str, rejected: u32| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":{rejected}}}"#,
+                now_text(0)
+            )
+        };
+        send(&mut w, Endpoint::Heartbeat, &body("r1", 2));
+        send(&mut w, Endpoint::Heartbeat, &body("r2", 2));
+        send(&mut w, Endpoint::Heartbeat, &body("r3", 0));
+        send(&mut w, Endpoint::Heartbeat, &body("r4", 1));
+        drop(w);
+        let f = frames(&d);
+        let rejected = |x: &Frame| {
+            crate::text::alerts(x)
+                .iter()
+                .filter(|a| a.key.is_some() && a.text.contains("rejected folder"))
+                .count()
+        };
+        let counts: Vec<usize> = f.iter().map(rejected).collect();
+        assert_eq!(counts, vec![1, 0, 0, 1]);
+        assert_eq!(f[2].dedup.cleared.len(), 1);
+        let report = crate::text::alerts(&f[2]);
+        assert!(
+            report
+                .iter()
+                .any(|a| a.text.contains("1 more observations")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_mail_fault_alerts_by_kind_and_only_ok_clears_it() {
+        let (mut w, d) = writer("ledger-mail-fault");
+        let body = |id: &str, mail: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0{mail}}}"#,
+                now_text(0)
+            )
+        };
+        use crate::contract::Mail;
+        let open = |a: Answer| match a {
+            Answer::Stored { mail_open, .. } => mail_open,
+            other => panic!("not stored: {other:?}"),
+        };
+        let both = vec![Mail::CheckFailed, Mail::SendFailed];
+        let m1 = body("m1", r#","mail":"check-failed""#);
+        assert_eq!(
+            open(send(&mut w, Endpoint::Heartbeat, &m1)),
+            vec![Mail::CheckFailed]
+        );
+        assert_eq!(
+            open(send(
+                &mut w,
+                Endpoint::Heartbeat,
+                &body("m2", r#","mail":"send-failed""#),
+            )),
+            both
+        );
+        assert_eq!(
+            open(send(&mut w, Endpoint::Heartbeat, &body("m3", ""))),
+            both
+        );
+        assert_eq!(
+            open(send(
+                &mut w,
+                Endpoint::Heartbeat,
+                &body("m4", r#","mail":"maybe""#),
+            )),
+            both
+        );
+        let m5 = open(send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &body("m5", r#","mail":"ok""#),
+        ));
+        assert_eq!(m5, Vec::<Mail>::new());
+        // An exact retry is answered with the store as it stands now.
+        assert_eq!(
+            open(send(&mut w, Endpoint::Heartbeat, &m1)),
+            Vec::<Mail>::new()
+        );
+        drop(w);
+        let f = frames(&d);
+        let all: Vec<Vec<StateFinding>> = f
+            .iter()
+            .map(|x| {
+                let mut v = state_findings(x);
+                v.retain(|x| *x != StateFinding::DefenderAbsent);
+                v
+            })
+            .collect();
+        assert_eq!(
+            all,
+            vec![
+                vec![StateFinding::MailCheckFailed],
+                vec![StateFinding::MailSendFailed],
+                vec![],
+                vec![],
+                vec![],
+            ]
+        );
+        let cleared: Vec<usize> = f.iter().map(|x| x.dedup.cleared.len()).collect();
+        assert_eq!(cleared, vec![0, 0, 0, 0, 2]);
+        let malformed = crate::text::alerts(&f[3]);
+        assert!(
+            malformed.iter().any(|a| a.text.contains("mail is not ok")),
+            "{malformed:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_current_ok_ends_the_send_alert_the_answer_reports() {
+        use crate::contract::Mail;
+        let (mut w, d) = writer("ledger-mail-open");
+        let body = |id: &str, offset: Ticks, mail: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"mail":"{mail}"}}"#,
+                now_text(offset)
+            )
+        };
+        let open = |a: Answer| match a {
+            Answer::Stored { mail_open, .. } => mail_open,
+            other => panic!("not stored: {other:?}"),
+        };
+        let fail = body("o1", 0, "send-failed");
+        assert_eq!(
+            open(send(&mut w, Endpoint::Heartbeat, &fail)),
+            [Mail::SendFailed]
+        );
+        // Stored, but stale, so not current: the alert stays open.
+        let stale = body("o2", -3 * crate::time::TICKS_PER_MINUTE, "ok");
+        assert_eq!(
+            open(send(&mut w, Endpoint::Heartbeat, &stale)),
+            [Mail::SendFailed]
+        );
+        let ok = body("o3", 0, "ok");
+        assert_eq!(open(send(&mut w, Endpoint::Heartbeat, &ok)), []);
+        drop(w);
+        let cleared: Vec<usize> = frames(&d).iter().map(|x| x.dedup.cleared.len()).collect();
+        assert_eq!(cleared, vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn a_reported_mail_failure_alerts_once_and_is_never_current_state() {
+        let (mut w, d) = writer("ledger-mail-failed");
+        let body = |id: &str, extra: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"mail":"ok"{extra}}}"#,
+                now_text(0)
+            )
+        };
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &body("f1", r#","mail_failed":["check-failed"]"#),
+        );
+        let digest_state = w.index.current.get("qa").map(|c| c.findings.clone());
+        // The same report again (a lost answer): counted, not paged.
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &body("f2", r#","mail_failed":["check-failed"]"#),
+        );
+        send(&mut w, Endpoint::Heartbeat, &body("f3", ""));
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &body("f4", r#","mail_failed":["nonsense"]"#),
+        );
+        drop(w);
+        let f = frames(&d);
+        let reported = |x: &Frame| {
+            crate::text::alerts(x)
+                .iter()
+                .filter(|a| a.text.contains("reported a failed mail login check"))
+                .count()
+        };
+        let counts: Vec<usize> = f.iter().map(reported).collect();
+        assert_eq!(counts, vec![1, 0, 0, 0]);
+        assert!(
+            state_findings(&f[1]).contains(&StateFinding::MailCheckReported),
+            "stored with the heartbeat"
+        );
+        // No episode: nothing to clear when later heartbeats omit it.
+        assert!(f.iter().all(|x| x.dedup.cleared.is_empty()));
+        let malformed = crate::text::alerts(&f[3]);
+        assert!(
+            malformed.iter().any(|a| a.text.contains("mail_failed")),
+            "{malformed:?}"
+        );
+        // Current, yet the digest sees no reported failure as state.
+        assert!(digest_state.is_some_and(|v| v.iter().all(|x| !x.rule().historical())));
+    }
+
+    #[test]
+    fn an_oversized_post_leaves_the_store_writable() {
+        let (mut w, d) = writer("ledger-oversized");
+        let body = ev("large", &[1]);
+        // Exercise the writer's independent size guard without ingress's
+        // request limit. JSON allows trailing whitespace.
+        let oversized = format!("{body}{}", " ".repeat(8 << 20));
+        assert_eq!(send(&mut w, Endpoint::Events, &oversized), Answer::TooLarge);
+        assert!(!w.health.poisoned.load(Ordering::Relaxed));
+        assert_eq!(w.journal.next_seq(), 1);
+        assert_eq!(w.journal.end(), 0);
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &body),
+            stored("large", Some((1, 0)))
+        );
+        drop(w);
+        let f = frames(&d);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].seq, 1);
+    }
+
+    #[test]
+    fn a_poisoned_store_still_answers_retries() {
+        let (mut w, _d) = writer("ledger-poison");
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1])),
+            stored("a", Some((1, 0)))
+        );
+        w.health.poisoned.store(true, Ordering::Relaxed);
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1])),
+            stored("a", Some((1, 0)))
+        );
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("b", &[1])),
+            Answer::Unavailable
+        );
+    }
+
+    fn store_problem(w: &Writer) -> bool {
+        w.health
+            .problems()
+            .contains(&crate::contract::health_problem::STORE)
+    }
+
+    #[test]
+    fn a_post_refused_for_space_is_unstored_and_stored_when_sent_again() {
+        let (mut w, d) = writer("ledger-full-post");
+        w.journal.refuse_next = Some(libc::ENOSPC);
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1])),
+            Answer::Unavailable
+        );
+        assert!(store_problem(&w));
+        assert!(!w.health.is_poisoned());
+        assert_eq!((w.journal.end(), w.journal.next_seq()), (0, 1));
+        assert!(w.index.bodies.is_empty() && w.index.ids.is_empty());
+        // Nothing was stored, so the resend is a new post, not a retry.
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1])),
+            stored("a", Some((1, 0)))
+        );
+        assert!(!store_problem(&w));
+        drop(w);
+        assert_eq!(frames(&d).len(), 1);
+    }
+
+    #[test]
+    fn a_silence_refused_for_space_holds_new_posts_but_not_retries() {
+        let (mut w, d) = db_writer("ledger-full-silence");
+        // Stored while nothing is watched, so no silence is due yet.
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1])),
+            stored("a", Some((1, 0)))
+        );
+        let watched = noon() - 20 * TICKS_PER_MINUTE;
+        assert!(
+            w.commit(Record::Watch(vec!["qa".to_owned()]), watched, &[])
+                .is_ok()
+        );
+        let end = w.journal.end();
+        w.journal.refuse_next = Some(libc::EDQUOT);
+        assert_eq!(
+            send(&mut w, Endpoint::Heartbeat, &hb("h1", &now_text(0), 0)),
+            Answer::Unavailable
+        );
+        assert!(store_problem(&w));
+        assert!(!w.index.deadman.silent("qa"));
+        assert_eq!(w.journal.end(), end);
+        // An exact retry decides nothing: answered past the due silence,
+        // with no append, so an armed refusal stays armed and the store
+        // stays degraded.
+        w.journal.refuse_next = Some(libc::ENOSPC);
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1])),
+            stored("a", Some((1, 0)))
+        );
+        assert_eq!(w.journal.refuse_next, Some(libc::ENOSPC));
+        assert!(store_problem(&w));
+        w.journal.refuse_next = None;
+        // Room again: the silence is stored first, then the heartbeat,
+        // which is back.
+        assert_eq!(
+            send(&mut w, Endpoint::Heartbeat, &hb("h1", &now_text(0), 0)),
+            stored("h1", None)
+        );
+        assert!(!store_problem(&w));
+        drop(w);
+        let f = frames(&d);
+        assert!(matches!(f[2].record, Record::Silence(_)));
+        assert!(matches!(f[3].record, Record::Post(_)));
+    }
+
+    #[test]
+    fn a_digest_refused_for_space_stays_due_and_does_not_hold_posts() {
+        let (mut w, d) = db_writer("ledger-full-digest");
+        let then = noon() - 2 * TICKS_PER_DAY;
+        assert!(w.commit(Record::Identity([1; 16]), then, &[]).is_ok());
+        w.reported = (0, then);
+        w.journal.refuse_next = Some(libc::ENOSPC);
+        // The digest takes the refusal; the post in the same pass is stored.
+        assert_eq!(
+            send(&mut w, Endpoint::Events, &ev("a", &[1])),
+            stored("a", Some((1, 0)))
+        );
+        assert_eq!(w.reported, (0, then));
+        // A small append succeeding clears the flag, though it does not
+        // prove the larger digest now fits.
+        assert!(!store_problem(&w));
+        w.settle();
+        assert_eq!(w.reported, (0, noon()));
+        drop(w);
+        let kinds: Vec<bool> = frames(&d)
+            .iter()
+            .map(|f| matches!(f.record, Record::Digest(_)))
+            .collect();
+        assert_eq!(kinds, [false, false, true]);
+    }
+
+    fn db_writer(name: &str) -> (Writer, std::path::PathBuf) {
+        let d = dir(name);
+        let mut index = Index::default();
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let journal = Journal::open(&store, |f| index.apply(&f)).expect("open");
+        let hosts = HashMap::from([(
+            "qa".to_owned(),
+            HostView {
+                name: "QA".to_owned(),
+                defender: Defender::Absent,
+            },
+        )]);
+        (at_noon(journal, index, hosts, Replayed::default()), d)
+    }
+
+    #[test]
+    fn a_late_fresh_heartbeat_finds_its_silence_committed_and_is_back() {
+        let (mut w, d) = db_writer("ledger-deadman");
+        let watched = noon() - 20 * TICKS_PER_MINUTE;
+        assert!(
+            w.commit(Record::Watch(vec!["qa".to_owned()]), watched, &[])
+                .is_ok()
+        );
+        send(&mut w, Endpoint::Heartbeat, &hb("b1", &now_text(0), 0));
+        send(&mut w, Endpoint::Heartbeat, &hb("b2", &now_text(0), 0));
+        drop(w);
+        let f = frames(&d);
+        assert!(matches!(f[1].record, Record::Silence(ref s) if !s.heard));
+        let backs: Vec<bool> = f[2..]
+            .iter()
+            .map(|x| match &x.record {
+                Record::Post(Post {
+                    outcome:
+                        Outcome::Accepted {
+                            detail: Detail::Heartbeat { back, .. },
+                            ..
+                        },
+                    ..
+                }) => *back,
+                _ => panic!("heartbeat expected"),
+            })
+            .collect();
+        assert_eq!(backs, vec![true, false]);
+        let back = crate::text::alerts(&f[2]);
+        assert!(back.iter().any(|a| a.text.contains("back")), "{back:?}");
+        // Replay: the silence is closed and nothing is due again.
+        let mut w = reopen(&d);
+        assert!(!w.index.deadman.silent("qa"));
+        w.settle();
+        drop(w);
+        assert_eq!(frames(&d).len(), 4);
+    }
+
+    #[test]
+    fn a_silence_that_poisons_refuses_the_post_behind_it() {
+        let (mut w, _d) = db_writer("ledger-deadman-poison");
+        let watched = noon() - 20 * TICKS_PER_MINUTE;
+        assert!(
+            w.commit(Record::Watch(vec!["qa".to_owned()]), watched, &[])
+                .is_ok()
+        );
+        w.health.poisoned.store(true, Ordering::Relaxed);
+        assert_eq!(
+            send(&mut w, Endpoint::Heartbeat, &hb("p1", &now_text(0), 0)),
+            Answer::Unavailable
+        );
+        assert!(!w.index.deadman.silent("qa"));
+    }
+
+    #[test]
+    fn the_watch_is_stored_once_per_change() {
+        let (mut w, d) = db_writer("ledger-watch");
+        w.start(|| Ok([1; 16])).expect("start");
+        w.start(|| panic!("existing store must reuse its identity"))
+            .expect("start");
+        drop(w);
+        let f = frames(&d);
+        assert_eq!(f.len(), 2);
+        assert!(matches!(f[0].record, Record::Identity(id) if id == [1; 16]));
+        assert!(matches!(f[1].record, Record::Watch(_)));
+    }
+
+    #[test]
+    fn alerts_are_published_and_replay_publishes_them_again() {
+        let (mut w, d) = db_writer("ledger-publish");
+        w.start(|| Ok([1; 16])).expect("start");
+        send(&mut w, Endpoint::Events, &ev("p", &[1]));
+        let first = w.outbox.poll(&publish::Since::All);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].p.title, "QA: critical");
+        assert_eq!(first[0].p.presentation.ntfy().0, 5);
+        drop(w);
+        let mut index = Index::default();
+        // Judged at the writer's fixed clock; the anchor is the clock the
+        // writer's outbox reads, real time on this thread.
+        let mut kept = publish::Replay::at(noon(), tokio::time::Instant::now());
+        let name = |k: &str| {
+            if k == "qa" {
+                "QA".to_owned()
+            } else {
+                k.to_owned()
+            }
+        };
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let journal = Journal::open(&store, |f| {
+            index.apply(&f)?;
+            kept.frame(&f, &name);
+            Ok(())
+        })
+        .expect("open");
+        let hosts = HashMap::from([(
+            "qa".to_owned(),
+            HostView {
+                name: "QA".to_owned(),
+                defender: Defender::Absent,
+            },
+        )]);
+        let mut w = at_noon(journal, index, hosts, kept.finish());
+        w.start(|| panic!("reopened store must reuse its identity"))
+            .expect("start");
+        let again = w.outbox.poll(&publish::Since::All);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].p, first[0].p);
+        assert_eq!(again[0].line, first[0].line);
+    }
+
+    #[test]
+    fn each_logon_is_its_own_message_and_exclusions_are_silent() {
+        let (mut w, _d) = db_writer("ledger-logons");
+        w.start(|| Ok([1; 16])).expect("start");
+        let logon = |r: u32, t: &str, user: &str, sid: &str| {
+            format!(
+                r#"{{"channel":"Security","provider":"Microsoft-Windows-Security-Auditing","id":4624,"record":{r},"time":"2026-12-10T20:14:03Z","level":0,"fields":[["TargetUserName","{user}"],["TargetUserSid","{sid}"],["LogonType","{t}"]]}}"#
+            )
+        };
+        let folk = "S-1-5-21-1-2-3-1001";
+        let events = [
+            logon(1, "10", "folk", folk),
+            logon(2, "2", "folk", folk),
+            logon(3, "2", "DWM-1", "S-1-5-90-0-1"),
+            logon(4, "3", "folk", folk),
+            logon(5, "3", "folk", folk),
+        ];
+        let body = format!(
+            r#"{{"id":"l","host":"qa","sent":"2026-12-10T20:14:05Z","sender":"s","events":[{}]}}"#,
+            events.join(",")
+        );
+        send(&mut w, Endpoint::Events, &body);
+        let out = w.outbox.poll(&publish::Since::All);
+        let titles: Vec<&str> = out.iter().map(|o| o.p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["QA: logon", "QA: logon", "QA: critical"],
+            "{out:?}"
+        );
+        assert!(out[0].p.message.contains("RDP"), "{:?}", out[0].p);
+        assert_eq!(out[0].p.presentation.ntfy().0, 3);
+        assert_ne!(out[0].p.id, out[1].p.id);
+        // The two type 3 logons share one R5 bucket: one line.
+        assert_eq!(out[2].p.message.lines().count(), 1, "{:?}", out[2].p);
+        assert!(out[2].p.message.contains("type 3"), "{:?}", out[2].p);
+    }
+
+    #[test]
+    fn startup_settles_the_old_watch_before_storing_its_replacement() {
+        let (mut w, d) = db_writer("ledger-digest");
+        let now = crate::time::parse("2026-12-14T07:00:00Z").expect("time");
+        w.started = now;
+        w.clock = Box::new(move || now);
+        let then = now - 2 * TICKS_PER_DAY;
+        assert!(w.commit(Record::Identity([1; 16]), then, &[]).is_ok());
+        assert!(
+            w.commit(Record::Watch(vec!["old".to_owned()]), then, &[])
+                .is_ok()
+        );
+        w.start(|| Ok([1; 16])).expect("start");
+        w.settle();
+        drop(w);
+        let f = frames(&d);
+        assert_eq!(f.len(), 5);
+        assert!(matches!(&f[2].record, Record::Silence(s) if s.host == "old"));
+        let Record::Digest(dg) = &f[3].record else {
+            panic!("digest expected");
+        };
+        assert_eq!(dg.hosts.len(), 1);
+        assert_eq!(dg.hosts[0].host, "old");
+        assert!(dg.hosts[0].silent);
+        let pubs = publish::render(&f[3], &[0; 16], &|k: &str| k.to_owned());
+        assert_eq!(pubs.len(), 2);
+        assert!(pubs[0].title.ends_with(": old"), "{}", pubs[0].title);
+        assert!(matches!(&f[4].record, Record::Watch(keys) if keys.len() == 1 && keys[0] == "qa"));
+        let w = reopen(&d);
+        let (digest, _) = w.digest(dg.slot, 0, now);
+        assert_eq!(digest.hosts.len(), 1);
+        assert_eq!(digest.hosts[0].host, "qa");
+    }
+
+    #[test]
+    fn a_failed_watch_commit_does_not_change_digest_membership() {
+        let (mut w, _d) = db_writer("ledger-watch-poison");
+        let now = w.started;
+        assert!(w.commit(Record::Identity([1; 16]), now, &[]).is_ok());
+        assert!(
+            w.commit(Record::Watch(vec!["old".to_owned()]), now, &[])
+                .is_ok()
+        );
+        w.health.poisoned.store(true, Ordering::Relaxed);
+        assert_eq!(
+            w.start(|| Ok([1; 16])),
+            Err("cannot store the watched set".to_owned())
+        );
+        let (digest, _) = w.digest(now, 0, now);
+        assert_eq!(digest.hosts.len(), 1);
+        assert_eq!(digest.hosts[0].host, "old");
+    }
+
+    #[test]
+    fn a_digest_not_stored_keeps_the_401_baseline() {
+        let (mut w, _d) = db_writer("ledger-digest-poison");
+        let then = noon() - 2 * TICKS_PER_DAY;
+        assert!(w.commit(Record::Identity([1; 16]), then, &[]).is_ok());
+        w.reported = (0, then);
+        let before = w.reported;
+        w.health.poisoned.store(true, Ordering::Relaxed);
+        w.settle();
+        assert_eq!(w.reported, before);
+        w.health.poisoned.store(false, Ordering::Relaxed);
+        w.settle();
+        assert_eq!(w.reported, (0, noon()));
+    }
+
+    #[test]
+    fn an_oversized_digest_skips_its_slot_and_preserves_the_401_baseline() {
+        use std::sync::atomic::AtomicI64;
+
+        let (mut w, d) = db_writer("ledger-digest-oversized");
+        let first = crate::time::parse("2026-12-14T06:00:00Z").expect("time");
+        let day = TICKS_PER_DAY;
+        let refused = first + day;
+        let next = refused + day;
+        let clock = Arc::new(AtomicI64::new(first));
+        let read = Arc::clone(&clock);
+        w.clock = Box::new(move || read.load(Ordering::Relaxed));
+        w.started = first - day;
+        w.reported = (0, w.started);
+        assert!(w.commit(Record::Identity([1; 16]), w.started, &[]).is_ok());
+
+        w.unauthorized.note();
+        w.settle();
+        assert_eq!(w.reported, (1, first));
+
+        // A synthetic watch that fits one frame but leaves less space
+        // than the digest's fixed fields need. A large set of valid host
+        // keys can hit the same append guard at much higher fixture cost.
+        let key = "x".repeat(crate::journal::MAX_PAYLOAD as usize - 64);
+        assert!(w.commit(Record::Watch(vec![key]), refused - 1, &[]).is_ok());
+        clock.store(refused, Ordering::Relaxed);
+        w.unauthorized.note();
+        let end = w.journal.end();
+        assert_eq!(w.settle(), Some(refused));
+        assert_eq!(w.journal.end(), end);
+        assert!(w.oversized_digest_slots.contains(&refused));
+        assert_eq!(
+            w.health.problems(),
+            ["the daily digest was too large to store"]
+        );
+        assert_eq!(w.reported, (1, first));
+
+        // Make the digest fit even at the refused slot. A new settlement
+        // must still skip it and leave both the baseline and health alone.
+        assert!(w.commit(Record::Watch(Vec::new()), refused, &[]).is_ok());
+        let end = w.journal.end();
+        assert_eq!(w.settle(), Some(refused));
+        assert_eq!(w.journal.end(), end);
+        assert_eq!(w.reported, (1, first));
+        assert_eq!(
+            w.health.problems(),
+            ["the daily digest was too large to store"]
+        );
+
+        clock.store(next, Ordering::Relaxed);
+        w.unauthorized.note();
+        w.settle();
+        assert!(w.health.problems().is_empty());
+        assert_eq!(w.reported, (3, next));
+
+        // A clock set back into the refused slot still does not retry it.
+        clock.store(refused + 1, Ordering::Relaxed);
+        let end = w.journal.end();
+        w.settle();
+        assert_eq!(w.journal.end(), end);
+        assert_eq!(w.reported, (3, next));
+        drop(w);
+
+        let stored = frames(&d);
+        let digests: Vec<_> = stored
+            .iter()
+            .filter_map(|f| match &f.record {
+                Record::Digest(digest) => Some(digest),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(digests.len(), 2);
+        assert_eq!(digests[0].slot, first);
+        assert_eq!(digests[1].slot, next);
+        assert_eq!(digests[1].skipped, 1);
+        assert_eq!(digests[1].unauthorized_since, first);
+        assert_eq!(digests[1].unauthorized, 2);
+    }
+
+    #[test]
+    fn a_clock_stepped_forward_and_back_does_not_freeze_the_timeline() {
+        use std::sync::atomic::AtomicI64;
+
+        let d = dir("ledger-clock-step");
+        let t0 = crate::time::parse("2026-12-14T07:00:00Z").expect("time");
+        let clock = Arc::new(AtomicI64::new(t0));
+        let mut index = Index::default();
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let journal = Journal::open(&store, |f| index.apply(&f)).expect("open");
+        let hosts = HashMap::from([(
+            "qa".to_owned(),
+            HostView {
+                name: "QA".to_owned(),
+                defender: Defender::Absent,
+            },
+        )]);
+        let read = Arc::clone(&clock);
+        let mut w = Writer::with_clock(
+            journal,
+            index,
+            links(),
+            hosts,
+            Replayed::default(),
+            Box::new(move || read.load(Ordering::Relaxed)),
+        );
+        let at = |t: Ticks| crate::time::rfc3339(t);
+        w.start(|| Ok([1; 16])).expect("start");
+        send(&mut w, Endpoint::Heartbeat, &hb("a", &at(t0), 0));
+        // A year ahead: the host goes silent, a digest is written.
+        let ahead = t0 + 365 * TICKS_PER_DAY;
+        clock.store(ahead, Ordering::Relaxed);
+        w.settle();
+        assert!(w.index.deadman.silent("qa"));
+        // Set back to the truth: a correctly dated heartbeat is fresh and
+        // back, and becomes current.
+        let t1 = t0 + TICKS_PER_MINUTE;
+        clock.store(t1, Ordering::Relaxed);
+        send(&mut w, Endpoint::Heartbeat, &hb("b", &at(t1), 0));
+        assert!(!w.index.deadman.silent("qa"));
+        assert_eq!(w.index.current["qa"].sent, t1);
+        // The dead-man runs again on the real clock.
+        clock.store(t1 + 16 * TICKS_PER_MINUTE, Ordering::Relaxed);
+        w.settle();
+        assert!(w.index.deadman.silent("qa"));
+        // The digest written a year ahead does not hold back today's next.
+        clock.store(t0 + TICKS_PER_DAY, Ordering::Relaxed);
+        w.settle();
+        drop(w);
+        let f = frames(&d);
+        let slots: Vec<Ticks> = f
+            .iter()
+            .filter_map(|x| match &x.record {
+                Record::Digest(dg) => Some(dg.slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slots.len(), 3, "{slots:?}");
+        assert!(slots[1] < slots[0] && slots[2] > slots[1], "{slots:?}");
+        // Replay accepts arrivals that went back.
+        let w = reopen(&d);
+        assert!(w.index.deadman.silent("qa"));
+    }
+
+    #[tokio::test]
+    async fn the_thread_releases_the_permit() {
+        let (w, _d) = writer("ledger-thread");
+        let (tx, rx) = mpsc::channel(4);
+        let thread = std::thread::spawn(move || w.run(rx));
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
+        let body = ev("a", &[1]);
+        let (reply, answer) = oneshot::channel();
+        tx.send(Command::Post {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Events,
+            prepared: prepared(Endpoint::Events, &body),
+            body: body.into_bytes(),
+            permit,
+            reply,
+        })
+        .await
+        .expect("send");
+        assert_eq!(answer.await.expect("answer"), stored("a", Some((1, 0))));
+        assert_eq!(sem.available_permits(), 1);
+        drop(tx);
+        thread.join().expect("join");
+    }
+}

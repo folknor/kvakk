@@ -1,0 +1,555 @@
+//! The append-only store file, `data/store` (requirements R7): every post
+//! kvakk accepted and every refusal that alerts, one frame each, in commit
+//! order, kept for good. Keeping everything meets R7's retention requirement
+//! of at least as long as the archive's interval plus margin. At five hosts
+//! the file grows by well under a megabyte a day.
+//!
+//! A frame is `[u32 len][u32 crc32 of len][u32 crc32 of payload][payload]`,
+//! the payload a [`Frame`] encoded. Each append is written and then
+//! `fdatasync`ed before kvakk answers, so a post answered 200 is on disk.
+//!
+//! Recovery is prefix recovery after a process exit. kvakk can exit at any
+//! write boundary (the shutdown drain ends in `process::exit`), and the
+//! kernel keeps every byte a dead process wrote, so the file is a run of
+//! whole frames and at most one partial frame at the end: a short header,
+//! or a valid header whose payload runs past the end. That tail is cut off,
+//! and nothing it held was answered. A complete frame at the end is kept
+//! even if its writer died before the sync, and the file is synced on open.
+//! Anything else wrong (a header or payload that fails its CRC, a payload
+//! that does not decode, a sequence number out of step, inconsistent dedup
+//! decisions, a complete frame with an unsupported payload format) is
+//! damage a process exit cannot cause, and kvakk refuses to start, naming
+//! the offset, rather than guess what to cut. Power loss is not claimed: a
+//! damaged tail it leaves either refuses the start or, if it looks like a
+//! partial frame, is cut like one.
+
+use std::{
+    fmt,
+    fs::{File, OpenOptions},
+    io::{self, BufReader, Read, Seek, SeekFrom},
+    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+use crate::{dedup::ReplayError, record::Frame};
+
+const HEADER: usize = 12;
+
+/// Bounds encoding and replay allocations. Keep this above the largest
+/// request body plus its stored decisions (checked below); system records
+/// have no request body.
+pub(crate) const MAX_PAYLOAD: u32 = 8 << 20;
+
+// This covers the body, copied event facts and dedup key strings, and the
+// denser per-event tags and findings of malformed input.
+const POST_DECISION_MULTIPLIER: usize = 5;
+const POST_FRAME_OVERHEAD: usize = 64 * 1024;
+
+const _: () = assert!(
+    MAX_PAYLOAD as usize
+        >= crate::contract::BODY_MAX * POST_DECISION_MULTIPLIER + POST_FRAME_OVERHEAD
+);
+
+#[derive(Debug)]
+pub(crate) enum AppendError {
+    /// No file operation was attempted.
+    TooLarge,
+    /// The filesystem refused the space for the frame, and the file was cut
+    /// back to where it ended before and synced: it is exactly the synced
+    /// store it was, and the caller may append again later.
+    Full(io::Error),
+    /// A file operation failed. The caller must stop appending.
+    Io(io::Error),
+}
+
+#[derive(Debug)]
+enum ScanError {
+    Io {
+        offset: Option<u64>,
+        operation: &'static str,
+        source: io::Error,
+    },
+    Damage {
+        offset: u64,
+        reason: &'static str,
+    },
+    Replay {
+        offset: u64,
+        source: ReplayError,
+    },
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io {
+                offset: Some(offset),
+                operation,
+                source,
+            } => write!(f, "cannot {operation} at offset {offset}: {source}"),
+            Self::Io {
+                offset: None,
+                operation,
+                source,
+            } => write!(f, "cannot {operation}: {source}"),
+            Self::Damage { offset, reason } => write!(f, "{reason} at offset {offset}"),
+            Self::Replay { offset, source } => {
+                write!(f, "damaged frame at offset {offset}: {source}")
+            }
+        }
+    }
+}
+
+pub(crate) struct Journal {
+    file: File,
+    len: u64,
+    next_seq: u64,
+    /// A test's injected write failure: the next append acts as if its
+    /// write returned this OS error, leaving the file untouched.
+    #[cfg(test)]
+    pub(crate) refuse_next: Option<i32>,
+}
+
+impl Journal {
+    /// Opens or creates the store file at `path`, recovering a torn tail, and
+    /// hands every committed frame to `replay` in order.
+    pub(crate) fn open(
+        path: &Path,
+        mut replay: impl FnMut(Frame) -> Result<(), ReplayError>,
+    ) -> Result<Self, String> {
+        let shown = path.display();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            // Frames contain full client posts, including usernames and security event data.
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("{shown}: cannot open: {e}"))?;
+        let mode = file
+            .metadata()
+            .map_err(|e| format!("{shown}: cannot inspect permissions: {e}"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{shown}: store mode {mode:04o} grants group or other access"
+            ));
+        }
+        if mode != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("{shown}: cannot set permissions: {e}"))?;
+        }
+        // Every open, not only the one that created the file: a process that
+        // died between creating it and syncing the directory left it unsynced.
+        File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("{}: cannot sync: {e}", parent.display()))?;
+        let mut journal = Self {
+            file,
+            len: 0,
+            next_seq: 1,
+            #[cfg(test)]
+            refuse_next: None,
+        };
+        let (end, size) = journal
+            .scan(&mut replay)
+            .map_err(|e| format!("{shown}: {e}"))?;
+        journal
+            .file
+            .set_len(end)
+            .and_then(|()| journal.file.sync_all())
+            .map_err(|e| format!("{shown}: cannot recover: {e}"))?;
+        if size > end {
+            crate::log::warning!(
+                "store",
+                "{shown}: cut a partial frame of {} bytes at offset {end}",
+                size - end
+            );
+        }
+        journal.len = end;
+        Ok(journal)
+    }
+
+    /// Reads frames from the start; returns where the last whole one ends,
+    /// and the file's size.
+    fn scan(
+        &mut self,
+        replay: &mut impl FnMut(Frame) -> Result<(), ReplayError>,
+    ) -> Result<(u64, u64), ScanError> {
+        let size = self
+            .file
+            .metadata()
+            .map_err(|source| ScanError::Io {
+                offset: None,
+                operation: "inspect store size",
+                source,
+            })?
+            .len();
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| ScanError::Io {
+                offset: Some(0),
+                operation: "seek to the start of the store",
+                source,
+            })?;
+        let mut r = BufReader::new(&self.file);
+        let mut at = 0u64;
+        loop {
+            let left = size - at;
+            if left < HEADER as u64 {
+                return Ok((at, size));
+            }
+            let mut header = [0u8; HEADER];
+            r.read_exact(&mut header).map_err(|source| ScanError::Io {
+                offset: Some(at),
+                operation: "read frame header",
+                source,
+            })?;
+            let [len, len_crc, crc] = words(header);
+            if crc32fast::hash(&len.to_le_bytes()) != len_crc || len == 0 || len > MAX_PAYLOAD {
+                return Err(ScanError::Damage {
+                    offset: at,
+                    reason: "damaged frame header",
+                });
+            }
+            if left < HEADER as u64 + u64::from(len) {
+                return Ok((at, size));
+            }
+            // Linux targets have at least 32-bit usize, and len is capped by
+            // `MAX_PAYLOAD` above.
+            let mut payload = vec![0u8; len as usize];
+            r.read_exact(&mut payload).map_err(|source| ScanError::Io {
+                offset: Some(at),
+                operation: "read frame payload",
+                source,
+            })?;
+            if crc32fast::hash(&payload) != crc {
+                return Err(ScanError::Damage {
+                    offset: at,
+                    reason: "damaged frame",
+                });
+            }
+            let frame = Frame::decode(&payload).ok_or(ScanError::Damage {
+                offset: at,
+                reason: "unreadable frame",
+            })?;
+            // Order is the sequence alone. Arrivals are kvakk's clock as it
+            // read at each commit, so a clock step shows in them.
+            if frame.seq != self.next_seq {
+                return Err(ScanError::Replay {
+                    offset: at,
+                    source: ReplayError::for_frame(&frame, None, "frame out of order"),
+                });
+            }
+            self.next_seq += 1;
+            replay(frame).map_err(|source| ScanError::Replay { offset: at, source })?;
+            at += HEADER as u64 + u64::from(len);
+        }
+    }
+
+    /// The store's length: where the next frame starts.
+    pub(crate) const fn end(&self) -> u64 {
+        self.len
+    }
+
+    /// The next frame's sequence number.
+    pub(crate) const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Appends `frame` and syncs it. An I/O error can leave the file's
+    /// state unknown; a size refusal leaves it untouched, and so does a
+    /// space refusal ([`AppendError::Full`]) once it has been rolled back.
+    pub(crate) fn append(&mut self, frame: &Frame) -> Result<(), AppendError> {
+        let payload = frame
+            .encode(MAX_PAYLOAD as usize)
+            .ok_or(AppendError::TooLarge)?;
+        let len = u32::try_from(payload.len()).map_err(|_| AppendError::TooLarge)?;
+        let mut buf = Vec::with_capacity(HEADER + payload.len());
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&crc32fast::hash(&len.to_le_bytes()).to_le_bytes());
+        buf.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+        buf.extend_from_slice(&payload);
+        // Commit durability assumes sync_data has its stated effect on the
+        // local disks used for receiver and watcher data. No durability claim is
+        // made for network filesystems or tools such as eatmydata that fake
+        // a successful sync.
+        #[cfg(test)]
+        let written = self.refuse_next.take().map_or_else(
+            || self.file.write_all_at(&buf, self.len),
+            |errno| Err(io::Error::from_raw_os_error(errno)),
+        );
+        #[cfg(not(test))]
+        let written = self.file.write_all_at(&buf, self.len);
+        if let Err(e) = written {
+            return Err(if out_of_space(&e) {
+                self.roll_back(e)
+            } else {
+                AppendError::Io(e)
+            });
+        }
+        self.file.sync_data().map_err(AppendError::Io)?;
+        self.len += buf.len() as u64;
+        self.next_seq = frame.seq + 1;
+        Ok(())
+    }
+
+    /// Undoes an append the filesystem refused space for, so a full disk
+    /// degrades the store instead of ending kvakk into a restart loop.
+    ///
+    /// Sound on a healthy local filesystem: every byte below the old end
+    /// was synced by its own append before this one began, this write only
+    /// touched bytes past it (a short write may have dirtied some before
+    /// the refusal), and the refusal is an allocation error, not a
+    /// writeback error that could concern an older block. Cutting the file
+    /// back and syncing it then leaves exactly the synced prefix. Any other
+    /// failure, including one reported by the sync rather than the write,
+    /// cannot prove that and stays [`AppendError::Io`].
+    fn roll_back(&self, refused: io::Error) -> AppendError {
+        let restored = self.file.metadata().and_then(|m| {
+            // A file now shorter than the old end lost synced bytes:
+            // set_len would pad it with zeros and hide that.
+            if m.len() < self.len {
+                return Err(io::Error::other(format!(
+                    "store shrank to {} bytes below its end {} after a refused write",
+                    m.len(),
+                    self.len
+                )));
+            }
+            self.file.set_len(self.len)?;
+            self.file.sync_all()
+        });
+        match restored {
+            Ok(()) => AppendError::Full(refused),
+            Err(e) => AppendError::Io(io::Error::other(format!(
+                "{refused}; rolling back failed: {e}"
+            ))),
+        }
+    }
+}
+
+/// The filesystem or the user's quota has no room for the write.
+fn out_of_space(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+}
+
+fn words(h: [u8; HEADER]) -> [u32; 3] {
+    let w = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
+    [w(0), w(4), w(8)]
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::{cell::RefCell, path::PathBuf, sync::Mutex};
+
+    use super::*;
+    use crate::{
+        record::{Dedup, Principal, Record},
+        time::Ticks,
+    };
+
+    static SCRATCH_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Scratch(RefCell<Vec<PathBuf>>);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _guard = SCRATCH_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for dir in self.0.get_mut().drain(..) {
+                // Best effort: a leftover scratch directory is harmless, and
+                // the process directory is removed only once it is empty.
+                drop(std::fs::remove_dir_all(&dir));
+                if let Some(parent) = dir.parent() {
+                    drop(std::fs::remove_dir(parent));
+                }
+            }
+        }
+    }
+
+    std::thread_local! {
+        static SCRATCH: Scratch = const { Scratch(RefCell::new(Vec::new())) };
+    }
+
+    /// A fresh project-local directory isolated by process and test name,
+    /// removed when the test thread exits.
+    pub(crate) fn dir(name: &str) -> PathBuf {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".test-scratch")
+            .join(std::process::id().to_string())
+            .join(name);
+        let _guard = SCRATCH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if d.exists() {
+            std::fs::remove_dir_all(&d).expect("clear test dir");
+        }
+        std::fs::create_dir_all(&d).expect("test dir");
+        SCRATCH.with(|scratch| scratch.0.borrow_mut().push(d.clone()));
+        d
+    }
+
+    fn frame(seq: u64, arrival: Ticks) -> Frame {
+        Frame {
+            seq,
+            arrival,
+            record: Record::PathRefused(Principal::Host(format!("h{seq}"))),
+            dedup: Dedup::default(),
+        }
+    }
+
+    fn store_path(dir: &Path) -> PathBuf {
+        crate::data::in_dir(dir, crate::data::DataFile::Store)
+    }
+
+    fn open(d: &Path) -> Result<(Journal, Vec<Frame>), String> {
+        let mut seen = Vec::new();
+        let j = Journal::open(&store_path(d), |f| {
+            seen.push(f);
+            Ok(())
+        })?;
+        Ok((j, seen))
+    }
+
+    #[test]
+    fn store_permissions_are_private_and_shared_access_is_rejected() {
+        let d = dir("permissions");
+        let (j, _) = open(&d).expect("open");
+        let path = store_path(&d);
+        let mode = j.file.metadata().expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(j);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+            .expect("make store group-readable");
+        assert!(Journal::open(&path, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn appends_replay_in_order() {
+        let d = dir("replay");
+        let (mut j, seen) = open(&d).expect("open");
+        assert!(seen.is_empty());
+        j.append(&frame(1, 10)).expect("append");
+        j.append(&frame(2, 10)).expect("append");
+        drop(j);
+        let (j, seen) = open(&d).expect("reopen");
+        assert_eq!(seen, vec![frame(1, 10), frame(2, 10)]);
+        assert_eq!(j.next_seq(), 3);
+    }
+
+    #[test]
+    fn replay_refusals_keep_frame_and_key_context() {
+        let d = dir("replay-context");
+        let path = store_path(&d);
+        let mut journal = Journal::open(&path, |_| Ok(())).expect("open");
+        journal.append(&frame(1, 10)).expect("append");
+        drop(journal);
+
+        let result = Journal::open(&path, |f| {
+            Err(ReplayError::for_frame(
+                &f,
+                Some(crate::dedup::At::Mark(1)),
+                "bad decisions",
+            ))
+        });
+        let Err(error) = result else {
+            panic!("replay accepted refused frame")
+        };
+        assert!(error.ends_with(
+            "damaged frame at offset 0: bad decisions (sequence 1 arrival_ticks 10 record path refusal mark 1)"
+        ), "{error}");
+    }
+
+    #[test]
+    fn arrivals_may_go_backwards() {
+        let d = dir("backwards");
+        let (mut j, _) = open(&d).expect("open");
+        j.append(&frame(1, 1_000)).expect("append");
+        j.append(&frame(2, 10)).expect("append");
+        drop(j);
+        let (_, seen) = open(&d).expect("a clock step is not damage");
+        assert_eq!(seen, vec![frame(1, 1_000), frame(2, 10)]);
+    }
+
+    #[test]
+    fn every_torn_tail_is_cut() {
+        let d = dir("torn");
+        let (mut j, _) = open(&d).expect("open");
+        j.append(&frame(1, 10)).expect("append");
+        let first_len = usize::try_from(j.len).expect("small");
+        j.append(&frame(2, 11)).expect("append");
+        drop(j);
+        let path = store_path(&d);
+        let both = std::fs::read(&path).expect("read");
+        let whole = both[..first_len].to_vec();
+        for cut in first_len + 1..both.len() {
+            std::fs::write(&path, &both[..cut]).expect("write");
+            let (mut j, seen) = open(&d).expect("recovers");
+            assert_eq!(seen, vec![frame(1, 10)], "cut at {cut}");
+            assert_eq!(std::fs::read(&path).expect("read"), whole);
+            j.append(&frame(2, 11)).expect("append after recovery");
+        }
+    }
+
+    #[test]
+    fn a_refused_write_rolls_back_to_the_synced_prefix() {
+        let d = dir("full");
+        let (mut j, _) = open(&d).expect("open");
+        j.append(&frame(1, 10)).expect("append");
+        let end = j.end();
+        // What a short write before the refusal leaves past the end.
+        j.file.write_all_at(&[0xab; 100], end).expect("dirty tail");
+        let refused = io::Error::from_raw_os_error(libc::ENOSPC);
+        assert!(out_of_space(&refused));
+        assert!(matches!(j.roll_back(refused), AppendError::Full(_)));
+        assert_eq!(j.file.metadata().expect("metadata").len(), end);
+        assert_eq!(j.end(), end);
+        assert_eq!(j.next_seq(), 2);
+        j.append(&frame(2, 11)).expect("append after the refusal");
+        drop(j);
+        let (_, seen) = open(&d).expect("reopen");
+        assert_eq!(seen, vec![frame(1, 10), frame(2, 11)]);
+    }
+
+    #[test]
+    fn a_store_shorter_than_its_end_is_not_rolled_back() {
+        let d = dir("full-shrunk");
+        let (mut j, _) = open(&d).expect("open");
+        j.append(&frame(1, 10)).expect("append");
+        j.file.set_len(j.end() - 1).expect("shrink");
+        let refused = io::Error::from_raw_os_error(libc::EDQUOT);
+        assert!(matches!(j.roll_back(refused), AppendError::Io(_)));
+    }
+
+    #[test]
+    fn damage_refuses_to_start() {
+        let d = dir("damage");
+        let (mut j, _) = open(&d).expect("open");
+        j.append(&frame(1, 10)).expect("append");
+        j.append(&frame(2, 11)).expect("append");
+        drop(j);
+        let path = store_path(&d);
+        let good = std::fs::read(&path).expect("read");
+        let mut bad = good.clone();
+        bad[HEADER + 3] ^= 1;
+        std::fs::write(&path, &bad).expect("write");
+        assert!(open(&d).is_err());
+        let mut bad = good;
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        std::fs::write(&path, &bad).expect("write");
+        assert!(
+            open(&d).is_err(),
+            "a whole final frame failing its CRC is damage"
+        );
+    }
+}

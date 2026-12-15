@@ -1,0 +1,1906 @@
+//! What one store record holds, and its binary encoding.
+//!
+//! Every decision ingest makes about a request is made once, when it is
+//! committed, and written into the same record as the request's bytes: the
+//! envelope's fate, the retry key, whether the `id` was reused, each event's
+//! verdict and the identity of each new one, a heartbeat's freshness, and
+//! every problem found. Replay after a restart rebuilds kvakk's indexes from
+//! these decisions alone and never re-reads a body, so a later kvakk with a
+//! different parser decides nothing about the past differently. The body is
+//! kept as evidence, for whoever reads the store later.
+//!
+//! The payload starts with a format byte. Integers are little-endian.
+//! A string is a `u32` length and its UTF-8 bytes. The frame carries rules,
+//! liveness, dedup and delivery decisions in the same format.
+
+use crate::{
+    content::{Endpoint, EventFacts, Finding, Problem},
+    rules::{AlertKind, Kind, StateFinding, StateRule},
+    time::Ticks,
+};
+
+/// A committed record: its place in the store, kvakk's clock at commit, and
+/// the dedup decisions made with it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub(crate) seq: u64,
+    pub(crate) arrival: Ticks,
+    pub(crate) record: Record,
+    pub(crate) dedup: Dedup,
+}
+
+/// R5's decisions on one frame, made at commit ([`crate::dedup`]).
+#[derive(Debug, PartialEq, Eq, Clone, Default)]
+pub(crate) struct Dedup {
+    /// One per distinct key among the frame's alerts.
+    pub(crate) marks: Vec<Mark>,
+    /// Live state episodes this frame's recovery evidence ended (a fresh,
+    /// current heartbeat showing a condition gone), in rule order, applied
+    /// before `marks`.
+    pub(crate) cleared: Vec<Clearing>,
+}
+
+/// One alerted live state rule reported cleared: its key, and the window
+/// still open for it then, whose repeats the report carries. None when the
+/// window had already lapsed or been summarised: the episode outlives its
+/// R5 window ([`crate::dedup`]).
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Clearing {
+    pub(crate) key: Key,
+    pub(crate) held: Option<Held>,
+}
+
+/// An open window as a clearing found it.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct Held {
+    pub(crate) start: Ticks,
+    pub(crate) deadline: Ticks,
+    pub(crate) count: u32,
+}
+
+/// What a frame decided for one key.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Mark {
+    pub(crate) key: Key,
+    /// The deadline of the window the key's first occurrence here opened,
+    /// that occurrence alerting; none if a window was already open.
+    pub(crate) opened: Option<Ticks>,
+    /// Occurrences added to the window's count rather than alerted.
+    pub(crate) counted: u32,
+}
+
+/// A window ending by its deadline ([`Record::Summaries`]), with the
+/// repeats it counted.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Window {
+    pub(crate) key: Key,
+    /// When the window began.
+    pub(crate) start: Ticks,
+    pub(crate) deadline: Ticks,
+    pub(crate) count: u32,
+    /// For a window ended by its deadline: the next window's deadline, the
+    /// next one beginning where this ended; none if that too had passed by
+    /// commit, so nothing stays open.
+    pub(crate) next: Option<Ticks>,
+}
+
+/// An R5 dedup key: who, and what.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Key {
+    subject: Principal,
+    what: What,
+    canonical: Vec<u8>,
+}
+
+impl Key {
+    pub(crate) fn new(subject: Principal, what: What) -> Self {
+        let canonical = encode_key(&subject, &what);
+        Self {
+            subject,
+            what,
+            canonical,
+        }
+    }
+
+    pub(crate) fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical
+    }
+
+    pub(crate) fn subject(&self) -> &Principal {
+        &self.subject
+    }
+
+    pub(crate) fn what(&self) -> &What {
+        &self.what
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) enum What {
+    /// R5's (event ID, threat), refined by kind, channel and provider so
+    /// events kvakk tells apart never share a window.
+    Event {
+        kind: AlertKind,
+        channel: String,
+        provider: String,
+        id: u64,
+        threat: Option<String>,
+    },
+    /// A heartbeat state rule, stored by its code. `live` when the
+    /// heartbeat became current state; samples from the queue keep their
+    /// own windows, so an old sample cannot hide a live relapse.
+    State {
+        rule: StateRule,
+        live: bool,
+    },
+    /// Content breaking the contract.
+    Content {
+        endpoint: Endpoint,
+        problem: Problem,
+    },
+    PathRefused,
+    /// A host refusal, by the digest of the claimed name (none: no name).
+    HostRefused {
+        endpoint: Endpoint,
+        claim: Option<[u8; 32]>,
+    },
+}
+
+/// A claimed host name in a host refusal.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Claim {
+    /// A UTF-8 prefix of the claimed name, cut at a character boundary by
+    /// ingest, which owns the length. Written by a token holder; escape it
+    /// when shown.
+    pub(crate) shown: String,
+    /// SHA-256 of the whole name, ASCII-lowercased: the dedup key, so two
+    /// names sharing the kept prefix are not one.
+    pub(crate) digest: [u8; 32],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Record {
+    Post(Post),
+    /// Step 2: a known token on a path it may not use. The body is not read.
+    PathRefused(Principal),
+    /// Step 4: a host token's post naming another host, or none.
+    HostRefused {
+        host: String,
+        endpoint: Endpoint,
+        /// What the body's `host` held, if a string. Format 3 and earlier
+        /// stored no digest; theirs reads as the digest of the kept prefix.
+        claimed: Option<Claim>,
+    },
+    /// The hosts the dead-man watches from here on, every configured key,
+    /// sorted. Written once per change, as kvakk starts serving.
+    Watch(Vec<String>),
+    /// A watched host went silent (R4).
+    Silence(Silence),
+    /// R5 windows whose deadline passed with repeats counted.
+    Summaries(Vec<Window>),
+    /// The store's publication identity: random bytes every ntfy message
+    /// id is derived from ([`crate::publish`]), written once, before the
+    /// first publication, so ids live and die with the store.
+    Identity([u8; 16]),
+    /// The daily digest (R6), decided when its slot came due.
+    Digest(Digest),
+}
+
+impl Record {
+    /// What kind of record this is, for a diagnostic naming it.
+    pub(crate) const fn kind(&self) -> &'static str {
+        match self {
+            Self::Post(_) => "post",
+            Self::PathRefused(_) => "path refusal",
+            Self::HostRefused { .. } => "host refusal",
+            Self::Watch(_) => "watch",
+            Self::Silence(_) => "silence",
+            Self::Summaries(_) => "summaries",
+            Self::Identity(_) => "identity",
+            Self::Digest(_) => "digest",
+        }
+    }
+}
+
+/// A daily digest, every value decided at commit ([`crate::digest`]).
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Digest {
+    /// The slot this digest is for; events count by arrival in the 24
+    /// hours before it.
+    pub(crate) slot: Ticks,
+    /// Earlier slots with no digest recorded (kvakk not running, a store
+    /// that could not be written, a clock step).
+    pub(crate) skipped: u32,
+    /// Requests without a known token, counted in memory by this process
+    /// from `unauthorized_since` until commit.
+    pub(crate) unauthorized: u64,
+    pub(crate) unauthorized_since: Ticks,
+    /// Every watched host, in the order [`crate::digest`] allocated log
+    /// clears: by display name at commit, then key.
+    pub(crate) hosts: Vec<HostDigest>,
+}
+
+/// One host in a digest.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct HostDigest {
+    pub(crate) host: String,
+    /// The last fresh heartbeat's arrival.
+    pub(crate) last_fresh: Option<Ticks>,
+    pub(crate) silent: bool,
+    /// The current heartbeat's findings; none if no heartbeat is current.
+    pub(crate) state: Option<Vec<StateFinding>>,
+    /// New events received in the window, per kind, in code order.
+    pub(crate) events: Vec<(Kind, u32)>,
+    /// Log-cleared events received in the window, oldest first, as many as
+    /// [`crate::digest`]'s caps allowed. The record does not check them.
+    pub(crate) clears: Vec<Clear>,
+    /// Log-cleared events in the window beyond those listed.
+    pub(crate) more_clears: u32,
+    /// Staff logons and reconnects in the window, one row per configured
+    /// staff account, in byte order of the account. Bounded by the config's
+    /// per-host staff limit, so every account is listed.
+    pub(crate) staff: Vec<StaffRow>,
+}
+
+/// One staff account's activity in a digest window.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct StaffRow {
+    /// The config entry as written, `DOMAIN\name`.
+    pub(crate) account: String,
+    /// Security 4624s of a selected type.
+    pub(crate) logons: u32,
+    /// Security 4778s.
+    pub(crate) reconnects: u32,
+}
+
+/// What a digest shows of a log-cleared event (the contract's
+/// "Log-cleared events"), each value as the body held it.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Clear {
+    pub(crate) arrival: Ticks,
+    /// 1102 or 104.
+    pub(crate) id: u64,
+    pub(crate) user: Option<String>,
+    pub(crate) channel: Option<String>,
+    pub(crate) backup: Option<String>,
+}
+
+/// A dead-man decision: no fresh heartbeat from `host` within
+/// the configured threshold ([`crate::timing::Timing::silent_after`]) of
+/// `since`, decided at the frame's
+/// arrival, with what had arrived from it instead since its last fresh
+/// heartbeat (or since it was enrolled).
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Silence {
+    pub(crate) host: String,
+    /// The exact baseline, not the deadline: a deadline past the tick
+    /// range would saturate and lose it.
+    pub(crate) since: Ticks,
+    /// Whether the baseline is a fresh heartbeat's arrival; if not, it is
+    /// when the dead-man started watching the host.
+    pub(crate) heard: bool,
+    /// When this kvakk process started, for telling the reader that kvakk
+    /// itself was not running for part of the silence.
+    pub(crate) started: Ticks,
+    pub(crate) evidence: Evidence,
+}
+
+/// Heartbeats that arrived but were not fresh, in two exclusive groups.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub(crate) struct Evidence {
+    /// First conforming copies whose `sent` differed from arrival by more
+    /// than [`crate::ledger::FRESH`].
+    pub(crate) late: u32,
+    /// The latest of those, `sent` minus arrival, clamped to the tick range.
+    pub(crate) offset: Option<Ticks>,
+    /// Reused ids or content that broke the contract.
+    pub(crate) other: u32,
+}
+
+/// Who a known token belongs to.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) enum Principal {
+    /// The host's key: its configured name, lowercased.
+    Host(String),
+    Ntfy,
+}
+
+/// A stored post: everything past step 4.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Post {
+    /// The token's host key.
+    pub(crate) host: String,
+    pub(crate) endpoint: Endpoint,
+    /// SHA-256 of `body`. Retries compare these, not bytes, on SHA-256's
+    /// collision resistance.
+    pub(crate) digest: [u8; 32],
+    pub(crate) outcome: Outcome,
+    pub(crate) body: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Step 6 refused the envelope; answered 400 and alerted.
+    Refused(Vec<Problem>),
+    Accepted {
+        id: String,
+        /// Another body was stored earlier under the same (host, path, id).
+        reused: bool,
+        findings: Vec<Finding>,
+        detail: Detail,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Detail {
+    Events(Vec<Verdict>),
+    Heartbeat {
+        fresh: bool,
+        /// The heartbeat's `sent`.
+        sent: Ticks,
+        /// A fresh heartbeat that ended a silence: the "back" message.
+        back: bool,
+        /// It became the host's current state.
+        current: bool,
+        /// `queue`, if it conformed.
+        queue: Option<u64>,
+        /// R3's findings, decided at commit.
+        findings: Vec<StateFinding>,
+    },
+}
+
+/// One `events` entry, in the post's order.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) enum Verdict {
+    New(EventFacts),
+    /// A repeat of an event already stored from this host, or earlier in
+    /// this post.
+    Known,
+    /// Did not conform; its finding says why.
+    Malformed,
+}
+
+impl Detail {
+    /// The `new` and `known` an `events` answer reports.
+    pub(crate) fn counts(&self) -> Option<(u32, u32)> {
+        let Self::Events(v) = self else {
+            return None;
+        };
+        let n = |want: fn(&Verdict) -> bool| {
+            u32::try_from(v.iter().filter(|x| want(x)).count()).unwrap_or(u32::MAX)
+        };
+        Some((
+            n(|x| matches!(x, Verdict::New(_))),
+            n(|x| matches!(x, Verdict::Known)),
+        ))
+    }
+}
+
+/// Declares a stored code enum once: the variants with their codes as the
+/// discriminants under an explicit `repr`, `code` and `from_code`, and a
+/// variant inventory under the given name, built for tests and any
+/// additional configuration specified by the caller. Code 0 is reserved.
+/// Every stored code namespace is declared through it: the payload's own
+/// tags below and those other modules own ([`crate::rules::Kind`],
+/// [`crate::rules::StateRule`], [`crate::content::Problem`],
+/// [`crate::content::Endpoint`]). This module's tests pin every code.
+macro_rules! stored_codes {
+    (
+        $(#[$enum_meta:meta])*
+        enum $name:ident: $repr:ident, inventory $all:ident $(, cfg($inventory_cfg:meta))? {
+            $( $(#[$meta:meta])* $variant:ident = $code:literal, )+
+        }
+    ) => {
+        $(#[$enum_meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr($repr)]
+        pub(crate) enum $name {
+            $( $(#[$meta])* $variant = $code, )+
+        }
+
+        const _: () = {
+            $(assert!($code != 0, "code 0 is reserved");)+
+        };
+
+        #[cfg(any(test $(, $inventory_cfg)?))]
+        const $all: &[$name] = &[$($name::$variant),+];
+
+        impl $name {
+            pub(crate) const fn code(self) -> $repr {
+                self as $repr
+            }
+
+            pub(crate) const fn from_code(c: $repr) -> Option<Self> {
+                match c {
+                    $($code => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+pub(crate) use stored_codes;
+
+// Bump the format when changing the payload layout and update its byte fixture.
+// If replay must support another layout, dispatch to its decoder at the
+// version byte in Frame::decode so each decoder reads one complete layout.
+const VERSION: u8 = 10;
+
+// Each stored byte has its own namespace. The explicit repr and values are
+// part of payload format 7; changing one changes replay's meaning. Code 0 is
+// reserved in every namespace, so a zero byte at a tag position never decodes.
+stored_codes! {
+enum RecordTag: u8, inventory RECORD_TAGS {
+    Post = 1,
+    PathRefused = 2,
+    HostRefused = 3,
+    Watch = 4,
+    Silence = 5,
+    Summaries = 6,
+    Identity = 7,
+    Digest = 8,
+}
+}
+
+stored_codes! {
+enum KeyTag: u8, inventory KEY_TAGS {
+    Event = 1,
+    State = 2,
+    Content = 3,
+    Path = 4,
+    Host = 5,
+}
+}
+
+stored_codes! {
+enum OutcomeTag: u8, inventory OUTCOME_TAGS {
+    Refused = 1,
+    Accepted = 2,
+}
+}
+
+stored_codes! {
+enum DetailTag: u8, inventory DETAIL_TAGS {
+    Events = 1,
+    Heartbeat = 2,
+}
+}
+
+stored_codes! {
+enum VerdictTag: u8, inventory VERDICT_TAGS {
+    New = 1,
+    Known = 2,
+    Malformed = 3,
+}
+}
+
+stored_codes! {
+enum PrincipalTag: u8, inventory PRINCIPAL_TAGS {
+    Host = 1,
+    Ntfy = 2,
+}
+}
+
+const NO_EVENT: u32 = u32::MAX;
+
+impl Frame {
+    /// Encodes a complete payload if all lengths fit and it stays within
+    /// the journal's payload limit.
+    pub(crate) fn encode(&self, limit: usize) -> Option<Vec<u8>> {
+        let mut e = Enc::new(limit);
+        e.u8(VERSION);
+        e.u64(self.seq);
+        e.bytes(&self.arrival.to_le_bytes());
+        match &self.record {
+            Record::Post(p) => {
+                e.u8(RecordTag::Post.code());
+                encode_post(&mut e, p);
+            }
+            Record::PathRefused(who) => {
+                e.u8(RecordTag::PathRefused.code());
+                e.principal(who);
+            }
+            Record::HostRefused {
+                host,
+                endpoint,
+                claimed,
+            } => {
+                e.u8(RecordTag::HostRefused.code());
+                e.str(host);
+                e.u8(endpoint.code());
+                match claimed {
+                    Some(c) => {
+                        e.u8(1);
+                        e.str(&c.shown);
+                        e.bytes(&c.digest);
+                    }
+                    None => e.u8(0),
+                }
+            }
+            Record::Summaries(windows) => {
+                e.u8(RecordTag::Summaries.code());
+                e.len(windows.len());
+                for w in windows {
+                    e.window(w);
+                }
+            }
+            Record::Identity(bytes) => {
+                e.u8(RecordTag::Identity.code());
+                e.bytes(bytes);
+            }
+            Record::Digest(dg) => {
+                e.u8(RecordTag::Digest.code());
+                e.digest(dg);
+            }
+            Record::Watch(hosts) => {
+                e.u8(RecordTag::Watch.code());
+                e.len(hosts.len());
+                for h in hosts {
+                    e.str(h);
+                }
+            }
+            Record::Silence(s) => {
+                e.u8(RecordTag::Silence.code());
+                e.str(&s.host);
+                e.i64(s.since);
+                e.u8(u8::from(s.heard));
+                e.i64(s.started);
+                let ev = &s.evidence;
+                e.u32(ev.late);
+                match ev.offset {
+                    Some(o) => {
+                        e.u8(1);
+                        e.i64(o);
+                    }
+                    None => e.u8(0),
+                }
+                e.u32(ev.other);
+            }
+        }
+        e.len(self.dedup.marks.len());
+        for m in &self.dedup.marks {
+            e.key(&m.key);
+            e.opt_i64(m.opened);
+            e.u32(m.counted);
+        }
+        e.len(self.dedup.cleared.len());
+        for c in &self.dedup.cleared {
+            e.key(&c.key);
+            match c.held {
+                Some(h) => {
+                    e.u8(1);
+                    e.i64(h.start);
+                    e.i64(h.deadline);
+                    e.u32(h.count);
+                }
+                None => e.u8(0),
+            }
+        }
+        e.finish()
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut d = Dec(bytes);
+        if d.u8()? != VERSION {
+            return None;
+        }
+        let seq = d.u64()?;
+        let arrival = i64::from_le_bytes(d.take(8)?.try_into().ok()?);
+        let record = decode_record(&mut d)?;
+        let n = d.u32()?;
+        let marks = (0..n)
+            .map(|_| {
+                Some(Mark {
+                    key: d.key()?,
+                    opened: d.opt_i64()?,
+                    counted: d.u32()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let n = d.u32()?;
+        let cleared = (0..n)
+            .map(|_| {
+                let key = d.key()?;
+                let held = match d.u8()? {
+                    0 => None,
+                    1 => Some(Held {
+                        start: d.i64()?,
+                        deadline: d.i64()?,
+                        count: d.u32()?,
+                    }),
+                    _ => return None,
+                };
+                Some(Clearing { key, held })
+            })
+            .collect::<Option<_>>()?;
+        let dedup = Dedup { marks, cleared };
+        d.0.is_empty().then_some(Self {
+            seq,
+            arrival,
+            record,
+            dedup,
+        })
+    }
+}
+
+fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
+    Some(match RecordTag::from_code(d.u8()?)? {
+        RecordTag::Post => Record::Post(decode_post(d)?),
+        RecordTag::PathRefused => Record::PathRefused(d.principal()?),
+        RecordTag::HostRefused => Record::HostRefused {
+            host: d.str()?,
+            endpoint: Endpoint::from_code(d.u8()?)?,
+            claimed: match d.u8()? {
+                0 => None,
+                1 => Some(Claim {
+                    shown: d.str()?,
+                    digest: d.take(32)?.try_into().ok()?,
+                }),
+                _ => return None,
+            },
+        },
+        RecordTag::Watch => {
+            let n = d.u32()?;
+            Record::Watch((0..n).map(|_| d.str()).collect::<Option<_>>()?)
+        }
+        RecordTag::Summaries => {
+            let n = d.u32()?;
+            Record::Summaries((0..n).map(|_| d.window()).collect::<Option<_>>()?)
+        }
+        RecordTag::Identity => Record::Identity(d.take(16)?.try_into().ok()?),
+        RecordTag::Digest => Record::Digest(d.digest()?),
+        RecordTag::Silence => Record::Silence(Silence {
+            host: d.str()?,
+            since: d.i64()?,
+            heard: d.flag()?,
+            started: d.i64()?,
+            evidence: Evidence {
+                late: d.u32()?,
+                offset: match d.u8()? {
+                    0 => None,
+                    1 => Some(d.i64()?),
+                    _ => return None,
+                },
+                other: d.u32()?,
+            },
+        }),
+    })
+}
+
+fn encode_post(e: &mut Enc, p: &Post) {
+    e.str(&p.host);
+    e.u8(p.endpoint.code());
+    e.bytes(&p.digest);
+    match &p.outcome {
+        Outcome::Refused(problems) => {
+            e.u8(OutcomeTag::Refused.code());
+            e.len(problems.len());
+            for pr in problems {
+                e.u16(pr.code());
+            }
+        }
+        Outcome::Accepted {
+            id,
+            reused,
+            findings,
+            detail,
+        } => {
+            e.u8(OutcomeTag::Accepted.code());
+            e.str(id);
+            e.u8(u8::from(*reused));
+            e.len(findings.len());
+            for f in findings {
+                e.u16(f.problem.code());
+                e.u32(f.event.unwrap_or(NO_EVENT));
+            }
+            encode_detail(e, detail);
+        }
+    }
+    e.len(p.body.len());
+    e.bytes(&p.body);
+}
+
+fn encode_detail(e: &mut Enc, detail: &Detail) {
+    match detail {
+        Detail::Events(verdicts) => {
+            e.u8(DetailTag::Events.code());
+            e.len(verdicts.len());
+            for v in verdicts {
+                match v {
+                    Verdict::New(f) => {
+                        e.u8(VerdictTag::New.code());
+                        e.bytes(&f.identity);
+                        e.u8(f.kind.code());
+                        e.opt_str(f.threat.as_deref());
+                        e.str(&f.channel);
+                        e.str(&f.provider);
+                        e.u64(f.id);
+                    }
+                    Verdict::Known => e.u8(VerdictTag::Known.code()),
+                    Verdict::Malformed => e.u8(VerdictTag::Malformed.code()),
+                }
+            }
+        }
+        Detail::Heartbeat {
+            fresh,
+            sent,
+            back,
+            current,
+            queue,
+            findings,
+        } => {
+            e.u8(DetailTag::Heartbeat.code());
+            e.u8(u8::from(*fresh));
+            e.i64(*sent);
+            e.u8(u8::from(*back));
+            e.u8(u8::from(*current));
+            match queue {
+                Some(q) => {
+                    e.u8(1);
+                    e.u64(*q);
+                }
+                None => e.u8(0),
+            }
+            e.len(findings.len());
+            for f in findings {
+                encode_state(e, *f);
+            }
+        }
+    }
+}
+
+fn encode_state(e: &mut Enc, f: StateFinding) {
+    e.u8(f.rule().code());
+    match f {
+        StateFinding::Threats(n) | StateFinding::Rejected(n) => e.u64(n),
+        StateFinding::SignaturesStale(t) | StateFinding::SignaturesFuture(t) => e.i64(t),
+        StateFinding::QueueGrowing { from, to } => {
+            e.u64(from);
+            e.u64(to);
+        }
+        StateFinding::RealtimeOff
+        | StateFinding::BehaviorOff
+        | StateFinding::TamperOff
+        | StateFinding::DefenderAbsent
+        | StateFinding::DefenderError
+        | StateFinding::MailCheckFailed
+        | StateFinding::MailSendFailed
+        | StateFinding::MailCheckReported
+        | StateFinding::MailSendReported => {}
+    }
+}
+
+fn decode_state(d: &mut Dec<'_>) -> Option<StateFinding> {
+    Some(match StateRule::from_code(d.u8()?)? {
+        StateRule::RealtimeOff => StateFinding::RealtimeOff,
+        StateRule::BehaviorOff => StateFinding::BehaviorOff,
+        StateRule::TamperOff => StateFinding::TamperOff,
+        StateRule::Threats => StateFinding::Threats(d.u64()?),
+        StateRule::DefenderAbsent => StateFinding::DefenderAbsent,
+        StateRule::DefenderError => StateFinding::DefenderError,
+        StateRule::SignaturesStale => StateFinding::SignaturesStale(d.i64()?),
+        StateRule::SignaturesFuture => StateFinding::SignaturesFuture(d.i64()?),
+        StateRule::Rejected => StateFinding::Rejected(d.u64()?),
+        StateRule::QueueGrowing => StateFinding::QueueGrowing {
+            from: d.u64()?,
+            to: d.u64()?,
+        },
+        StateRule::MailCheckFailed => StateFinding::MailCheckFailed,
+        StateRule::MailSendFailed => StateFinding::MailSendFailed,
+        StateRule::MailCheckReported => StateFinding::MailCheckReported,
+        StateRule::MailSendReported => StateFinding::MailSendReported,
+    })
+}
+
+fn decode_post(d: &mut Dec<'_>) -> Option<Post> {
+    let host = d.str()?;
+    let endpoint = Endpoint::from_code(d.u8()?)?;
+    let digest = d.take(32)?.try_into().ok()?;
+    let outcome = match OutcomeTag::from_code(d.u8()?)? {
+        OutcomeTag::Refused => {
+            let n = d.u32()?;
+            let problems = (0..n)
+                .map(|_| Problem::from_code(d.u16()?))
+                .collect::<Option<_>>()?;
+            Outcome::Refused(problems)
+        }
+        OutcomeTag::Accepted => Outcome::Accepted {
+            id: d.str()?,
+            reused: d.flag()?,
+            findings: decode_findings(d)?,
+            detail: decode_detail(d)?,
+        },
+    };
+    let n = d.u32()?;
+    let body = d.take(usize::try_from(n).ok()?)?.to_vec();
+    Some(Post {
+        host,
+        endpoint,
+        digest,
+        outcome,
+        body,
+    })
+}
+
+fn decode_findings(d: &mut Dec<'_>) -> Option<Vec<Finding>> {
+    let n = d.u32()?;
+    (0..n)
+        .map(|_| {
+            let problem = Problem::from_code(d.u16()?)?;
+            let event = d.u32()?;
+            Some(Finding {
+                problem,
+                event: (event != NO_EVENT).then_some(event),
+            })
+        })
+        .collect()
+}
+
+fn decode_detail(d: &mut Dec<'_>) -> Option<Detail> {
+    match DetailTag::from_code(d.u8()?)? {
+        DetailTag::Events => {
+            let n = d.u32()?;
+            let verdicts = (0..n)
+                .map(|_| match VerdictTag::from_code(d.u8()?)? {
+                    VerdictTag::New => Some(Verdict::New(decode_new(d)?)),
+                    VerdictTag::Known => Some(Verdict::Known),
+                    VerdictTag::Malformed => Some(Verdict::Malformed),
+                })
+                .collect::<Option<_>>()?;
+            Some(Detail::Events(verdicts))
+        }
+        DetailTag::Heartbeat => {
+            let fresh = d.flag()?;
+            let sent = d.i64()?;
+            let back = d.flag()?;
+            let current = d.flag()?;
+            let queue = match d.u8()? {
+                0 => None,
+                1 => Some(d.u64()?),
+                _ => return None,
+            };
+            let n = d.u32()?;
+            let findings = (0..n).map(|_| decode_state(d)).collect::<Option<_>>()?;
+            Some(Detail::Heartbeat {
+                fresh,
+                sent,
+                back,
+                current,
+                queue,
+                findings,
+            })
+        }
+    }
+}
+
+fn decode_new(d: &mut Dec<'_>) -> Option<EventFacts> {
+    Some(EventFacts {
+        identity: d.take(32)?.try_into().ok()?,
+        kind: Kind::from_code(d.u8()?)?,
+        threat: d.opt_str()?,
+        channel: d.str()?,
+        provider: d.str()?,
+        id: d.u64()?,
+    })
+}
+
+struct Enc {
+    buf: Vec<u8>,
+    limit: usize,
+    too_large: bool,
+}
+
+impl Enc {
+    const fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            too_large: false,
+        }
+    }
+
+    fn finish(self) -> Option<Vec<u8>> {
+        (!self.too_large).then_some(self.buf)
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        if bytes.len() > self.limit - self.buf.len() {
+            self.too_large = true;
+        }
+        if !self.too_large {
+            self.buf.extend_from_slice(bytes);
+        }
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.bytes(&[v]);
+    }
+    fn u16(&mut self, v: u16) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.bytes(&v.to_le_bytes());
+    }
+    /// A count or length that cannot be represented invalidates the whole
+    /// encoding. The decoder must see the exact number of items or bytes.
+    fn len(&mut self, n: usize) {
+        match u32::try_from(n) {
+            Ok(n) => self.u32(n),
+            Err(_) => self.too_large = true,
+        }
+    }
+    fn str(&mut self, s: &str) {
+        self.len(s.len());
+        self.bytes(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(s) => {
+                self.u8(1);
+                self.str(s);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn opt_i64(&mut self, v: Option<i64>) {
+        match v {
+            Some(v) => {
+                self.u8(1);
+                self.i64(v);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn principal(&mut self, p: &Principal) {
+        match p {
+            Principal::Host(h) => {
+                self.u8(PrincipalTag::Host.code());
+                self.str(h);
+            }
+            Principal::Ntfy => self.u8(PrincipalTag::Ntfy.code()),
+        }
+    }
+    fn key(&mut self, k: &Key) {
+        // A stored key is its canonical bytes, written unframed, so the
+        // payload and the key's identity stay byte-for-byte the same.
+        self.bytes(k.canonical_bytes());
+    }
+    fn what(&mut self, what: &What) {
+        match what {
+            What::Event {
+                kind,
+                channel,
+                provider,
+                id,
+                threat,
+            } => {
+                self.u8(KeyTag::Event.code());
+                self.u8(kind.kind().code());
+                self.str(channel);
+                self.str(provider);
+                self.u64(*id);
+                self.opt_str(threat.as_deref());
+            }
+            What::State { rule, live } => {
+                self.u8(KeyTag::State.code());
+                self.u8(rule.code());
+                self.u8(u8::from(*live));
+            }
+            What::Content { endpoint, problem } => {
+                self.u8(KeyTag::Content.code());
+                self.u8(endpoint.code());
+                self.u16(problem.code());
+            }
+            What::PathRefused => self.u8(KeyTag::Path.code()),
+            What::HostRefused { endpoint, claim } => {
+                self.u8(KeyTag::Host.code());
+                self.u8(endpoint.code());
+                match claim {
+                    Some(c) => {
+                        self.u8(1);
+                        self.bytes(c);
+                    }
+                    None => self.u8(0),
+                }
+            }
+        }
+    }
+    fn window(&mut self, w: &Window) {
+        self.key(&w.key);
+        self.i64(w.start);
+        self.i64(w.deadline);
+        self.u32(w.count);
+        self.opt_i64(w.next);
+    }
+    fn digest(&mut self, d: &Digest) {
+        self.i64(d.slot);
+        self.u32(d.skipped);
+        self.u64(d.unauthorized);
+        self.i64(d.unauthorized_since);
+        self.len(d.hosts.len());
+        for h in &d.hosts {
+            self.str(&h.host);
+            self.opt_i64(h.last_fresh);
+            self.u8(u8::from(h.silent));
+            match &h.state {
+                Some(findings) => {
+                    self.u8(1);
+                    self.len(findings.len());
+                    for f in findings {
+                        encode_state(self, *f);
+                    }
+                }
+                None => self.u8(0),
+            }
+            self.len(h.events.len());
+            for (kind, n) in &h.events {
+                self.u8(kind.code());
+                self.u32(*n);
+            }
+            self.len(h.clears.len());
+            for c in &h.clears {
+                self.i64(c.arrival);
+                self.u64(c.id);
+                self.opt_str(c.user.as_deref());
+                self.opt_str(c.channel.as_deref());
+                self.opt_str(c.backup.as_deref());
+            }
+            self.u32(h.more_clears);
+            self.len(h.staff.len());
+            for s in &h.staff {
+                self.str(&s.account);
+                self.u32(s.logons);
+                self.u32(s.reconnects);
+            }
+        }
+    }
+}
+
+struct Dec<'a>(&'a [u8]);
+
+impl<'a> Dec<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Some(head)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn flag(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn str(&mut self) -> Option<String> {
+        let n = usize::try_from(self.u32()?).ok()?;
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
+    fn opt_str(&mut self) -> Option<Option<String>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(self.str()?)),
+            _ => None,
+        }
+    }
+    fn opt_i64(&mut self) -> Option<Option<i64>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(self.i64()?)),
+            _ => None,
+        }
+    }
+    fn principal(&mut self) -> Option<Principal> {
+        match PrincipalTag::from_code(self.u8()?)? {
+            PrincipalTag::Host => Some(Principal::Host(self.str()?)),
+            PrincipalTag::Ntfy => Some(Principal::Ntfy),
+        }
+    }
+    fn key(&mut self) -> Option<Key> {
+        let subject = self.principal()?;
+        let what = match KeyTag::from_code(self.u8()?)? {
+            // A key naming a kind that never alerts, or a logon, is not one
+            // kvakk writes: a corrupt store, refused like any bad code.
+            KeyTag::Event => What::Event {
+                kind: AlertKind::new(Kind::from_code(self.u8()?)?)?,
+                channel: self.str()?,
+                provider: self.str()?,
+                id: self.u64()?,
+                threat: self.opt_str()?,
+            },
+            KeyTag::State => What::State {
+                rule: StateRule::from_code(self.u8()?)?,
+                live: self.flag()?,
+            },
+            KeyTag::Content => What::Content {
+                endpoint: Endpoint::from_code(self.u8()?)?,
+                problem: Problem::from_code(self.u16()?)?,
+            },
+            KeyTag::Path => What::PathRefused,
+            KeyTag::Host => What::HostRefused {
+                endpoint: Endpoint::from_code(self.u8()?)?,
+                claim: match self.u8()? {
+                    0 => None,
+                    1 => Some(self.take(32)?.try_into().ok()?),
+                    _ => return None,
+                },
+            },
+        };
+        Some(Key::new(subject, what))
+    }
+    fn window(&mut self) -> Option<Window> {
+        Some(Window {
+            key: self.key()?,
+            start: self.i64()?,
+            deadline: self.i64()?,
+            count: self.u32()?,
+            next: self.opt_i64()?,
+        })
+    }
+    fn digest(&mut self) -> Option<Digest> {
+        let slot = self.i64()?;
+        let skipped = self.u32()?;
+        let unauthorized = self.u64()?;
+        let unauthorized_since = self.i64()?;
+        let n = self.u32()?;
+        let hosts = (0..n).map(|_| self.host_digest()).collect::<Option<_>>()?;
+        Some(Digest {
+            slot,
+            skipped,
+            unauthorized,
+            unauthorized_since,
+            hosts,
+        })
+    }
+    fn host_digest(&mut self) -> Option<HostDigest> {
+        let host = self.str()?;
+        let last_fresh = self.opt_i64()?;
+        let silent = self.flag()?;
+        let state = match self.u8()? {
+            0 => None,
+            1 => {
+                let n = self.u32()?;
+                Some((0..n).map(|_| decode_state(self)).collect::<Option<_>>()?)
+            }
+            _ => return None,
+        };
+        let n = self.u32()?;
+        let events = (0..n)
+            .map(|_| Some((Kind::from_code(self.u8()?)?, self.u32()?)))
+            .collect::<Option<_>>()?;
+        let n = self.u32()?;
+        let clears = (0..n)
+            .map(|_| {
+                Some(Clear {
+                    arrival: self.i64()?,
+                    id: self.u64()?,
+                    user: self.opt_str()?,
+                    channel: self.opt_str()?,
+                    backup: self.opt_str()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let more_clears = self.u32()?;
+        let n = self.u32()?;
+        let staff = (0..n)
+            .map(|_| {
+                Some(StaffRow {
+                    account: self.str()?,
+                    logons: self.u32()?,
+                    reconnects: self.u32()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(HostDigest {
+            host,
+            last_fresh,
+            silent,
+            state,
+            events,
+            clears,
+            more_clears,
+            staff,
+        })
+    }
+}
+
+/// The bytes a key owns for dedup ordering, lookup, sizing and encoding.
+pub(crate) fn key_bytes(k: &Key) -> &[u8] {
+    k.canonical_bytes()
+}
+
+fn encode_key(subject: &Principal, what: &What) -> Vec<u8> {
+    let mut e = Enc::new(usize::MAX);
+    e.principal(subject);
+    e.what(what);
+    e.finish().expect("key fields fit the length format")
+}
+
+/// How many bytes a window adds to a frame, for bounding a batch.
+pub(crate) fn window_size(w: &Window) -> usize {
+    let mut e = Enc::new(usize::MAX);
+    e.window(w);
+    e.finish()
+        .expect("window fields fit the length format")
+        .len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_key() -> Vec<Key> {
+        let host = Principal::Host("qa".to_owned());
+        let whats = [
+            What::Event {
+                kind: AlertKind::new(Kind::LogCleared).expect("log clears alert"),
+                channel: "System".to_owned(),
+                provider: "P".to_owned(),
+                id: 104,
+                threat: Some("Security".to_owned()),
+            },
+            What::State {
+                rule: StateRule::QueueGrowing,
+                live: true,
+            },
+            What::Content {
+                endpoint: Endpoint::Heartbeat,
+                problem: Problem::Queue,
+            },
+            What::PathRefused,
+            What::HostRefused {
+                endpoint: Endpoint::Events,
+                claim: Some([3; 32]),
+            },
+            What::HostRefused {
+                endpoint: Endpoint::Events,
+                claim: None,
+            },
+        ];
+        let mut keys: Vec<Key> = whats
+            .into_iter()
+            .map(|what| Key::new(host.clone(), what))
+            .collect();
+        keys.push(Key::new(Principal::Ntfy, What::PathRefused));
+        keys
+    }
+
+    fn window(key: Key, next: Option<Ticks>) -> Window {
+        Window {
+            key,
+            start: -9,
+            deadline: 5,
+            count: 4,
+            next,
+        }
+    }
+
+    fn record_tag(record: &Record) -> u8 {
+        match record {
+            Record::Post(_) => 1,
+            Record::PathRefused(_) => 2,
+            Record::HostRefused { .. } => 3,
+            Record::Watch(_) => 4,
+            Record::Silence(_) => 5,
+            Record::Summaries(_) => 6,
+            Record::Identity(_) => 7,
+            Record::Digest(_) => 8,
+        }
+    }
+
+    fn round_trip(record: Record) {
+        let tag = record_tag(&record);
+        let keys = every_key();
+        let f = Frame {
+            seq: 7,
+            arrival: -3,
+            record,
+            dedup: Dedup {
+                marks: keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| Mark {
+                        key: k.clone(),
+                        opened: (i % 2 == 0).then_some(8),
+                        counted: 2,
+                    })
+                    .collect(),
+                cleared: vec![
+                    Clearing {
+                        key: keys[1].clone(),
+                        held: Some(Held {
+                            start: -9,
+                            deadline: 11,
+                            count: 3,
+                        }),
+                    },
+                    Clearing {
+                        key: keys[2].clone(),
+                        held: None,
+                    },
+                ],
+            },
+        };
+        let bytes = f.encode(usize::MAX).expect("encode");
+        assert_eq!(bytes[17], tag);
+        if let Record::Post(post) = &f.record {
+            assert_eq!(bytes[24], post.endpoint.code());
+            let outcome = match &post.outcome {
+                Outcome::Refused(_) => 1,
+                Outcome::Accepted { .. } => 2,
+            };
+            assert_eq!(bytes[57], outcome);
+        }
+        assert_eq!(Frame::decode(&bytes), Some(f));
+    }
+
+    #[test]
+    fn an_event_key_naming_a_kind_that_never_alerts_does_not_decode() {
+        let key = every_key().remove(0);
+        let mut bytes = key.canonical_bytes().to_vec();
+        assert_eq!(Dec(&bytes).key(), Some(key));
+        // Host principal: tag, u32 length, "qa"; then the key tag, then the kind.
+        let at = 1 + 4 + 2 + 1;
+        assert_eq!(bytes[at], Kind::LogCleared.code());
+        for kind in [
+            Kind::IpBanBlockRule,
+            Kind::DefenderBookkeeping,
+            Kind::LogonExcluded,
+            Kind::Logon,
+            Kind::IpBanRewrite,
+            Kind::WindowsSessionRule,
+            Kind::StaffLogon,
+            Kind::KnownProcess,
+        ] {
+            bytes[at] = kind.code();
+            assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_record_round_trips() {
+        round_trip(Record::Summaries(
+            every_key()
+                .into_iter()
+                .map(|k| window(k, Some(77)))
+                .collect(),
+        ));
+        round_trip(Record::PathRefused(Principal::Ntfy));
+        round_trip(Record::Watch(vec!["qa".to_owned(), "srv002".to_owned()]));
+        round_trip(Record::Silence(Silence {
+            host: "qa".to_owned(),
+            since: 11,
+            heard: true,
+            started: -4,
+            evidence: Evidence {
+                late: 3,
+                offset: Some(-7),
+                other: 1,
+            },
+        }));
+        round_trip(Record::PathRefused(Principal::Host("qa".to_owned())));
+        round_trip(Record::Identity([4; 16]));
+        round_trip(Record::Digest(Digest {
+            slot: 21,
+            skipped: 2,
+            unauthorized: 9,
+            unauthorized_since: -1,
+            hosts: vec![
+                HostDigest {
+                    host: "qa".to_owned(),
+                    last_fresh: Some(3),
+                    silent: true,
+                    state: Some(vec![
+                        StateFinding::Threats(1),
+                        StateFinding::QueueGrowing { from: 1, to: 2 },
+                    ]),
+                    events: vec![(Kind::LogCleared, 2), (Kind::AsrBlock, 7)],
+                    clears: vec![Clear {
+                        arrival: 4,
+                        id: 104,
+                        user: None,
+                        channel: Some("Security".to_owned()),
+                        backup: Some("C:\\b".to_owned()),
+                    }],
+                    more_clears: 1,
+                    staff: Vec::new(),
+                },
+                HostDigest {
+                    host: "srv002".to_owned(),
+                    last_fresh: None,
+                    silent: false,
+                    state: None,
+                    events: Vec::new(),
+                    clears: Vec::new(),
+                    more_clears: 0,
+                    staff: vec![StaffRow {
+                        account: "TESTDOMAIN02\\userb".to_owned(),
+                        logons: 2,
+                        reconnects: 5,
+                    }],
+                },
+            ],
+        }));
+        round_trip(Record::HostRefused {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Heartbeat,
+            claimed: Some(Claim {
+                shown: "other".to_owned(),
+                digest: [5; 32],
+            }),
+        });
+    }
+
+    #[test]
+    fn every_post_round_trips() {
+        round_trip(Record::Post(Post {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Events,
+            digest: [9; 32],
+            outcome: Outcome::Accepted {
+                id: "x".to_owned(),
+                reused: true,
+                findings: vec![
+                    Finding {
+                        problem: Problem::EventTime,
+                        event: Some(2),
+                    },
+                    Finding {
+                        problem: Problem::TooManyEvents,
+                        event: None,
+                    },
+                ],
+                detail: Detail::Events(vec![
+                    Verdict::New(EventFacts {
+                        identity: [1; 32],
+                        kind: Kind::LogCleared,
+                        threat: Some("Security".to_owned()),
+                        channel: "System".to_owned(),
+                        provider: "Microsoft-Windows-Eventlog".to_owned(),
+                        id: 104,
+                    }),
+                    Verdict::New(EventFacts {
+                        identity: [2; 32],
+                        kind: Kind::AsrBlock,
+                        threat: None,
+                        channel: "c".to_owned(),
+                        provider: "p".to_owned(),
+                        id: 1121,
+                    }),
+                    Verdict::Known,
+                    Verdict::Malformed,
+                ]),
+            },
+            body: b"{}".to_vec(),
+        }));
+        round_trip(Record::Post(Post {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Heartbeat,
+            digest: [0; 32],
+            outcome: Outcome::Refused(vec![Problem::Id, Problem::Sender]),
+            body: Vec::new(),
+        }));
+        round_trip(Record::Post(Post {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Heartbeat,
+            digest: [0; 32],
+            outcome: Outcome::Accepted {
+                id: "h".to_owned(),
+                reused: false,
+                findings: Vec::new(),
+                detail: Detail::Heartbeat {
+                    fresh: true,
+                    sent: -5,
+                    back: true,
+                    current: true,
+                    queue: Some(3),
+                    findings: vec![
+                        StateFinding::RealtimeOff,
+                        StateFinding::BehaviorOff,
+                        StateFinding::TamperOff,
+                        StateFinding::Threats(2),
+                        StateFinding::DefenderAbsent,
+                        StateFinding::DefenderError,
+                        StateFinding::SignaturesStale(-9),
+                        StateFinding::SignaturesFuture(9),
+                        StateFinding::Rejected(1),
+                        StateFinding::QueueGrowing { from: 1, to: 4 },
+                        StateFinding::MailCheckFailed,
+                        StateFinding::MailSendFailed,
+                        StateFinding::MailCheckReported,
+                        StateFinding::MailSendReported,
+                    ],
+                },
+            },
+            body: b"{}".to_vec(),
+        }));
+    }
+
+    #[test]
+    fn record_tag_codes_are_pinned() {
+        assert_eq!(VERSION, 10);
+        assert_eq!(
+            [
+                RecordTag::Post.code(),
+                RecordTag::PathRefused.code(),
+                RecordTag::HostRefused.code(),
+                RecordTag::Watch.code(),
+                RecordTag::Silence.code(),
+                RecordTag::Summaries.code(),
+                RecordTag::Identity.code(),
+                RecordTag::Digest.code(),
+            ],
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn key_and_decision_tag_codes_are_pinned() {
+        assert_eq!(
+            [
+                KeyTag::Event.code(),
+                KeyTag::State.code(),
+                KeyTag::Content.code(),
+                KeyTag::Path.code(),
+                KeyTag::Host.code(),
+            ],
+            [1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            [OutcomeTag::Refused.code(), OutcomeTag::Accepted.code()],
+            [1, 2]
+        );
+        assert_eq!(
+            [DetailTag::Events.code(), DetailTag::Heartbeat.code()],
+            [1, 2]
+        );
+        assert_eq!(
+            [
+                VerdictTag::New.code(),
+                VerdictTag::Known.code(),
+                VerdictTag::Malformed.code(),
+            ],
+            [1, 2, 3]
+        );
+        assert_eq!(
+            [PrincipalTag::Host.code(), PrincipalTag::Ntfy.code()],
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn every_payload_tag_decodes_its_own_code_and_never_zero() {
+        fn check<T: Copy + PartialEq + std::fmt::Debug>(
+            all: &[T],
+            code: fn(T) -> u8,
+            from: fn(u8) -> Option<T>,
+        ) {
+            for &t in all {
+                assert_ne!(code(t), 0);
+                assert_eq!(from(code(t)), Some(t));
+            }
+            assert_eq!(from(0), None);
+        }
+        check(RECORD_TAGS, RecordTag::code, RecordTag::from_code);
+        check(KEY_TAGS, KeyTag::code, KeyTag::from_code);
+        check(OUTCOME_TAGS, OutcomeTag::code, OutcomeTag::from_code);
+        check(DETAIL_TAGS, DetailTag::code, DetailTag::from_code);
+        check(VERDICT_TAGS, VerdictTag::code, VerdictTag::from_code);
+        check(PRINCIPAL_TAGS, PrincipalTag::code, PrincipalTag::from_code);
+    }
+
+    #[test]
+    fn state_tag_codes_are_pinned() {
+        assert_eq!(
+            [
+                StateRule::RealtimeOff.code(),
+                StateRule::BehaviorOff.code(),
+                StateRule::TamperOff.code(),
+                StateRule::Threats.code(),
+                StateRule::DefenderAbsent.code(),
+                StateRule::DefenderError.code(),
+                StateRule::SignaturesStale.code(),
+                StateRule::SignaturesFuture.code(),
+                StateRule::Rejected.code(),
+                StateRule::QueueGrowing.code(),
+                StateRule::MailCheckFailed.code(),
+                StateRule::MailSendFailed.code(),
+                StateRule::MailCheckReported.code(),
+                StateRule::MailSendReported.code(),
+            ],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        );
+    }
+
+    #[test]
+    fn endpoint_problem_and_kind_codes_are_pinned() {
+        let endpoints = [Endpoint::Events, Endpoint::Heartbeat];
+        assert_eq!(endpoints.map(Endpoint::code), [1, 2]);
+        let problems = [
+            Problem::Id,
+            Problem::Sent,
+            Problem::Sender,
+            Problem::Events,
+            Problem::EventsEmpty,
+            Problem::TooManyEvents,
+            Problem::EventNotObject,
+            Problem::EventChannel,
+            Problem::EventProvider,
+            Problem::EventId,
+            Problem::EventRecord,
+            Problem::EventTime,
+            Problem::EventLevel,
+            Problem::EventMessage,
+            Problem::EventFields,
+            Problem::Queue,
+            Problem::Rejected,
+            Problem::Defender,
+            Problem::Mail,
+            Problem::MailFailed,
+        ];
+        assert_eq!(
+            problems.map(Problem::code),
+            [
+                1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34
+            ]
+        );
+        let kinds = [
+            Kind::DefenderThreat,
+            Kind::ProtectionDisabled,
+            Kind::LogCleared,
+            Kind::CollectionGap,
+            Kind::AsrBlock,
+            Kind::Unrecognised,
+            Kind::Logon,
+            Kind::LogonExcluded,
+            Kind::LogonUnexpected,
+            Kind::ProcessStart,
+            Kind::FileDrop,
+            Kind::FileBurst,
+            Kind::SqlServerStopped,
+            Kind::DefenderWeakened,
+            Kind::DefenderChanged,
+            Kind::TamperBlocked,
+            Kind::AuditPolicyChanged,
+            Kind::FirewallChanged,
+            Kind::DefenderChangeUnreadable,
+            Kind::SqlStopCheckFailed,
+            Kind::IpBanBlockRule,
+            Kind::DefenderBookkeeping,
+            Kind::IpBanRuleChanged,
+            Kind::IpBanRewrite,
+            Kind::WindowsSessionRule,
+            Kind::StaffLogon,
+            Kind::KnownProcess,
+        ];
+        assert_eq!(
+            kinds.map(Kind::code),
+            [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24, 25, 26, 27
+            ]
+        );
+        assert_eq!(Kind::FileDrop.code(), 11);
+    }
+
+    #[test]
+    fn problem_code_bytes_are_golden() {
+        let problems = [
+            Problem::Id,
+            Problem::Sent,
+            Problem::Sender,
+            Problem::Events,
+            Problem::EventsEmpty,
+            Problem::TooManyEvents,
+            Problem::EventNotObject,
+            Problem::EventChannel,
+            Problem::EventProvider,
+            Problem::EventId,
+            Problem::EventRecord,
+            Problem::EventTime,
+            Problem::EventLevel,
+            Problem::EventMessage,
+            Problem::EventFields,
+            Problem::Queue,
+            Problem::Rejected,
+            Problem::Defender,
+            Problem::Mail,
+            Problem::MailFailed,
+        ];
+        let refusal = Frame {
+            seq: 1,
+            arrival: 2,
+            record: Record::Post(Post {
+                host: "qa".to_owned(),
+                endpoint: Endpoint::Events,
+                digest: [0; 32],
+                outcome: Outcome::Refused(problems.to_vec()),
+                body: Vec::new(),
+            }),
+            dedup: Dedup::default(),
+        };
+        let bytes = refusal.encode(usize::MAX).expect("encode");
+        assert_eq!(bytes[17], 1); // post record tag
+        assert_eq!(bytes[24], 1); // events endpoint
+        assert_eq!(bytes[57], 1); // refused outcome
+        assert_eq!(
+            &bytes[62..102],
+            &[
+                1, 0, 2, 0, 3, 0, 10, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16, 0, 17, 0, 18, 0,
+                19, 0, 20, 0, 21, 0, 30, 0, 31, 0, 32, 0, 33, 0, 34, 0,
+            ]
+        );
+    }
+
+    #[test]
+    fn event_code_bytes_are_golden() {
+        let events = Detail::Events(vec![
+            Verdict::New(EventFacts {
+                identity: [0; 32],
+                kind: Kind::FileDrop,
+                threat: None,
+                channel: "c".to_owned(),
+                provider: "p".to_owned(),
+                id: 11,
+            }),
+            Verdict::Known,
+            Verdict::Malformed,
+        ]);
+        let mut encoded = Enc::new(usize::MAX);
+        encode_detail(&mut encoded, &events);
+        let bytes = encoded.finish().expect("encode");
+        assert_eq!(bytes[0], 1); // events detail
+        assert_eq!(bytes[5], 1); // new verdict
+        assert_eq!(bytes[38], 11); // FileDrop kind
+        assert_eq!(&bytes[58..60], &[2, 3]); // known and malformed verdicts
+    }
+
+    #[test]
+    fn state_code_bytes_are_golden() {
+        let findings: [(StateFinding, u8); 14] = [
+            (StateFinding::MailSendReported, 14),
+            (StateFinding::MailCheckReported, 13),
+            (StateFinding::MailCheckFailed, 11),
+            (StateFinding::MailSendFailed, 12),
+            (StateFinding::RealtimeOff, 1),
+            (StateFinding::BehaviorOff, 2),
+            (StateFinding::TamperOff, 3),
+            (StateFinding::Threats(1), 4),
+            (StateFinding::DefenderAbsent, 5),
+            (StateFinding::DefenderError, 6),
+            (StateFinding::SignaturesStale(1), 7),
+            (StateFinding::SignaturesFuture(1), 8),
+            (StateFinding::Rejected(1), 9),
+            (StateFinding::QueueGrowing { from: 1, to: 2 }, 10),
+        ];
+        for (finding, code) in findings {
+            let mut encoded = Enc::new(usize::MAX);
+            encode_state(&mut encoded, finding);
+            assert_eq!(encoded.finish().expect("encode")[0], code);
+        }
+    }
+
+    #[test]
+    fn key_and_principal_code_bytes_are_golden() {
+        let keys = every_key();
+        let key_tags: Vec<u8> = keys
+            .iter()
+            .map(|key| {
+                let bytes = key_bytes(key);
+                let at = match key.subject() {
+                    Principal::Host(host) => 5 + host.len(),
+                    Principal::Ntfy => 1,
+                };
+                bytes[at]
+            })
+            .collect();
+        assert_eq!(key_tags.as_slice(), &[1, 2, 3, 4, 5, 5, 4]);
+        let principal_tags: Vec<u8> = keys.iter().map(|key| key_bytes(key)[0]).collect();
+        assert_eq!(principal_tags.as_slice(), &[1, 1, 1, 1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn heartbeat_detail_tag_byte_is_golden() {
+        let mut heartbeat = Enc::new(usize::MAX);
+        encode_detail(
+            &mut heartbeat,
+            &Detail::Heartbeat {
+                fresh: false,
+                sent: 0,
+                back: false,
+                current: false,
+                queue: None,
+                findings: Vec::new(),
+            },
+        );
+        assert_eq!(heartbeat.finish().expect("encode")[0], 2);
+    }
+
+    #[test]
+    fn silence_payload_pins_the_current_format() {
+        let frame = Frame {
+            seq: 1,
+            arrival: 2,
+            record: Record::Silence(Silence {
+                host: "qa".to_owned(),
+                since: 1,
+                heard: true,
+                started: 0,
+                evidence: Evidence {
+                    late: 1,
+                    offset: Some(-3),
+                    other: 2,
+                },
+            }),
+            dedup: Dedup::default(),
+        };
+        let mut bytes = vec![10];
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // sequence
+        bytes.extend_from_slice(&2i64.to_le_bytes()); // arrival
+        bytes.push(5); // silence tag
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // host length
+        bytes.extend_from_slice(b"qa");
+        bytes.extend_from_slice(&1i64.to_le_bytes()); // since
+        bytes.push(1); // heard
+        bytes.extend_from_slice(&0i64.to_le_bytes()); // started
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // late
+        bytes.push(1); // offset present
+        bytes.extend_from_slice(&(-3i64).to_le_bytes()); // offset
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // other
+        bytes.extend_from_slice(&[0; 8]); // zero marks, zero clearings
+
+        assert_eq!(frame.encode(usize::MAX).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(Frame::decode(&bytes), Some(frame));
+        for version in (0..=u8::MAX).filter(|&v| v != 10) {
+            bytes[0] = version;
+            assert!(Frame::decode(&bytes).is_none(), "format {version}");
+        }
+    }
+
+    #[test]
+    fn unrepresentable_length_invalidates_encoding() {
+        let Ok(n) = usize::try_from(u64::from(u32::MAX) + 1) else {
+            return;
+        };
+        let mut e = Enc::new(usize::MAX);
+        e.len(n);
+        assert!(e.finish().is_none());
+    }
+
+    #[test]
+    fn trailing_bytes_do_not_decode() {
+        let mut bytes = Frame {
+            seq: 1,
+            arrival: 1,
+            record: Record::PathRefused(Principal::Ntfy),
+            dedup: Dedup::default(),
+        }
+        .encode(usize::MAX)
+        .expect("encode");
+        bytes.push(0);
+        assert_eq!(Frame::decode(&bytes), None);
+    }
+}

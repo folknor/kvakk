@@ -1,0 +1,113 @@
+[package]
+name = "kvakk"
+version = "1.0.0"
+edition = "2024"
+description = "Receive Windows server security alerts and notify operators of threats and outages"
+license = "MIT"
+repository = "https://github.com/folknor/kvakk"
+readme = "README.md"
+categories = ["command-line-utilities"]
+keywords = ["security", "monitoring", "windows", "defender", "ntfy"]
+# The delivery contract tests embed reference/delivery.md at compile time.
+include = [
+    "/src/**/*.rs",
+    "/reference/delivery.md",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+]
+# The pinned bifrost-smtp revision requires Rust 1.97. The standard library
+# file locks used by kvakk require Rust 1.89.
+rust-version = "1.97"
+
+[dependencies]
+# The ntfy app's Basic credentials.
+base64 = "0.23"
+# The watcher's mail to the owner (src/watcher/mail.rs): Gmail over SMTP with
+# native-tls, which links the system's OpenSSL and builds no C, so every host
+# building kvakk needs OpenSSL's development headers. Pinned to a revision:
+# bifrost is pre-1.0 and its API moves.
+bifrost-smtp = { git = "https://github.com/folknor/bifrost", rev = "74d14d821ee3e640f7a6a553a192e61cc94a789b" }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+# The watcher deploy command uses libc's effective-uid call, not procfs parsing.
+libc = "0.2"
+crc32fast = "1"
+# The watcher's HTTPS client (src/watcher/probe.rs). kvakk picks the TLS stack
+# here, so it is rustls with graviola as the provider: no aws-lc, no ring,
+# nothing compiled from C. Roots come from the system store, as the sender
+# contract asks of every client.
+rustls-graviola = "0.4"
+rustls-native-certs = "0.8"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+serde = { version = "1", features = ["derive"] }
+# Never arbitrary_precision: under it a wire object with serde_json's private
+# number key reads as a number (src/json.rs).
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
+# The ntfy app's default connection is a WebSocket; no TLS (Caddy has it).
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+# Ingress tests drive Ingest over an in-memory duplex on paused time, so the
+# production admission and request deadlines cost nothing to exercise.
+tokio = { version = "1", features = ["io-util", "test-util"] }
+
+# Every deny below stays a deny, as in the owner's other tools: a function
+# that trips too_many_lines gets split, a large enum variant gets boxed.
+[lints.rust]
+future_incompatible = "deny"
+non_ascii_idents = "deny"
+rust_2018_idioms = "deny"
+single_use_lifetimes = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unreachable_pub = "deny"
+unused = "deny"
+variant_size_differences = "deny"
+
+[lints.clippy]
+uninlined_format_args = "deny"
+cloned_instead_of_copied = "deny"
+redundant_closure_for_method_calls = "deny"
+semicolon_if_nothing_returned = "deny"
+manual_string_new = "deny"
+explicit_iter_loop = "deny"
+implicit_clone = "deny"
+needless_pass_by_value = "deny"
+unnecessary_sort_by = "deny"
+collapsible_match = "deny"
+if_same_then_else = "deny"
+needless_borrow = "deny"
+ptr_arg = "deny"
+redundant_locals = "deny"
+regex_creation_in_loops = "deny"
+unnecessary_unwrap = "deny"
+wrong_self_convention = "deny"
+let_underscore_must_use = "deny"
+unwrap_in_result = "deny"
+ok_expect = "deny"
+too_many_arguments = "deny"
+large_enum_variant = "deny"
+clone_on_ref_ptr = "deny"
+float_cmp = "deny"
+cognitive_complexity = "deny"
+cast_sign_loss = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+unwrap_used = "deny"
+too_many_lines = "deny"
+# The daemon's stderr has one owner, src/log.rs; the command-line modes
+# allow their own output where they write it.
+print_stderr = "deny"
+print_stdout = "deny"
+
+[profile.release]
+strip = true

@@ -1,0 +1,1444 @@
+//! What reaches the owner's phone (R6): ntfy messages, "publications",
+//! derived from committed frames, and the in-memory log subscribers read
+//! them from ([`Outbox`]).
+//!
+//! The store is the outbox. Every alerting decision is stored with its
+//! frame (rules, dead-man, dedup, digest), and a frame's publications are a
+//! function of those stored decisions alone: which alerts a frame shows,
+//! in [`text::alerts`] order, grouped by the host they are about in order
+//! of first appearance, cut into publications of at most [`PER`] alerts.
+//! Membership is fixed by counts, never by rendered length, so a later
+//! kvakk that words an alert differently still puts it under the same id.
+//! A digest is one publication per host plus one for kvakk itself, cut the
+//! same way.
+//!
+//! An id is 12 base62 characters of SHA-256 over the store's identity
+//! ([`crate::record::Record::Identity`]), the frame's sequence number, the
+//! subject and the chunk's index. The official app drops a message whose id
+//! it already has, so the same frame published again after a restart is
+//! harmless. A new store has a new identity and can reuse an id by chance.
+//! A store restored from a backup and then written to again can also reuse
+//! ids the phone has seen; that is accepted.
+//!
+//! The writer publishes after each commit; replay after a restart publishes
+//! the retained frames again (the last [`RETAIN_SECS`] by kvakk's clock at
+//! start, at most [`CAP`] publications; see [`Replay`]). In the log a
+//! publication ages by elapsed time, never by the wall clock. There is no delivery cursor in kvakk: the phone's
+//! `since=<id>` says where it is, and the subscription replays from a
+//! margin before it ([`crate::subscribe`]), so an alert committed just
+//! before a crash reaches the phone when it reconnects. Pushing never waits
+//! on a subscriber: each one reads the shared log at its own position.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use hyper::body::Bytes;
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{oneshot, watch};
+// Delivery's one monotonic clock, shared with subscribe.rs. In production it
+// is std's. Under a paused test runtime it is the paused clock, but only on
+// that runtime's threads: the store thread reads real time. A paused test
+// must create, push to and read an outbox on one runtime, never compare a
+// deadline the store thread stamped with paused time.
+use tokio::time::Instant;
+
+use crate::{
+    contract::health_problem,
+    record::{Frame, Principal, Record},
+    rules::Severity,
+    text,
+    time::{
+        SECONDS_PER_DAY, SECONDS_PER_MINUTE, Ticks, duration_from_ticks, ticks_from_seconds,
+        unix_seconds,
+    },
+};
+
+/// The one topic kvakk serves.
+pub(crate) const TOPIC: &str = "alerts";
+
+/// The ntfy event names kvakk sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventKind {
+    Open,
+    Keepalive,
+    Message,
+}
+
+impl EventKind {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Keepalive => "keepalive",
+            Self::Message => "message",
+        }
+    }
+}
+
+/// Alerts, or digest lines, per publication.
+pub(crate) const PER: usize = 8;
+
+/// The most UTF-8 bytes one rendered alert or digest line takes, marker
+/// included. Each shown value is cut already ([`text::SHOWN`]); this bounds
+/// an alert that shows many of them, such as a firewall rule change listing
+/// every property. Only the text is cut: the stored event, and the threat
+/// its R5 key was decided from, stay whole.
+const LINE_MAX: usize = 16 * 1024;
+
+/// Ends a line cut at [`LINE_MAX`].
+const CUT: &str = " [alert cut at 16 KiB]";
+
+/// A publication's title stays far below this: a configured host name, a
+/// severity word and a part count.
+const TITLE_ROOM: usize = 1024;
+
+// One publication must fit one poll, or a poll could never move past it.
+// serde_json escapes a control character as six bytes, the worst case.
+const _: () = assert!(6 * (PER * (LINE_MAX + 1) + TITLE_ROOM) + 256 <= POLL_BYTES);
+
+/// `line` cut to [`LINE_MAX`] bytes at a character boundary, with [`CUT`].
+fn capped(mut line: String) -> String {
+    if line.len() > LINE_MAX {
+        let mut end = LINE_MAX - CUT.len();
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+        line.push_str(CUT);
+    }
+    line
+}
+
+/// How long publications stay for replay.
+const RETAIN_SECS: i64 = 7 * SECONDS_PER_DAY;
+/// [`RETAIN_SECS`] as elapsed time, which is what the live log ages by.
+const RETAIN: Duration = Duration::from_secs(RETAIN_SECS.unsigned_abs());
+/// At most this many publications stay for replay.
+const CAP: usize = 10_000;
+
+/// How many items to drop from the front to reach the retention cap.
+const fn excess(len: usize) -> usize {
+    len.saturating_sub(CAP)
+}
+
+macro_rules! health_window {
+    ($(#[$doc:meta])* $duration:ident, $problem:ident, $minutes:literal, $prefix:literal) => {
+        $(#[$doc])*
+        const $duration: Duration = Duration::from_secs($minutes * SECONDS_PER_MINUTE.unsigned_abs());
+        /// The health problem reported for this window, naming its minutes.
+        pub(crate) const $problem: &str = concat!($prefix, stringify!($minutes), " minutes");
+    };
+}
+
+health_window!(
+    /// How long without any subscriber is a problem.
+    ABSENT,
+    ABSENT_PROBLEM,
+    15,
+    "no ntfy subscription has been active for over "
+);
+/// Subscriptions at once.
+pub(crate) const SUBSCRIBERS: usize = 8;
+
+/// One ntfy message, rendered once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Publication<Id = String> {
+    pub(crate) id: Id,
+    /// Unix seconds: the frame's arrival.
+    pub(crate) time: i64,
+    pub(crate) title: String,
+    pub(crate) message: String,
+    pub(crate) presentation: Presentation,
+    pub(crate) origin: Origin,
+}
+
+/// The single ntfy mapping used for alerts, logons and digests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presentation {
+    Alert(Severity),
+    Digest,
+}
+
+impl Presentation {
+    /// The ntfy priority and tag.
+    pub(crate) const fn ntfy(self) -> (u8, &'static str) {
+        match self {
+            Self::Alert(Severity::Critical) => (5, "rotating_light"),
+            Self::Alert(Severity::Warning) => (4, "warning"),
+            Self::Alert(Severity::Notice) => (3, "key"),
+            Self::Alert(Severity::Info) => (3, "white_check_mark"),
+            Self::Digest => (3, "calendar"),
+        }
+    }
+}
+
+/// The inputs to the publication id other than the store identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct Origin {
+    seq: u64,
+    subject: String,
+    chunk: usize,
+}
+
+impl Publication<String> {
+    /// The ntfy JSON line, newline included.
+    pub(crate) fn line(&self) -> String {
+        let (priority, tag) = self.presentation.ntfy();
+        let mut s = json!({
+            "id": self.id,
+            "time": self.time,
+            "event": EventKind::Message.name(),
+            "topic": TOPIC,
+            "title": self.title,
+            "message": self.message,
+            "priority": priority,
+            "tags": [tag],
+        })
+        .to_string();
+        s.push('\n');
+        s
+    }
+}
+
+/// A publication before its id: what replay keeps until the store's
+/// identity is known, so it never holds the frames themselves. Its type
+/// makes it impossible to mistake this for a publishable publication.
+#[derive(Debug, Clone)]
+pub(crate) struct Draft {
+    p: Publication<()>,
+}
+
+impl Draft {
+    pub(crate) fn finish(self, identity: &[u8; 16]) -> Publication {
+        let Self { p } = self;
+        let Origin {
+            seq,
+            subject,
+            chunk,
+        } = &p.origin;
+        Publication {
+            id: publication_id(identity, *seq, subject, *chunk),
+            time: p.time,
+            title: p.title,
+            message: p.message,
+            presentation: p.presentation,
+            origin: p.origin,
+        }
+    }
+}
+
+/// What startup publishes again: the publications of the stored frames
+/// within [`RETAIN_SECS`] of kvakk's clock as read once at start, at most
+/// [`CAP`], each with the monotonic deadline it leaves the log at.
+///
+/// kvakk's clock is read here and nowhere else in retention. A restart
+/// while the clock is wrong ahead drops recent alerts from replay, and
+/// that is accepted: a store and clock reading after a year of real
+/// downtime look the same as after a year-forward step, and anchoring on
+/// the last arrival instead would publish alerts far older than 7 days.
+/// From start on, retention is elapsed time, which no clock step moves.
+///
+/// Only [`Replay::finish`] builds a nonempty one, after the replay buffer
+/// has applied the same count cap as the live log, so the writer can never
+/// be handed more than [`CAP`].
+#[derive(Debug, Default)]
+pub(crate) struct Replayed(Vec<(Draft, Instant)>);
+
+impl IntoIterator for Replayed {
+    type Item = (Draft, Instant);
+    type IntoIter = std::vec::IntoIter<(Draft, Instant)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// Builds [`Replayed`] as the store replays.
+pub(crate) struct Replay {
+    wall: Ticks,
+    at: Instant,
+    drafts: VecDeque<(Draft, Instant)>,
+}
+
+impl Replay {
+    pub(crate) fn new() -> Self {
+        Self::at(crate::time::now(), Instant::now())
+    }
+
+    /// Replay judged against wall clock reading `wall`, taken at `at`.
+    pub(crate) fn at(wall: Ticks, at: Instant) -> Self {
+        Self {
+            wall,
+            at,
+            drafts: VecDeque::new(),
+        }
+    }
+
+    /// Keeps `frame`'s publications if it arrived within retention: until
+    /// 7 days after its arrival, a future-dated one for the full 7 days.
+    pub(crate) fn frame(&mut self, frame: &Frame, name: &impl Fn(&str) -> String) {
+        if let Some(deadline) = self.deadline(frame.arrival) {
+            self.keep(drafts(frame, name), deadline);
+        }
+    }
+
+    /// When a frame that arrived at `arrival` leaves the log, if it is
+    /// within retention at all.
+    fn deadline(&self, arrival: Ticks) -> Option<Instant> {
+        let retain = ticks_from_seconds(RETAIN_SECS);
+        let age = self.wall.saturating_sub(arrival).max(0);
+        let left = u64::try_from(retain.checked_sub(age)?).ok()?;
+        Some(self.at + duration_from_ticks(left))
+    }
+
+    fn keep(&mut self, drafts: Vec<Draft>, deadline: Instant) {
+        let discard = excess(self.drafts.len().saturating_add(drafts.len()));
+        let from_buffer = discard.min(self.drafts.len());
+        drop(self.drafts.drain(..from_buffer));
+        self.drafts.extend(
+            drafts
+                .into_iter()
+                .skip(discard - from_buffer)
+                .map(|d| (d, deadline)),
+        );
+    }
+
+    /// The kept publications in sequence order. No deadline is earlier
+    /// than one before it (a running maximum), so the log expires from its
+    /// front alone: after the clock was set back between two arrivals, the
+    /// later-stored but earlier-dated one stays as long as the one ahead
+    /// of it, never shorter than its own 7 days.
+    pub(crate) fn finish(self) -> Replayed {
+        let mut last = self.at;
+        Replayed(
+            self.drafts
+                .into_iter()
+                .map(|(d, deadline)| {
+                    last = last.max(deadline);
+                    (d, last)
+                })
+                .collect(),
+        )
+    }
+}
+
+/// A frame's publications. `name` spells a host key as configured.
+pub(crate) fn render(
+    frame: &Frame,
+    identity: &[u8; 16],
+    name: &impl Fn(&str) -> String,
+) -> Vec<Publication> {
+    drafts(frame, name)
+        .into_iter()
+        .map(|d| d.finish(identity))
+        .collect()
+}
+
+/// A frame's publications without their ids.
+pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft> {
+    let time = unix_seconds(frame.arrival);
+    let draft = |subject, chunk, title, message, presentation| Draft {
+        p: Publication {
+            id: (),
+            time,
+            title,
+            message,
+            presentation,
+            origin: Origin {
+                seq: frame.seq,
+                subject,
+                chunk,
+            },
+        },
+    };
+    if let Record::Digest(d) = &frame.record {
+        let mut out = Vec::new();
+        for (subject, title, lines) in text::digest(d, frame.arrival, name) {
+            let lines: Vec<String> = lines.into_iter().map(capped).collect();
+            let chunks = lines.chunks(PER).count();
+            for (i, chunk) in lines.chunks(PER).enumerate() {
+                out.push(draft(
+                    format!("digest {subject}"),
+                    i,
+                    text::part(&title, i, chunks),
+                    chunk.join("\n"),
+                    Presentation::Digest,
+                ));
+            }
+        }
+        return out;
+    }
+    let mut groups: Vec<(String, Vec<text::Alert>)> = Vec::new();
+    let mut out = Vec::new();
+    for a in text::alerts(frame) {
+        let key = match &a.subject {
+            Principal::Host(h) => format!("host {h}"),
+            Principal::Ntfy => "ntfy".to_owned(),
+        };
+        // A logon is a message of its own (the owner's ruling: every logon
+        // notifies), under a subject no group or digest can take, so its id
+        // is stable however the frame's other alerts group.
+        if a.alone {
+            let who = text::who(&a.subject, name);
+            let at = a.event.unwrap_or(u32::MAX);
+            out.push(draft(
+                format!("logon {key} {at}"),
+                0,
+                text::logon_title(&who),
+                capped(a.line()),
+                Presentation::Alert(a.severity),
+            ));
+            continue;
+        }
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push(a),
+            None => groups.push((key, vec![a])),
+        }
+    }
+    for (key, alerts) in groups {
+        let who = text::who(&alerts[0].subject, name);
+        let chunks = alerts.chunks(PER).count();
+        for (i, chunk) in alerts.chunks(PER).enumerate() {
+            let worst = chunk
+                .iter()
+                .map(|a| a.severity)
+                .min()
+                .unwrap_or(Severity::Info);
+            let lines: Vec<String> = chunk.iter().map(|a| capped(a.line())).collect();
+            out.push(draft(
+                key.clone(),
+                i,
+                text::part(&text::group_title(&who, worst), i, chunks),
+                lines.join("\n"),
+                Presentation::Alert(worst),
+            ));
+        }
+    }
+    out
+}
+
+/// A publication id's length in base62 characters.
+const ID_LEN: usize = 12;
+
+const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+fn publication_id(identity: &[u8; 16], seq: u64, subject: &str, chunk: usize) -> String {
+    let mut h = Sha256::new();
+    h.update(identity);
+    h.update(seq.to_le_bytes());
+    h.update((subject.len() as u64).to_le_bytes());
+    h.update(subject.as_bytes());
+    h.update((chunk as u64).to_le_bytes());
+    let d: [u8; 32] = h.finalize().into();
+    let mut prefix = [0; 16];
+    prefix.copy_from_slice(&d[..16]);
+    let mut n = u128::from_le_bytes(prefix);
+    let mut s = String::with_capacity(ID_LEN);
+    for _ in 0..ID_LEN {
+        // The base62 digit fits entirely in the low byte.
+        let digit = usize::from((n % 62).to_le_bytes()[0]);
+        s.push(char::from(BASE62[digit]));
+        n /= 62;
+    }
+    s
+}
+
+/// Where a subscription starts reading.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Since {
+    /// Every retained publication: `all`, `none`, or none given.
+    All,
+    /// A nonnumeric id: replay from its margin if retained, otherwise all.
+    Id(String),
+    /// Unix seconds: start at the first retained publication at or after it.
+    Time(u64),
+    /// Twelve digits can be either a message id or Unix seconds. The log
+    /// checks the id first, then treats it as a timestamp if absent.
+    Given { id: String, time: u64 },
+}
+
+impl Since {
+    /// A `since` query value. Relative durations such as `10m` are not
+    /// supported and, like any other unknown id, replay everything retained.
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "all" | "none" | "" => Self::All,
+            digits if digits.bytes().all(|b| b.is_ascii_digit()) => {
+                // Every publication time comes from signed 100 ns ticks, so a
+                // value beyond u64 seconds cannot match any retained message.
+                let time = digits.parse::<u64>().unwrap_or(u64::MAX);
+                if digits.len() == ID_LEN {
+                    Self::Given {
+                        id: digits.to_owned(),
+                        time,
+                    }
+                } else {
+                    Self::Time(time)
+                }
+            }
+            id => Self::Id(id.to_owned()),
+        }
+    }
+}
+
+/// A retained publication with its ntfy JSON line, rendered once.
+#[derive(Debug, Clone)]
+pub(crate) struct Entry {
+    pub(crate) p: Arc<Publication>,
+    pub(crate) line: Bytes,
+    /// When it leaves the log; never earlier than any entry's before it.
+    deadline: Instant,
+}
+
+/// How far before a known `since` id replay starts: at least this many
+/// publications and this many seconds, so a cursor the app saved ahead of
+/// a message it had not yet stored still gets that message again.
+const MARGIN: u64 = 50;
+const MARGIN_SECS: i64 = 10 * SECONDS_PER_MINUTE;
+
+/// The most a poll answers with.
+pub(crate) const POLL_BYTES: usize = 1 << 20;
+
+struct Log {
+    /// The position of `entries[0]`; positions count every publication
+    /// ever pushed in this process.
+    floor: u64,
+    entries: VecDeque<Entry>,
+    /// Each retained id's latest position.
+    ids: HashMap<String, u64>,
+    /// Position of the most recent timestamp lower than its predecessor.
+    /// Once this is at or before the floor, retained times are ordered.
+    last_time_step: u64,
+}
+
+impl Log {
+    fn end(&self) -> u64 {
+        self.floor + self.entries.len() as u64
+    }
+
+    fn at(&self, pos: u64) -> Option<&Entry> {
+        self.entries
+            .get(usize::try_from(pos.checked_sub(self.floor)?).ok()?)
+    }
+
+    /// Drops what is past its deadline at `now`, or over the cap. Deadlines
+    /// never decrease along the log, so the front is the first to go.
+    fn prune(&mut self, now: Instant) {
+        let mut over_cap = excess(self.entries.len());
+        while self
+            .entries
+            .front()
+            .is_some_and(|e| e.deadline <= now || over_cap > 0)
+        {
+            if let Some(e) = self.entries.pop_front() {
+                if self.ids.get(&e.p.id) == Some(&self.floor) {
+                    self.ids.remove(&e.p.id);
+                }
+                self.floor += 1;
+                over_cap = over_cap.saturating_sub(1);
+            }
+        }
+    }
+
+    fn id_start(&self, pos: u64) -> u64 {
+        let time = self.at(pos).map_or(0, |e| e.p.time);
+        let cutoff = time.saturating_sub(MARGIN_SECS);
+        let by_time = self.first_at_or_after(i128::from(cutoff));
+        by_time.min(pos.saturating_sub(MARGIN)).max(self.floor)
+    }
+
+    fn time_start(&self, seconds: u64) -> u64 {
+        // A backward clock step can put older timestamps after the first
+        // match. Replay still starts there and follows publication order:
+        // the extra replay is harmless because the app drops IDs it holds.
+        self.first_at_or_after(i128::from(seconds))
+    }
+
+    fn first_at_or_after(&self, cutoff: i128) -> u64 {
+        let before = |e: &Entry| i128::from(e.p.time) < cutoff;
+        let offset = if self.last_time_step <= self.floor {
+            self.entries.partition_point(before)
+        } else {
+            self.entries
+                .iter()
+                .position(|e| !before(e))
+                .unwrap_or(self.entries.len())
+        };
+        self.floor + offset as u64
+    }
+
+    fn cursor(&self, since: &Since) -> Option<u64> {
+        match since {
+            Since::Id(id) | Since::Given { id, .. } => self.ids.get(id).copied(),
+            Since::All | Since::Time(_) => None,
+        }
+    }
+
+    /// Where `since` starts.
+    fn start_without_id(&self, since: &Since) -> u64 {
+        match since {
+            Since::Time(time) | Since::Given { time, .. } => self.time_start(*time),
+            Since::All | Since::Id(_) => self.floor,
+        }
+    }
+}
+
+/// Keep replay and live collision details until the publication logger
+/// can report them. A stalled logger can only hold this many pending.
+const COLLISION_LOG_CAP: usize = 64;
+
+struct Collision {
+    id: String,
+    earlier: Origin,
+    later: Origin,
+}
+
+struct Health {
+    subscribers: VecDeque<oneshot::Sender<()>>,
+    /// Since when no subscription slot has been occupied (process start first).
+    absent_since: Instant,
+    /// When a subscriber last missed a deadline or fell behind the log.
+    failed: Option<Instant>,
+    collided: bool,
+    pending_collisions: Vec<Collision>,
+    skipped_collisions: usize,
+}
+
+health_window!(
+    /// How long a subscriber's failure is reported.
+    FAILED_FOR,
+    FAILED_PROBLEM,
+    15,
+    "an ntfy stream stalled or fell behind in the last "
+);
+
+/// The shared publication log.
+pub(crate) struct Outbox {
+    log: Mutex<Log>,
+    health: Mutex<Health>,
+    subscription_ids: AtomicU64,
+    end: watch::Sender<u64>,
+}
+
+impl Default for Outbox {
+    fn default() -> Self {
+        Self {
+            log: Mutex::new(Log {
+                floor: 0,
+                entries: VecDeque::new(),
+                ids: HashMap::new(),
+                last_time_step: 0,
+            }),
+            health: Mutex::new(Health {
+                subscribers: VecDeque::new(),
+                absent_since: Instant::now(),
+                failed: None,
+                collided: false,
+                pending_collisions: Vec::new(),
+                skipped_collisions: 0,
+            }),
+            subscription_ids: AtomicU64::new(0),
+            end: watch::channel(0).0,
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Outbox {
+    /// Allocates an id for a stream, stream event or WebSocket ping.
+    pub(crate) fn next_subscription_id(&self) -> u64 {
+        self.subscription_ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Appends publications just committed, each for [`RETAIN`] from now
+    /// by elapsed time, and wakes subscribers; never waits on them. No
+    /// wall clock is read: a clock step cannot expire what is in the log.
+    pub(crate) fn push(&self, pubs: Vec<Publication>) {
+        let deadline = Instant::now() + RETAIN;
+        self.append(pubs.into_iter().map(|p| (p, deadline)).collect());
+    }
+
+    /// Appends what startup publishes again, with the deadlines
+    /// [`Replay`] gave it.
+    pub(crate) fn replay(&self, pubs: Vec<(Publication, Instant)>) {
+        self.append(pubs);
+    }
+
+    fn append(&self, pubs: Vec<(Publication, Instant)>) {
+        if pubs.is_empty() {
+            return;
+        }
+        let entries: Vec<Entry> = pubs
+            .into_iter()
+            .map(|(p, deadline)| Entry {
+                line: Bytes::from(p.line()),
+                p: Arc::new(p),
+                deadline,
+            })
+            .collect();
+        let mut collided = Vec::new();
+        let mut log = lock(&self.log);
+        let start = log.end();
+        for e in entries {
+            let pos = log.end();
+            if log
+                .entries
+                .back()
+                .is_some_and(|last| last.p.time > e.p.time)
+            {
+                log.last_time_step = pos;
+            }
+            log.entries.push_back(e);
+        }
+        // Index only publications that survive this append's time and count
+        // limits. Nothing can observe the intermediate log under this lock.
+        log.prune(Instant::now());
+        let end = log.end();
+        for pos in start.max(log.floor)..end {
+            let Some(id) = log.at(pos).map(|entry| entry.p.id.clone()) else {
+                continue;
+            };
+            if let Some(earlier) = log.ids.insert(id, pos)
+                && let (Some(old), Some(new)) = (log.at(earlier), log.at(pos))
+            {
+                collided.push((Arc::clone(&old.p), Arc::clone(&new.p)));
+            }
+        }
+        drop(log);
+        if !collided.is_empty() {
+            let mut health = lock(&self.health);
+            health.collided = true;
+            let room = COLLISION_LOG_CAP - health.pending_collisions.len();
+            health.skipped_collisions = health
+                .skipped_collisions
+                .saturating_add(collided.len().saturating_sub(room));
+            health
+                .pending_collisions
+                .extend(
+                    collided
+                        .into_iter()
+                        .take(room)
+                        .map(|(earlier, later)| Collision {
+                            id: later.id.clone(),
+                            earlier: earlier.origin.clone(),
+                            later: later.origin.clone(),
+                        }),
+                );
+        }
+        self.end.send_replace(end);
+    }
+
+    /// Wakes on every push; its value is the log's end.
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        self.end.subscribe()
+    }
+
+    pub(crate) fn end(&self) -> u64 {
+        lock(&self.log).end()
+    }
+
+    /// The position a subscription starting at `since` reads from.
+    pub(crate) fn start(&self, since: &Since) -> u64 {
+        let mut log = lock(&self.log);
+        log.prune(Instant::now());
+        log.cursor(since)
+            .map_or_else(|| log.start_without_id(since), |pos| log.id_start(pos))
+    }
+
+    /// Up to `max` publications from `pos`, the position after them, and
+    /// the number of publications skipped because `pos` fell out of the log.
+    pub(crate) fn read(&self, pos: u64, max: usize) -> (Vec<Entry>, u64, u64) {
+        let mut log = lock(&self.log);
+        log.prune(Instant::now());
+        let from = pos.max(log.floor);
+        let batch: Vec<Entry> = (from..log.end())
+            .take(max)
+            .filter_map(|p| log.at(p).cloned())
+            .collect();
+        let next = from + batch.len() as u64;
+        (batch, next, from - pos)
+    }
+
+    /// A poll's answer within [`POLL_BYTES`], in log order. After a
+    /// retained id: the id's own publication and those after it first,
+    /// oldest first, then as much of the margin before it as still fits,
+    /// so the margin can never crowd out what the app has not seen.
+    /// Otherwise the newest retained.
+    pub(crate) fn poll_lines(&self, since: &Since) -> Vec<Bytes> {
+        self.poll_with(since, |e| e.line.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll(&self, since: &Since) -> Vec<Entry> {
+        self.poll_with(since, Entry::clone)
+    }
+
+    fn poll_with<T>(&self, since: &Since, output: impl Fn(&Entry) -> T) -> Vec<T> {
+        let mut log = lock(&self.log);
+        log.prune(Instant::now());
+        // Keep cursor resolution, budget selection and capture in one log
+        // view: concurrent appends can evict the cursor or selected lines.
+        // Capture only the rendered byte handles for HTTP. The handler
+        // copies the payload after the guard has been dropped. The writer's
+        // appends wait on this same lock; that stays, since a snapshot taken
+        // any other way costs a copy of the log, and the time held here is
+        // bounded by POLL_BYTES worth of reference-count bumps.
+        let mut budget = POLL_BYTES;
+        // This stop-on-first-unfit scan needs every line to fit by
+        // construction. A per-value display cut alone is insufficient:
+        // firewall alerts append every matching property, including repeats.
+        // Keep this scan coupled to a bound on the complete rendered line.
+        let mut fits = |e: &&Entry| {
+            let ok = e.line.len() <= budget;
+            budget = budget.saturating_sub(e.line.len());
+            ok
+        };
+        let mut out = Vec::new();
+        if let Some(pos) = log.cursor(since) {
+            let mut ahead: Vec<T> = (pos..log.end())
+                .filter_map(|p| log.at(p))
+                .take_while(|e| fits(e))
+                .map(&output)
+                .collect();
+            if ahead.len() as u64 == log.end() - pos {
+                let from = log.id_start(pos);
+                out = (from..pos)
+                    .rev()
+                    .filter_map(|p| log.at(p))
+                    .take_while(|e| fits(e))
+                    .map(&output)
+                    .collect();
+                out.reverse();
+            }
+            out.append(&mut ahead);
+        } else {
+            let from = log.start_without_id(since);
+            out = (from..log.end())
+                .rev()
+                .filter_map(|p| log.at(p))
+                .take_while(|e| fits(e))
+                .map(&output)
+                .collect();
+            out.reverse();
+        }
+        out
+    }
+
+    /// Takes a slot, displacing the oldest stream if all slots are taken.
+    pub(crate) fn enter(self: &Arc<Self>) -> Subscriber {
+        let (replace, replaced) = oneshot::channel();
+        let mut h = lock(&self.health);
+        if h.subscribers.len() == SUBSCRIBERS {
+            drop(h.subscribers.pop_front());
+        }
+        h.subscribers.push_back(replace);
+        Subscriber {
+            outbox: Arc::clone(self),
+            replaced,
+        }
+    }
+
+    /// A subscriber missed a deadline or fell behind the log; reported for
+    /// [`FAILED_FOR`].
+    pub(crate) fn failing(&self) {
+        lock(&self.health).failed = Some(Instant::now());
+    }
+
+    /// What delivery knows it is failing at, for the heartbeat answer.
+    pub(crate) fn problems(&self) -> Vec<&'static str> {
+        let h = lock(&self.health);
+        let mut p = Vec::new();
+        if h.subscribers.is_empty() && h.absent_since.elapsed() > ABSENT {
+            p.push(ABSENT_PROBLEM);
+        }
+        if h.failed.is_some_and(|t| t.elapsed() < FAILED_FOR) {
+            p.push(FAILED_PROBLEM);
+        }
+        if h.collided {
+            p.push(health_problem::COLLISION);
+        }
+        p
+    }
+}
+
+/// A held subscription slot.
+pub(crate) struct Subscriber {
+    outbox: Arc<Outbox>,
+    replaced: oneshot::Receiver<()>,
+}
+
+impl Subscriber {
+    /// Runs the stream while it holds its slot. Eviction drops the sender.
+    pub(crate) async fn until_replaced<T>(mut self, stream: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = &mut self.replaced => None,
+            outcome = stream => Some(outcome),
+        }
+    }
+}
+
+impl Drop for Subscriber {
+    fn drop(&mut self) {
+        let mut h = lock(&self.outbox.health);
+        self.replaced.close();
+        let before = h.subscribers.len();
+        h.subscribers.retain(|s| !s.is_closed());
+        if before != 0 && h.subscribers.is_empty() {
+            h.absent_since = Instant::now();
+        }
+    }
+}
+
+/// Logs each publication pushed from now on to stderr, off the store
+/// thread. Ordinary lines carry the id, priority, sequence and part.
+/// Collision diagnostics also carry the publication subjects, including for
+/// collisions found during startup replay. Titles and messages stay in the
+/// store and the retained log (delivery.md, "Retained history").
+///
+/// The starting position is taken when this is called, not when the future
+/// is first polled, so a publication pushed after the call and before the
+/// first poll is still logged. Pending collision diagnostics, startup
+/// replay's among them, are drained whatever the position.
+///
+/// The writes are synchronous ([`crate::log`]): a stalled stderr blocks the
+/// worker running this, and every other caller of `log::emit` on the shared
+/// stderr lock. Moving this task off the runtime would end the runtime's
+/// direct wait on its writes but not the indirect one through that lock, so
+/// it stays where it is.
+pub(crate) fn log(outbox: Arc<Outbox>) -> impl Future<Output = ()> {
+    let changes = outbox.changes();
+    let pos = outbox.end();
+    log_from(outbox, changes, pos)
+}
+
+/// The batch the publication logger reads from the log at a time.
+const LOG_BATCH: usize = 64;
+
+async fn log_from(outbox: Arc<Outbox>, mut changes: watch::Receiver<u64>, mut pos: u64) {
+    loop {
+        let (collisions, skipped_collisions) = {
+            let mut health = lock(&outbox.health);
+            (
+                std::mem::take(&mut health.pending_collisions),
+                std::mem::take(&mut health.skipped_collisions),
+            )
+        };
+        for Collision { id, earlier, later } in collisions {
+            crate::log::error!(
+                "publish",
+                "id {id} collided: seq {} part {} subject {:?}, then seq {} part {} subject {:?}",
+                earlier.seq,
+                earlier.chunk,
+                earlier.subject,
+                later.seq,
+                later.chunk,
+                later.subject
+            );
+        }
+        if skipped_collisions != 0 {
+            crate::log::warning!(
+                "publish",
+                "the collision log outran its stderr copy, skipped {skipped_collisions}"
+            );
+        }
+        let (batch, next, skipped) = outbox.read(pos, LOG_BATCH);
+        if skipped != 0 {
+            crate::log::warning!(
+                "publish",
+                "the log outran its stderr copy, skipped {skipped}"
+            );
+        }
+        for e in &batch {
+            let p = &e.p;
+            let (priority, _) = p.presentation.ntfy();
+            let Origin { seq, chunk, .. } = &p.origin;
+            crate::log::info!("publish", "{} p{priority} seq {seq} part {chunk}", p.id);
+        }
+        pos = next;
+        if batch.is_empty() && changes.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Checks that `reference/delivery.md` states the delivery numbers the code
+/// uses. Each claim is matched as a whole phrase in its own context, so a
+/// changed constant fails until the document follows.
+#[cfg(test)]
+pub(crate) mod doc {
+    use std::time::Duration;
+
+    /// The document with every run of whitespace made one space, so a
+    /// phrase can span a line break.
+    pub(crate) fn delivery() -> String {
+        include_str!("../reference/delivery.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub(crate) fn states(doc: &str, phrase: &str) {
+        assert!(
+            doc.contains(phrase),
+            "reference/delivery.md no longer says: {phrase}"
+        );
+    }
+
+    /// A count as the document spells it: words up to twenty.
+    pub(crate) fn word(n: usize) -> String {
+        const WORDS: [&str; 21] = [
+            "zero",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+            "ten",
+            "eleven",
+            "twelve",
+            "thirteen",
+            "fourteen",
+            "fifteen",
+            "sixteen",
+            "seventeen",
+            "eighteen",
+            "nineteen",
+            "twenty",
+        ];
+        WORDS
+            .get(n)
+            .map_or_else(|| n.to_string(), |w| (*w).to_owned())
+    }
+
+    /// Whole seconds; a fraction would be lost in the prose.
+    pub(crate) fn seconds(d: Duration) -> u64 {
+        assert_eq!(d.subsec_nanos(), 0, "{d:?} is not whole seconds");
+        d.as_secs()
+    }
+
+    /// Whole minutes.
+    pub(crate) fn minutes(d: Duration) -> u64 {
+        let s = seconds(d);
+        let minute = crate::time::SECONDS_PER_MINUTE.unsigned_abs();
+        assert_eq!(s % minute, 0, "{d:?} is not whole minutes");
+        s / minute
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::TICKS_PER_DAY;
+
+    #[test]
+    fn delivery_md_states_the_publication_numbers() {
+        use doc::{minutes, states, word};
+        let d = doc::delivery();
+        let per = word(PER);
+        states(&d, &format!("cut into messages of at most {per};"));
+        states(&d, &format!("{per} lines to a message"));
+        let capitalized = format!("{}{}", per[..1].to_uppercase(), &per[1..]);
+        states(&d, &format!("{capitalized} alerts at that bound"));
+        assert_eq!(LINE_MAX % 1024, 0);
+        let kib = LINE_MAX / 1024;
+        states(&d, &format!("longer than {kib} KiB of UTF-8"));
+        assert_eq!(CUT, format!(" [alert cut at {kib} KiB]"));
+        states(&d, &format!("ends in `{CUT}`"));
+        assert_eq!(POLL_BYTES % (1 << 20), 0);
+        let mib = POLL_BYTES >> 20;
+        states(&d, &format!("still fit one poll's {mib} MiB"));
+        states(&d, &format!("A poll answers at most {mib} MiB"));
+        states(&d, &format!("the older messages its {mib} MiB cut off"));
+        assert_eq!(RETAIN_SECS % SECONDS_PER_DAY, 0);
+        let days = RETAIN_SECS / SECONDS_PER_DAY;
+        let cap = format!("{},{:03}", CAP / 1000, CAP % 1000);
+        states(
+            &d,
+            &format!("Messages stay for replay for {days} days, at most {cap} of them"),
+        );
+        states(&d, &format!("stays {days} days of elapsed time"));
+        states(&d, &format!("arrived within {days} days of its clock"));
+        states(&d, &format!("each until {days} days after its arrival"));
+        states(
+            &d,
+            &format!("holds the last {days} days of messages, at most {cap};"),
+        );
+        let margin = minutes(Duration::from_secs(MARGIN_SECS.unsigned_abs()));
+        states(
+            &d,
+            &format!("at least {MARGIN} messages and at least {margin} minutes earlier"),
+        );
+        states(
+            &d,
+            &format!("up to {COLLISION_LOG_CAP} pending collision diagnostics"),
+        );
+        states(
+            &d,
+            &format!("There are {} subscription slots", word(SUBSCRIBERS)),
+        );
+        states(
+            &d,
+            &format!(
+                "no subscription slot has been occupied for over {} minutes",
+                minutes(ABSENT)
+            ),
+        );
+        states(
+            &d,
+            &format!(
+                "fell behind the retained log in the last {} minutes",
+                minutes(FAILED_FOR)
+            ),
+        );
+        // The heartbeat's problem texts name the same windows.
+        assert!(ABSENT_PROBLEM.ends_with(&format!(" {} minutes", minutes(ABSENT))));
+        assert!(FAILED_PROBLEM.ends_with(&format!(" {} minutes", minutes(FAILED_FOR))));
+    }
+
+    fn p(id: &str, time: i64) -> Publication {
+        Publication {
+            id: id.to_owned(),
+            time,
+            title: String::new(),
+            message: String::new(),
+            presentation: Presentation::Digest,
+            origin: Origin::default(),
+        }
+    }
+
+    #[test]
+    fn a_mixed_severity_message_uses_the_worst_alerts_priority_and_tag() {
+        use crate::record::{Key, Principal, What, Window};
+
+        let window = |what| Window {
+            key: Key::new(Principal::Host("qa".to_owned()), what),
+            start: 0,
+            deadline: 1,
+            count: 1,
+            next: None,
+        };
+        let frame = Frame {
+            seq: 1,
+            arrival: 1,
+            record: Record::Summaries(vec![
+                window(What::State {
+                    rule: crate::rules::StateRule::Rejected,
+                    live: true,
+                }),
+                window(What::PathRefused),
+            ]),
+            dedup: Default::default(),
+        };
+        let publications = render(&frame, &[0; 16], &str::to_owned);
+        let [publication] = publications.as_slice() else {
+            panic!("expected one grouped publication");
+        };
+        assert!(publication.message.starts_with("warning: "));
+        assert!(publication.message.contains("\ncritical: "));
+        let line: serde_json::Value =
+            serde_json::from_str(&publication.line()).expect("ntfy message");
+        assert_eq!(line["priority"], 5);
+        assert_eq!(line["tags"], json!(["rotating_light"]));
+    }
+
+    #[test]
+    fn ids_are_stable_and_spread() {
+        let a = publication_id(&[1; 16], 7, "host qa", 0);
+        assert_eq!(a.len(), 12);
+        assert!(a.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_eq!(a, publication_id(&[1; 16], 7, "host qa", 0));
+        assert_ne!(a, publication_id(&[2; 16], 7, "host qa", 0));
+        assert_ne!(a, publication_id(&[1; 16], 7, "host qa", 1));
+        assert_ne!(a, publication_id(&[1; 16], 7, "host dc", 0));
+    }
+
+    #[test]
+    fn a_long_line_is_cut_at_a_char_boundary_with_the_marker() {
+        let short = "a".repeat(LINE_MAX);
+        assert_eq!(capped(short.clone()), short);
+        // A two-byte char straddles the cut point.
+        let long = format!(
+            "{}{}",
+            "a".repeat(LINE_MAX - CUT.len() - 1),
+            "\u{e9}".repeat(CUT.len())
+        );
+        let cut = capped(long);
+        assert!(cut.len() <= LINE_MAX);
+        assert!(cut.ends_with(CUT));
+        assert!(cut.starts_with(&"a".repeat(LINE_MAX - CUT.len() - 1)));
+    }
+
+    /// A publication time. Retention is elapsed time and never reads it, so
+    /// any fixed value serves.
+    const BASE: i64 = 1_800_000_000;
+
+    fn base() -> i64 {
+        BASE
+    }
+
+    fn given(s: &str) -> Since {
+        Since::parse(s)
+    }
+
+    fn times(v: &[Entry], base: i64) -> Vec<i64> {
+        v.iter().map(|e| e.p.time - base).collect()
+    }
+
+    #[test]
+    fn a_known_id_replays_with_a_margin() {
+        let o = Outbox::default();
+        let t0 = base();
+        o.push(
+            (0..100)
+                .map(|i| p(&format!("m{i}"), t0 + i * SECONDS_PER_MINUTE))
+                .collect(),
+        );
+        // 10 minutes is 10 publications here; 50 publications is more.
+        assert_eq!(o.start(&given("m80")), 30);
+        assert_eq!(o.start(&given("m3")), 0);
+        assert_eq!(o.start(&given("nope")), 0);
+        assert_eq!(
+            o.start(&given(&(t0 + 99 * SECONDS_PER_MINUTE).to_string())),
+            99
+        );
+        assert_eq!(
+            o.start(&given(&(t0 + 100 * SECONDS_PER_MINUTE).to_string())),
+            100
+        );
+    }
+
+    #[test]
+    fn an_id_of_digits_is_an_id_first() {
+        let o = Outbox::default();
+        let t0 = base();
+        o.push(vec![p("a", t0), p("123456789012", t0 + 1), p("b", t0 + 2)]);
+        assert_eq!(o.start(&given("123456789012")), 0);
+        assert_eq!(o.start(&given(&(t0 + 2).to_string())), 2);
+    }
+
+    #[test]
+    fn time_lookup_finds_the_first_match_across_a_backward_step_and_prune() {
+        let o = Outbox::default();
+        let now = Instant::now();
+        o.replay(vec![
+            (p("a", 30), now + Duration::from_secs(60)),
+            (p("b", 10), now + RETAIN),
+            (p("c", 20), now + RETAIN),
+        ]);
+        assert_eq!(o.start(&Since::Time(20)), 0);
+        let mut log = lock(&o.log);
+        log.prune(now + Duration::from_secs(60));
+        assert_eq!(log.time_start(20), 2);
+    }
+
+    fn draft(seq: u64) -> Draft {
+        Draft {
+            p: Publication {
+                id: (),
+                time: 0,
+                title: String::new(),
+                message: String::new(),
+                presentation: Presentation::Digest,
+                origin: Origin {
+                    seq,
+                    ..Origin::default()
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn replay_keeps_seven_days_by_the_clock_at_start() {
+        let at = Instant::now();
+        let wall = 1_000 * ticks_from_seconds(RETAIN_SECS);
+        let r = Replay::at(wall, at);
+        let day = TICKS_PER_DAY;
+        let d = Duration::from_secs(SECONDS_PER_DAY.unsigned_abs());
+        assert_eq!(r.deadline(wall), Some(at + RETAIN));
+        assert_eq!(r.deadline(wall + 30 * day), Some(at + RETAIN));
+        assert_eq!(r.deadline(wall - day), Some(at + RETAIN - d));
+        assert_eq!(r.deadline(wall - 7 * day), Some(at));
+        assert_eq!(r.deadline(wall - 7 * day - 1), None);
+        assert_eq!(r.deadline(i64::MIN), None);
+        assert_eq!(r.deadline(i64::MAX), Some(at + RETAIN));
+    }
+
+    #[test]
+    fn replay_deadlines_never_decrease_along_the_log() {
+        let at = Instant::now();
+        let d = Duration::from_secs(SECONDS_PER_DAY.unsigned_abs());
+        let mut r = Replay::at(0, at);
+        // The clock was set back between "a" and "b": "b" is older by its
+        // arrival, yet stays as long as "a" ahead of it.
+        r.keep(vec![draft(1)], at + 6 * d);
+        r.keep(vec![draft(2)], at + d);
+        r.keep(vec![draft(3)], at + 7 * d);
+        let got: Vec<Instant> = r.finish().into_iter().map(|(_, t)| t).collect();
+        assert_eq!(got, vec![at + 6 * d, at + 6 * d, at + 7 * d]);
+    }
+
+    #[test]
+    fn the_live_log_ages_by_elapsed_time_alone() {
+        let o = Outbox::default();
+        // Dated a year ago by a clock since stepped: still kept.
+        o.push(vec![p("a", base() - 365 * SECONDS_PER_DAY)]);
+        assert_eq!(o.read(0, 10).0.len(), 1);
+        let mut log = lock(&o.log);
+        log.prune(Instant::now() + RETAIN - Duration::from_secs(60));
+        assert_eq!(log.entries.len(), 1);
+        log.prune(Instant::now() + RETAIN);
+        assert_eq!(log.entries.len(), 0);
+    }
+
+    #[test]
+    fn retention_drops_the_old_and_readers_see_the_lag() {
+        let o = Outbox::default();
+        let t0 = base();
+        let now = Instant::now();
+        o.replay(vec![(p("a", t0), now), (p("b", t0), now + RETAIN)]);
+        o.push(vec![p("c", t0 + 5)]);
+        let (batch, next, skipped) = o.read(0, 10);
+        assert_eq!(skipped, 1);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(next, 3);
+        assert_eq!(o.start(&given("a")), 1);
+    }
+
+    #[test]
+    fn only_ids_shared_by_retained_publications_collide() {
+        let o = Outbox::default();
+        let now = Instant::now();
+        o.replay(vec![(p("same", 1), now), (p("same", 2), now + RETAIN)]);
+        assert!(o.problems().is_empty());
+        assert_eq!(lock(&o.log).ids.get("same").copied(), Some(1));
+
+        // The first retained copy has aged out when the next copy arrives.
+        lock(&o.log)
+            .entries
+            .front_mut()
+            .expect("retained copy")
+            .deadline = now;
+        o.push(vec![p("same", 3)]);
+        assert!(o.problems().is_empty());
+        assert_eq!(lock(&o.log).ids.get("same").copied(), Some(2));
+
+        o.push(vec![p("same", 4)]);
+        assert!(o.problems().contains(&health_problem::COLLISION));
+        assert_eq!(lock(&o.log).ids.get("same").copied(), Some(3));
+        assert_eq!(o.read(0, 10).0.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_subscriber_is_a_problem_only_after_the_absent_window() {
+        let o = Arc::new(Outbox::default());
+        tokio::time::advance(ABSENT).await;
+        assert!(o.problems().is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(o.problems(), [ABSENT_PROBLEM]);
+        // A subscriber ends it; its leaving starts the window again.
+        let slot = o.enter();
+        tokio::time::advance(2 * ABSENT).await;
+        assert!(o.problems().is_empty());
+        drop(slot);
+        tokio::time::advance(ABSENT).await;
+        assert!(o.problems().is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(o.problems(), [ABSENT_PROBLEM]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subscriber_failure_is_reported_for_its_window_alone() {
+        let o = Arc::new(Outbox::default());
+        let _slot = o.enter();
+        o.failing();
+        tokio::time::advance(FAILED_FOR - Duration::from_secs(1)).await;
+        assert_eq!(o.problems(), [FAILED_PROBLEM]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(o.problems().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pushed_publication_leaves_exactly_at_retention() {
+        let o = Outbox::default();
+        o.push(vec![p("a", base())]);
+        tokio::time::advance(RETAIN - Duration::from_secs(1)).await;
+        assert_eq!(o.read(0, 10).0.len(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (batch, next, skipped) = o.read(0, 10);
+        assert!(batch.is_empty());
+        assert_eq!((next, skipped), (1, 1));
+    }
+
+    #[test]
+    fn replay_collision_diagnostics_wait_for_the_logger_with_a_bound() {
+        let o = Outbox::default();
+        let deadline = Instant::now() + RETAIN;
+        o.replay(
+            (0..COLLISION_LOG_CAP + 2)
+                .map(|seq| {
+                    let mut publication = p("same", 0);
+                    publication.origin.seq = seq as u64;
+                    (publication, deadline)
+                })
+                .collect(),
+        );
+        assert!(o.problems().contains(&health_problem::COLLISION));
+        let health = lock(&o.health);
+        assert_eq!(health.pending_collisions.len(), COLLISION_LOG_CAP);
+        assert_eq!(health.skipped_collisions, 1);
+        let first = &health.pending_collisions[0];
+        assert_eq!(first.id, "same");
+        assert_eq!(first.earlier.seq, 0);
+        assert_eq!(first.later.seq, 1);
+    }
+
+    #[test]
+    fn a_poll_stays_within_its_budget_and_puts_the_unseen_first() {
+        let o = Outbox::default();
+        let t0 = base();
+        let big = |i: i64| Publication {
+            message: "x".repeat(300_000),
+            ..p(&format!("b{i}"), t0 + i)
+        };
+        o.push((0..6).map(big).collect());
+        assert_eq!(times(&o.poll(&Since::All), t0), vec![3, 4, 5]);
+        // b3 and after fill the budget; the margin before it gets the rest.
+        assert_eq!(times(&o.poll(&given("b3")), t0), vec![3, 4, 5]);
+        assert_eq!(times(&o.poll(&given("b4")), t0), vec![3, 4, 5]);
+        assert_eq!(times(&o.poll(&given("b0")), t0), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn a_new_stream_replaces_the_oldest_slot() {
+        let o = Arc::new(Outbox::default());
+        let mut held: Vec<_> = (0..SUBSCRIBERS).map(|_| o.enter()).collect();
+        let newest = o.enter();
+        assert!(matches!(
+            held[0].replaced.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            held[1].replaced.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(held);
+        assert_eq!(lock(&o.health).subscribers.len(), 1);
+        drop(newest);
+        assert!(lock(&o.health).subscribers.is_empty());
+    }
+}

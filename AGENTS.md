@@ -1,0 +1,137 @@
+# kvakk
+
+kvakk receives security alerts from the Windows servers and gets them to the
+owner within minutes: Defender detections, disabled protection, cleared
+logs, and servers that go silent. The receiver runs on an internet-facing
+host behind Caddy, deployed with `deploy` (`~/Programs/deploy`, project
+type `rust`); the watcher runs on a second host. The sender is a
+PowerShell scheduled task that lives in a separate project, not here.
+
+The repository is public: nothing in it names the owner's hosts, domains,
+companies or people. Deployment facts live in the owner's private
+operations project.
+
+What the receiver must do is `reference/requirements.md`, and the wire
+contract with everything that posts to it is `reference/protocol.md`. Read
+them before changing anything. Open findings are in `notes/bugs*.md` and
+`notes/hygiene.md`.
+
+kvakk is deployed, so there is a live store, a watcher state and senders
+to stay compatible with. Stored codes (kinds, problems, findings, key and
+record tags) are appended, never renumbered or reused; a record's
+encoding changes only in a way old records still decode, or with a
+migration, or with the owner's explicit decision to start a fresh store.
+The wire contract changes only in step with the sender: say what the
+sender must do in the text the owner forwards. Keep `reference/` in step
+with every change.
+
+## Layout
+
+```
+src/
+  main.rs, config.rs, data.rs, status.rs, deploy.rs   # startup, config, data dir, --status, kvakk deploy
+  server.rs, shutdown.rs                             # HTTP listener, stopping
+  log.rs                                             # the daemon's one stderr owner
+  contract.rs                                        # API constants and response types
+  auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
+  journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
+  rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
+  site.rs                                            # per-host logon, known process and IPBan rules
+  timing.rs                                          # configurable timings and their bounds
+  numbers.rs                                         # parsing Windows numeric spellings
+  defect.rs                                          # malformed-threat wording
+  entropy.rs                                         # random identifiers from the kernel
+  dedup.rs, deadman.rs, digest.rs                    # timeline decisions
+  text.rs                                            # every word the owner reads
+  publish.rs, subscribe.rs                           # ntfy delivery to the phone
+  watcher.rs, watcher/                               # the watcher: probe, judge, state, mail, tuning
+```
+
+## Build & run
+
+Dev tooling goes through [brokkr](brokkr.toml) (shared tooling; wraps cargo):
+
+```bash
+brokkr fmt        # then brokkr check, before every commit
+brokkr check      # gremlins + clippy + tests
+brokkr test <name>
+brokkr run
+```
+
+Rust edition 2024. Strict lints, as in the owner's other tools: see
+`[lints]` in Cargo.toml. Every deny stays a deny.
+
+## Running under deploy
+
+The deploy.toml entry wants `config_files = ["config.toml"]`,
+`local_dirs = ["data"]` and `status_command = "./.deploy-bin/kvakk --status"`.
+
+- Listens on both 127.0.0.1 and ::1 at `$PORT` (required); Caddy terminates
+  TLS and forwards every path, so every path kvakk serves is public.
+- Shuts down cleanly when `~/.restart-requested` appears or on SIGTERM.
+- Runtime data lives in `./data` (a `local_dirs` entry), never elsewhere in
+  `current/`. `data/kvakk.lock` is held by the one running instance and is
+  never removed.
+- Secrets (sender tokens, the ntfy subscriber's) are in
+  `./config.toml`, a `config_files` entry, never in the repo.
+
+## Invariants
+
+- The receiver host holds no credential that opens any other host, and
+  kvakk there needs no outbound credential at all. The watcher holds only
+  its own sender token for posting to the receiver and its SMTP login.
+- Tokens are issued, replaced and revoked by the owner by hand, in the
+  config. kvakk has no machinery for it.
+- Every post is authenticated, and a token is bound to one host name. A post
+  for another host is rejected and itself alerts. An unknown host is an
+  alert, never a new host.
+- Every accepted post is stored append-only before anything acts on it.
+- The only other API reachable from outside is the ntfy subscription the
+  owner's phone reads, behind its own read-only token.
+
+## Rules
+
+### General rules
+
+- Don't use gremlins! Em-dash, en-dash, strange quotes, whatever - they're all verboten.
+- Don't remind the user of the rules. They wrote them, so they know them.
+- The user can exempt you from any rule at any time.
+
+### Bash rules
+
+- Never read or write from `/tmp`. All data lives in the project.
+- Never run raw `cargo`, `curl`, `pkill`. Use `brokkr`.
+
+## Document folders
+
+The standing layout, across every project. Three live folders plus one retired,
+split by durability first, subject second.
+
+| Folder | Contents | Rule |
+|---|---|---|
+| `reference/` | Durable in-repo reference for anyone working on or with the code - how the thing is built and why: `architecture.md`, `technical-implementation-spec.md`, `performance.md` (the durable record of measured numbers over time), invariants, protocol contracts | Citable from source as a source of truth. What it says must be true. |
+| `docs/` | Durable in-repo documentation of how the thing is used - guides, CLI reference, the consumer-facing API surface. Sometimes exposed as a hand-edited VitePress gh-pages site | Same must-be-true rule. |
+| `notes/` | Transient - work items (`todo.md`), future plans, hypotheticals, bug reports, research, analysis. Things that will die | No truth guarantee. Nothing durable cites it. |
+| `plans/` | Retired | Plan documents are transient: they go in `notes/`. |
+
+`reference/` and `docs/` are both durable and both binding. The difference is
+subject, not audience: `reference/` covers how the thing is built and why - what
+you need in order to change it safely - while `docs/` covers how it is used. A
+developer or library consumer reads both. Where a project publishes a site,
+`docs/` is what gets published; the folder means the same thing either way.
+`notes/` is neither durable nor binding, which is the whole point of keeping it
+separate: a document that may be wrong must not sit where a document that must
+be right is expected.
+
+The dependency direction is therefore one-way. `notes/` may cite `docs/` and
+`reference/`; nothing durable may cite `notes/` - not a code comment, not
+`docs/`, not `reference/`. A code comment must carry its full context, because
+it outlives the note.
+
+**Root-level convention files are exempt.** `AGENTS.md`, `CLAUDE.md`,
+`README.md`, `LICENSE`, `CHANGELOG.md` and their kin are found by tooling and by
+convention at the repository root, and stay there. These folders govern
+documents we chose where to put, not files whose location is dictated.
+
+In `notes/`, `docs/` and `reference/` alike, avoid citing source line numbers -
+they drift fast.

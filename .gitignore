@@ -1,0 +1,16 @@
+# Agents
+.claude
+.codex
+.agents
+.maki
+
+# Rust
+target
+.test-scratch
+
+research
+
+# Runtime: deploy's config_files (secrets) and local_dirs
+/config.toml
+/data
+/.secrets

@@ -1,0 +1,796 @@
+//! Requirement R6's daily digest: per host its last fresh heartbeat, its
+//! current state, new events of an alerting or counted kind received in the 24 hours
+//! before the digest's slot (log clears listed with who cleared what, the
+//! contract's "Log-cleared events"), or "all quiet". It proves the whole
+//! chain works: the owner notices when it does not arrive.
+//!
+//! A digest is a decision made by the passage of time, stored like a
+//! silence: when a slot (daily, 06:00 UTC unless configured) has come due, the writer computes
+//! every value the digest reports from its index and commits a
+//! [`Record::Digest`]; the publication is rendered from that record alone
+//! ([`crate::text`] words it, [`crate::publish`] cuts it into
+//! publications). After downtime only the latest due slot gets a
+//! digest, which says how many were missed. Events count by kvakk's
+//! arrival, not their own time, so a backlog drained from a sender's queue
+//! counts on the day it was received.
+//!
+//! The count of requests without a known token lives in memory
+//! ([`crate::auth::Unauthorized`]); a digest reports it over the interval
+//! this process actually counted, stated in the digest.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::{
+    record::{Clear, Detail, Frame, HostDigest, Outcome, Record, StaffRow, Verdict},
+    rules::{self, Disposition, Kind, StateFinding},
+    time::{TICKS_PER_DAY as DAY, Ticks},
+};
+
+// Replay rebuilds digest history from stored posts under the running
+// slot (configured, `Timing::digest_at`) and the running KEEP and
+// CLEARS_MAX, so changing one can alter which slot is due and what future
+// digests show. A stored digest never changes. A changed slot keeps each
+// digest's meaning, the 24 hours before its slot: the first digest on the
+// new schedule can repeat part of a day the last one covered, or leave the
+// hours from the last old slot to 24 hours before the first new one in
+// neither, and the count of missed slots runs on the new schedule from the
+// last stored slot.
+
+/// The default slot, for tests written against it.
+#[cfg(test)]
+const AT: Ticks = crate::timing::DEFAULT.digest_at;
+
+/// How many log clears a digest lists per host (delivery.md, the daily
+/// digest). A window keeps no more details than this, live and on replay.
+const CLEARS_MAX: usize = 200;
+
+/// How many log clears one digest lists across every host. Their fields
+/// are cut at [`KEPT`], but the host summaries also take space and
+/// configuration does not bound the number of hosts.
+const CLEARS_TOTAL: usize = 1_000;
+
+// The clear lists alone always fit one frame. Host summaries also take
+// space, so the append guard still checks the full digest.
+const _: () = assert!(CLEARS_TOTAL * CLEAR_MAX_BYTES < crate::journal::MAX_PAYLOAD as usize);
+
+/// What the caller knows of one watched host when a digest is decided.
+pub(crate) struct Look {
+    /// Its configured display name, or its stored key if no longer
+    /// configured. Orders the hosts and so the clear allocation.
+    pub(crate) name: String,
+    pub(crate) silent: bool,
+    /// Its current heartbeat's findings, if one is current.
+    pub(crate) state: Option<Vec<StateFinding>>,
+}
+
+/// The due slot's window starts at most two days before an arrival.
+/// Round this cutoff down to keep whole windows.
+const KEEP: Ticks = 2 * DAY;
+
+// The needed window can begin as late as at - (2 * DAY - 1), just before
+// the next slot. Pruning rounds the cutoff down to a whole slot.
+// `at`, the daily slot, is validated to lie in [0, DAY).
+const _: () = assert!(KEEP > DAY + (DAY - 1));
+
+/// The latest slot at or before `t`, for slots `at` after midnight UTC.
+fn latest_slot(t: Ticks, at: Ticks) -> Ticks {
+    // The schedule calculation is in a wider type: a valid stored tick may
+    // be close enough to i64::MIN that subtracting the slot or rounding down
+    // would otherwise overflow. If its mathematical slot is out of range,
+    // keep the earliest representable tick as the saturated boundary.
+    let day = i128::from(DAY);
+    let at = i128::from(at);
+    let slot = (i128::from(t) - at).div_euclid(day) * day + at;
+    Ticks::try_from(slot).unwrap_or(Ticks::MIN)
+}
+
+pub(crate) const fn previous_slot(slot: Ticks) -> Ticks {
+    slot.saturating_sub(DAY)
+}
+
+/// What the store says a digest needs, rebuilt by replay through the same
+/// [`Recent::apply`] a live commit uses.
+pub(crate) struct Recent {
+    /// One history per host in the latest committed watch.
+    hosts: HashMap<String, HostRecent>,
+    last_slot: Option<Ticks>,
+    /// When the store's publication identity was written: the first kvakk
+    /// that could publish a digest. Stored, so a restart does not move it.
+    since: Option<Ticks>,
+    /// Each day's slot, after midnight UTC, as configured.
+    at: Ticks,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self::new(crate::timing::DEFAULT.digest_at)
+    }
+}
+
+#[derive(Default)]
+struct HostRecent {
+    last_fresh: Option<Ticks>,
+    // Keyed by window start, which is itself a scheduled slot.
+    windows: BTreeMap<Ticks, Window>,
+}
+
+#[derive(Default)]
+struct Window {
+    counts: BTreeMap<u8, u64>,
+    clears: Vec<Clear>,
+    /// Per staff account (the stored config entry): logons, reconnects.
+    staff: BTreeMap<String, (u64, u64)>,
+}
+
+impl Window {
+    fn count(&mut self, kind: Kind) {
+        let count = self.counts.entry(kind.code()).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    /// One staff logon (or a reconnect) under its stored account. The
+    /// accounts are the config's, bounded per host, so the map is too.
+    fn staff(&mut self, account: &str, reconnect: bool) {
+        let (logons, reconnects) = self.staff.entry(account.to_owned()).or_default();
+        let n = if reconnect { reconnects } else { logons };
+        *n = n.saturating_add(1);
+    }
+
+    // Keep the earliest details, with commit order breaking arrival ties.
+    fn keep_clear(&mut self, at: Ticks, event: impl FnOnce() -> Clear) {
+        let pos = self.clears.partition_point(|c| c.arrival <= at);
+        if pos < CLEARS_MAX {
+            if self.clears.len() == CLEARS_MAX {
+                self.clears.pop();
+            }
+            self.clears.insert(pos, event());
+        }
+    }
+}
+
+impl HostRecent {
+    fn prune(&mut self, at: Ticks, slot: Ticks) {
+        // Whole windows share counters. Keep a window that straddles the
+        // cutoff, including its prefix in case the clock goes back.
+        let first = latest_slot(at.saturating_sub(KEEP), slot);
+        while self
+            .windows
+            .first_key_value()
+            .is_some_and(|(&t, _)| t < first)
+        {
+            self.windows.pop_first();
+        }
+    }
+}
+
+impl Recent {
+    pub(crate) fn new(at: Ticks) -> Self {
+        Self {
+            hosts: HashMap::new(),
+            last_slot: None,
+            since: None,
+            at,
+        }
+    }
+
+    /// Folds one committed frame in.
+    pub(crate) fn apply(&mut self, frame: &Frame) {
+        let at = frame.arrival;
+        match &frame.record {
+            Record::Watch(hosts) => {
+                let mut previous = std::mem::take(&mut self.hosts);
+                for key in hosts {
+                    self.hosts
+                        .entry(key.clone())
+                        .or_insert_with(|| previous.remove(key).unwrap_or_default());
+                }
+            }
+            Record::Digest(d) => {
+                self.last_slot = Some(d.slot);
+                // The digest is already decided. Its committed arrival
+                // ages out idle hosts' history on replay as well as live.
+                for h in self.hosts.values_mut() {
+                    h.prune(at, self.at);
+                }
+            }
+            Record::Identity(_) => {
+                self.since.get_or_insert(at);
+            }
+            Record::Post(p) => {
+                let Outcome::Accepted { detail, .. } = &p.outcome else {
+                    return;
+                };
+                let Some(h) = self.hosts.get_mut(&p.host) else {
+                    return;
+                };
+                match detail {
+                    Detail::Heartbeat { fresh: true, .. } => h.last_fresh = Some(at),
+                    Detail::Heartbeat { .. } => {}
+                    Detail::Events(verdicts) => {
+                        let start = latest_slot(at, self.at);
+                        let mut listed = None;
+                        for (i, v) in verdicts.iter().enumerate() {
+                            let Verdict::New(e) = v else { continue };
+                            if e.kind.disposition() == Disposition::Store {
+                                continue;
+                            }
+                            let window = h.windows.entry(start).or_default();
+                            window.count(e.kind);
+                            if e.kind == Kind::StaffLogon
+                                && let Some(account) = &e.threat
+                            {
+                                window.staff(account, e.id == rules::RECONNECT);
+                            }
+                            if e.kind == Kind::LogCleared {
+                                window.keep_clear(at, || {
+                                    let list =
+                                        listed.get_or_insert_with(|| rules::event_list(&p.body));
+                                    clear(at, e.id, list.get(i))
+                                });
+                            }
+                        }
+                    }
+                }
+                h.prune(at, self.at);
+            }
+            _ => {}
+        }
+    }
+
+    /// The latest committed watch's host keys, including hosts yet to post.
+    pub(crate) fn watched(&self) -> impl Iterator<Item = &str> {
+        self.hosts.keys().map(String::as_str)
+    }
+
+    /// The slot a digest is due for at `at`, with how many slots before it
+    /// went without one. With no digest stored yet, the first is the first
+    /// slot after the publication identity was stored; none before that.
+    ///
+    /// The anchor (the last digest's slot, or before any the slot the
+    /// identity was stored in) lying ahead of the clock means the clock was
+    /// set back past it: a digest is due for the current slot at once,
+    /// with none counted as skipped, and the stored slot then follows the
+    /// clock. A date can so get a second digest; a missing one would be
+    /// worse, since the digest is the owner's proof the chain works. The
+    /// skipped count runs from the anchor, so after such a correction it can
+    /// include dates an earlier digest already covered.
+    pub(crate) fn due(&self, at: Ticks) -> Option<(Ticks, u32)> {
+        let slot = latest_slot(at, self.at);
+        let anchor = self
+            .last_slot
+            .or_else(|| self.since.map(|t| latest_slot(t, self.at)))?;
+        if anchor > at {
+            return Some((slot, 0));
+        }
+        // Equality stays covered by the anchor, matching the inclusive
+        // edge of the other deadlines. Only a strictly later slot is due.
+        (slot > anchor).then(|| {
+            // Count current schedule slots strictly between the anchor and
+            // this slot. A stored slot can predate a schedule change.
+            let skipped = (slot.abs_diff(latest_slot(anchor, self.at)) / DAY.unsigned_abs())
+                .saturating_sub(1);
+            (slot, u32::try_from(skipped).unwrap_or(u32::MAX))
+        })
+    }
+
+    /// Every host of the latest committed watch for a digest at `slot`,
+    /// each once, in byte order of display name then key. Log clears are
+    /// allocated in that order until [`CLEARS_TOTAL`] runs out. `look`
+    /// supplies what this history does not hold.
+    pub(crate) fn hosts(&self, slot: Ticks, look: impl Fn(&str) -> Look) -> Vec<HostDigest> {
+        let mut watched: Vec<(Look, &str)> = self.watched().map(|k| (look(k), k)).collect();
+        watched.sort_unstable_by(|(a, ka), (b, kb)| (&a.name, ka).cmp(&(&b.name, kb)));
+        let mut room = CLEARS_TOTAL;
+        watched
+            .into_iter()
+            .map(|(l, k)| {
+                let host = self.host(k, slot, l.silent, l.state, room);
+                room -= host.clears.len();
+                host
+            })
+            .collect()
+    }
+
+    /// One host's part of the digest for a scheduled `slot`. `clear_room`
+    /// is the remaining allowance across the digest.
+    fn host(
+        &self,
+        host: &str,
+        slot: Ticks,
+        silent: bool,
+        state: Option<Vec<StateFinding>>,
+        clear_room: usize,
+    ) -> HostDigest {
+        let h = self.hosts.get(host);
+        let window = h.and_then(|h| h.windows.get(&previous_slot(slot)));
+        let counts = window
+            .into_iter()
+            .flat_map(|w| &w.counts)
+            .filter_map(|(&code, &n)| {
+                Some((Kind::from_code(code)?, u32::try_from(n).unwrap_or(u32::MAX)))
+            })
+            .collect();
+        let clears: Vec<Clear> = window
+            .into_iter()
+            .flat_map(|w| &w.clears)
+            .take(clear_room)
+            .cloned()
+            .collect();
+        let total = window
+            .and_then(|w| w.counts.get(&Kind::LogCleared.code()))
+            .copied()
+            .unwrap_or(0);
+        let more = total.saturating_sub(u64::try_from(clears.len()).unwrap_or(u64::MAX));
+        let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let staff = window
+            .into_iter()
+            .flat_map(|w| &w.staff)
+            .map(|(account, &(logons, reconnects))| StaffRow {
+                account: account.clone(),
+                logons: n(logons),
+                reconnects: n(reconnects),
+            })
+            .collect();
+        HostDigest {
+            host: host.to_owned(),
+            last_fresh: h.and_then(|h| h.last_fresh),
+            silent,
+            state,
+            events: counts,
+            clears,
+            more_clears: n(more),
+            staff,
+        }
+    }
+}
+
+/// The characters of a field a digest keeps. Bounds the digest record.
+/// The renderer shows fewer ([`crate::text::SHOWN`], asserted there), so a
+/// cut value still shows as cut.
+pub(crate) const KEPT: usize = 201;
+
+/// Journal bytes per clear at the cut: arrival and ID, then three optional
+/// strings (a tag, a u32 byte length and up to four UTF-8 bytes per char).
+/// Tested against [`Frame::encode`].
+const CLEAR_MAX_BYTES: usize = 16 + 3 * (1 + 4 + 4 * KEPT);
+
+fn clear(arrival: Ticks, id: u64, event: Option<&serde_json::Value>) -> Clear {
+    let get = |name: &str| {
+        event
+            .and_then(|e| rules::field(e, name))
+            .map(|v| v.chars().take(KEPT).collect())
+    };
+    Clear {
+        arrival,
+        id,
+        user: get("SubjectUserName"),
+        channel: get("Channel"),
+        backup: get("BackupPath"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::TICKS_PER_HOUR;
+
+    const H: Ticks = TICKS_PER_HOUR;
+
+    /// The latest slot on the default schedule.
+    fn latest_slot(t: Ticks) -> Ticks {
+        super::latest_slot(t, AT)
+    }
+
+    #[test]
+    fn a_configured_slot_moves_the_schedule() {
+        let r = Recent {
+            last_slot: Some(AT),
+            ..Recent::new(18 * H)
+        };
+        // Under the new schedule the next slot is 18:00 the same day.
+        assert_eq!(r.due(17 * H), None);
+        assert_eq!(r.due(18 * H), Some((18 * H, 0)));
+        // A day later, the 18:00 slot of the first day counts as missed.
+        assert_eq!(r.due(DAY + 18 * H), Some((DAY + 18 * H, 1)));
+        assert_eq!(super::latest_slot(DAY + 17 * H, 18 * H), 18 * H);
+    }
+
+    #[test]
+    fn slots_fall_at_six_utc() {
+        assert_eq!(latest_slot(AT), AT);
+        assert_eq!(latest_slot(AT - 1), AT - DAY);
+        assert_eq!(latest_slot(AT + 23 * H), AT);
+    }
+
+    #[test]
+    fn slot_arithmetic_saturates_at_the_tick_boundaries() {
+        assert_eq!(latest_slot(Ticks::MIN), Ticks::MIN);
+        assert_eq!(previous_slot(Ticks::MIN), Ticks::MIN);
+
+        let at = Ticks::MIN + 2 * DAY;
+        let slot = latest_slot(at);
+        assert!(slot > Ticks::MIN && slot <= at);
+        let due = Recent {
+            last_slot: Some(Ticks::MIN),
+            ..Recent::default()
+        }
+        .due(at);
+        assert_eq!(due.map(|(due, _)| due), Some(slot));
+
+        let slot = latest_slot(Ticks::MAX);
+        assert!(Ticks::MAX - slot < DAY);
+    }
+
+    #[test]
+    fn the_first_slot_follows_the_start_and_missed_ones_are_counted() {
+        let mut r = Recent::default();
+        assert_eq!(r.due(AT + DAY), None);
+        r.since = Some(AT + H);
+        assert_eq!(r.due(AT + H), None);
+        assert_eq!(r.due(AT + DAY), Some((AT + DAY, 0)));
+        // Restarts do not move the baseline; a first slot missed counts.
+        assert_eq!(r.due(AT + 2 * DAY + H), Some((AT + 2 * DAY, 1)));
+        r.last_slot = Some(AT + DAY);
+        assert_eq!(r.due(AT + DAY + H), None);
+        assert_eq!(r.due(AT + 4 * DAY + H), Some((AT + 4 * DAY, 2)));
+    }
+
+    #[test]
+    fn a_clock_set_back_past_the_last_digest_gets_one_at_once() {
+        let mut r = Recent {
+            since: Some(AT + H),
+            last_slot: Some(AT + 100 * DAY),
+            ..Recent::default()
+        };
+        // Set back to before that slot: due now, nothing skipped.
+        assert_eq!(r.due(AT + 3 * DAY + H), Some((AT + 3 * DAY, 0)));
+        // Within the same slot, or after it: the usual rule.
+        assert_eq!(r.due(AT + 100 * DAY + H), None);
+        r.last_slot = Some(AT + 3 * DAY);
+        assert_eq!(r.due(AT + 3 * DAY + 2 * H), None);
+        assert_eq!(r.due(AT + 4 * DAY), Some((AT + 4 * DAY, 0)));
+    }
+
+    #[test]
+    fn skipped_slots_follow_the_current_schedule_after_an_old_slot() {
+        let mut r = Recent {
+            last_slot: Some(AT - H),
+            ..Recent::default()
+        };
+        assert_eq!(r.due(AT), Some((AT, 0)));
+        assert_eq!(r.due(AT + DAY), Some((AT + DAY, 1)));
+        r.last_slot = Some(AT + H);
+        assert_eq!(r.due(AT + H), None);
+        assert_eq!(r.due(AT + DAY), Some((AT + DAY, 0)));
+    }
+
+    #[test]
+    fn counted_kinds_count_and_stored_only_kinds_do_not() {
+        use crate::{
+            content::EventFacts,
+            record::{Dedup, Post},
+        };
+        let fact = |n: u8, kind| {
+            Verdict::New(EventFacts {
+                identity: [n; 32],
+                kind,
+                threat: None,
+                channel: "c".to_owned(),
+                provider: "p".to_owned(),
+                id: 1,
+            })
+        };
+        let mut r = Recent::default();
+        r.apply(&Frame {
+            seq: 0,
+            arrival: 0,
+            record: Record::Watch(vec!["qa".to_owned()]),
+            dedup: Dedup::default(),
+        });
+        r.apply(&Frame {
+            seq: 1,
+            arrival: H,
+            record: Record::Post(Post {
+                host: "qa".to_owned(),
+                endpoint: crate::content::Endpoint::Events,
+                digest: [0; 32],
+                outcome: Outcome::Accepted {
+                    id: "e".to_owned(),
+                    reused: false,
+                    findings: Vec::new(),
+                    detail: Detail::Events(vec![
+                        fact(1, Kind::IpBanBlockRule),
+                        fact(2, Kind::IpBanBlockRule),
+                        fact(3, Kind::DefenderBookkeeping),
+                        fact(4, Kind::LogonExcluded),
+                    ]),
+                },
+                body: b"{}".to_vec(),
+            }),
+            dedup: Dedup::default(),
+        });
+        let report = r.host("qa", AT, false, None, CLEARS_MAX);
+        assert_eq!(
+            report.events,
+            vec![(Kind::IpBanBlockRule, 2), (Kind::DefenderBookkeeping, 1)]
+        );
+    }
+
+    #[test]
+    fn staff_logons_count_per_account_with_reconnects_apart() {
+        use crate::{
+            content::EventFacts,
+            record::{Dedup, Post},
+        };
+        let staff = |n: u8, id: u64, account: &str| {
+            Verdict::New(EventFacts {
+                identity: [n; 32],
+                kind: Kind::StaffLogon,
+                threat: Some(account.to_owned()),
+                channel: "Security".to_owned(),
+                provider: "Microsoft-Windows-Security-Auditing".to_owned(),
+                id,
+            })
+        };
+        let mut r = Recent::default();
+        r.apply(&Frame {
+            seq: 0,
+            arrival: 0,
+            record: Record::Watch(vec!["srv002".to_owned()]),
+            dedup: Dedup::default(),
+        });
+        r.apply(&Frame {
+            seq: 1,
+            arrival: H,
+            record: Record::Post(Post {
+                host: "srv002".to_owned(),
+                endpoint: crate::content::Endpoint::Events,
+                digest: [0; 32],
+                outcome: Outcome::Accepted {
+                    id: "e".to_owned(),
+                    reused: false,
+                    findings: Vec::new(),
+                    detail: Detail::Events(vec![
+                        staff(1, 4624, "R\\userb"),
+                        staff(2, 4778, "R\\userb"),
+                        staff(3, 4778, "R\\userb"),
+                        staff(4, 4624, "R\\ops"),
+                    ]),
+                },
+                body: b"{}".to_vec(),
+            }),
+            dedup: Dedup::default(),
+        });
+        let report = r.host("srv002", AT, false, None, CLEARS_MAX);
+        assert_eq!(report.events, vec![(Kind::StaffLogon, 4)]);
+        let row = |account: &str, logons, reconnects| StaffRow {
+            account: account.to_owned(),
+            logons,
+            reconnects,
+        };
+        assert_eq!(
+            report.staff,
+            vec![row("R\\ops", 1, 0), row("R\\userb", 1, 2)]
+        );
+    }
+
+    #[test]
+    fn windows_follow_arrival_time_when_the_clock_goes_back() {
+        use crate::record::{Dedup, Digest, Post};
+
+        let mut r = Recent::default();
+        let body = br#"{"id":"e","host":"qa","sent":"2026-12-10T20:14:05Z","sender":"s","events":[{"channel":"Security","provider":"Microsoft-Windows-Eventlog","id":1102,"record":1,"time":"2026-12-10T20:14:03Z","level":4,"fields":[]}]}"#;
+        let prepared = crate::content::prepare(
+            crate::content::Endpoint::Events,
+            &crate::json::parse_object(body).expect("object"),
+            &crate::site::HostRules::default(),
+        );
+        let crate::content::Prepared::Accepted(a) = prepared else {
+            panic!("accepted")
+        };
+        let new: Vec<Verdict> = a.events.into_iter().flatten().map(Verdict::New).collect();
+        let watch = |seq, arrival, hosts| Frame {
+            seq,
+            arrival,
+            record: Record::Watch(hosts),
+            dedup: Dedup::default(),
+        };
+        r.apply(&watch(0, 0, vec!["qa".to_owned()]));
+        let frame = |seq: u64, arrival: Ticks| Frame {
+            seq,
+            arrival,
+            record: Record::Post(Post {
+                host: "qa".to_owned(),
+                endpoint: crate::content::Endpoint::Events,
+                digest: [0; 32],
+                outcome: Outcome::Accepted {
+                    id: format!("e{seq}"),
+                    reused: false,
+                    findings: Vec::new(),
+                    detail: Detail::Events(new.clone()),
+                },
+                body: body.to_vec(),
+            }),
+            dedup: Dedup::default(),
+        };
+        for (seq, at) in [(1, 0), (2, 36 * H), (3, 12 * H), (4, 66 * H)] {
+            r.apply(&frame(seq, at));
+        }
+        let starts: Vec<Ticks> = r.hosts["qa"].windows.keys().copied().collect();
+        assert_eq!(starts, vec![AT, AT + DAY, AT + 2 * DAY]);
+        let report = r.host("qa", AT + DAY, false, None, CLEARS_MAX);
+        assert_eq!(report.events, vec![(Kind::LogCleared, 1)]);
+        assert_eq!(report.clears[0].arrival, 12 * H);
+
+        r.apply(&watch(5, 66 * H, vec!["qa".to_owned(), "new".to_owned()]));
+        assert_eq!(r.hosts["qa"].windows.len(), 3);
+
+        // The host stops posting. A daily digest drops expired history
+        // while retaining entries exactly at the cutoff.
+        let digest = |seq, arrival| Frame {
+            seq,
+            arrival,
+            record: Record::Digest(Digest {
+                slot: latest_slot(arrival),
+                skipped: 0,
+                unauthorized: 0,
+                unauthorized_since: 0,
+                hosts: Vec::new(),
+            }),
+            dedup: Dedup::default(),
+        };
+        r.apply(&digest(6, 66 * H + KEEP));
+        assert_eq!(r.hosts["qa"].windows.len(), 1);
+        assert_eq!(r.hosts["qa"].windows[&(AT + 2 * DAY)].clears.len(), 1);
+        r.apply(&digest(7, AT + 5 * DAY));
+        assert!(r.hosts["qa"].windows.is_empty());
+
+        let at = AT + 5 * DAY;
+        r.apply(&frame(8, at));
+        assert_eq!(r.hosts["qa"].windows[&at].clears.len(), 1);
+        r.apply(&watch(9, at, vec!["new".to_owned()]));
+        r.apply(&frame(10, at));
+        assert!(!r.hosts.contains_key("qa"));
+        r.apply(&watch(11, at, vec!["qa".to_owned(), "new".to_owned()]));
+        assert!(r.hosts["qa"].windows.is_empty());
+    }
+
+    #[test]
+    fn clear_storm_keeps_the_earliest_details_and_counts_all_events() {
+        let mut r = Recent::default();
+        let h = r.hosts.entry("qa".to_owned()).or_default();
+        let window = h.windows.entry(AT).or_default();
+        for id in 0..CLEARS_MAX {
+            window.count(Kind::LogCleared);
+            window.keep_clear(AT + 1, || {
+                clear(AT + 1, u64::try_from(id).expect("test ID"), None)
+            });
+        }
+        window.count(Kind::LogCleared);
+        window.keep_clear(AT + 1, || panic!("a later tie cannot replace a detail"));
+        window.count(Kind::LogCleared);
+        window.keep_clear(AT, || clear(AT, 1102, None));
+        window.count(Kind::Logon);
+        assert_eq!(window.clears.len(), CLEARS_MAX);
+        assert_eq!(window.clears[0].arrival, AT);
+        assert_eq!(window.clears[1].id, 0);
+        assert_eq!(
+            window.clears.last().expect("clear").id,
+            u64::try_from(CLEARS_MAX - 2).expect("test ID")
+        );
+
+        let report = r.host("qa", AT + DAY, false, None, 1);
+        let total = u32::try_from(CLEARS_MAX + 2).expect("test count");
+        assert!(report.events.contains(&(Kind::LogCleared, total)));
+        assert!(report.events.contains(&(Kind::Logon, 1)));
+        assert_eq!(report.clears.len(), 1);
+        assert_eq!(report.more_clears, total - 1);
+        assert!(r.host("qa", AT, false, None, 1).events.is_empty());
+    }
+
+    #[test]
+    fn a_cut_clear_encodes_to_exactly_its_byte_bound() {
+        use crate::record::{Dedup, Digest};
+
+        let long = "\u{1F600}".repeat(KEPT + 5);
+        let event = serde_json::json!({"fields": [
+            ["SubjectUserName", long],
+            ["Channel", long],
+            ["BackupPath", long],
+        ]});
+        let cut = clear(1, 1102, Some(&event));
+        for field in [&cut.user, &cut.channel, &cut.backup] {
+            let field = field.as_deref().expect("field kept");
+            assert_eq!(field.chars().count(), KEPT);
+            assert_eq!(field.len(), 4 * KEPT);
+        }
+        let encoded = |clears: Vec<Clear>| {
+            let frame = Frame {
+                seq: 1,
+                arrival: 1,
+                record: Record::Digest(Digest {
+                    slot: AT,
+                    skipped: 0,
+                    unauthorized: 0,
+                    unauthorized_since: 0,
+                    hosts: vec![HostDigest {
+                        host: "qa".to_owned(),
+                        last_fresh: None,
+                        silent: false,
+                        state: None,
+                        events: Vec::new(),
+                        clears,
+                        more_clears: 0,
+                        staff: Vec::new(),
+                    }],
+                }),
+                dedup: Dedup::default(),
+            };
+            frame.encode(usize::MAX).expect("encodes").len()
+        };
+        assert_eq!(encoded(vec![cut]) - encoded(Vec::new()), CLEAR_MAX_BYTES);
+    }
+
+    #[test]
+    fn clears_are_allocated_by_display_name_then_key() {
+        let mut r = Recent::default();
+        for (key, n) in [("a", CLEARS_MAX), ("b", CLEARS_MAX), ("c", 1)] {
+            let window = r
+                .hosts
+                .entry(key.to_owned())
+                .or_default()
+                .windows
+                .entry(AT)
+                .or_default();
+            for id in 0..n {
+                window.count(Kind::LogCleared);
+                window.keep_clear(AT, || clear(AT, u64::try_from(id).expect("test ID"), None));
+            }
+        }
+        for key in ["d", "e", "f", "g"] {
+            let window = r
+                .hosts
+                .entry(key.to_owned())
+                .or_default()
+                .windows
+                .entry(AT)
+                .or_default();
+            for id in 0..CLEARS_MAX {
+                window.count(Kind::LogCleared);
+                window.keep_clear(AT, || clear(AT, u64::try_from(id).expect("test ID"), None));
+            }
+        }
+        // "c" is named first, "a" and "b" share a name and fall back to key.
+        let name = |k: &str| match k {
+            "c" => "A".to_owned(),
+            "a" | "b" => "B".to_owned(),
+            k => format!("C{k}"),
+        };
+        let hosts = r.hosts(AT + DAY, |k| Look {
+            name: name(k),
+            silent: false,
+            state: None,
+        });
+        let order: Vec<(&str, usize)> = hosts
+            .iter()
+            .map(|h| (h.host.as_str(), h.clears.len()))
+            .collect();
+        let spent: usize = order.iter().map(|&(_, n)| n).sum();
+        assert_eq!(spent, CLEARS_TOTAL);
+        assert_eq!(
+            &order[..3],
+            &[("c", 1), ("a", CLEARS_MAX), ("b", CLEARS_MAX)]
+        );
+        // The budget runs out inside "f"; "g" after it lists none.
+        let f = CLEARS_TOTAL - 1 - 4 * CLEARS_MAX;
+        assert_eq!(&order[5..], &[("f", f), ("g", 0)]);
+        assert_eq!(
+            hosts[5].more_clears,
+            u32::try_from(CLEARS_MAX - f).expect("count")
+        );
+        assert_eq!(
+            hosts[6].more_clears,
+            u32::try_from(CLEARS_MAX).expect("count")
+        );
+    }
+}

@@ -1,0 +1,488 @@
+//! What ingest reads out of a post body: the envelope, and the content as far
+//! as the sender contract's "The answers" steps 6 and 7 need it. A pure
+//! function of the body and the logon exclusions read at start
+//! ([`crate::logins`]); the ordered decisions (retries, repeats, freshness)
+//! are [`crate::ledger`]'s.
+//!
+//! Every problem found has a stable numeric code, because the code is written
+//! into the store with the post (see [`crate::record`]) and must mean the
+//! same thing to every later kvakk that reads it.
+
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    contract,
+    rules::{self, Kind, MailFailed, Reading, Sample},
+    site::HostRules,
+    time::{self, Ticks},
+};
+
+crate::record::stored_codes! {
+/// The two ingest paths, `POST /v1/<endpoint>`.
+/// The discriminant is the stored code ([`crate::record`] pins it).
+#[derive(Hash)]
+enum Endpoint: u8, inventory ENDPOINTS {
+    Events = 1,
+    Heartbeat = 2,
+}
+}
+
+impl Endpoint {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Heartbeat => "heartbeat",
+        }
+    }
+
+    pub(crate) fn path(self) -> String {
+        format!("{}{}", contract::API_PREFIX, self.name())
+    }
+}
+
+crate::record::stored_codes! {
+/// A stored content violation. Codes are stable.
+enum Problem: u16, inventory ALL {
+    Id = 1,
+    Sent = 2,
+    Sender = 3,
+    Events = 10,
+    EventsEmpty = 11,
+    TooManyEvents = 12,
+    EventNotObject = 13,
+    EventChannel = 14,
+    EventProvider = 15,
+    EventId = 16,
+    EventRecord = 17,
+    EventTime = 18,
+    EventLevel = 19,
+    EventMessage = 20,
+    EventFields = 21,
+    Queue = 30,
+    Rejected = 31,
+    Defender = 32,
+    Mail = 33,
+    MailFailed = 34,
+}
+}
+
+impl Problem {
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::Id => "id is missing or not 1 to 64 of A-Z, a-z, 0-9, - and _",
+            Self::Sent => "sent is missing or not an RFC 3339 UTC time",
+            Self::Sender => "sender is missing or not a string",
+            Self::Events => "events is missing or not an array",
+            Self::EventsEmpty => "events is empty",
+            Self::TooManyEvents => "events exceeds the per-post event limit",
+            Self::EventNotObject => "an event is not an object",
+            Self::EventChannel => "an event's channel is missing or not a string",
+            Self::EventProvider => "an event's provider is missing or not a string",
+            Self::EventId => "an event's id is missing or not a non-negative integer",
+            Self::EventRecord => "an event's record is missing or not a non-negative integer",
+            Self::EventTime => "an event's time is missing or not an RFC 3339 UTC time",
+            Self::EventLevel => "an event's level is missing or not a non-negative integer",
+            Self::EventMessage => "an event's message is not a string",
+            Self::EventFields => "an event's fields is not an array of [name, value] strings",
+            Self::Queue => "queue is missing or not a non-negative integer",
+            Self::Rejected => "rejected is missing or not a non-negative integer",
+            Self::Defender => "defender is malformed",
+            Self::Mail => "mail is not ok, check-ok, check-failed or send-failed",
+            Self::MailFailed => {
+                "mail_failed is not an array of check-failed and send-failed, each at most once"
+            }
+        }
+    }
+}
+
+/// A problem and, for one inside an `events` entry, that entry's position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Finding {
+    pub(crate) problem: Problem,
+    pub(crate) event: Option<u32>,
+}
+
+/// An event's identity for the contract's duplicate rule: a SHA-256 over
+/// `channel`, `record`, `time` (as ticks), `provider`, `id`, `level` and
+/// `fields` in order, every string length-prefixed. Version 1 of this
+/// encoding; the digest is stored, so changing it needs a new version.
+pub(crate) type Identity = [u8; 32];
+
+/// A conforming event: its identity, what rules recognise it as, and the
+/// rest of its R5 dedup key (channel, provider and event ID), stored so the
+/// key never needs the body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EventFacts {
+    pub(crate) identity: Identity,
+    pub(crate) kind: Kind,
+    pub(crate) threat: Option<String>,
+    pub(crate) channel: String,
+    pub(crate) provider: String,
+    pub(crate) id: u64,
+}
+
+/// A body read against the contract.
+pub(crate) enum Prepared {
+    /// Step 6 failed: these envelope fields are wrong.
+    Refused(Vec<Problem>),
+    Accepted(Accepted),
+}
+
+pub(crate) struct Accepted {
+    pub(crate) id: String,
+    pub(crate) sent: Ticks,
+    /// Step 7: everything in the content that breaks the contract.
+    pub(crate) findings: Vec<Finding>,
+    /// For `events`: each entry in order, its facts if it conforms.
+    pub(crate) events: Vec<Option<EventFacts>>,
+    /// For `heartbeat`: its values, each read on its own.
+    pub(crate) sample: Option<Sample>,
+}
+
+/// Reads the envelope and, if it holds, the content.
+pub(crate) fn prepare(
+    endpoint: Endpoint,
+    body: &Map<String, Value>,
+    rules: &HostRules,
+) -> Prepared {
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s));
+    let sent = body
+        .get("sent")
+        .and_then(Value::as_str)
+        .and_then(time::parse);
+    let sender_ok = body.get("sender").is_some_and(Value::is_string);
+    let (Some(id), Some(sent), true) = (id, sent, sender_ok) else {
+        let mut problems = Vec::new();
+        if id.is_none() {
+            problems.push(Problem::Id);
+        }
+        if sent.is_none() {
+            problems.push(Problem::Sent);
+        }
+        if !sender_ok {
+            problems.push(Problem::Sender);
+        }
+        return Prepared::Refused(problems);
+    };
+    let mut accepted = Accepted {
+        id: id.to_owned(),
+        sent,
+        findings: Vec::new(),
+        events: Vec::new(),
+        sample: None,
+    };
+    match endpoint {
+        Endpoint::Events => events(body, &mut accepted, rules),
+        Endpoint::Heartbeat => {
+            accepted.sample = Some(heartbeat(body, &mut accepted.findings));
+        }
+    }
+    Prepared::Accepted(accepted)
+}
+
+/// SHA-256 of a body, the retry key's stand-in for its bytes.
+pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// protocol.md "The envelope": `id` is 1 to 64 base64url characters. The
+/// bound has this one consumer, so it stays here rather than in contract.rs.
+fn valid_id(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(contract::is_base64url_byte)
+}
+
+fn post_level(findings: &mut Vec<Finding>, problem: Problem) {
+    findings.push(Finding {
+        problem,
+        event: None,
+    });
+}
+
+/// Every entry is read on its own, past [`contract::EVENTS_MAX`] too: the contract has
+/// the rest of a post used as far as it conforms.
+fn events(body: &Map<String, Value>, out: &mut Accepted, rules: &HostRules) {
+    let Some(list) = body.get("events").and_then(Value::as_array) else {
+        post_level(&mut out.findings, Problem::Events);
+        return;
+    };
+    if list.is_empty() {
+        post_level(&mut out.findings, Problem::EventsEmpty);
+    }
+    if list.len() > contract::EVENTS_MAX {
+        post_level(&mut out.findings, Problem::TooManyEvents);
+    }
+    for (i, entry) in list.iter().enumerate() {
+        match facts(entry, rules) {
+            Ok(id) => out.events.push(Some(id)),
+            Err(problem) => {
+                out.events.push(None);
+                out.findings.push(Finding {
+                    problem,
+                    event: Some(u32::try_from(i).unwrap_or(u32::MAX)),
+                });
+            }
+        }
+    }
+}
+
+fn facts(entry: &Value, rules: &HostRules) -> Result<EventFacts, Problem> {
+    let e = entry.as_object().ok_or(Problem::EventNotObject)?;
+    let text = |name, p| e.get(name).and_then(Value::as_str).ok_or(p);
+    let int = |name, p| e.get(name).and_then(Value::as_u64).ok_or(p);
+    let channel = text("channel", Problem::EventChannel)?;
+    let provider = text("provider", Problem::EventProvider)?;
+    let id = int("id", Problem::EventId)?;
+    let record = int("record", Problem::EventRecord)?;
+    let level = int("level", Problem::EventLevel)?;
+    let time =
+        text("time", Problem::EventTime).and_then(|t| time::parse(t).ok_or(Problem::EventTime))?;
+    if e.get("message").is_some_and(|m| !m.is_string()) {
+        return Err(Problem::EventMessage);
+    }
+    let fields = fields(e.get("fields")).ok_or(Problem::EventFields)?;
+    let mut h = Sha256::new();
+    h.update([1u8]);
+    put(&mut h, channel);
+    h.update(record.to_le_bytes());
+    h.update(time.to_le_bytes());
+    put(&mut h, provider);
+    h.update(id.to_le_bytes());
+    h.update(level.to_le_bytes());
+    h.update((fields.len() as u64).to_le_bytes());
+    for (name, value) in &fields {
+        put(&mut h, name);
+        put(&mut h, value);
+    }
+    let (kind, threat) = crate::rules::classify(channel, provider, id, &fields, rules);
+    Ok(EventFacts {
+        identity: h.finalize().into(),
+        kind,
+        threat,
+        channel: channel.to_owned(),
+        provider: provider.to_owned(),
+        id,
+    })
+}
+
+fn put(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn fields(v: Option<&Value>) -> Option<Vec<(&str, &str)>> {
+    let list = v?.as_array()?;
+    list.iter().map(rules::field_pair).collect()
+}
+
+fn heartbeat(body: &Map<String, Value>, findings: &mut Vec<Finding>) -> Sample {
+    let queue = body.get("queue").and_then(Value::as_u64);
+    if queue.is_none() {
+        post_level(findings, Problem::Queue);
+    }
+    let rejected = body.get("rejected").and_then(Value::as_u64);
+    if rejected.is_none() {
+        post_level(findings, Problem::Rejected);
+    }
+    let defender = body.get("defender").map_or(Reading::Absent, reading);
+    if defender == Reading::Malformed {
+        post_level(findings, Problem::Defender);
+    }
+    // Absent is no reading; present, it must be one of the known values.
+    let mail = body
+        .get("mail")
+        .map(|m| m.as_str().and_then(contract::Mail::parse));
+    if mail == Some(None) {
+        post_level(findings, Problem::Mail);
+    }
+    let mail_failed = match body.get("mail_failed").map(mail_failed) {
+        None => MailFailed::default(),
+        Some(Some(m)) => m,
+        Some(None) => {
+            post_level(findings, Problem::MailFailed);
+            MailFailed::default()
+        }
+    };
+    Sample {
+        queue,
+        rejected,
+        defender,
+        mail: mail.flatten(),
+        mail_failed,
+    }
+}
+
+/// `mail_failed`: an array naming each failed kind at most once; anything
+/// else is malformed as a whole and judged as absent.
+fn mail_failed(v: &Value) -> Option<MailFailed> {
+    let mut out = MailFailed::default();
+    for kind in v.as_array()? {
+        let seen = match kind.as_str().and_then(contract::Mail::parse)? {
+            contract::Mail::CheckFailed => &mut out.check,
+            contract::Mail::SendFailed => &mut out.send,
+            contract::Mail::Ok | contract::Mail::CheckOk => return None,
+        };
+        if std::mem::replace(seen, true) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Either `error` alone (of the known fields) or all five state fields;
+/// anything else is malformed as a whole.
+fn reading(d: &Value) -> Reading {
+    let Some(d) = d.as_object() else {
+        return Reading::Malformed;
+    };
+    const STATE: [&str; 5] = ["realtime", "behavior", "tamper", "signatures", "threats"];
+    if let Some(error) = d.get("error") {
+        return if error.is_string() && STATE.iter().all(|k| !d.contains_key(*k)) {
+            Reading::Error
+        } else {
+            Reading::Malformed
+        };
+    }
+    let flag = |k| d.get(k).and_then(Value::as_bool);
+    let signatures = d
+        .get("signatures")
+        .and_then(Value::as_str)
+        .and_then(time::parse);
+    let threats = d.get("threats").and_then(Value::as_u64);
+    match (
+        flag("realtime"),
+        flag("behavior"),
+        flag("tamper"),
+        signatures,
+        threats,
+    ) {
+        (Some(realtime), Some(behavior), Some(tamper), Some(signatures), Some(threats)) => {
+            Reading::State {
+                realtime,
+                behavior,
+                tamper,
+                signatures,
+                threats,
+            }
+        }
+        _ => Reading::Malformed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse_object;
+
+    fn prep(endpoint: Endpoint, body: &str) -> Prepared {
+        prepare(
+            endpoint,
+            &parse_object(body.as_bytes()).expect("object"),
+            &HostRules::default(),
+        )
+    }
+
+    const EVENT: &str = r#"{"channel":"Security","provider":"P","id":1102,"record":5,
+        "time":"2026-12-10T20:14:03.1234567Z","level":4,"message":"m",
+        "fields":[["SubjectUserName","x"],["a","b"]]}"#;
+
+    fn events_body(events: &str) -> String {
+        format!(
+            r#"{{"id":"a-1","host":"qa","sent":"2026-12-10T20:14:05Z","sender":"s","events":[{events}]}}"#
+        )
+    }
+
+    #[test]
+    fn a_bad_envelope_names_each_field() {
+        let Prepared::Refused(p) = prep(Endpoint::Events, r#"{"host":"qa","id":"a b","sent":"x"}"#)
+        else {
+            panic!("refused expected");
+        };
+        assert_eq!(p, vec![Problem::Id, Problem::Sent, Problem::Sender]);
+    }
+
+    #[test]
+    fn identity_ignores_message_and_unknown_fields() {
+        let other = EVENT.replace(r#""message":"m""#, r#""message":"n","extra":1"#);
+        let Prepared::Accepted(a) =
+            prep(Endpoint::Events, &events_body(&format!("{EVENT},{other}")))
+        else {
+            panic!("accepted expected");
+        };
+        assert!(a.findings.is_empty());
+        assert_eq!(a.events.len(), 2);
+        assert_eq!(a.events[0], a.events[1]);
+        assert!(a.events[0].is_some());
+    }
+
+    #[test]
+    fn identity_sees_field_order_and_time() {
+        let swapped = EVENT.replace(
+            r#"[["SubjectUserName","x"],["a","b"]]"#,
+            r#"[["a","b"],["SubjectUserName","x"]]"#,
+        );
+        let later = EVENT.replace("03.1234567Z", "03.1234568Z");
+        let same_time = EVENT.replace("03.1234567Z", "03.123456700Z");
+        let Prepared::Accepted(a) = prep(
+            Endpoint::Events,
+            &events_body(&format!("{EVENT},{swapped},{later},{same_time}")),
+        ) else {
+            panic!("accepted expected");
+        };
+        assert_ne!(a.events[0], a.events[1]);
+        assert_ne!(a.events[0], a.events[2]);
+        assert_eq!(a.events[0], a.events[3]);
+    }
+
+    #[test]
+    fn a_bad_event_is_found_and_the_rest_used() {
+        let bad = EVENT.replace(r#""record":5"#, r#""record":-5"#);
+        let Prepared::Accepted(a) = prep(Endpoint::Events, &events_body(&format!("{bad},{EVENT}")))
+        else {
+            panic!("accepted expected");
+        };
+        assert_eq!(
+            a.findings,
+            vec![Finding {
+                problem: Problem::EventRecord,
+                event: Some(0)
+            }]
+        );
+        assert!(a.events[0].is_none());
+        assert!(a.events[1].is_some());
+    }
+
+    #[test]
+    fn heartbeat_defender_shapes() {
+        let hb = |defender: &str| {
+            let body = format!(
+                r#"{{"id":"h","host":"qa","sent":"2026-12-10T20:15:00Z","sender":"s","queue":0,"rejected":0{defender}}}"#
+            );
+            match prep(Endpoint::Heartbeat, &body) {
+                Prepared::Accepted(a) => a.findings,
+                Prepared::Refused(_) => panic!("accepted expected"),
+            }
+        };
+        assert!(hb("").is_empty());
+        assert!(hb(r#","defender":{"error":"x"}"#).is_empty());
+        let full = r#","defender":{"realtime":true,"behavior":true,"tamper":false,"signatures":"2026-12-10T04:02:11Z","threats":0}"#;
+        assert!(hb(full).is_empty());
+        assert_eq!(hb(r#","defender":{"error":"x","threats":0}"#).len(), 1);
+        assert_eq!(hb(r#","defender":{"realtime":true}"#).len(), 1);
+    }
+
+    #[test]
+    fn problem_codes_round_trip() {
+        for &p in ALL {
+            assert_eq!(Problem::from_code(p.code()), Some(p));
+        }
+        assert_eq!(Problem::from_code(0), None);
+        for &e in ENDPOINTS {
+            assert_eq!(Endpoint::from_code(e.code()), Some(e));
+        }
+        assert_eq!(Endpoint::from_code(0), None);
+    }
+}

@@ -1,0 +1,408 @@
+//! kvakk: receives security alerts from the servers and gets them to the
+//! owner. What it must do is reference/requirements.md; the wire contract
+//! with its senders is reference/protocol.md.
+//!
+//! It runs as a `rust` project under deploy on the receiver host, in `current/`:
+//! `./config.toml` is its config ([`config`]), `./data` its runtime data
+//! ([`data`]) and its append-only store ([`journal`]), `$PORT` its loopback
+//! port behind Caddy ([`server`], whose every request [`ingest`] answers;
+//! the owner's phone subscribes there to what [`publish`] renders, through
+//! [`subscribe`]), and
+//! `~/.restart-requested` or SIGTERM its cue to exit ([`shutdown`]).
+//! `kvakk --status` is deploy's `status_command` ([`status`]).
+//!
+//! The same binary is the watcher on another host (requirements R9) as `kvakk
+//! --watcher`, rooted in [`watcher::dir`] rather than the working directory
+//! ([`watcher`]); `kvakk deploy` restarts that watcher after the installer
+//! installs a new build ([`deploy`]). The command line names the role and
+//! with it the root ([`data::Root`]); a config of the other role there is
+//! refused before anything is locked or opened.
+
+// Abstract notification sockets, flock-style locks and Unix signals are
+// Linux facilities; elsewhere kvakk would build and then fail at runtime.
+#[cfg(not(target_os = "linux"))]
+compile_error!("kvakk runs only on Linux");
+
+mod auth;
+mod config;
+mod content;
+mod contract;
+mod data;
+mod deadman;
+mod dedup;
+mod defect;
+mod deploy;
+mod digest;
+mod entropy;
+mod ingest;
+mod journal;
+mod json;
+mod ledger;
+mod log;
+mod logins;
+mod numbers;
+mod publish;
+mod record;
+mod rules;
+mod server;
+mod settings;
+mod shutdown;
+mod site;
+mod status;
+mod subscribe;
+mod sysmon;
+mod text;
+mod time;
+mod timing;
+mod watcher;
+
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
+
+/// Maximum number of commands waiting for the store thread. Only `Post`
+/// commands carry a body permit; ingress's body semaphore bounds those bytes.
+const WRITER_QUEUE: usize = 64;
+
+/// How often an idle store thread checks the dead-man's deadlines.
+const TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The daemon's fatal error goes to its log; `kvakk deploy` and usage are
+/// command-line output, read by a person or by an install hook.
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => daemon(Role::Receiver),
+        [a] if a == "--watcher" => daemon(Role::Watcher),
+        [a] if a == "--status" => status::print(Role::Receiver),
+        [a, b] if a == "--status" && b == "--watcher" => status::print(Role::Watcher),
+        [a] if a == "deploy" => match deploy::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => cli_error(&format!("kvakk deploy: {e}"), ExitCode::FAILURE),
+        },
+        _ => cli_error(
+            "usage: kvakk [--watcher | --status [--watcher] | deploy]",
+            ExitCode::from(2),
+        ),
+    }
+}
+
+fn daemon(role: Role) -> ExitCode {
+    match run(role) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log::error!("kvakk", "{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Which daemon a command line asks for, and so where its root is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Rooted in the working directory: deploy's `current/`.
+    Receiver,
+    /// Rooted in [`watcher::dir`] under `HOME`.
+    Watcher,
+}
+
+impl Role {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Receiver => "receiver",
+            Self::Watcher => "watcher",
+        }
+    }
+
+    /// Resolves this role's root, once per invocation.
+    fn root(self) -> Result<data::Root, String> {
+        match self {
+            Self::Receiver => data::Root::current(),
+            Self::Watcher => data::Root::at(&watcher::dir(&shutdown::home()?)),
+        }
+    }
+
+    /// The refusal for a config of the other role at `root`.
+    fn mismatch(self, root: &data::Root) -> String {
+        match self {
+            Self::Receiver => format!(
+                "{} is a watcher config; run the watcher as kvakk --watcher",
+                root.config().display()
+            ),
+            Self::Watcher => format!(
+                "{} is a receiver config; the watcher's directory holds a watcher config",
+                root.config().display()
+            ),
+        }
+    }
+}
+
+/// A command-line mode's error, as plain stderr text: not a log record.
+#[allow(clippy::print_stderr)]
+fn cli_error(text: &str, code: ExitCode) -> ExitCode {
+    eprintln!("{text}");
+    code
+}
+
+/// Wakes the store thread so the dead-man's deadlines are checked while no
+/// post arrives. A tick already queued is enough, so a busy writer never
+/// sees them pile up; every command checks the deadlines anyway.
+async fn tick(tx: tokio::sync::mpsc::Sender<ledger::Command>) {
+    let mut every = tokio::time::interval(TICK);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+            tx.try_send(ledger::Command::Tick)
+        {
+            return;
+        }
+    }
+}
+
+/// Runs the role the command line named (the watcher is R9), refusing a
+/// config of the other role at its root.
+fn run(role: Role) -> Result<(), String> {
+    let root = role.root()?;
+    match (role, config::Mode::load(&root.config())?) {
+        (Role::Receiver, config::Mode::Receiver(config)) => receive(&root, &config),
+        (Role::Watcher, config::Mode::Watcher(config)) => watcher::run(root, &config),
+        _ => Err(role.mismatch(&root)),
+    }
+}
+
+/// Resolves the receiver's deploy inputs once, at startup.
+fn receiver_settings() -> Result<(PathBuf, u16), String> {
+    let home = shutdown::home()?;
+    let text = std::env::var("PORT").map_err(|_| "PORT is not set".to_owned())?;
+    let port = match text.parse::<u16>() {
+        Ok(port) if port != 0 => port,
+        _ => return Err("PORT is not a port number from 1 to 65535".to_owned()),
+    };
+    Ok((home.join(shutdown::FLAG), port))
+}
+
+/// Opens the store and replays it: the index, and what replay publishes
+/// again, the publications of the frames within retention, rendered as
+/// they replay (ids follow once the identity is known), at most as many as
+/// the log holds.
+fn replay(
+    root: &data::Root,
+    hosts: &std::collections::HashMap<String, ledger::HostView>,
+    timing: timing::Timing,
+) -> Result<(journal::Journal, ledger::Index, publish::Replayed), String> {
+    let mut index = ledger::Index::new(timing);
+    let mut frames = 0u64;
+    let name = |key: &str| {
+        hosts
+            .get(key)
+            .map_or(key, |host| host.name.as_str())
+            .to_owned()
+    };
+    let mut retained = publish::Replay::new();
+    let store_path = root.file(data::DataFile::Store);
+    let journal = journal::Journal::open(&store_path, |f| {
+        index.apply(&f)?;
+        frames += 1;
+        retained.frame(&f, &name);
+        Ok(())
+    })?;
+    log::info!(
+        "store",
+        "{frames} records replayed from {}, {} bytes",
+        store_path.display(),
+        journal.end()
+    );
+    Ok((journal, index, retained.finish()))
+}
+
+/// Runs the writer on its own thread. `gone` is signalled once the writer and
+/// its receiver are dropped.
+fn spawn_store(
+    writer: ledger::Writer,
+    rx: tokio::sync::mpsc::Receiver<ledger::Command>,
+    gone: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("store".to_owned())
+        .spawn(move || {
+            // Request tasks, the ticker, and startup hold senders while
+            // serving. A panic loses the sole writer and can leave a
+            // stored frame unpublished.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || writer.run(rx)))
+                .is_err()
+            {
+                // The unit deploy writes has Restart=always, so
+                // systemd starts kvakk again.
+                log::error!(
+                    "store",
+                    "store thread panicked; exiting for journal recovery"
+                );
+                std::process::exit(1);
+            }
+            // The writer and its receiver are dropped: the store's work
+            // is over, and shutdown waits only for this. A send error means
+            // nobody waits any more.
+            if let Some(gone) = gone {
+                gone.send(()).ok();
+            }
+        })
+        .map(drop)
+        .map_err(|e| format!("cannot start the store thread: {e}"))
+}
+
+/// Starts the receiver and serves until told to stop.
+fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
+    let (flag, port) = receiver_settings()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the runtime: {e}"))?;
+    let stop = {
+        let _entered = runtime.enter();
+        shutdown::watch_restart(flag).map_err(|e| format!("cannot watch signals: {e}"))?
+    };
+    if *stop.borrow() {
+        return Ok(());
+    }
+    let _lock = data::lock(root)?;
+    if *stop.borrow() {
+        return Ok(());
+    }
+    let hosts = host_views(config);
+    let (journal, index, retained) = replay(root, &hosts, config.timing())?;
+    if *stop.borrow() {
+        return Ok(());
+    }
+    let health = Arc::new(ledger::StoreHealth::default());
+    let outbox = Arc::new(publish::Outbox::default());
+    let unauthorized = Arc::new(auth::Unauthorized::default());
+    let (tx, rx) = tokio::sync::mpsc::channel(WRITER_QUEUE);
+    let links = ledger::Links {
+        health: Arc::clone(&health),
+        outbox: Arc::clone(&outbox),
+        unauthorized: Arc::clone(&unauthorized),
+    };
+    let writer = ledger::Writer::new(journal, index, links, hosts, retained);
+    let (gone_tx, gone) = tokio::sync::oneshot::channel::<()>();
+    let mut gone_tx = Some(gone_tx);
+    let mut spawned = false;
+    let serving = runtime.block_on(async {
+        let listeners = server::bind(port).await?;
+        if *stop.borrow() {
+            return Ok(true);
+        }
+        let gone_tx = gone_tx.take();
+        spawn_store(writer, rx, gone_tx)?;
+        spawned = true;
+        // The watched hosts are stored only once kvakk is sure to serve, and
+        // before it does, so no post is decided against the old set. Once
+        // Start is queued, wait for the writer even if shutdown is requested.
+        let (done, started) = tokio::sync::oneshot::channel();
+        tx.send(ledger::Command::Start { done })
+            .await
+            .map_err(|_| "the store thread is gone".to_owned())?;
+        started
+            .await
+            .map_err(|_| "the store thread is gone".to_owned())??;
+        if *stop.borrow() {
+            return Ok(true);
+        }
+        tokio::spawn(publish::log(Arc::clone(&outbox)));
+        let ingest = Arc::new(ingest::Ingest::new(
+            auth::Auth::new(config),
+            ingest::Shared {
+                unauthorized: Arc::clone(&unauthorized),
+                writer: tx.clone(),
+                health,
+                outbox,
+                stop: stop.clone(),
+                rules: config.rules().clone(),
+            },
+        ));
+        tokio::spawn(tick(tx.clone()));
+        server::serve(listeners, config.hosts().len(), ingest, &unauthorized, stop).await
+    });
+    let gone = spawned.then_some(gone);
+    let stopped = stop_writer(runtime, &tx, gone);
+    let clean = match serving {
+        Ok(clean) => clean,
+        Err(error) if stopped => return Err(error),
+        Err(error) => {
+            // `_lock` is still held: returning would release it while the
+            // writer may yet append.
+            log::error!("kvakk", "{error}");
+            std::process::exit(1)
+        }
+    };
+    if !clean {
+        log::warning!(
+            "shutdown",
+            "stopped with connections still open after the drain deadline"
+        );
+        std::process::exit(1)
+    }
+    if !stopped {
+        std::process::exit(1)
+    }
+    log::info!("shutdown", "stopped");
+    std::process::exit(0)
+}
+
+/// Every exit after serving starts goes through here. The writer stop and
+/// runtime teardown share one [`server::STOP_WAIT`] window, subject to
+/// synchronous stderr writes (see [`log`]). A drain that came back clean says only
+/// that the HTTP connections finished: a request that met its answer
+/// deadline can leave a post queued, and a live one after an unclean drain
+/// can still be queueing. So a stop is queued behind what is already
+/// accepted, and the store thread's `gone`, sent once the writer and its
+/// receiver are dropped, is awaited until the deadline. What the window
+/// leaves goes to runtime teardown; tokio does not wait past it. Nothing
+/// is joined: once `gone` fires the store has no work left.
+///
+/// False when the writer was not confirmed gone in time. Its commits may
+/// still be running, so the caller must exit while holding the data lock.
+/// A post cut off here was never answered as stored; a frame cut mid-write
+/// is truncated by journal replay.
+fn stop_writer(
+    runtime: tokio::runtime::Runtime,
+    tx: &tokio::sync::mpsc::Sender<ledger::Command>,
+    gone: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> bool {
+    let deadline = std::time::Instant::now() + server::STOP_WAIT;
+    let stopped = gone.is_none_or(|gone| {
+        runtime.block_on(async {
+            let wait = async {
+                let (done, _acked) = tokio::sync::oneshot::channel();
+                // A closed queue means the writer is already returning;
+                // `gone` still decides.
+                drop(tx.send(ledger::Command::Stop { done }).await);
+                gone.await.is_ok()
+            };
+            tokio::time::timeout_at(deadline.into(), wait)
+                .await
+                .unwrap_or(false)
+        })
+    });
+    if !stopped {
+        log::warning!(
+            "shutdown",
+            "the store thread was not confirmed stopped in time"
+        );
+    }
+    runtime.shutdown_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+    stopped
+}
+
+/// The ledger's view of each configured host, by key.
+fn host_views(config: &config::Config) -> std::collections::HashMap<String, ledger::HostView> {
+    config
+        .hosts()
+        .iter()
+        .map(|host| {
+            let view = ledger::HostView {
+                name: host.name().to_owned(),
+                defender: host.defender(),
+            };
+            (host.key().as_str().to_owned(), view)
+        })
+        .collect()
+}

@@ -1,0 +1,37 @@
+project = "kvakk"
+
+[test]
+default_package = "kvakk"
+debug = true
+
+[bin]
+default = "kvakk"
+debug = true
+
+[[textlint]]
+name = "event source names"
+paths = ["src/**/*.rs"]
+exclude = ["src/contract.rs"]
+region = "string"
+test_code = "skip"
+pattern = '"(?:Security|System|kvakk-sender|Service Control Manager|Microsoft-Windows-(?:Eventlog|Security-Auditing|Sysmon(?:/Operational)?|Windows Defender(?:/Operational)?|Windows Firewall With Advanced Security(?:/Firewall)?))"'
+message = "Use the event source constants in crate::contract::channels."
+
+[[textlint]]
+name = "time unit conversions"
+paths = ["src/**/*.rs"]
+exclude = ["src/time.rs"]
+region = "code"
+# Leave second-valued policy literals such as a 60-second write deadline
+# at their call sites. Flag 60 used as an arithmetic conversion factor.
+pattern = '\b(?:TICKS_PER_SECOND|10_?000_?000|86_?400|3_?600)\b|\b60\b\s*\*|[*/%]\s*60\b'
+message = "Use the time units and conversion functions in crate::time."
+
+[[textlint]]
+name = "store commit results"
+paths = ["src/**/*.rs"]
+region = "code"
+multiline = true
+# Match wrapped calls while keeping the scan inside the drop expression.
+pattern = '\bdrop\s*\([^;]*?\bcommit\s*\('
+message = "Handle the store commit result; do not discard it with drop()."

@@ -1,0 +1,976 @@
+//! Requirement R5, dedup and rate limiting: one alert per key within a
+//! window, with a count, so a storm becomes one alert plus a summary.
+//!
+//! Every alert a record raises, apart from the dead-man's silence and
+//! "back" (once per episode), an interactive logon (the owner ruled that
+//! every one notifies; [`crate::logins`]), an envelope refusal (the client quarantines
+//! it, so it does not repeat) and an `id` reused for a different body (the
+//! contract promises one alert per distinct body), carries a [`Key`]
+//! ([`crate::rules::occurrences`]): for an event R5's (host, event ID,
+//! threat), refined by kind, channel and provider; for a heartbeat state
+//! rule (host, rule, whether the heartbeat became current); for content
+//! breaking the contract (host, path, problem); for a path refusal, the
+//! principal; and for a host refusal, the token's configured host, endpoint
+//! and digest of the ASCII-lowercased claimed host name (or the missing-name
+//! case).
+//!
+//! The first occurrence of a key with no window open alerts at once and
+//! opens a window of the configured length
+//! ([`crate::timing::Timing::dedup_window`], an hour by default); later occurrences while it is open are
+//! counted. An occurrence exactly at the deadline is still inside it. When
+//! the deadline has passed and the window counted repeats, the writer
+//! commits a summary ([`Record::Summaries`]) and the next window begins
+//! where that one ended, so a storm that goes on is one alert and then one
+//! summary per window, never an alert and a summary at every boundary. A
+//! window that ends with nothing counted lapses without a record, and the
+//! next occurrence alerts afresh.
+//!
+//! A live heartbeat state rule that can recover also has an episode: it
+//! begins when the rule alerts (a mark opening its window) and ends only on
+//! positive evidence that the condition is gone, a fresh heartbeat that
+//! becomes current and shows it ([`crate::rules::recovered`]). That
+//! heartbeat stores a [`Clearing`], which the owner hears at Info. The
+//! episode outlives its R5 window: if the window is still open it closes
+//! with the clearing, which reports its pending count, and a relapse alerts
+//! at once; if it lapsed or was summarised first, the clearing carries no
+//! window. A rule that has not cleared alerts again only through R5 (a
+//! fresh window after a lapse), within the same episode. Windows of samples
+//! that did not become current (queued, out of order) have no episode and
+//! are never closed by recovery, so an old sample can neither hide nor be
+//! hidden by a live relapse.
+//!
+//! Episodes, like windows, are keyed by host name and outlive a host's
+//! removal from the config: a name enrolled again is the same name to the
+//! owner, and its first current heartbeat that shows the condition gone
+//! (queue growth needs a second, for a baseline) reports the old alert
+//! cleared. A rule a config change stops finding (Tamper Protection no
+//! longer required) keeps its episode, since nothing showed the condition
+//! gone; there are at most a host's recoverable rules of them per host.
+//!
+//! Windows are judged against kvakk's clock as it reads at each commit. A
+//! window opened while the clock was ahead and then set back by more than
+//! the window's length has ended: its count is summarised and the next
+//! occurrence alerts afresh, with no successor window. A window with no
+//! repeats is forgotten when a committed arrival falls outside it. Only
+//! committed arrivals drive that cleanup, so replay and live folding
+//! forget the same windows even if the clock stepped between commits.
+//! A tick that commits nothing forgets nothing; that is the bound, and it
+//! is enough: windows are only opened by commits, and every host's
+//! heartbeats commit, so lapsed windows outlive their deadline only while
+//! nothing at all is stored, when nothing new is opened either.
+//!
+//! Like every other decision these are made once, at commit, and stored in
+//! the frame ([`crate::record::Dedup`]) with absolute deadlines; replay
+//! folds them in and never re-decides alerts, so a later window length does not
+//! re-judge the past. The writer checks a frame's decisions through the
+//! same [`Windows::transition`] replay uses before appending it, so a
+//! decision replay would refuse is never stored.
+//!
+//! What R5 does not bound: a flood of distinct keys (many threat names, for
+//! instance) still alerts once per key.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt,
+};
+
+use crate::{
+    record::{
+        Clearing, Dedup, Frame, Held, Key, Mark, Record, What, Window, key_bytes, window_size,
+    },
+    time::Ticks,
+};
+
+/// The default window, for tests written against it.
+#[cfg(test)]
+pub(crate) const WINDOW: Ticks = crate::timing::DEFAULT.dedup_window;
+
+/// A stored frame whose dedup decisions cannot be replayed against the
+/// preceding store state. The frame identity stays attached to the reason
+/// through the journal boundary, with the position of the decision that
+/// caused the refusal. Never the key itself: a key holds a host, channel,
+/// provider and threat, and this error reaches the journal, which never
+/// gets alert text (`reference/delivery.md`, "Retained history").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplayError {
+    seq: u64,
+    arrival: Ticks,
+    record_kind: &'static str,
+    at: Option<At>,
+    reason: &'static str,
+}
+
+/// Which of a frame's dedup decisions failed, zero-based in its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum At {
+    Cleared(usize),
+    Mark(usize),
+    Summary(usize),
+}
+
+impl ReplayError {
+    /// `at` is none for a failure of the frame as a whole.
+    pub(crate) fn for_frame(frame: &Frame, at: Option<At>, reason: &'static str) -> Self {
+        Self {
+            seq: frame.seq,
+            arrival: frame.arrival,
+            record_kind: frame.record.kind(),
+            at,
+            reason,
+        }
+    }
+}
+
+impl fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (sequence {} arrival_ticks {} record {}",
+            self.reason, self.seq, self.arrival, self.record_kind
+        )?;
+        match self.at {
+            Some(At::Cleared(i)) => write!(f, " cleared {i}")?,
+            Some(At::Mark(i)) => write!(f, " mark {i}")?,
+            Some(At::Summary(i)) => write!(f, " summary {i}")?,
+            None => {}
+        }
+        f.write_str(")")
+    }
+}
+
+/// The most window bytes one summaries frame holds. A batch may contain a
+/// single window larger than this, so reserve one maximal window and the
+/// frame's fixed encoding overhead below.
+const BATCH: usize = 4 << 20;
+
+/// A window's variable strings all come from one request body (the host
+/// name is at most 15 bytes by config). The event key encoding and its
+/// timestamps add at most 64 fixed bytes to them.
+const MAX_WINDOW_OVERHEAD: usize = 64;
+const SUMMARY_FRAME_OVERHEAD: usize = 128;
+
+const _: () = assert!(
+    BATCH + crate::contract::BODY_MAX + MAX_WINDOW_OVERHEAD + SUMMARY_FRAME_OVERHEAD
+        <= crate::journal::MAX_PAYLOAD as usize
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Open {
+    start: Ticks,
+    deadline: Ticks,
+    count: u32,
+}
+
+impl Open {
+    /// Whether an occurrence at `at` falls inside: up to the deadline, and
+    /// no further before the start than the window's own length, so a
+    /// window opened under a clock that was ahead, and then set back by
+    /// more than that, has ended rather than counting silently until the
+    /// clock reaches it again.
+    fn holds(&self, at: Ticks) -> bool {
+        // Replay uses stored deadlines, which can span the entire tick range.
+        let start = i128::from(self.start);
+        // The deadline itself is included; `passed` below is strict, so
+        // equality belongs to the window in the R5 checks.
+        at <= self.deadline && i128::from(at) >= start - (i128::from(self.deadline) - start)
+    }
+
+    /// Whether a window not holding at `at` ended strictly after its
+    /// deadline; equality is still held, so a successor may continue it.
+    const fn passed(&self, at: Ticks) -> bool {
+        at > self.deadline
+    }
+}
+
+impl From<Held> for Open {
+    fn from(h: Held) -> Self {
+        Self {
+            start: h.start,
+            deadline: h.deadline,
+            count: h.count,
+        }
+    }
+}
+
+/// Every window, by key, and every live episode not yet cleared, rebuilt
+/// by replay from the stored decisions.
+pub(crate) struct Windows {
+    open: BTreeMap<Vec<u8>, (Key, Open)>,
+    episodes: BTreeSet<Vec<u8>>,
+    /// How long a window stays open, as configured
+    /// ([`crate::timing::Timing::dedup_window`]).
+    ///
+    /// Replay honours each stored deadline as written. A summary newly
+    /// settled after a restart uses the running value to decide whether a
+    /// successor opens and when it expires, so a change applies from there
+    /// on.
+    window: Ticks,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self::new(crate::timing::DEFAULT.dedup_window)
+    }
+}
+
+/// Whether alerting on `key` begins an episode: a live state rule that a
+/// heartbeat can show to be over.
+fn episodic(key: &Key) -> bool {
+    matches!(key.what(), What::State { rule, live: true } if rule.recovers())
+}
+
+/// A frame's arrival and checked edits: each key it touches, with the
+/// window it leaves there (`None`: removed). Made by
+/// [`Windows::transition`] without changing anything, so the writer can
+/// check a frame before appending it and fold this in only once it is
+/// stored; replay checks and folds the same way.
+pub(crate) struct Delta {
+    arrival: Ticks,
+    edits: BTreeMap<Vec<u8>, Option<(Key, Open)>>,
+    /// Episodes begun (true) or ended (false).
+    episodes: BTreeMap<Vec<u8>, bool>,
+}
+
+impl Delta {
+    /// Whether an episode is open at `bytes` as this frame has left it.
+    fn episode(&self, base: &Windows, bytes: &[u8]) -> bool {
+        self.episodes
+            .get(bytes)
+            .copied()
+            .unwrap_or_else(|| base.episodes.contains(bytes))
+    }
+
+    /// The window at `bytes` as this frame has left it so far.
+    fn get<'a>(&'a self, base: &'a Windows, bytes: &[u8]) -> Option<&'a (Key, Open)> {
+        match self.edits.get(bytes) {
+            Some(edit) => edit.as_ref(),
+            None => base.open.get(bytes),
+        }
+    }
+
+    /// Returns the bytes of a window that must be open exactly as named.
+    fn checked_window(
+        &self,
+        base: &Windows,
+        frame: &Frame,
+        w: &Window,
+        at: At,
+    ) -> Result<(Vec<u8>, Open), ReplayError> {
+        let expected = Open {
+            start: w.start,
+            deadline: w.deadline,
+            count: w.count,
+        };
+        let bytes = key_bytes(&w.key).to_vec();
+        if self
+            .get(base, &bytes)
+            .is_some_and(|(_, open)| *open == expected)
+        {
+            Ok((bytes, expected))
+        } else {
+            Err(ReplayError::for_frame(
+                frame,
+                Some(at),
+                "dedup close or summary differs from the open window",
+            ))
+        }
+    }
+}
+
+impl Windows {
+    pub(crate) const fn new(window: Ticks) -> Self {
+        Self {
+            open: BTreeMap::new(),
+            episodes: BTreeSet::new(),
+            window,
+        }
+    }
+
+    /// Folds in a committed frame: [`Self::transition`], then
+    /// [`Self::fold`], for tests. An error changes nothing. kvakk itself
+    /// goes through the ledger's index, which checks and folds every part.
+    #[cfg(test)]
+    fn apply(&mut self, frame: &Frame) -> Result<(), ReplayError> {
+        let delta = self.transition(frame)?;
+        self.fold(delta);
+        Ok(())
+    }
+
+    /// Whether `key`'s live episode is open: alerted on and not yet cleared,
+    /// whether or not its window still holds.
+    pub(crate) fn episode_open(&self, key: &Key) -> bool {
+        self.episodes.contains(key_bytes(key))
+    }
+
+    /// Takes in a delta [`Self::transition`] made against this same state.
+    pub(crate) fn fold(&mut self, delta: Delta) {
+        for (bytes, edit) in delta.edits {
+            match edit {
+                Some(window) => self.open.insert(bytes, window),
+                None => self.open.remove(&bytes),
+            };
+        }
+        for (bytes, begun) in delta.episodes {
+            if begun {
+                self.episodes.insert(bytes);
+            } else {
+                self.episodes.remove(&bytes);
+            }
+        }
+        self.open
+            .retain(|_, (_, open)| open.count > 0 || open.holds(delta.arrival));
+    }
+
+    /// Checks a frame's dedup decisions against the windows and returns
+    /// their effect, changing nothing. Edits are staged in order
+    /// (clearings, marks, summaries), each seeing the ones before it, as
+    /// [`Self::decide`] does.
+    pub(crate) fn transition(&self, frame: &Frame) -> Result<Delta, ReplayError> {
+        // The stored deadlines are authoritative. The current window length
+        // and current alert rules cannot validate historical decisions.
+        let at = frame.arrival;
+        let mut delta = Delta {
+            arrival: at,
+            edits: BTreeMap::new(),
+            episodes: BTreeMap::new(),
+        };
+        // The frame's shape first, so a malformed summary frame is blamed
+        // as a whole rather than on whichever entry fails first.
+        if let Record::Summaries(windows) = &frame.record
+            && (windows.is_empty()
+                || !frame.dedup.marks.is_empty()
+                || !frame.dedup.cleared.is_empty())
+        {
+            return Err(ReplayError::for_frame(
+                frame,
+                None,
+                "invalid dedup summary frame",
+            ));
+        }
+        let cleared = self.stage_clearings(frame, &mut delta)?;
+        self.stage_marks(frame, &mut delta, &cleared)?;
+        self.stage_summaries(frame, &mut delta)?;
+        Ok(delta)
+    }
+
+    /// Stages a frame's clearings; returns the keys cleared.
+    fn stage_clearings(
+        &self,
+        frame: &Frame,
+        delta: &mut Delta,
+    ) -> Result<BTreeSet<Vec<u8>>, ReplayError> {
+        let at = frame.arrival;
+        let mut cleared = BTreeSet::new();
+        for (i, c) in frame.dedup.cleared.iter().enumerate() {
+            let bytes = key_bytes(&c.key).to_vec();
+            let window = delta.get(self, &bytes).map(|(_, open)| *open);
+            // A held window must be the open one exactly. Without one, no
+            // window may remain but an empty lapsed one: a counted window
+            // past its deadline is a summary owed first.
+            let valid = episodic(&c.key)
+                && delta.episode(self, &bytes)
+                && match c.held {
+                    Some(h) => window.is_some_and(|o| o == Open::from(h) && o.holds(at)),
+                    None => window.is_none_or(|o| o.count == 0 && !o.holds(at)),
+                };
+            if !valid {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    Some(At::Cleared(i)),
+                    "invalid dedup clearing",
+                ));
+            }
+            delta.edits.insert(bytes.clone(), None);
+            delta.episodes.insert(bytes.clone(), false);
+            cleared.insert(bytes);
+        }
+        Ok(cleared)
+    }
+
+    fn stage_marks(
+        &self,
+        frame: &Frame,
+        delta: &mut Delta,
+        cleared: &BTreeSet<Vec<u8>>,
+    ) -> Result<(), ReplayError> {
+        let at = frame.arrival;
+        let mut marked = BTreeSet::new();
+        for (i, m) in frame.dedup.marks.iter().enumerate() {
+            let bytes = key_bytes(&m.key);
+            // Recovery evidence and a finding of the same rule contradict.
+            if cleared.contains(bytes) {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    Some(At::Mark(i)),
+                    "dedup mark on a key cleared in the same frame",
+                ));
+            }
+            if !marked.insert(bytes.to_vec()) {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    Some(At::Mark(i)),
+                    "duplicate dedup mark",
+                ));
+            }
+            let previous = delta.get(self, bytes).map(|(_, open)| *open);
+            let open = match m.opened {
+                Some(deadline) => {
+                    if deadline <= at || previous.is_some_and(|o| o.holds(at) || o.count > 0) {
+                        return Err(ReplayError::for_frame(
+                            frame,
+                            Some(At::Mark(i)),
+                            "invalid dedup window opening",
+                        ));
+                    }
+                    if episodic(&m.key) {
+                        delta.episodes.insert(bytes.to_vec(), true);
+                    }
+                    Open {
+                        start: at,
+                        deadline,
+                        count: m.counted,
+                    }
+                }
+                None => {
+                    let mut open = previous
+                        .filter(|o| o.holds(at) && m.counted > 0)
+                        .ok_or_else(|| {
+                            ReplayError::for_frame(
+                                frame,
+                                Some(At::Mark(i)),
+                                "invalid dedup count-only mark",
+                            )
+                        })?;
+                    open.count = open.count.saturating_add(m.counted);
+                    open
+                }
+            };
+            delta
+                .edits
+                .insert(bytes.to_vec(), Some((m.key.clone(), open)));
+        }
+        Ok(())
+    }
+
+    fn stage_summaries(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
+        let at = frame.arrival;
+        if let Record::Summaries(windows) = &frame.record {
+            for (i, w) in windows.iter().enumerate() {
+                let (bytes, open) = delta.checked_window(self, frame, w, At::Summary(i))?;
+                // A successor at its deadline is still open, matching the
+                // inclusive boundary used when `due` creates it below.
+                let invalid_successor = w
+                    .next
+                    .is_some_and(|deadline| deadline < at || !open.passed(at));
+                if open.holds(at) || open.count == 0 || invalid_successor {
+                    return Err(ReplayError::for_frame(
+                        frame,
+                        Some(At::Summary(i)),
+                        "invalid dedup summary",
+                    ));
+                }
+                let successor = w.next.map(|deadline| {
+                    let open = Open {
+                        start: w.deadline,
+                        deadline,
+                        count: 0,
+                    };
+                    (w.key.clone(), open)
+                });
+                delta.edits.insert(bytes, successor);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decides a frame at `at`: `closing` are the live state keys its
+    /// recovery evidence ends, `keys` its alerts' keys in record order.
+    /// The writer settles due windows first, so a recovered key's window
+    /// either holds or counted nothing.
+    pub(crate) fn decide(&self, keys: &[Key], closing: &[Key], at: Ticks) -> Dedup {
+        let alerted: BTreeSet<&[u8]> = keys.iter().map(key_bytes).collect();
+        let mut cleared = Vec::new();
+        let mut gone = BTreeSet::new();
+        for k in closing {
+            let bytes = key_bytes(k);
+            // Cleared once is gone, and a key this frame also alerts on is
+            // not over (the transition refuses both).
+            if gone.contains(bytes)
+                || alerted.contains(bytes)
+                || !episodic(k)
+                || !self.episodes.contains(bytes)
+            {
+                continue;
+            }
+            let held = match self.open.get(bytes) {
+                Some((_, o)) if o.holds(at) => Some(Held {
+                    start: o.start,
+                    deadline: o.deadline,
+                    count: o.count,
+                }),
+                // A summary is owed first; never reached after settling.
+                Some((_, o)) if o.count > 0 => continue,
+                _ => None,
+            };
+            cleared.push(Clearing {
+                key: k.clone(),
+                held,
+            });
+            gone.insert(bytes.to_vec());
+        }
+        let mut positions: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let mut marks: Vec<Mark> = Vec::new();
+        for key in keys {
+            match positions.entry(key_bytes(key).to_vec()) {
+                Entry::Occupied(position) => {
+                    let count = &mut marks[*position.get()].counted;
+                    *count = count.saturating_add(1);
+                }
+                Entry::Vacant(position) => {
+                    let bytes = position.key();
+                    let open = self.open.get(bytes).is_some_and(|(_, o)| o.holds(at));
+                    position.insert(marks.len());
+                    marks.push(Mark {
+                        key: key.clone(),
+                        opened: (!open).then(|| at.saturating_add(self.window)),
+                        counted: u32::from(open),
+                    });
+                }
+            }
+        }
+        Dedup { marks, cleared }
+    }
+
+    /// The windows whose deadline has passed at `at` with repeats counted,
+    /// earliest deadline first, at most one batch. Each rolls into the next
+    /// window, unless that one too has passed.
+    pub(crate) fn due(&self, at: Ticks) -> Vec<Window> {
+        let mut due: Vec<(&Vec<u8>, &Key, &Open)> = self
+            .open
+            .iter()
+            .filter(|(_, (_, o))| o.count > 0 && !o.holds(at))
+            .map(|(b, (k, o))| (b, k, o))
+            .collect();
+        due.sort_by_key(|(b, _, o)| (o.deadline, *b));
+        let mut out = Vec::new();
+        let mut size = 0;
+        for (_, key, o) in due {
+            let next = o.deadline.checked_add(self.window);
+            // Keep the successor through its deadline; if downtime passed
+            // it, no successor remains open.
+            let w = Window {
+                key: key.clone(),
+                start: o.start,
+                deadline: o.deadline,
+                count: o.count,
+                next: next.filter(|&deadline| o.passed(at) && at <= deadline),
+            };
+            size += window_size(&w);
+            if size > BATCH && !out.is_empty() {
+                break;
+            }
+            out.push(w);
+        }
+        out
+    }
+}
+
+/// Unkeyed alerts are always shown. For each key, the stored opening
+/// authorizes showing its first occurrence.
+pub(crate) fn shown(dedup: &Dedup, keys: &[Option<&Key>]) -> Vec<bool> {
+    let mut openings: BTreeMap<_, _> = dedup
+        .marks
+        .iter()
+        .map(|mark| (key_bytes(&mark.key).to_vec(), mark.opened.is_some()))
+        .collect();
+    keys.iter()
+        .map(|k| {
+            let Some(k) = k else { return true };
+            openings.get_mut(key_bytes(k)).is_some_and(std::mem::take)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        record::{Principal, What},
+        rules::StateRule,
+    };
+
+    use crate::time::TICKS_PER_MINUTE as M;
+
+    /// A live state key for the rule stored as `code` (1 to 10).
+    fn key(code: u8) -> Key {
+        Key::new(
+            Principal::Host("qa".to_owned()),
+            What::State {
+                rule: StateRule::from_code(code).expect("a state rule code"),
+                live: true,
+            },
+        )
+    }
+
+    fn commit(w: &mut Windows, at: Ticks, record: Record, dedup: Dedup) -> Frame {
+        let f = Frame {
+            seq: 0,
+            arrival: at,
+            record,
+            dedup,
+        };
+        w.apply(&f).expect("valid transition");
+        f
+    }
+
+    fn post(w: &mut Windows, at: Ticks, keys: &[Key], closing: &[Key]) -> Dedup {
+        let d = w.decide(keys, closing, at);
+        commit(w, at, Record::Watch(Vec::new()), d.clone());
+        d
+    }
+
+    #[test]
+    fn a_storm_is_one_alert_then_a_summary_per_window() {
+        let mut w = Windows::default();
+        let k = key(1);
+        let d = post(&mut w, 0, &[k.clone(), k.clone(), k.clone()], &[]);
+        assert_eq!(d.marks[0].opened, Some(WINDOW));
+        assert_eq!(d.marks[0].counted, 2);
+        assert_eq!(
+            shown(&d, &[Some(&k), Some(&k), None]),
+            vec![true, false, true]
+        );
+        // On the deadline: still inside.
+        let d = post(&mut w, WINDOW, std::slice::from_ref(&k), &[]);
+        assert_eq!(d.marks[0].opened, None);
+        assert!(w.due(WINDOW).is_empty());
+        let due = w.due(WINDOW + 1);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].count, 3);
+        assert_eq!(due[0].next, Some(2 * WINDOW));
+        commit(&mut w, WINDOW + 1, Record::Summaries(due), Dedup::default());
+        // Rolled: the next occurrence is counted, not alerted.
+        let d = post(&mut w, WINDOW + 2, std::slice::from_ref(&k), &[]);
+        assert_eq!(d.marks[0].opened, None);
+        // Summarised only after its successor passed too (kvakk was down):
+        // nothing stays open, and the next occurrence alerts afresh.
+        let due = w.due(3 * WINDOW + 1);
+        assert_eq!(due[0].next, None, "the successor had passed too");
+        commit(
+            &mut w,
+            3 * WINDOW + 1,
+            Record::Summaries(due),
+            Dedup::default(),
+        );
+        assert!(w.due(10 * WINDOW).is_empty());
+        let d = post(&mut w, 10 * WINDOW, &[k], &[]);
+        assert!(d.marks[0].opened.is_some());
+    }
+
+    #[test]
+    fn a_committed_arrival_forgets_elapsed_empty_windows() {
+        let mut live = Windows::default();
+        let mut replay = Windows::default();
+        let k = key(1);
+        let d = live.decide(std::slice::from_ref(&k), &[], 0);
+        let first = commit(&mut live, 0, Record::Watch(Vec::new()), d);
+        replay.apply(&first).expect("opening replays");
+
+        let last_inside = commit(
+            &mut live,
+            WINDOW,
+            Record::Watch(Vec::new()),
+            Dedup::default(),
+        );
+        replay.apply(&last_inside).expect("deadline replays");
+        assert_eq!(live.open.len(), 1);
+        assert_eq!(replay.open.len(), 1);
+
+        let elapsed = commit(
+            &mut live,
+            WINDOW + 1,
+            Record::Watch(Vec::new()),
+            Dedup::default(),
+        );
+        replay.apply(&elapsed).expect("elapsed window replays");
+        assert!(live.open.is_empty());
+        assert!(replay.open.is_empty());
+        assert_eq!(live.decide(&[k], &[], 0).marks[0].opened, Some(WINDOW));
+    }
+
+    #[test]
+    fn replay_handles_decoded_windows_spanning_the_tick_range() {
+        let mut w = Windows::default();
+        let k = key(1);
+        let dedup = Dedup {
+            marks: vec![Mark {
+                key: k.clone(),
+                opened: Some(Ticks::MAX),
+                counted: 0,
+            }],
+            cleared: Vec::new(),
+        };
+        commit(&mut w, Ticks::MIN, Record::Watch(Vec::new()), dedup);
+        let d = post(&mut w, Ticks::MAX, &[k], &[]);
+        assert_eq!(d.marks[0].opened, None);
+        assert_eq!(d.marks[0].counted, 1);
+    }
+
+    #[test]
+    fn a_due_window_can_end_without_a_representable_successor() {
+        let mut w = Windows::default();
+        let k = key(1);
+        post(&mut w, Ticks::MAX - WINDOW - 1, &[k.clone(), k], &[]);
+        let due = w.due(Ticks::MAX);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].next, None);
+        commit(&mut w, Ticks::MAX, Record::Summaries(due), Dedup::default());
+        assert!(w.open.is_empty());
+    }
+
+    #[test]
+    fn a_window_from_a_clock_far_ahead_ends_without_a_successor() {
+        let mut w = Windows::default();
+        let k = key(1);
+        let ahead = 1_000 * WINDOW;
+        post(&mut w, ahead, &[k.clone(), k.clone()], &[]);
+        // Set back by less than the window: still inside.
+        let d = w.decide(std::slice::from_ref(&k), &[], ahead - WINDOW);
+        assert_eq!(d.marks[0].opened, None);
+        // Set back by more: summarised, with no successor, then a fresh alert.
+        let due = w.due(0);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].next, None);
+        commit(&mut w, 0, Record::Summaries(due), Dedup::default());
+        let d = post(&mut w, 1, &[k], &[]);
+        assert_eq!(d.marks[0].opened, Some(1 + WINDOW));
+    }
+
+    #[test]
+    fn replay_refuses_a_successor_for_a_window_ended_backwards() {
+        let mut w = Windows::default();
+        let k = key(1);
+        post(&mut w, WINDOW * 10, &[k.clone(), k], &[]);
+        let mut due = w.due(0);
+        due[0].next = Some(WINDOW);
+        assert!(
+            w.apply(&Frame {
+                seq: 2,
+                arrival: 0,
+                record: Record::Summaries(due),
+                dedup: Dedup::default(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recovery_closes_and_a_relapse_alerts() {
+        let mut w = Windows::default();
+        let k = key(1);
+        post(&mut w, 0, std::slice::from_ref(&k), &[]);
+        post(&mut w, 5 * M, std::slice::from_ref(&k), &[]);
+        let d = post(&mut w, 10 * M, &[], std::slice::from_ref(&k));
+        assert_eq!(d.cleared.len(), 1);
+        assert_eq!(d.cleared[0].held.map(|h| h.count), Some(1));
+        let d = post(&mut w, 15 * M, std::slice::from_ref(&k), &[]);
+        assert!(d.marks[0].opened.is_some());
+        // A closing key with no episode records nothing.
+        assert!(w.decide(&[], &[key(2)], 20 * M).cleared.is_empty());
+    }
+
+    #[test]
+    fn an_episode_outlives_its_window_and_clears_once() {
+        let mut w = Windows::default();
+        let k = key(1);
+        post(&mut w, 0, std::slice::from_ref(&k), &[]);
+        // The window lapses with nothing counted; the episode stays.
+        post(&mut w, 2 * WINDOW, &[], &[]);
+        assert!(w.open.is_empty());
+        let d = post(&mut w, 3 * WINDOW, &[], std::slice::from_ref(&k));
+        assert_eq!(d.cleared.len(), 1);
+        assert_eq!(d.cleared[0].held, None);
+        // Cleared: a second recovery says nothing.
+        assert!(
+            w.decide(&[], std::slice::from_ref(&k), 4 * WINDOW)
+                .cleared
+                .is_empty()
+        );
+
+        // A summarised window: the clearing follows the summary.
+        post(&mut w, 10 * WINDOW, &[k.clone(), k.clone()], &[]);
+        let due = w.due(13 * WINDOW);
+        assert_eq!(due[0].next, None);
+        commit(
+            &mut w,
+            13 * WINDOW,
+            Record::Summaries(due),
+            Dedup::default(),
+        );
+        let d = post(&mut w, 13 * WINDOW, &[], std::slice::from_ref(&k));
+        assert_eq!(d.cleared.len(), 1);
+        assert_eq!(d.cleared[0].held, None);
+    }
+
+    #[test]
+    fn replay_refuses_a_clearing_that_skips_a_summary_or_has_no_episode() {
+        let mut w = Windows::default();
+        let k = key(1);
+        post(&mut w, 0, &[k.clone(), k.clone()], &[]);
+        let skip = Dedup {
+            marks: Vec::new(),
+            cleared: vec![Clearing {
+                key: k.clone(),
+                held: None,
+            }],
+        };
+        let frame = |dedup: Dedup| Frame {
+            seq: 1,
+            arrival: 2 * WINDOW,
+            record: Record::Watch(Vec::new()),
+            dedup,
+        };
+        assert!(w.transition(&frame(skip.clone())).is_err());
+        assert!(Windows::default().transition(&frame(skip)).is_err());
+        // Not live: no episode, never cleared.
+        let queued = Key::new(
+            Principal::Host("qa".to_owned()),
+            What::State {
+                rule: StateRule::RealtimeOff,
+                live: false,
+            },
+        );
+        let mut q = Windows::default();
+        post(&mut q, 0, std::slice::from_ref(&queued), &[]);
+        assert!(q.episodes.is_empty());
+        assert!(q.decide(&[], &[queued], M).cleared.is_empty());
+    }
+
+    #[test]
+    fn inconsistent_close_and_summary_counts_are_rejected() {
+        let k = key(1);
+        let keys = [k.clone(), k.clone()];
+        let mut w = Windows::default();
+        post(&mut w, 0, &keys, &[]);
+        let mut closing = w.decide(&[], std::slice::from_ref(&k), M);
+        if let Some(h) = &mut closing.cleared[0].held {
+            h.count += 1;
+        }
+        assert!(
+            w.apply(&Frame {
+                seq: 2,
+                arrival: M,
+                record: Record::Watch(Vec::new()),
+                dedup: closing,
+            })
+            .is_err()
+        );
+
+        let mut w = Windows::default();
+        post(&mut w, 0, &keys, &[]);
+        let at = WINDOW + 1;
+        let mut due = w.due(at);
+        due[0].count += 1;
+        assert!(
+            w.apply(&Frame {
+                seq: 2,
+                arrival: at,
+                record: Record::Summaries(due),
+                dedup: Dedup::default(),
+            })
+            .is_err()
+        );
+    }
+
+    /// Whatever the writer decides, settling first as it does, replay
+    /// accepts: random keys, recovery closes and clock steps both ways.
+    #[test]
+    fn every_decision_passes_the_replay_check() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut w = Windows::default();
+        let mut at: Ticks = 1_000 * WINDOW;
+        let span = u64::try_from(3 * WINDOW).expect("positive");
+        for step in 0..20_000 {
+            let jump = Ticks::try_from(next(span)).expect("small");
+            at += match next(10) {
+                0 => -jump,
+                1..=3 => jump,
+                _ => jump / 100,
+            };
+            // Exact deadlines matter: land on one now and then.
+            if next(8) == 0
+                && let Some((_, o)) = w.open.values().next()
+            {
+                at = o.deadline;
+            }
+            loop {
+                let due = w.due(at);
+                if due.is_empty() {
+                    break;
+                }
+                let f = Frame {
+                    seq: step,
+                    arrival: at,
+                    record: Record::Summaries(due),
+                    dedup: Dedup::default(),
+                };
+                w.apply(&f).expect("summaries pass");
+            }
+            let mut pick = |n: u64| -> Vec<Key> {
+                let len = next(n);
+                (0..len)
+                    .map(|_| key(u8::try_from(next(4) + 1).expect("small")))
+                    .collect()
+            };
+            let keys = pick(5);
+            let closing = pick(3);
+            let f = Frame {
+                seq: step,
+                arrival: at,
+                record: Record::Watch(Vec::new()),
+                dedup: w.decide(&keys, &closing, at),
+            };
+            w.apply(&f).expect("decisions pass");
+        }
+    }
+
+    /// A frame failing late, after valid staged edits, changes nothing.
+    #[test]
+    fn a_refused_transition_leaves_the_windows_unchanged() {
+        let mut w = Windows::default();
+        post(&mut w, 0, &[key(1), key(2)], &[]);
+        let before = (w.open.clone(), w.episodes.clone());
+        let mut d = w.decide(&[], &[key(1), key(2)], M);
+        // A key both alerted and recovered is not cleared.
+        assert!(w.decide(&[key(1)], &[key(1)], M).cleared.is_empty());
+        // Clearing a key and marking it in one frame is refused.
+        let mut both = w.decide(&[key(1)], &[], M);
+        both.cleared = d.cleared[..1].to_vec();
+        let frame = |dedup| Frame {
+            seq: 1,
+            arrival: M,
+            record: Record::Watch(Vec::new()),
+            dedup,
+        };
+        assert!(w.apply(&frame(both)).is_err());
+        // The same clearing twice is refused: the second sees the first.
+        d.cleared.push(d.cleared[0].clone());
+        assert!(w.apply(&frame(d)).is_err());
+        assert!((w.open.clone(), w.episodes.clone()) == before);
+    }
+
+    #[test]
+    fn showing_a_keyed_alert_requires_a_stored_opening() {
+        let k = key(1);
+        assert_eq!(
+            shown(&Dedup::default(), &[Some(&k), None]),
+            vec![false, true]
+        );
+    }
+}

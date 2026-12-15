@@ -1,0 +1,1442 @@
+//! Every word the owner reads: alert lines, R5 window reports, silences,
+//! the daily digest and publication titles.
+//!
+//! What alerts, about whom, how badly and under which R5 key is decided
+//! elsewhere and stored ([`crate::rules`], [`crate::deadman`],
+//! [`crate::dedup`], [`crate::digest`]); this module only words those
+//! decisions. The dependency runs one way: no decision reads anything from
+//! here, so a change of wording never changes what alerts or how
+//! publications are identified ([`crate::publish`]).
+//!
+//! Two kinds of words stay with the tables that decide them, since
+//! splitting them would repeat the match: a recognised event's
+//! description ([`rules::fixed_event`]), a firewall operation's
+//! ([`settings::FirewallOperation::description`]), a logon type's word
+//! ([`logins::type_word`]) and a contract problem's
+//! ([`crate::content::Problem::text`]).
+
+use serde_json::Value;
+
+use crate::{
+    content::{Endpoint, EventFacts, Problem},
+    defect::DefectReason,
+    digest, logins,
+    record::{
+        Clearing, Digest, Frame, HostDigest, Key, Outcome, Post, Principal, Record, Silence, What,
+        Window,
+    },
+    rules::{
+        self, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Fact, Fields, Kind, Occurrence,
+        RECONNECT, Severity, StateFinding, StateRule,
+    },
+    settings::{self, FirewallOperation},
+    time::{self, TICKS_PER_DAY as DAY, TICKS_PER_MINUTE as MINUTE, Ticks, split_tick_duration},
+};
+
+/// Display policy: how long a displayed value may be, in characters
+/// (`reference/protocol.md`, "Security settings").
+pub(crate) const SHOWN: usize = 200;
+
+// A digest keeps more of a value than an alert shows, so a cut value still
+// shows as cut.
+const _: () = assert!(SHOWN < digest::KEPT);
+
+/// A sender-controlled value, escaped and cut to [`SHOWN`] characters.
+pub(crate) fn shown(s: &str) -> String {
+    let cut: String = s.chars().take(SHOWN).collect();
+    if cut.len() < s.len() {
+        format!("{cut:?}...")
+    } else {
+        format!("{cut:?}")
+    }
+}
+
+const fn severity_word(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Critical => "critical",
+        Severity::Warning => "warning",
+        Severity::Notice => "notice",
+        Severity::Info => "info",
+    }
+}
+
+/// One alert as the owner reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Alert {
+    pub(crate) severity: Severity,
+    /// Who it is about; publication groups and ids are keyed by it.
+    pub(crate) subject: Principal,
+    pub(crate) seq: u64,
+    /// The position in the post's `events`, for an event alert.
+    pub(crate) event: Option<u32>,
+    /// What happened, every sender-controlled value escaped and bounded.
+    pub(crate) text: String,
+    /// Its R5 dedup key, if it is an occurrence dedup counts.
+    pub(crate) key: Option<Key>,
+    /// A logon: published as a message of its own, never grouped.
+    pub(crate) alone: bool,
+}
+
+impl Alert {
+    /// The alert's line in a publication: its severity, then its text.
+    pub(crate) fn line(&self) -> String {
+        format!("{}: {}", severity_word(self.severity), self.text)
+    }
+}
+
+/// A committed frame's alerts, in [`rules::shown`] order. The stored body
+/// is read, once, only for supplementary display values.
+pub(crate) fn alerts(frame: &Frame) -> Vec<Alert> {
+    let post = match &frame.record {
+        Record::Post(p) => Some(p),
+        _ => None,
+    };
+    let mut listed: Option<Vec<Value>> = None;
+    rules::shown(frame)
+        .into_iter()
+        .map(|o| {
+            let text = render(&o, frame.arrival, post, &mut listed);
+            Alert {
+                severity: o.severity,
+                subject: o.subject,
+                seq: frame.seq,
+                event: o.event,
+                text,
+                key: o.key,
+                alone: o.alone,
+            }
+        })
+        .collect()
+}
+
+fn render(
+    o: &Occurrence<'_>,
+    arrival: Ticks,
+    post: Option<&Post>,
+    listed: &mut Option<Vec<Value>>,
+) -> String {
+    // A post's facts only come from a post record, so the empty fallbacks
+    // are unreachable; they would only drop the route from the text.
+    let path = post.map(|p| p.endpoint.path()).unwrap_or_default();
+    let id = post.map_or("", |p| match &p.outcome {
+        Outcome::Accepted { id, .. } => id.as_str(),
+        Outcome::Refused(_) => "",
+    });
+    match o.fact {
+        Fact::PathRefused => path_refusal_text(&o.subject).to_owned(),
+        Fact::HostRefused { endpoint, claimed } => {
+            let target = claimed.map(|c| format!("host {}", shown(&c.shown)));
+            host_refusal_text(endpoint, target.as_deref())
+        }
+        Fact::Envelope(problems) => format!("{path}: {}", envelope_refusal(problems)),
+        Fact::Reused => format!("{path}: id {id} reused for a different body"),
+        Fact::Content(problem) => content_text(&path, id, o.event, problem),
+        Fact::Back => format!("{path} {id}: back, fresh heartbeats arrive again"),
+        Fact::State(f) => format!("{path} {id}: {}", finding_text(f, arrival)),
+        Fact::Event(facts) => {
+            let list = listed.get_or_insert_with(|| {
+                post.map(|p| rules::event_list(&p.body)).unwrap_or_default()
+            });
+            let event = o
+                .event
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| list.get(i));
+            format!("{path} {id}: {}", event_text(facts, event))
+        }
+        Fact::Silence(s) => silence_text(s, arrival),
+        Fact::Window(window) => window_text(window),
+        Fact::Cleared(clearing) => cleared_text(clearing),
+    }
+}
+
+/// A refused envelope, as the sender's HTTP answer says it and, behind its
+/// path, as the owner's alert does.
+pub(crate) fn envelope_refusal(problems: &[Problem]) -> String {
+    let parts: Vec<&str> = problems.iter().map(|p| p.text()).collect();
+    format!("the envelope is invalid: {}", parts.join("; "))
+}
+
+fn path_refusal_text(who: &Principal) -> &'static str {
+    match who {
+        Principal::Ntfy => "the ntfy token was used on a path it may not use",
+        Principal::Host(_) => "its token was used on a path it may not use",
+    }
+}
+
+/// An occurrence names the claimed host. A summary has only its digest,
+/// so it can say whether a name was present.
+fn host_refusal_text(endpoint: Endpoint, target: Option<&str>) -> String {
+    let path = endpoint.path();
+    match target {
+        Some(host) => format!("{path}: its token posted for {host}"),
+        None => format!("{path}: its token posted without a host name"),
+    }
+}
+
+fn content_text(path: &str, id: &str, event: Option<u32>, problem: Problem) -> String {
+    match event {
+        Some(i) => format!("{path} {id}: event {i}: {}", problem.text()),
+        None => format!("{path} {id}: {}", problem.text()),
+    }
+}
+
+const fn headline(rule: StateRule) -> &'static str {
+    match rule {
+        StateRule::RealtimeOff => "real-time protection is off",
+        StateRule::BehaviorOff => "behaviour monitoring is off",
+        StateRule::TamperOff => "Tamper Protection is off",
+        StateRule::Threats => "active threats",
+        StateRule::DefenderAbsent => "no Defender state, on a host configured with Defender",
+        StateRule::DefenderError => "Defender's state could not be read",
+        StateRule::SignaturesStale => "signatures are stale",
+        StateRule::SignaturesFuture => "signatures are dated in the future",
+        StateRule::Rejected => "posts in the sender's rejected folder",
+        StateRule::QueueGrowing => "the sender's queue grew",
+        StateRule::MailCheckFailed => {
+            "the watcher's mail server check failed: connect, TLS, login or NOOP (check its app password)"
+        }
+        StateRule::MailSendFailed => {
+            "the watcher's mail to the owner is failing (check its account and recipient)"
+        }
+        // Reported without a claim of recovery: `mail` says how it stands.
+        StateRule::MailCheckReported => "the watcher reported a failed mail login check",
+        StateRule::MailSendReported => "the watcher reported a failed mail send",
+    }
+}
+
+/// A state finding; `arrival` is the heartbeat's, for the signatures' age.
+fn finding_text(f: StateFinding, arrival: Ticks) -> String {
+    let headline = headline(f.rule());
+    match f {
+        StateFinding::Threats(n) => format!("{n} {headline}"),
+        StateFinding::Rejected(n) => format!("{headline}: {n}"),
+        StateFinding::SignaturesStale(t) => {
+            // Stale means older than arrival; abs_diff keeps a stored
+            // extreme from overflowing the subtraction.
+            let age = arrival.abs_diff(t);
+            let day = DAY.unsigned_abs();
+            // The configured age can be a single day.
+            let days = counted(age / day, "day", "days");
+            if age % day == 0 {
+                format!("signatures are {days} old")
+            } else {
+                format!("signatures are more than {days} old")
+            }
+        }
+        StateFinding::QueueGrowing { from, to } => format!("{headline} from {from} to {to}"),
+        StateFinding::RealtimeOff
+        | StateFinding::BehaviorOff
+        | StateFinding::TamperOff
+        | StateFinding::DefenderAbsent
+        | StateFinding::DefenderError
+        | StateFinding::SignaturesFuture(_)
+        | StateFinding::MailCheckFailed
+        | StateFinding::MailSendFailed
+        | StateFinding::MailCheckReported
+        | StateFinding::MailSendReported => headline.to_owned(),
+    }
+}
+
+/// What a key is about, without any one occurrence's values.
+fn key_text(subject: &Principal, what: &What) -> String {
+    match what {
+        What::Event {
+            kind,
+            channel,
+            provider,
+            id,
+            threat,
+        } => event_headline(kind.kind(), channel, provider, *id, threat.as_deref()),
+        What::State { rule, live } => {
+            let historical = rule.historical();
+            let rule = headline(*rule);
+            if *live || historical {
+                rule.to_owned()
+            } else {
+                format!("{rule} (in heartbeats that were not current state)")
+            }
+        }
+        What::Content { endpoint, problem } => {
+            format!("{}: {}", endpoint.path(), problem.text())
+        }
+        What::PathRefused => path_refusal_text(subject).to_owned(),
+        What::HostRefused { endpoint, claim } => {
+            host_refusal_text(*endpoint, claim.as_ref().map(|_| "another host"))
+        }
+    }
+}
+
+/// A window's summary: repeats counted after its alert, up to its
+/// deadline. A late summary still names the original window because only
+/// repeats in that window contribute to its count.
+fn window_text(w: &Window) -> String {
+    let what = key_text(w.key.subject(), w.key.what());
+    // The stored span, so a late summary or a clock step does not change
+    // it; abs_diff holds at the tick range's ends.
+    let span = duration_text(w.deadline.abs_diff(w.start));
+    format!("{} more within {span}: {what}", w.count)
+}
+
+/// A clearing. The count covers the window still open at the clearing
+/// only, never the whole episode: earlier windows had their own summaries.
+fn cleared_text(c: &Clearing) -> String {
+    let what = key_text(c.key.subject(), c.key.what());
+    match c.held.map_or(0, |h| h.count) {
+        0 => format!("cleared in current state: {what}"),
+        n => format!("cleared in current state: {what} ({n} more observations in this window)"),
+    }
+}
+
+/// What a digest counts events of this kind as.
+const fn label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::DefenderThreat => "Defender detections and actions",
+        Kind::ProtectionDisabled => "protection disabled events",
+        Kind::LogCleared => "logs cleared",
+        Kind::CollectionGap => "collection gaps",
+        Kind::AsrBlock => "attack surface reduction blocks",
+        Kind::Unrecognised => "unrecognised events",
+        Kind::Logon => "interactive logons and session reconnects",
+        Kind::LogonExcluded => "excluded logons",
+        Kind::LogonUnexpected => "logons outside the contract",
+        Kind::ProcessStart => "suspicious process starts",
+        Kind::FileDrop => "ransomware file drops",
+        Kind::FileBurst => "mass file activity reports",
+        Kind::SqlServerStopped => "SQL Server stops",
+        Kind::SqlStopCheckFailed => "SQL Server stop checks failed",
+        Kind::IpBanBlockRule => "IPBan block-rule changes",
+        Kind::DefenderBookkeeping => "Defender bookkeeping updates",
+        Kind::IpBanRuleChanged => "IPBan rule changes",
+        Kind::IpBanRewrite => "IPBan rule rewrites seen before",
+        Kind::WindowsSessionRule => "Windows Firewall service rule additions and deletions",
+        Kind::StaffLogon => "staff logons and reconnects",
+        Kind::KnownProcess => "known process starts",
+        Kind::DefenderWeakened => "Defender settings weakened",
+        Kind::DefenderChanged => "Defender settings changed",
+        Kind::TamperBlocked => "changes blocked by Tamper Protection",
+        Kind::AuditPolicyChanged => "audit policy changes",
+        Kind::FirewallChanged => "firewall changes",
+        Kind::DefenderChangeUnreadable => "Defender changes kvakk could not read",
+    }
+}
+
+/// [`label`] for a count of one.
+const fn label_one(kind: Kind) -> &'static str {
+    match kind {
+        Kind::DefenderThreat => "Defender detection or action",
+        Kind::ProtectionDisabled => "protection disabled event",
+        Kind::LogCleared => "log cleared",
+        Kind::CollectionGap => "collection gap",
+        Kind::AsrBlock => "attack surface reduction block",
+        Kind::Unrecognised => "unrecognised event",
+        Kind::Logon => "interactive logon or session reconnect",
+        Kind::LogonExcluded => "excluded logon",
+        Kind::LogonUnexpected => "logon outside the contract",
+        Kind::ProcessStart => "suspicious process start",
+        Kind::FileDrop => "ransomware file drop",
+        Kind::FileBurst => "mass file activity report",
+        Kind::SqlServerStopped => "SQL Server stop",
+        Kind::SqlStopCheckFailed => "SQL Server stop check failed",
+        Kind::IpBanBlockRule => "IPBan block-rule change",
+        Kind::DefenderBookkeeping => "Defender bookkeeping update",
+        Kind::IpBanRuleChanged => "IPBan rule change",
+        Kind::IpBanRewrite => "IPBan rule rewrite seen before",
+        Kind::WindowsSessionRule => "Windows Firewall service rule addition or deletion",
+        Kind::StaffLogon => "staff logon or reconnect",
+        Kind::KnownProcess => "known process start",
+        Kind::DefenderWeakened => "Defender setting weakened",
+        Kind::DefenderChanged => "Defender setting changed",
+        Kind::TamperBlocked => "change blocked by Tamper Protection",
+        Kind::AuditPolicyChanged => "audit policy change",
+        Kind::FirewallChanged => "firewall change",
+        Kind::DefenderChangeUnreadable => "Defender change kvakk could not read",
+    }
+}
+
+/// Which named fields an alert shows, per kind.
+const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
+    match kind {
+        Kind::DefenderThreat if matches!(id, DEFENDER_ACTION_TAKEN | DEFENDER_ACTION_FAILED) => &[
+            "Threat Name",
+            "Action Name",
+            "Error Description",
+            "Path",
+            "Process Name",
+        ],
+        Kind::DefenderThreat => &["Threat Name", "Path", "Process Name"],
+        Kind::AsrBlock => &["ID", "Path", "Process Name"],
+        Kind::ProtectionDisabled => &["Product Name", "Product Version"],
+        Kind::LogCleared => &["SubjectUserName", "Channel", "BackupPath"],
+        Kind::CollectionGap => &[
+            "channel",
+            "anchor record",
+            "anchor time",
+            "oldest",
+            "newest",
+            "error",
+        ],
+        Kind::Logon if id == RECONNECT => &[
+            "AccountDomain",
+            "SessionName",
+            "ClientName",
+            "ClientAddress",
+        ],
+        Kind::Logon | Kind::LogonUnexpected => {
+            &["TargetDomainName", "IpAddress", "WorkstationName"]
+        }
+        Kind::ProcessStart => &[
+            "Image",
+            "OriginalFileName",
+            "ParentImage",
+            "CommandLine",
+            "User",
+        ],
+        Kind::FileDrop => &["Image", "TargetFilename", "User"],
+        Kind::FileBurst => &["Image", "User", "first", "record", "target"],
+        Kind::SqlServerStopped => &["param1", "param2"],
+        Kind::SqlStopCheckFailed => &["record", "reason", "param1", "param2"],
+        Kind::DefenderWeakened | Kind::DefenderChanged | Kind::DefenderChangeUnreadable => {
+            &["Old Value", "New Value"]
+        }
+        Kind::TamperBlocked => &["Value", "Changed Type"],
+        Kind::AuditPolicyChanged => &[
+            "SubjectUserName",
+            "SubjectDomainName",
+            "SubcategoryGuid",
+            "AuditPolicyChanges",
+        ],
+        // Firewall alerts choose their fields by operation in `event_text`;
+        // counted and stored-only kinds never make an alert.
+        Kind::FirewallChanged
+        | Kind::IpBanRuleChanged
+        | Kind::Unrecognised
+        | Kind::LogonExcluded
+        | Kind::IpBanBlockRule
+        | Kind::DefenderBookkeeping
+        | Kind::IpBanRewrite
+        | Kind::WindowsSessionRule
+        | Kind::StaffLogon
+        | Kind::KnownProcess => &[],
+    }
+}
+
+fn event_headline(
+    kind: Kind,
+    channel: &str,
+    provider: &str,
+    number: u64,
+    threat: Option<&str>,
+) -> String {
+    let mut text = match kind {
+        Kind::Unrecognised => format!(
+            "unrecognised event {} {number} from {}",
+            shown(channel),
+            shown(provider)
+        ),
+        _ => format!(
+            "{} ({} {number})",
+            description(kind, channel, provider, number),
+            shown(channel)
+        ),
+    };
+    // Classification gives an unrecognised event no threat; should a record
+    // carry one anyway, it is sender text with no reviewed schema, and is
+    // not shown.
+    if let Some(t) = threat.filter(|_| kind != Kind::Unrecognised) {
+        text.push_str(&format!(", threat {}", shown_threat(kind, t)));
+    }
+    text
+}
+
+fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
+    let kind = facts.kind;
+    let mut text = event_headline(
+        kind,
+        &facts.channel,
+        &facts.provider,
+        facts.id,
+        facts.threat.as_deref(),
+    );
+    // Only validated events get stored facts, so a missing body entry here
+    // indicates an inconsistency in the stored record.
+    let Some(event) = event else {
+        text.push_str(", stored event details unavailable");
+        return text;
+    };
+    let pairs: Vec<_> = rules::event_fields(event).collect();
+    let fields = Fields(&pairs);
+    if matches!(kind, Kind::Logon | Kind::LogonUnexpected) {
+        text.push_str(&logon_text(event, facts.id, fields));
+    }
+    if kind == Kind::Unrecognised {
+        append_unrecognised_details(&mut text, event, fields);
+    }
+    // These events can reject repeated fields when building the threat.
+    // Report a repetition explicitly instead of presenting its first
+    // value as the event's sole reading.
+    let mark_repeated = matches!(
+        kind,
+        Kind::FileBurst
+            | Kind::DefenderWeakened
+            | Kind::DefenderChanged
+            | Kind::DefenderChangeUnreadable
+            | Kind::TamperBlocked
+            | Kind::AuditPolicyChanged
+            | Kind::FirewallChanged
+            | Kind::IpBanRuleChanged
+    );
+    let names: &[&str] = if matches!(kind, Kind::FirewallChanged | Kind::IpBanRuleChanged) {
+        match FirewallOperation::from_id(facts.id) {
+            Some(FirewallOperation::Profile) => &[
+                "Profiles",
+                "SettingType",
+                "SettingValue",
+                "SettingValueString",
+                "ModifyingUser",
+                "ModifyingApplication",
+            ],
+            Some(
+                FirewallOperation::Added | FirewallOperation::Changed | FirewallOperation::Deleted,
+            ) => {
+                append_firewall_rule_properties(&mut text, fields);
+                &["RuleId", "ModifyingUser", "ModifyingApplication"]
+            }
+            None => &[],
+        }
+    } else {
+        shown_fields(kind, facts.id)
+    };
+    for name in names {
+        let value = if mark_repeated {
+            match fields.one(name) {
+                Ok(value) => Some(value),
+                Err(DefectReason::Repeated) => {
+                    text.push_str(&format!(", {name} repeated"));
+                    None
+                }
+                Err(_) => None,
+            }
+        } else {
+            fields.first(name)
+        };
+        if let Some(value) = value {
+            text.push_str(&format!(", {name} {}", shown_field(kind, name, value)));
+        }
+    }
+    text
+}
+
+/// Show the properties hashed by `FirewallOperation::threat`, including
+/// repeated values because their order within a property affects the hash.
+fn append_firewall_rule_properties(text: &mut String, fields: Fields<'_>) {
+    for &(name, value) in fields.0 {
+        if settings::firewall_rule_property(name) {
+            text.push_str(&format!(", {} {}", shown(name), shown(value)));
+        }
+    }
+}
+
+/// An unknown event has no reviewed schema, so nothing of its content is
+/// shown: no rendered message, no field name or value, since any of them
+/// may carry a command line or a secret. Only where to find it: the
+/// Windows record ID, the event's own time and how many fields it has.
+/// Content validated both before the event was stored, so a missing one
+/// is simply left out.
+fn append_unrecognised_details(text: &mut String, event: &Value, fields: Fields<'_>) {
+    if let Some(record) = event.get("record").and_then(Value::as_u64) {
+        text.push_str(&format!(", record {record}"));
+    }
+    if let Some(t) = event.get("time").and_then(Value::as_str) {
+        text.push_str(&format!(", at {}", shown(t)));
+    }
+    text.push_str(&format!(
+        ", {}",
+        counted(
+            u64::try_from(fields.0.len()).unwrap_or(u64::MAX),
+            "field",
+            "fields"
+        )
+    ));
+}
+
+/// A shown field's value. A 4719's changes also appear in words. A long
+/// 5007 side shows the end of its key and the start of its data, cut where
+/// classification cuts it; a side that cuts no one way is shown as is.
+fn shown_field(kind: Kind, name: &str, value: &str) -> String {
+    match (kind, name) {
+        // A process command line can contain credentials in arbitrary
+        // arguments. Keep the field's presence visible without its value.
+        (Kind::ProcessStart, "CommandLine") => String::from("redacted"),
+        (Kind::AuditPolicyChanged, "AuditPolicyChanges") => {
+            format!(
+                "{} ({})",
+                shown(value),
+                shown(&settings::audit_words(value))
+            )
+        }
+        (
+            Kind::DefenderWeakened | Kind::DefenderChanged | Kind::DefenderChangeUnreadable,
+            "Old Value" | "New Value",
+        ) if value.chars().count() > SHOWN => match settings::side(value) {
+            Some(settings::Side::Pair(key, data)) => {
+                format!("{} = {}", shown_tail(key), shown(data))
+            }
+            _ => shown(value),
+        },
+        _ => shown(value),
+    }
+}
+
+/// Keep the end of a long 5007 threat visible in alerts and R5 summaries.
+fn shown_threat(kind: Kind, threat: &str) -> String {
+    match kind {
+        Kind::DefenderWeakened | Kind::DefenderChanged => shown_tail(threat),
+        _ => shown(threat),
+    }
+}
+
+fn shown_tail(value: &str) -> String {
+    match value.char_indices().rev().nth(SHOWN) {
+        // The index follows a char, so `get` always succeeds.
+        Some((i, c)) => format!("...{:?}", value.get(i + c.len_utf8()..).unwrap_or(value)),
+        None => format!("{value:?}"),
+    }
+}
+
+fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static str {
+    match kind {
+        Kind::LogonUnexpected => "logon the sender should not have sent",
+        Kind::DefenderWeakened => "Defender protective setting weakened or exclusion added",
+        Kind::DefenderChanged => "Defender setting changed",
+        Kind::DefenderChangeUnreadable => "Defender setting changed, unreadable",
+        Kind::FirewallChanged | Kind::IpBanRuleChanged => {
+            FirewallOperation::from_id(id).map_or(label_one(kind), FirewallOperation::description)
+        }
+        Kind::Logon if id == RECONNECT => "session reconnected",
+        Kind::Logon => "interactive logon",
+        Kind::LogonExcluded
+        | Kind::Unrecognised
+        | Kind::IpBanBlockRule
+        | Kind::DefenderBookkeeping
+        | Kind::IpBanRewrite
+        | Kind::WindowsSessionRule
+        | Kind::StaffLogon
+        | Kind::KnownProcess => label_one(kind),
+        Kind::DefenderThreat
+        | Kind::ProtectionDisabled
+        | Kind::LogCleared
+        | Kind::CollectionGap
+        | Kind::AsrBlock
+        | Kind::ProcessStart
+        | Kind::FileDrop
+        | Kind::FileBurst
+        | Kind::SqlServerStopped
+        | Kind::SqlStopCheckFailed
+        | Kind::TamperBlocked
+        | Kind::AuditPolicyChanged => {
+            // Use the stored kind if the source and ID disagree with it.
+            rules::fixed_event(channel, provider, id)
+                .filter(|&(recognised, _)| recognised == kind)
+                .map_or(label_one(kind), |(_, description)| description)
+        }
+    }
+}
+
+/// Display policy: how many repeated `TargetUserName` values a logon alert
+/// lists (`reference/protocol.md`, "Logons").
+const USERS: usize = 3;
+
+/// A logon's type, its account (every value, if the name repeats, up to
+/// [`USERS`]) and the event's own time, since the message's is arrival.
+fn logon_text(event: &Value, id: u64, fields: Fields<'_>) -> String {
+    let mut text = String::new();
+    // A 4778 (a session reconnected) has no logon type and names its
+    // account `AccountName`.
+    let account = if id == RECONNECT {
+        "AccountName"
+    } else {
+        if let Ok(t) = fields.one("LogonType") {
+            text.push_str(&format!(
+                ", {} (LogonType {})",
+                logins::type_word(t).unwrap_or("other"),
+                shown(t)
+            ));
+        }
+        "TargetUserName"
+    };
+    let mut users = fields.all(account);
+    for u in users.by_ref().take(USERS) {
+        text.push_str(&format!(", {account} {}", shown(u)));
+    }
+    let more = users.count();
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    if let Some(t) = event.get("time").and_then(Value::as_str) {
+        text.push_str(&format!(", at {}", shown(t)));
+    }
+    text
+}
+
+/// A silence alert's text; `at` is the silence frame's arrival.
+pub(crate) fn silence_text(s: &Silence, at: Ticks) -> String {
+    let since = s.since;
+    let elapsed = age_text(at.abs_diff(since));
+    let mut text = if at < since {
+        let what = if s.heard {
+            "the host's last fresh heartbeat"
+        } else {
+            "kvakk began watching the host"
+        };
+        format!(
+            "silent: kvakk's clock now reads {elapsed} before {what}; it was set back, and how long the host has been quiet is unknown"
+        )
+    } else if s.heard {
+        format!("silent: no fresh heartbeat for {elapsed}")
+    } else {
+        format!("silent: no fresh heartbeat since kvakk began watching it {elapsed} ago")
+    };
+    let e = &s.evidence;
+    if e.late > 0 {
+        let threshold = duration_text(crate::ledger::FRESH.unsigned_abs());
+        text.push_str(&format!(
+            "; {} arrived with `sent` over {threshold} from arrival",
+            counted(u64::from(e.late), "heartbeat", "heartbeats")
+        ));
+        if let Some(o) = e.offset {
+            let dir = if o < 0 { "behind" } else { "ahead of" };
+            text.push_str(&format!(
+                ", the latest {} {dir} its arrival",
+                seconds_text(o.unsigned_abs())
+            ));
+        }
+    }
+    if e.other > 0 {
+        text.push_str(&format!(
+            "; {} arrived with a reused id or content breaking the contract",
+            counted(u64::from(e.other), "heartbeat", "heartbeats")
+        ));
+    }
+    // `started` is captured for the process that commits this silence. When
+    // it falls after the host's baseline, that is useful evidence kvakk
+    // restarted during the silence. The text uses the silence frame's
+    // arrival, including on replay, so `ago` is historical and never claims
+    // current process uptime. A never-fresh host's text names the stored
+    // watch baseline; late or faulty arrivals since it are included above.
+    if s.started > since && at >= s.started {
+        text.push_str(&format!(
+            "; kvakk itself started {} ago",
+            age_text(at.abs_diff(s.started))
+        ));
+    }
+    text
+}
+
+/// A count and its label, singular for one.
+fn counted(count: u64, singular: &str, plural: &str) -> String {
+    let label = if count == 1 { singular } else { plural };
+    format!("{count} {label}")
+}
+
+/// A descriptive age (how long a host has been silent, how long ago kvakk
+/// started) in minutes and whole seconds: the owner reads it on a phone,
+/// and the store keeps the exact ticks. A dropped fraction is said as
+/// `over`, so the text stays true at a strict cutoff: the first silence
+/// one tick past 15 minutes reads `over 15 minutes`, never `15 minutes`.
+fn age_text(ticks: u64) -> String {
+    let minutes = ticks / MINUTE.unsigned_abs();
+    let (seconds, fraction) = split_tick_duration(ticks % MINUTE.unsigned_abs());
+    if minutes == 0 && seconds == 0 && fraction > 0 {
+        return "less than a second".to_owned();
+    }
+    let whole = minutes_and_seconds(minutes, counted(seconds, "second", "seconds"), seconds);
+    if fraction > 0 {
+        format!("over {whole}")
+    } else {
+        whole
+    }
+}
+
+/// A rule value or a bound (the freshness limit, an R5 window's span),
+/// exact to the tick: flooring a bound would strengthen the claim made
+/// with it.
+fn duration_text(ticks: u64) -> String {
+    let minutes = ticks / MINUTE.unsigned_abs();
+    let rest = ticks % MINUTE.unsigned_abs();
+    minutes_and_seconds(minutes, seconds_text(rest), rest)
+}
+
+/// `minutes` with `seconds` after it, leaving out whichever part is zero
+/// (`rest` is the seconds part's size); zero minutes is the seconds alone.
+fn minutes_and_seconds(minutes: u64, seconds: String, rest: u64) -> String {
+    if minutes == 0 {
+        return seconds;
+    }
+    let minutes = counted(minutes, "minute", "minutes");
+    if rest == 0 {
+        minutes
+    } else {
+        format!("{minutes} {seconds}")
+    }
+}
+
+/// Seconds exact to the tick, for a clock offset, where a fraction can
+/// decide which side of the contract's two minutes a heartbeat fell.
+fn seconds_text(ticks: u64) -> String {
+    let (seconds, fraction) = split_tick_duration(ticks);
+    if fraction == 0 {
+        counted(seconds, "second", "seconds")
+    } else {
+        let fraction = format!("{fraction:07}");
+        let fraction = fraction.trim_end_matches('0');
+        format!("{seconds}.{fraction} seconds")
+    }
+}
+
+/// A publication's title: `title`, with its part count when cut in several.
+pub(crate) fn part(title: &str, i: usize, of: usize) -> String {
+    if of > 1 {
+        format!("{title} ({} of {of})", i + 1)
+    } else {
+        title.to_owned()
+    }
+}
+
+/// A principal's name as the phone shows it; `name` spells a host key.
+pub(crate) fn who(subject: &Principal, name: &impl Fn(&str) -> String) -> String {
+    match subject {
+        Principal::Host(h) => name(h),
+        Principal::Ntfy => "ntfy".to_owned(),
+    }
+}
+
+/// The title of a group of alerts about `who`, by its worst severity.
+pub(crate) fn group_title(who: &str, worst: Severity) -> String {
+    format!("{who}: {}", severity_word(worst))
+}
+
+/// The title of a logon's own publication.
+pub(crate) fn logon_title(who: &str) -> String {
+    format!("{who}: logon")
+}
+
+/// A digest as publications: per host its title and lines, then kvakk's
+/// own, each with the host key it is about (empty for kvakk's). `at` is
+/// the digest frame's arrival; `name` spells a host key.
+pub(crate) fn digest(
+    d: &Digest,
+    at: Ticks,
+    name: &impl Fn(&str) -> String,
+) -> Vec<(String, String, Vec<String>)> {
+    let mut out: Vec<(String, String, Vec<String>)> = d
+        .hosts
+        .iter()
+        .map(|h| {
+            let title = format!("kvakk daily digest: {}", name(&h.host));
+            (h.host.clone(), title, host_lines(h, at, name))
+        })
+        .collect();
+    let mut own = vec![format!(
+        "new alerting events counted by arrival from {} to {}",
+        time::show(digest::previous_slot(d.slot)),
+        time::show(d.slot)
+    )];
+    own.push(format!(
+        "{} without a known token since {}",
+        counted(d.unauthorized, "request", "requests"),
+        time::show(d.unauthorized_since)
+    ));
+    if d.skipped > 0 {
+        own.push(format!(
+            "no digest was recorded for the {} before this one",
+            counted(u64::from(d.skipped), "daily slot", "daily slots")
+        ));
+    }
+    out.push((String::new(), "kvakk daily digest".to_owned(), own));
+    out
+}
+
+fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<String> {
+    let quiet = !h.silent && h.state.as_ref().is_some_and(Vec::is_empty) && h.events.is_empty();
+    let mut head = vec![format!("{}:", name(&h.host))];
+    if quiet {
+        head.push("all quiet.".to_owned());
+    }
+    head.push(match h.last_fresh {
+        Some(t) => format!("last fresh heartbeat {}.", time::show(t)),
+        None => "no fresh heartbeat on record.".to_owned(),
+    });
+    if h.silent {
+        head.push("SILENT.".to_owned());
+    }
+    match &h.state {
+        None => head.push("no current state.".to_owned()),
+        Some(f) if f.is_empty() => {
+            if !quiet {
+                head.push("state ok.".to_owned());
+            }
+        }
+        Some(f) => {
+            let parts: Vec<String> = f.iter().map(|x| finding_text(*x, at)).collect();
+            head.push(format!("state: {}.", parts.join("; ")));
+        }
+    }
+    if !h.events.is_empty() {
+        let parts: Vec<String> = h
+            .events
+            .iter()
+            .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
+            .collect();
+        head.push(format!("received {}.", parts.join(", ")));
+    }
+    let mut lines = vec![head.join(" ")];
+    if !h.staff.is_empty() {
+        let rows: Vec<String> = h
+            .staff
+            .iter()
+            .map(|s| {
+                let mut parts = Vec::new();
+                if s.logons > 0 {
+                    parts.push(counted(u64::from(s.logons), "logon", "logons"));
+                }
+                if s.reconnects > 0 {
+                    parts.push(counted(u64::from(s.reconnects), "reconnect", "reconnects"));
+                }
+                format!("{} {}", shown(&s.account), parts.join(", "))
+            })
+            .collect();
+        lines.push(format!("staff: {}", rows.join("; ")));
+    }
+    for c in &h.clears {
+        let mut line = format!("log cleared ({}) received {}", c.id, time::show(c.arrival));
+        for (label, v) in [
+            ("SubjectUserName", &c.user),
+            ("Channel", &c.channel),
+            ("BackupPath", &c.backup),
+        ] {
+            if let Some(v) = v {
+                line.push_str(&format!(", {label} {}", shown(v)));
+            }
+        }
+        lines.push(line);
+    }
+    if h.more_clears > 0 {
+        let more = counted(u64::from(h.more_clears), "more log", "more logs");
+        lines.push(format!("and {more} cleared"));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        content::Finding,
+        contract::channels::{
+            DEFENDER_CHANNEL, DEFENDER_PROVIDER, FIREWALL_CHANNEL, FIREWALL_PROVIDER,
+            SYSMON_CHANNEL, SYSMON_PROVIDER,
+        },
+        deadman::{Deadman, SILENT_AFTER},
+        record::{Claim, Clear, Detail, Evidence, Held, Verdict},
+        site::HostRules,
+        time::{TICKS_PER_HOUR, ticks_from_seconds},
+    };
+
+    const M: Ticks = MINUTE;
+
+    fn frame(record: Record) -> Frame {
+        Frame {
+            seq: 1,
+            arrival: 0,
+            record,
+            dedup: Default::default(),
+        }
+    }
+
+    #[test]
+    fn content_occurrence_and_summary_name_the_route() {
+        let post = Post {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Events,
+            digest: [0; 32],
+            outcome: Outcome::Accepted {
+                id: "p1".to_owned(),
+                reused: false,
+                findings: vec![Finding {
+                    problem: Problem::EventNotObject,
+                    event: Some(0),
+                }],
+                detail: Detail::Events(vec![Verdict::Malformed]),
+            },
+            body: Vec::new(),
+        };
+        let f = frame(Record::Post(post));
+        let occurrences = rules::occurrences(&f);
+        let [o] = occurrences.as_slice() else {
+            panic!("expected one content occurrence");
+        };
+        let Record::Post(p) = &f.record else {
+            unreachable!()
+        };
+        assert_eq!(
+            render(o, 0, Some(p), &mut None),
+            "/v1/events p1: event 0: an event is not an object"
+        );
+        let Some(key) = &o.key else {
+            panic!("expected a content key");
+        };
+        assert_eq!(
+            key_text(key.subject(), key.what()),
+            "/v1/events: an event is not an object"
+        );
+    }
+
+    #[test]
+    fn host_refusal_occurrence_and_summary_name_the_route() {
+        let f = frame(Record::HostRefused {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Heartbeat,
+            claimed: Some(Claim {
+                shown: "web".to_owned(),
+                digest: [0; 32],
+            }),
+        });
+        let occurrences = rules::occurrences(&f);
+        let [o] = occurrences.as_slice() else {
+            panic!("expected one host refusal");
+        };
+        assert_eq!(
+            render(o, 0, None, &mut None),
+            "/v1/heartbeat: its token posted for host \"web\""
+        );
+        let Some(key) = &o.key else {
+            panic!("expected a host refusal key");
+        };
+        assert_eq!(
+            key_text(key.subject(), key.what()),
+            "/v1/heartbeat: its token posted for another host"
+        );
+    }
+
+    #[test]
+    fn a_summary_states_its_stored_span() {
+        let key = Key::new(Principal::Ntfy, What::PathRefused);
+        let w = |start, deadline| Window {
+            key: key.clone(),
+            start,
+            deadline,
+            count: 2,
+            next: None,
+        };
+        assert_eq!(
+            window_text(&w(0, TICKS_PER_HOUR)),
+            "2 more within 60 minutes: the ntfy token was used on a path it may not use"
+        );
+        // A fractional stored span is shown exactly, never floored: a
+        // floored bound would claim more than the count supports.
+        assert!(
+            window_text(&w(0, TICKS_PER_HOUR / 7200)).starts_with("2 more within 0.5 seconds:"),
+            "{}",
+            window_text(&w(0, TICKS_PER_HOUR / 7200))
+        );
+        // A stored window may span the tick range's ends.
+        assert!(window_text(&w(Ticks::MIN, 0)).starts_with("2 more within "));
+    }
+
+    #[test]
+    fn a_clearing_counts_only_its_open_window() {
+        let key = Key::new(
+            Principal::Host("qa".to_owned()),
+            What::State {
+                rule: StateRule::RealtimeOff,
+                live: true,
+            },
+        );
+        let held = |count| Clearing {
+            key: key.clone(),
+            held: Some(Held {
+                start: 0,
+                deadline: TICKS_PER_HOUR,
+                count,
+            }),
+        };
+        assert_eq!(
+            cleared_text(&held(2)),
+            "cleared in current state: real-time protection is off (2 more observations in this window)"
+        );
+        let plain = "cleared in current state: real-time protection is off";
+        assert_eq!(cleared_text(&held(0)), plain);
+        let lapsed = Clearing {
+            key: key.clone(),
+            held: None,
+        };
+        assert_eq!(cleared_text(&lapsed), plain);
+    }
+
+    #[test]
+    fn a_reported_mail_failure_reads_the_same_in_any_heartbeat() {
+        for live in [true, false] {
+            let what = What::State {
+                rule: StateRule::MailSendReported,
+                live,
+            };
+            assert_eq!(
+                key_text(&Principal::Host("watch-01".to_owned()), &what),
+                "the watcher reported a failed mail send"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrecognised_event_shows_no_content() {
+        let facts = EventFacts {
+            identity: [0; 32],
+            kind: Kind::Unrecognised,
+            threat: Some("secret threat".to_owned()),
+            channel: "Some/Log".to_owned(),
+            provider: "P".to_owned(),
+            id: 77,
+        };
+        let event: Value = serde_json::from_str(
+            r#"{"record":48213,"time":"2026-12-10T20:14:03Z","message":"password hunter2",
+                "fields":[["CommandLine","x -p hunter2"],["Threat Name","secret threat"]]}"#,
+        )
+        .unwrap_or_default();
+        let text = event_text(&facts, Some(&event));
+        assert_eq!(
+            text,
+            format!(
+                "unrecognised event {} 77 from {}, record 48213, at {}, 2 fields",
+                shown("Some/Log"),
+                shown("P"),
+                shown("2026-12-10T20:14:03Z")
+            )
+        );
+        assert!(
+            !text.contains("hunter2") && !text.contains("secret"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_event_has_no_threat() {
+        let fields = [("Threat ID", "1"), ("Threat Name", "n")];
+        let logins = HostRules::default();
+        let (kind, threat) = rules::classify("Some/Log", "P", 77, &fields, &logins);
+        assert_eq!((kind, threat), (Kind::Unrecognised, None));
+    }
+
+    #[test]
+    fn stale_signatures_text_survives_extreme_ticks() {
+        let f = StateFinding::SignaturesStale(Ticks::MIN);
+        assert!(finding_text(f, Ticks::MAX).starts_with("signatures are more than "));
+        let f = StateFinding::SignaturesStale(0);
+        assert_eq!(finding_text(f, 3 * DAY), "signatures are 3 days old");
+        assert_eq!(
+            finding_text(f, DAY + 1),
+            "signatures are more than 1 day old"
+        );
+    }
+
+    #[test]
+    fn event_headline_survives_missing_body_details() {
+        let facts = EventFacts {
+            identity: [0; 32],
+            kind: Kind::DefenderThreat,
+            threat: None,
+            channel: DEFENDER_CHANNEL.to_owned(),
+            provider: DEFENDER_PROVIDER.to_owned(),
+            id: 1118,
+        };
+        assert_eq!(
+            event_text(&facts, None),
+            format!(
+                "action against malware failed ({} 1118), stored event details unavailable",
+                shown(DEFENDER_CHANNEL)
+            )
+        );
+    }
+
+    #[test]
+    fn firewall_descriptions() {
+        assert_eq!(
+            description(
+                Kind::FirewallChanged,
+                FIREWALL_CHANNEL,
+                FIREWALL_PROVIDER,
+                2052
+            ),
+            "firewall rule deleted"
+        );
+        assert_eq!(
+            description(
+                Kind::FirewallChanged,
+                FIREWALL_CHANNEL,
+                FIREWALL_PROVIDER,
+                2002
+            ),
+            "firewall change"
+        );
+    }
+
+    #[test]
+    fn long_defender_values_show_the_judged_cut() {
+        let key = format!(
+            "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\{}\\terminal",
+            "\u{e9}".repeat(SHOWN)
+        );
+        let value = format!("{key} = 0x0");
+        let (kind, threat) = rules::classify(
+            DEFENDER_CHANNEL,
+            DEFENDER_PROVIDER,
+            5007,
+            &[("Old Value", ""), ("New Value", &value)],
+            &HostRules::default(),
+        );
+        assert_eq!(kind, Kind::DefenderWeakened);
+        assert!(shown_field(kind, "New Value", &value).ends_with(r#"\\terminal" = "0x0""#));
+        assert!(threat.is_some_and(|t| shown_threat(kind, &t).ends_with(r#"\\terminal = 0""#)));
+
+        let value = format!("{key} = literal =");
+        assert!(shown_field(kind, "New Value", &value).ends_with(r#" = literal" = """#));
+
+        let ambiguous = format!("{}\\DisableRealtimeMonitoring = 1 =", "x".repeat(SHOWN));
+        assert_eq!(
+            shown_field(Kind::DefenderChangeUnreadable, "New Value", &ambiguous),
+            shown(&ambiguous)
+        );
+    }
+
+    #[test]
+    fn process_alert_keeps_image_and_redacts_command_line() {
+        let facts = EventFacts {
+            identity: [0; 32],
+            kind: Kind::ProcessStart,
+            threat: Some(String::from("sqlcmd.exe")),
+            channel: SYSMON_CHANNEL.to_owned(),
+            provider: SYSMON_PROVIDER.to_owned(),
+            id: 1,
+        };
+        let event = serde_json::json!({
+            "fields": [
+                ["Image", "C:\\bin\\sqlcmd.exe"],
+                ["CommandLine", "sqlcmd -P example-secret"],
+                ["CommandLine", "sqlcmd -P another-secret"]
+            ]
+        });
+        let text = event_text(&facts, Some(&event));
+        let image = shown(r"C:\bin\sqlcmd.exe");
+        assert!(text.contains(&format!(", Image {image}")));
+        assert!(text.contains(", CommandLine redacted"));
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn shown_escapes_and_bounds() {
+        assert_eq!(shown("a\"b\n"), "\"a\\\"b\\n\"");
+        assert!(shown(&"x".repeat(500)).ends_with("..."));
+    }
+
+    fn keys(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_rollback_silence_measures_from_the_exact_baseline() {
+        let mut d = Deadman::default();
+        d.watch(&keys(&["qa"]), Ticks::MIN);
+        d.heartbeat(
+            "qa",
+            Ticks::MAX,
+            &crate::deadman::Beat {
+                fresh: true,
+                sent: Ticks::MAX,
+                faulty: false,
+            },
+        );
+        let rollback_boundary = Ticks::MAX - SILENT_AFTER;
+        let due = d.due(rollback_boundary - 1, Ticks::MIN);
+        // The deadline past the baseline is beyond the tick range; the text
+        // still measures the rollback from the exact baseline: one tick past
+        // 15 minutes, the strict crossing said as `over`.
+        let t = silence_text(&due[0], rollback_boundary - 1);
+        assert!(t.contains("reads over 15 minutes before"), "{t}");
+    }
+
+    #[test]
+    fn a_baseline_at_the_minimum_tick_renders_exactly() {
+        let s = Silence {
+            host: "qa".to_owned(),
+            since: Ticks::MIN,
+            heard: true,
+            started: Ticks::MIN,
+            evidence: Evidence::default(),
+        };
+        let text = silence_text(&s, Ticks::MIN + SILENT_AFTER);
+        assert_eq!(text, "silent: no fresh heartbeat for 15 minutes");
+    }
+
+    #[test]
+    fn a_clock_set_back_names_the_clock() {
+        let s = Silence {
+            host: "qa".to_owned(),
+            since: 100 * M,
+            heard: true,
+            started: 0,
+            evidence: Evidence::default(),
+        };
+        let t = silence_text(&s, 84 * M);
+        assert!(t.contains("16 minutes before"), "{t}");
+        assert!(!t.contains("started"), "{t}");
+    }
+
+    #[test]
+    fn the_text_names_kvakks_own_start() {
+        let s = Silence {
+            host: "qa".to_owned(),
+            since: 0,
+            heard: true,
+            started: 10 * M,
+            evidence: Evidence::default(),
+        };
+        let t = silence_text(&s, 16 * M);
+        assert!(t.contains("16 minutes"), "{t}");
+        assert!(t.contains("kvakk itself started 6 minutes ago"), "{t}");
+    }
+
+    #[test]
+    fn silence_ages_read_in_whole_seconds() {
+        let s = Silence {
+            host: "qa".to_owned(),
+            since: 0,
+            heard: false,
+            started: ticks_from_seconds(90) + ticks_from_seconds(3) / 10,
+            evidence: Evidence::default(),
+        };
+        let at = 15 * M + ticks_from_seconds(5) + ticks_from_seconds(37) / 100;
+        let t = silence_text(&s, at);
+        assert!(
+            t.contains("since kvakk began watching it over 15 minutes 5 seconds ago"),
+            "{t}"
+        );
+        assert!(
+            t.contains("kvakk itself started over 13 minutes 35 seconds ago"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn an_age_says_over_only_when_it_dropped_a_fraction() {
+        let s = |n| ticks_from_seconds(n).unsigned_abs();
+        assert_eq!(age_text(0), "0 seconds");
+        assert_eq!(age_text(1), "less than a second");
+        assert_eq!(age_text(s(1)), "1 second");
+        assert_eq!(age_text(s(1) + 1), "over 1 second");
+        let quarter = (15 * M).unsigned_abs();
+        assert_eq!(age_text(quarter), "15 minutes");
+        assert_eq!(age_text(quarter + 1), "over 15 minutes");
+        assert_eq!(age_text(quarter + s(5)), "15 minutes 5 seconds");
+        assert_eq!(age_text(quarter + s(5) + 1), "over 15 minutes 5 seconds");
+    }
+
+    #[test]
+    fn a_bound_stays_exact() {
+        let s = |n| ticks_from_seconds(n).unsigned_abs();
+        assert_eq!(duration_text(s(120)), "2 minutes");
+        assert_eq!(duration_text(s(120) + s(9) / 10), "2 minutes 0.9 seconds");
+        assert_eq!(duration_text(s(9) / 10), "0.9 seconds");
+    }
+
+    #[test]
+    fn silence_text_preserves_elapsed_seconds_and_fractional_offsets() {
+        let at = 15 * M + ticks_from_seconds(59);
+        let s = Silence {
+            host: "qa".to_owned(),
+            since: 0,
+            heard: true,
+            started: at - M,
+            evidence: Evidence {
+                late: 1,
+                offset: Some(-2 * M - ticks_from_seconds(9) / 10),
+                other: 1,
+            },
+        };
+        let t = silence_text(&s, at);
+        assert!(
+            t.contains("no fresh heartbeat for 15 minutes 59 seconds"),
+            "{t}"
+        );
+        assert!(
+            t.contains("1 heartbeat arrived with `sent` over 2 minutes from arrival"),
+            "{t}"
+        );
+        assert!(t.contains("120.9 seconds behind its arrival"), "{t}");
+        assert!(t.contains("1 heartbeat arrived with a reused id"), "{t}");
+        assert!(t.contains("kvakk itself started 1 minute ago"), "{t}");
+        assert_eq!(
+            seconds_text(ticks_from_seconds(9).unsigned_abs() / 10),
+            "0.9 seconds"
+        );
+    }
+
+    #[test]
+    fn quiet_hosts_say_so() {
+        let h = HostDigest {
+            host: "qa".to_owned(),
+            last_fresh: Some(0),
+            silent: false,
+            state: Some(Vec::new()),
+            events: Vec::new(),
+            clears: Vec::new(),
+            more_clears: 0,
+            staff: Vec::new(),
+        };
+        let name = |k: &str| k.to_ascii_uppercase();
+        let lines = host_lines(&h, 0, &name);
+        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let staffed = HostDigest {
+            events: vec![(Kind::StaffLogon, 4)],
+            staff: vec![
+                crate::record::StaffRow {
+                    account: "TESTDOMAIN1\\reader".to_owned(),
+                    logons: 1,
+                    reconnects: 2,
+                },
+                crate::record::StaffRow {
+                    account: "TESTDOMAIN1\\ux".to_owned(),
+                    logons: 0,
+                    reconnects: 1,
+                },
+            ],
+            ..h.clone()
+        };
+        let lines = host_lines(&staffed, 0, &name);
+        assert!(!lines[0].contains("all quiet"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "staff: \"TESTDOMAIN1\\\\reader\" 1 logon, 2 reconnects; \"TESTDOMAIN1\\\\ux\" 1 reconnect"
+        );
+        let busy = HostDigest {
+            events: vec![(Kind::LogCleared, 1), (Kind::Logon, 2)],
+            clears: vec![Clear {
+                arrival: 0,
+                id: 1102,
+                user: Some("archive".to_owned()),
+                channel: None,
+                backup: None,
+            }],
+            more_clears: 1,
+            ..h
+        };
+        let lines = host_lines(&busy, 0, &name);
+        assert!(
+            lines[0].contains("received 1 log cleared, 2 interactive logons"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("SubjectUserName \"archive\""),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], "and 1 more log cleared");
+    }
+}

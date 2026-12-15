@@ -1,0 +1,1696 @@
+//! Requirements R2 and R3: what each committed record alerts on, and how
+//! badly.
+//!
+//! The decisions are made once, by the writer, when a record is committed,
+//! and are written into the record ([`crate::record`]) beside ingest's: each
+//! new event's [`Kind`] and R5 threat, and each heartbeat's [`StateFinding`]s
+//! with the host's Defender expectation of that moment baked in. Replay and
+//! every later reader take them as facts, so a restart, a config edit or a
+//! later table never re-judges a stored post.
+//!
+//! [`occurrences`] lists what a committed frame alerts on, each with its
+//! severity, subject and R5 dedup key ([`crate::dedup`]), and [`shown`]
+//! which of them the frame's stored dedup decisions let through, plus the
+//! windows it reports. Both come from the stored decisions alone, including
+//! the dead-man's (R4, [`crate::deadman`]): a stored silence alerts at
+//! critical, and a heartbeat stored as ending one is "back", at info.
+//! Neither holds any prose: the owner-facing words are [`crate::text`]'s,
+//! so the commit path, which needs only the keys, never renders.
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    config::Defender,
+    content::{Endpoint, EventFacts, Problem},
+    contract,
+    contract::channels::{
+        AUDITING_PROVIDER, DEFENDER_CHANNEL, DEFENDER_PROVIDER, EVENTLOG_PROVIDER,
+        FIREWALL_CHANNEL, FIREWALL_PROVIDER, SCM_PROVIDER, SECURITY, SENDER, SYSMON_CHANNEL,
+        SYSMON_PROVIDER, SYSTEM,
+    },
+    dedup,
+    defect::DefectReason,
+    record::{
+        Claim, Clearing, Detail, Frame, Key, Outcome, Post, Principal, Record, Silence, Verdict,
+        What, Window,
+    },
+    settings::{self, Change, FirewallOperation},
+    site::HostRules,
+    sysmon,
+    time::{TICKS_PER_HOUR, Ticks},
+};
+
+pub(crate) const DEFENDER_ACTION_TAKEN: u64 = 1117;
+/// Security 4778: a session reconnected, a logon notice like 4624 type 10.
+pub(crate) const RECONNECT: u64 = 4778;
+pub(crate) const DEFENDER_ACTION_FAILED: u64 = 1118;
+
+/// Signatures later than arrival by more than this alert
+/// (`reference/protocol.md`, "POST heartbeat").
+const FUTURE: Ticks = TICKS_PER_HOUR;
+
+/// Declared worst first: `Ord` ranks Critical lowest, so the worst of a set
+/// is its `min`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Severity {
+    Critical,
+    Warning,
+    /// News, not trouble: an interactive logon (requirements, point 11).
+    Notice,
+    /// Good news: a silent host is back (R4).
+    Info,
+}
+
+crate::record::stored_codes! {
+/// What a new event was recognised as, by (channel, provider, id) at
+/// commit. Codes are stored; never renumber one. Severity is a fixed
+/// property of the kind. The kind names a family; the event's own ID says
+/// which member, so a renderer never calls an action failure a detection.
+enum Kind: u8, inventory KINDS {
+    /// A Defender malware detection, suspicious behaviour or action.
+    DefenderThreat = 1,
+    /// Defender protection or scanning was disabled.
+    ProtectionDisabled = 2,
+    /// An event log was cleared.
+    LogCleared = 3,
+    /// The sender reported a continuity failure or unreadable channel.
+    CollectionGap = 4,
+    /// Defender blocked an action under an attack surface reduction rule.
+    AsrBlock = 5,
+    /// Anything else: critical, so a trigger added on the sender side is
+    /// never quiet.
+    Unrecognised = 6,
+    /// Security 4624 of logon type 2, 10 or 11 ([`crate::logins`]): a
+    /// notice, never folded by R5, each its own message.
+    Logon = 7,
+    /// Such a logon by an excluded account: stored, never alerted or
+    /// counted.
+    LogonExcluded = 8,
+    /// A 4624 the contract does not select, or whose `LogonType` cannot be
+    /// read: a sender defect, critical.
+    LogonUnexpected = 9,
+    /// Sysmon 1 ([`crate::sysmon`]): a process the sender selected (a
+    /// web-server child or a build tool). Critical.
+    ProcessStart = 10,
+    /// Sysmon 11: a file the sender selected (a ransomware extension).
+    /// Critical.
+    FileDrop = 11,
+    /// `kvakk-sender` 3: the sender's report that one process created many
+    /// files, or files named `README.md` in many directories. Critical.
+    FileBurst = 12,
+    /// System 7036 from the Service Control Manager: the sender sends one
+    /// only when its `Binary` names SQL Server (the default instance or a
+    /// named one) stopping, so on the wire it means that. A 7036 the
+    /// sender cannot read comes as [`Kind::SqlStopCheckFailed`] instead.
+    /// Warning.
+    SqlServerStopped = 13,
+    /// Defender 5007 ([`crate::settings`]) adding an exclusion, or moving or
+    /// removing a protective setting the contract's table knows into a weak
+    /// state. Critical.
+    DefenderWeakened = 14,
+    /// Any other well-formed Defender 5007. Warning.
+    DefenderChanged = 15,
+    /// Defender 5013: Tamper Protection blocked a change. Critical.
+    TamperBlocked = 16,
+    /// Security 4719: the audit policy changed. Critical.
+    AuditPolicyChanged = 17,
+    /// A Windows Firewall profile setting or rule changed. Warning.
+    FirewallChanged = 18,
+    /// A Defender 5007 whose `Old Value` or `New Value` kvakk cannot read.
+    /// Critical.
+    DefenderChangeUnreadable = 19,
+    /// `kvakk-sender` 4: a System 7036 whose `Binary` the sender could not
+    /// read, so it cannot tell whether SQL Server stopped. Critical, like
+    /// a collection gap: a stop may have gone unrecognised. Its own kind,
+    /// so it never shares an R5 bucket with a stop.
+    SqlStopCheckFailed = 20,
+    /// A firewall rule added, changed or deleted by IPBan itself, on a host
+    /// configured as running it, in one of its block rules: IPBan rewrites
+    /// them on every ban, so they are counted, never alerted. IPBan's
+    /// allow-list rules and any other process stay [`Kind::FirewallChanged`].
+    IpBanBlockRule = 21,
+    /// A Defender 5007 rewriting one of its own bookkeeping values
+    /// (`CoreService\WdConfigHash`, `UX Configuration\ToastOrSsoTrigger`),
+    /// the same key on both sides (owner's rulings, 2026-12-15): counted,
+    /// never alerted.
+    DefenderBookkeeping = 22,
+    /// A firewall rule event by IPBan itself on another of its rules (an
+    /// allow-list), with a well-formed `RuleId`, whose property hash this
+    /// host has not stored for that rule before: a warning. The store's
+    /// index decides, at commit, that a hash it has stored for that rule is
+    /// [`Kind::IpBanRewrite`] instead (owner's ruling, 2026-12-15).
+    IpBanRuleChanged = 23,
+    /// Such an IPBan event whose hash was already stored for that rule
+    /// (IPBan rewrites its allow-list unchanged every few minutes): stored
+    /// only. A return to an earlier hash is stored only as well, as ruled:
+    /// "already stored", not "unchanged".
+    IpBanRewrite = 24,
+    /// A firewall rule added or deleted by the Windows Firewall service
+    /// (`svchost.exe` as one exact service SID), which writes Windows' own
+    /// per-app and per-session rules (owner's rulings, 2026-12-15):
+    /// counted, never alerted, whatever the rule. A change, or any other
+    /// actor, is [`Kind::FirewallChanged`]. Until the second ruling the
+    /// kind covered only the "Usermode Font Driver Host" rules, by any
+    /// service SID; records stored then keep that decision.
+    WindowsSessionRule = 25,
+    /// A logon or reconnect by a staff account configured for that host
+    /// ([`crate::logins`], owner's ruling, 2026-12-15): counted in the
+    /// digest per account, never notified. Its stored threat is the
+    /// matched config entry as written, the digest's row label, never used
+    /// as an R5 key.
+    StaffLogon = 26,
+    /// A Sysmon 1 matching a process the config lists as known on its host
+    /// ([`crate::sysmon::KnownProcess`]): counted, never alerted; anything
+    /// else stays [`Kind::ProcessStart`].
+    KnownProcess = 27,
+}
+}
+
+/// What becomes of a new event of a kind: the one decision both the alert
+/// path and the digest read, so neither can disagree with the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Disposition {
+    /// Alerted at this severity, and counted in the digest.
+    Alert(Severity),
+    /// Counted in the digest, never alerted and never given an R5 key.
+    Count,
+    /// Stored only: neither alerted nor counted.
+    Store,
+}
+
+impl Kind {
+    pub(crate) const fn disposition(self) -> Disposition {
+        match self {
+            Self::LogonExcluded | Self::IpBanRewrite => Disposition::Store,
+            Self::IpBanBlockRule
+            | Self::DefenderBookkeeping
+            | Self::WindowsSessionRule
+            | Self::StaffLogon
+            | Self::KnownProcess => Disposition::Count,
+            Self::AsrBlock
+            | Self::SqlServerStopped
+            | Self::DefenderChanged
+            | Self::FirewallChanged
+            | Self::IpBanRuleChanged => Disposition::Alert(Severity::Warning),
+            Self::Logon => Disposition::Alert(Severity::Notice),
+            Self::DefenderThreat
+            | Self::ProtectionDisabled
+            | Self::LogCleared
+            | Self::CollectionGap
+            | Self::Unrecognised
+            | Self::LogonUnexpected
+            | Self::ProcessStart
+            | Self::FileDrop
+            | Self::FileBurst
+            | Self::DefenderWeakened
+            | Self::TamperBlocked
+            | Self::AuditPolicyChanged
+            | Self::DefenderChangeUnreadable
+            | Self::SqlStopCheckFailed => Disposition::Alert(Severity::Critical),
+        }
+    }
+}
+
+/// A kind that may hold an R5 window: it alerts, and is not a logon (every
+/// logon notifies on its own). The event arm of a key holds one, and a
+/// stored key naming any other kind does not decode, so a counted or
+/// stored-only event can never reach a summary, and a key's severity
+/// needs no fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlertKind {
+    kind: Kind,
+    severity: Severity,
+}
+
+impl AlertKind {
+    pub(crate) const fn new(kind: Kind) -> Option<Self> {
+        match kind.disposition() {
+            Disposition::Alert(severity) if !matches!(kind, Kind::Logon) => {
+                Some(Self { kind, severity })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn kind(self) -> Kind {
+        self.kind
+    }
+
+    pub(crate) const fn severity(self) -> Severity {
+        self.severity
+    }
+}
+
+/// The ordered XML field pairs. Each caller chooses how to handle repeated
+/// names; only the event family knows how to word a uniqueness defect.
+#[derive(Clone, Copy)]
+pub(crate) struct Fields<'a>(pub(crate) &'a [(&'a str, &'a str)]);
+
+impl<'a> Fields<'a> {
+    pub(crate) fn all(self, name: &str) -> impl Iterator<Item = &'a str> {
+        named_values(self.0.iter().copied(), name)
+    }
+
+    pub(crate) fn first(self, name: &str) -> Option<&'a str> {
+        self.all(name).next()
+    }
+
+    pub(crate) fn one(self, name: &str) -> Result<&'a str, DefectReason> {
+        let mut values = self.all(name);
+        let value = values.next().ok_or(DefectReason::Missing)?;
+        if values.next().is_some() {
+            Err(DefectReason::Repeated)
+        } else {
+            Ok(value)
+        }
+    }
+}
+
+fn named_values<'a>(
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+    name: &str,
+) -> impl Iterator<Item = &'a str> {
+    pairs.filter_map(move |(n, v)| (n == name).then_some(v))
+}
+
+/// Recognises an event (R2, the contract's "Log-cleared events" and
+/// "Logons") and decides its R5 threat. A logon's kind depends on its fields
+/// and the exclusions ([`crate::logins`]); a known process and IPBan's rule
+/// events on the host's own config ([`crate::site`]).
+pub(crate) fn classify(
+    channel: &str,
+    provider: &str,
+    id: u64,
+    fields: &[(&str, &str)],
+    rules: &HostRules,
+) -> (Kind, Option<String>) {
+    let (kind, threat) = classify_fields(channel, provider, id, Fields(fields), rules);
+    // A staff logon's stored value is its config entry, bounded at load,
+    // and the digest's row label: never shortened to a hash.
+    if kind == Kind::StaffLogon {
+        return (kind, threat);
+    }
+    (kind, threat.map(bounded_threat))
+}
+
+const THREAT_MAX_BYTES: usize = 1024;
+const THREAT_HASH_PREFIX: &str = "sha256:";
+
+fn bounded_threat(threat: String) -> String {
+    // Reserve the hash prefix even for raw sender values, so a literal
+    // cannot occupy the same bucket as a shortened threat.
+    if threat.len() > THREAT_MAX_BYTES || threat.starts_with(THREAT_HASH_PREFIX) {
+        let mut out = String::from(THREAT_HASH_PREFIX);
+        for byte in Sha256::digest(threat.as_bytes()) {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    } else {
+        threat
+    }
+}
+
+fn classify_fields(
+    channel: &str,
+    provider: &str,
+    id: u64,
+    fields: Fields<'_>,
+    rules: &HostRules,
+) -> (Kind, Option<String>) {
+    let logins = rules.logins();
+    if (channel, provider, id) == (SECURITY, AUDITING_PROVIDER, 4624) {
+        return logins.judge(fields);
+    }
+    if (channel, provider, id) == (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5007) {
+        return match settings::defender_change(fields) {
+            Change::Weakened(t) => (Kind::DefenderWeakened, Some(t)),
+            Change::Changed(t) => (Kind::DefenderChanged, Some(t)),
+            Change::Unreadable(t) => (Kind::DefenderChangeUnreadable, Some(t)),
+            Change::Bookkeeping(t) => (Kind::DefenderBookkeeping, Some(t)),
+        };
+    }
+    if (channel, provider) == (FIREWALL_CHANNEL, FIREWALL_PROVIDER)
+        && let Some(operation) = FirewallOperation::from_id(id)
+    {
+        let ipban = rules.ipban();
+        let kind = if ipban.is_some_and(|a| settings::ipban_block_rule(operation, fields, a)) {
+            Kind::IpBanBlockRule
+        } else if settings::windows_service_rule(operation, fields) {
+            Kind::WindowsSessionRule
+        } else if ipban.is_some_and(|a| settings::ipban_rule(operation, fields, a)) {
+            Kind::IpBanRuleChanged
+        } else {
+            Kind::FirewallChanged
+        };
+        return (kind, Some(operation.threat(fields)));
+    }
+    if (channel, provider, id) == (SECURITY, AUDITING_PROVIDER, RECONNECT) {
+        return logins.judge_reconnect(fields);
+    }
+    let kind = fixed_event(channel, provider, id).map_or(Kind::Unrecognised, |(kind, _)| kind);
+    let threat = threat(kind, id, fields);
+    if kind == Kind::ProcessStart && id == 1 && rules.processes().iter().any(|p| p.matches(fields))
+    {
+        return (Kind::KnownProcess, threat);
+    }
+    (kind, threat)
+}
+
+/// Events whose kind and description are both fixed by their source and ID.
+/// The description rides in the one table that recognises the event, so
+/// [`crate::text`] reads it from here rather than repeating the match.
+pub(crate) fn fixed_event(channel: &str, provider: &str, id: u64) -> Option<(Kind, &'static str)> {
+    Some(match (channel, provider, id) {
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 1006 | 1116) => {
+            (Kind::DefenderThreat, "malware detected")
+        }
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 1015) => {
+            (Kind::DefenderThreat, "suspicious behaviour detected")
+        }
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, DEFENDER_ACTION_TAKEN) => {
+            (Kind::DefenderThreat, "action taken against malware")
+        }
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, DEFENDER_ACTION_FAILED) => {
+            (Kind::DefenderThreat, "action against malware failed")
+        }
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 1119) => (
+            Kind::DefenderThreat,
+            "critical failure acting against malware",
+        ),
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5001) => {
+            (Kind::ProtectionDisabled, "real-time protection disabled")
+        }
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5010) => {
+            (Kind::ProtectionDisabled, "antispyware scanning disabled")
+        }
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5012) => {
+            (Kind::ProtectionDisabled, "antivirus scanning disabled")
+        }
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 1121) => {
+            (Kind::AsrBlock, "attack surface reduction block")
+        }
+        (SECURITY, EVENTLOG_PROVIDER, 1102) | (SYSTEM, EVENTLOG_PROVIDER, 104) => {
+            (Kind::LogCleared, "log cleared")
+        }
+        (SENDER, SENDER, 1) => (
+            Kind::CollectionGap,
+            "collection gap: the continuity check failed",
+        ),
+        (SENDER, SENDER, 2) => (
+            Kind::CollectionGap,
+            "collection gap: a channel could not be read",
+        ),
+        (SENDER, SENDER, 3) => (Kind::FileBurst, "mass file activity"),
+        (SENDER, SENDER, 4) => (
+            Kind::SqlStopCheckFailed,
+            "the sender could not tell whether a service change was a SQL Server stop",
+        ),
+        (SYSMON_CHANNEL, SYSMON_PROVIDER, 1) => (Kind::ProcessStart, "suspicious process started"),
+        (SYSMON_CHANNEL, SYSMON_PROVIDER, 11) => (Kind::FileDrop, "ransomware file created"),
+        (SYSTEM, SCM_PROVIDER, 7036) => (Kind::SqlServerStopped, "SQL Server stopped"),
+        (DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5013) => {
+            (Kind::TamperBlocked, "Tamper Protection blocked a change")
+        }
+        (SECURITY, AUDITING_PROVIDER, 4719) => (Kind::AuditPolicyChanged, "audit policy changed"),
+        _ => return None,
+    })
+}
+
+/// The contract's R5 threat: for a recognised 104, the first field named
+/// `Channel` if not empty, else none; for a recognised 1102, always none;
+/// for a collection gap, the first field named `channel` (the log the gap
+/// is in) if not empty, else none; for an unrecognised event, always none;
+/// otherwise the first field named `Threat ID`, else the first named
+/// `Threat Name`, else none. Only those `Channel` and `channel` fields treat
+/// empty as absent. Decided here, stored with the event, and used as is by
+/// dedup ([`crate::dedup`]). A 4624's is [`crate::logins`]'; Sysmon events,
+/// file-activity reports and SQL Server stops take [`crate::sysmon`]'s; a
+/// failed stop check has none;
+/// security settings changes [`crate::settings`]', a 5007's decided in
+/// [`classify`].
+fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
+    let named = |name: &str| {
+        fields
+            .first(name)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+    };
+    match kind {
+        Kind::LogCleared if id == 104 => return named("Channel"),
+        // Security 1102 already identifies the cleared log by its event ID.
+        Kind::LogCleared => return None,
+        Kind::CollectionGap => return named("channel"),
+        Kind::ProcessStart => return sysmon::process_threat(fields),
+        Kind::FileDrop => return sysmon::file_threat(fields),
+        Kind::FileBurst => return Some(sysmon::burst_threat(fields)),
+        Kind::SqlServerStopped => return sysmon::service_threat(fields),
+        // One bucket per host: a failing stop check pages once, whatever
+        // service or record it was reading.
+        Kind::SqlStopCheckFailed => return None,
+        Kind::TamperBlocked => return Some(settings::tamper_threat(fields)),
+        Kind::AuditPolicyChanged => return Some(settings::audit_threat(fields)),
+        // An unknown schema's `Threat ID` or `Threat Name` is arbitrary
+        // sender text: no threat, so nothing of it reaches a key, an alert
+        // headline or a summary. Its bucket is host, source and event ID.
+        Kind::Unrecognised => return None,
+        _ => {}
+    }
+    fields
+        .first("Threat ID")
+        .or_else(|| fields.first("Threat Name"))
+        .map(str::to_owned)
+}
+
+/// A heartbeat's `defender` object as content read it: a unit, so a
+/// malformed object is never half used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    Absent,
+    /// Broke the contract; content's finding alerts, rules read nothing.
+    Malformed,
+    Error,
+    State {
+        realtime: bool,
+        behavior: bool,
+        tamper: bool,
+        signatures: Ticks,
+        threats: u64,
+    },
+}
+
+/// A heartbeat's values as rules judge them, each usable on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sample {
+    /// Used by the ledger to compare current heartbeats and by recovery
+    /// to require a usable queue reading.
+    pub(crate) queue: Option<u64>,
+    pub(crate) rejected: Option<u64>,
+    pub(crate) defender: Reading,
+    /// The watcher's mail path; none when absent or malformed.
+    pub(crate) mail: Option<contract::Mail>,
+    /// The watcher's `mail_failed`: failures it observed and no receiver
+    /// has yet acknowledged storing; none of either when absent or
+    /// malformed.
+    pub(crate) mail_failed: MailFailed,
+}
+
+/// Which kinds a heartbeat's `mail_failed` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct MailFailed {
+    pub(crate) check: bool,
+    pub(crate) send: bool,
+}
+
+/// An R3 state rule that fired, with what the alert shows. Codes are
+/// stored; never renumber one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateFinding {
+    RealtimeOff,
+    BehaviorOff,
+    /// Only decided on a host configured to require Tamper Protection.
+    TamperOff,
+    Threats(u64),
+    /// No `defender` object from a host configured with Defender.
+    DefenderAbsent,
+    DefenderError,
+    /// The signatures' time.
+    SignaturesStale(Ticks),
+    /// The signatures' time.
+    SignaturesFuture(Ticks),
+    Rejected(u64),
+    QueueGrowing {
+        from: u64,
+        to: u64,
+    },
+    /// The watcher's last login check failed.
+    MailCheckFailed,
+    /// The watcher's last send failed.
+    MailSendFailed,
+    /// The watcher reported a login check that failed at some point before
+    /// this heartbeat, whatever `mail` says now. History, not state: it
+    /// never recovers and is not current state.
+    MailCheckReported,
+    /// As [`Self::MailCheckReported`], for a send.
+    MailSendReported,
+}
+
+crate::record::stored_codes! {
+    /// A heartbeat state rule without the values from one observation.
+    /// Declaration order is the order in which a heartbeat closes windows.
+    enum StateRule: u8, inventory STATE_RULES, cfg(all()) {
+        RealtimeOff = 1,
+        BehaviorOff = 2,
+        TamperOff = 3,
+        Threats = 4,
+        SignaturesStale = 7,
+        SignaturesFuture = 8,
+        DefenderAbsent = 5,
+        DefenderError = 6,
+        Rejected = 9,
+        QueueGrowing = 10,
+        MailCheckFailed = 11,
+        MailSendFailed = 12,
+        MailCheckReported = 13,
+        MailSendReported = 14,
+    }
+}
+
+impl StateRule {
+    /// A report of something past rather than of a condition: it alerts
+    /// once per R5 window, keyed apart from whether its heartbeat became
+    /// current, never recovers, and is never current state.
+    pub(crate) const fn historical(self) -> bool {
+        matches!(self, Self::MailCheckReported | Self::MailSendReported)
+    }
+
+    /// Whether a heartbeat can show the condition gone, so an alert on it
+    /// begins an episode that ends in a clearing ([`crate::dedup`]).
+    pub(crate) const fn recovers(self) -> bool {
+        !self.historical()
+    }
+
+    const fn severity(self) -> Severity {
+        match self {
+            Self::SignaturesStale
+            | Self::SignaturesFuture
+            | Self::Rejected
+            | Self::QueueGrowing => Severity::Warning,
+            Self::RealtimeOff
+            | Self::BehaviorOff
+            | Self::TamperOff
+            | Self::Threats
+            | Self::DefenderAbsent
+            | Self::DefenderError
+            // The watcher's mail is the only path that reports receiver
+            // itself failing.
+            | Self::MailCheckFailed
+            | Self::MailSendFailed
+            // Even a short failure may have hidden a receiver incident.
+            | Self::MailCheckReported
+            | Self::MailSendReported => Severity::Critical,
+        }
+    }
+
+    fn is_recovered(
+        self,
+        sample: &Sample,
+        findings: &[StateFinding],
+        has_queue_baseline: bool,
+    ) -> bool {
+        let absent = || !findings.iter().any(|finding| finding.rule() == self);
+        match self {
+            Self::RealtimeOff => matches!(sample.defender, Reading::State { realtime: true, .. }),
+            Self::BehaviorOff => matches!(sample.defender, Reading::State { behavior: true, .. }),
+            Self::TamperOff => matches!(sample.defender, Reading::State { tamper: true, .. }),
+            Self::Threats => matches!(sample.defender, Reading::State { threats: 0, .. }),
+            Self::DefenderAbsent | Self::DefenderError => {
+                matches!(sample.defender, Reading::State { .. })
+            }
+            Self::SignaturesStale | Self::SignaturesFuture => {
+                matches!(sample.defender, Reading::State { .. }) && absent()
+            }
+            Self::Rejected => sample.rejected == Some(0),
+            Self::QueueGrowing => has_queue_baseline && sample.queue.is_some() && absent(),
+            // Positive evidence of the kind that failed: a passing check
+            // ends a failed check, only a send ends a failed send. A send
+            // failing says nothing of the check, so it ends neither.
+            Self::MailCheckFailed => matches!(
+                sample.mail,
+                Some(contract::Mail::Ok | contract::Mail::CheckOk)
+            ),
+            Self::MailSendFailed => sample.mail == Some(contract::Mail::Ok),
+            Self::MailCheckReported | Self::MailSendReported => false,
+        }
+    }
+}
+
+impl StateFinding {
+    pub(crate) const fn rule(self) -> StateRule {
+        match self {
+            Self::RealtimeOff => StateRule::RealtimeOff,
+            Self::BehaviorOff => StateRule::BehaviorOff,
+            Self::TamperOff => StateRule::TamperOff,
+            Self::Threats(_) => StateRule::Threats,
+            Self::DefenderAbsent => StateRule::DefenderAbsent,
+            Self::DefenderError => StateRule::DefenderError,
+            Self::SignaturesStale(_) => StateRule::SignaturesStale,
+            Self::SignaturesFuture(_) => StateRule::SignaturesFuture,
+            Self::Rejected(_) => StateRule::Rejected,
+            Self::QueueGrowing { .. } => StateRule::QueueGrowing,
+            Self::MailCheckFailed => StateRule::MailCheckFailed,
+            Self::MailSendFailed => StateRule::MailSendFailed,
+            Self::MailCheckReported => StateRule::MailCheckReported,
+            Self::MailSendReported => StateRule::MailSendReported,
+        }
+    }
+}
+
+/// R3 and the contract's further heartbeat rules, for every heartbeat
+/// stored, fresh or not. Queue growth is decided by the caller, which owns
+/// current state. Signatures older than `stale` before `arrival` alert
+/// (`reference/requirements.md`, R3; configured,
+/// [`crate::timing::Timing::signatures_stale`]).
+pub(crate) fn state(
+    sample: &Sample,
+    defender: Defender,
+    arrival: Ticks,
+    stale: Ticks,
+) -> Vec<StateFinding> {
+    let mut out = Vec::new();
+    match (sample.defender, defender) {
+        (Reading::Absent, Defender::Present { .. }) => out.push(StateFinding::DefenderAbsent),
+        (Reading::Error, _) => out.push(StateFinding::DefenderError),
+        (
+            Reading::State {
+                realtime,
+                behavior,
+                tamper,
+                signatures,
+                threats,
+            },
+            _,
+        ) => {
+            if !realtime {
+                out.push(StateFinding::RealtimeOff);
+            }
+            if !behavior {
+                out.push(StateFinding::BehaviorOff);
+            }
+            if !tamper && defender == (Defender::Present { tamper: true }) {
+                out.push(StateFinding::TamperOff);
+            }
+            if threats > 0 {
+                out.push(StateFinding::Threats(threats));
+            }
+            let delta = signatures - arrival;
+            if delta < -stale {
+                out.push(StateFinding::SignaturesStale(signatures));
+            } else if delta > FUTURE {
+                out.push(StateFinding::SignaturesFuture(signatures));
+            }
+        }
+        (Reading::Absent | Reading::Malformed, _) => {}
+    }
+    if let Some(n) = sample.rejected.filter(|n| *n > 0) {
+        out.push(StateFinding::Rejected(n));
+    }
+    match sample.mail {
+        Some(contract::Mail::CheckFailed) => out.push(StateFinding::MailCheckFailed),
+        Some(contract::Mail::SendFailed) => out.push(StateFinding::MailSendFailed),
+        Some(contract::Mail::Ok | contract::Mail::CheckOk) | None => {}
+    }
+    // A reported failure of the kind `mail` reports failing now is the live
+    // rule's to count (perhaps a different failure of that kind: the two
+    // are coalesced, as R5 coalesces repeats).
+    if sample.mail_failed.check && sample.mail != Some(contract::Mail::CheckFailed) {
+        out.push(StateFinding::MailCheckReported);
+    }
+    if sample.mail_failed.send && sample.mail != Some(contract::Mail::SendFailed) {
+        out.push(StateFinding::MailSendReported);
+    }
+    out
+}
+
+/// What one alert is about, as decided: the facts [`crate::text`] words.
+/// A post's facts carry no copy of its endpoint, id or body; the renderer
+/// reads them from the frame's post.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Fact<'a> {
+    PathRefused,
+    HostRefused {
+        endpoint: Endpoint,
+        claimed: Option<&'a Claim>,
+    },
+    /// The envelope broke the contract; the post has no accepted id.
+    Envelope(&'a [Problem]),
+    /// The post's id was reused for a different body.
+    Reused,
+    /// Content that breaks the contract, in the occurrence's event if any.
+    Content(Problem),
+    /// A fresh heartbeat that ends a silence.
+    Back,
+    State(StateFinding),
+    /// A new event, at the occurrence's position in the post's `events`.
+    Event(&'a EventFacts),
+    Silence(&'a Silence),
+    /// An R5 window's summary of repeats up to its deadline.
+    Window(&'a Window),
+    /// An alerted live state rule a current heartbeat showed over, with
+    /// the repeats its still open window counted, if one was.
+    Cleared(&'a Clearing),
+}
+
+/// One alert a committed frame raises: its severity, who it is about, its
+/// R5 key where dedup counts it, and the fact it reports.
+#[derive(Debug, Clone)]
+pub(crate) struct Occurrence<'a> {
+    pub(crate) severity: Severity,
+    pub(crate) subject: Principal,
+    /// The position in the post's `events`, for an event or content alert.
+    pub(crate) event: Option<u32>,
+    pub(crate) key: Option<Key>,
+    /// A logon: published as a message of its own, never grouped.
+    pub(crate) alone: bool,
+    pub(crate) fact: Fact<'a>,
+}
+
+/// What a committed frame shows: its occurrences as R5 dedup decided them
+/// at commit ([`crate::dedup`]), in order, then the windows it reports
+/// (repeats before a recovery, then a summary's).
+pub(crate) fn shown(frame: &Frame) -> Vec<Occurrence<'_>> {
+    let all = occurrences(frame);
+    let show = {
+        let keys: Vec<Option<&Key>> = all.iter().map(|o| o.key.as_ref()).collect();
+        dedup::shown(&frame.dedup, &keys)
+    };
+    let mut out: Vec<Occurrence<'_>> = all
+        .into_iter()
+        .zip(show)
+        .filter_map(|(o, s)| s.then_some(o))
+        .collect();
+    // A clearing is good news at Info, like "back", and every one is
+    // reported, whether or not its window was still open or counted
+    // anything, so the owner hears that every alerted rule cleared. A
+    // deadline summary keeps the rule's severity, since the condition may
+    // still hold.
+    let report = |key: &Key, severity, fact| Occurrence {
+        severity,
+        subject: key.subject().clone(),
+        event: None,
+        key: None,
+        alone: false,
+        fact,
+    };
+    for c in &frame.dedup.cleared {
+        out.push(report(&c.key, Severity::Info, Fact::Cleared(c)));
+    }
+    if let Record::Summaries(windows) = &frame.record {
+        out.extend(
+            windows
+                .iter()
+                .map(|w| report(&w.key, key_severity(w.key.what()), Fact::Window(w))),
+        );
+    }
+    out
+}
+
+/// Every alert a committed frame's record raises, before dedup, each with
+/// its R5 key where dedup counts it. Ingest's own alerts (refusals, reused
+/// ids, content that breaks the contract) are critical. The commit path
+/// takes the keys from here, so nothing here renders.
+pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
+    let critical = |subject: Principal, fact, key| Occurrence {
+        severity: Severity::Critical,
+        subject,
+        event: None,
+        key,
+        alone: false,
+        fact,
+    };
+    match &frame.record {
+        Record::PathRefused(who) => {
+            let key = Key::new(who.clone(), What::PathRefused);
+            vec![critical(who.clone(), Fact::PathRefused, Some(key))]
+        }
+        Record::HostRefused {
+            host,
+            endpoint,
+            claimed,
+        } => {
+            let what = What::HostRefused {
+                endpoint: *endpoint,
+                claim: claimed.as_ref().map(|c| c.digest),
+            };
+            let who = Principal::Host(host.clone());
+            let fact = Fact::HostRefused {
+                endpoint: *endpoint,
+                claimed: claimed.as_ref(),
+            };
+            vec![critical(who.clone(), fact, Some(Key::new(who, what)))]
+        }
+        Record::Post(p) => post_occurrences(p),
+        // A digest is published on its own terms (crate::text), not as an
+        // alert.
+        Record::Watch(_) | Record::Summaries(_) | Record::Identity(_) | Record::Digest(_) => {
+            Vec::new()
+        }
+        Record::Silence(s) => vec![critical(
+            Principal::Host(s.host.clone()),
+            Fact::Silence(s),
+            None,
+        )],
+    }
+}
+
+fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
+    let mut out = Vec::new();
+    let mut put = |severity, event, fact, what: Option<What>, alone| {
+        out.push(Occurrence {
+            severity,
+            subject: Principal::Host(p.host.clone()),
+            event,
+            key: what.map(|what| Key::new(Principal::Host(p.host.clone()), what)),
+            alone,
+            fact,
+        });
+    };
+    let (reused, findings, detail) = match &p.outcome {
+        Outcome::Refused(problems) => {
+            put(
+                Severity::Critical,
+                None,
+                Fact::Envelope(problems),
+                None,
+                false,
+            );
+            return out;
+        }
+        Outcome::Accepted {
+            reused,
+            findings,
+            detail,
+            ..
+        } => (*reused, findings, detail),
+    };
+    if reused {
+        put(Severity::Critical, None, Fact::Reused, None, false);
+    }
+    for f in findings {
+        let what = What::Content {
+            endpoint: p.endpoint,
+            problem: f.problem,
+        };
+        put(
+            Severity::Critical,
+            f.event,
+            Fact::Content(f.problem),
+            Some(what),
+            false,
+        );
+    }
+    match detail {
+        Detail::Heartbeat {
+            findings,
+            back,
+            current,
+            ..
+        } => {
+            if *back {
+                put(Severity::Info, None, Fact::Back, None, false);
+            }
+            for f in findings {
+                let rule = f.rule();
+                // A report of the past is one bucket whatever its
+                // heartbeat's standing: a retry that became current
+                // must not page again.
+                let what = What::State {
+                    rule,
+                    live: *current && !rule.historical(),
+                };
+                put(rule.severity(), None, Fact::State(*f), Some(what), false);
+            }
+        }
+        Detail::Events(verdicts) => {
+            for (i, v) in verdicts.iter().enumerate() {
+                let Verdict::New(e) = v else { continue };
+                // Counted and stored-only kinds make no occurrence at all:
+                // an occurrence without a key would still notify.
+                let Disposition::Alert(severity) = e.kind.disposition() else {
+                    continue;
+                };
+                // The body cap keeps a post far below u32::MAX events, so
+                // the fallback is unreachable; it would only misnumber.
+                let at = u32::try_from(i).unwrap_or(u32::MAX);
+                // Every logon notifies (the owner's ruling): no R5 key, and
+                // AlertKind refuses one. Every other alerting kind has one.
+                let logon = e.kind == Kind::Logon;
+                let what = AlertKind::new(e.kind).map(|kind| event_what(e, kind));
+                put(severity, Some(at), Fact::Event(e), what, logon);
+            }
+        }
+    }
+    out
+}
+
+/// A new event's R5 key, from its stored facts.
+fn event_what(e: &EventFacts, kind: AlertKind) -> What {
+    What::Event {
+        kind,
+        channel: e.channel.clone(),
+        provider: e.provider.clone(),
+        id: e.id,
+        threat: e.threat.clone(),
+    }
+}
+
+/// A key's severity: fixed by its kind or code, as its alerts' are.
+fn key_severity(what: &What) -> Severity {
+    match what {
+        What::Event { kind, .. } => kind.severity(),
+        What::State { rule, .. } => rule.severity(),
+        What::Content { .. } | What::PathRefused | What::HostRefused { .. } => Severity::Critical,
+    }
+}
+
+/// The live state rules a heartbeat that became current shows to be over:
+/// positive evidence only. A usable `defender` reading ends the rules it
+/// rules out (signatures by what this heartbeat found), an `error` or
+/// absent or malformed one ends none; `rejected` of 0 ends `rejected`;
+/// `mail` `ok` ends both mail rules, `check-ok` the failed check only, and
+/// an absent or malformed `mail` none.
+/// Queue recovery requires a comparison with the previous current
+/// heartbeat. With both queue readings usable, absence of a growth
+/// finding means the queue held steady or shrank. `tamper` false ends
+/// nothing, whether or not the host still requires Tamper Protection: a
+/// host reconfigured from `tamper = true` to false keeps an open live
+/// Tamper Protection off window until its deadline. Considered and kept:
+/// no further heartbeat yields that finding there, so the window counts
+/// nothing more and only expires.
+pub(crate) fn recovered(
+    sample: &Sample,
+    findings: &[StateFinding],
+    has_queue_baseline: bool,
+) -> Vec<StateRule> {
+    STATE_RULES
+        .iter()
+        .copied()
+        .filter(|rule| rule.is_recovered(sample, findings, has_queue_baseline))
+        .collect()
+}
+
+/// The first value of the field `name` in a stored event.
+pub(crate) fn field<'a>(event: &'a Value, name: &str) -> Option<&'a str> {
+    named_values(event_fields(event), name).next()
+}
+
+/// The stored body's `events`. Only display values and the digest's clear
+/// details are read from it; every decision was stored at commit.
+pub(crate) fn event_list(body: &[u8]) -> Vec<Value> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(mut m)) => match m.remove("events") {
+            Some(Value::Array(v)) => v,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// A stored event's `fields` pairs, in order, skipping any that are not
+/// a pair of strings.
+pub(crate) fn event_fields(event: &Value) -> impl Iterator<Item = (&str, &str)> {
+    event
+        .get("fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(field_pair)
+}
+
+pub(crate) fn field_pair(pair: &Value) -> Option<(&str, &str)> {
+    match pair.as_array()?.as_slice() {
+        [Value::String(name), Value::String(value)] => Some((name.as_str(), value.as_str())),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::TICKS_PER_DAY as DAY;
+
+    /// The state rules under the default signature age.
+    fn state(sample: &Sample, defender: Defender, arrival: Ticks) -> Vec<StateFinding> {
+        super::state(
+            sample,
+            defender,
+            arrival,
+            crate::timing::DEFAULT.signatures_stale,
+        )
+    }
+
+    #[test]
+    fn the_signature_age_is_configured() {
+        let s = sample(true, 0);
+        let d = Defender::Present { tamper: true };
+        assert!(super::state(&s, d, DAY, DAY).is_empty());
+        assert_eq!(
+            super::state(&s, d, DAY + 1, DAY),
+            vec![StateFinding::SignaturesStale(0)]
+        );
+    }
+
+    #[test]
+    fn only_ipban_itself_rewriting_a_block_rule_is_counted() {
+        const APP: &str = "C:\\Program Files\\IPBan\\Example.IPBan.exe";
+        let rules = HostRules::with(crate::logins::Logins::default(), Vec::new(), Some(APP));
+        let classify_on = |rules: &HostRules, id, pairs: &[(&str, &str)]| {
+            let mut fields = vec![("RuleId", "{r}")];
+            fields.extend_from_slice(pairs);
+            classify(FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, &fields, rules).0
+        };
+        let rule = |id, pairs: &[(&str, &str)]| classify_on(&rules, id, pairs);
+        let block = [("RuleName", "IPBan_Block_0"), ("ModifyingApplication", APP)];
+        for id in [2004, 2099, 2006, 2052, 2097, 2071, 2073] {
+            assert_eq!(rule(id, &block), Kind::IpBanBlockRule, "{id}");
+        }
+        // A host not configured as running IPBan judges the same events as
+        // any rule event.
+        let off = HostRules::default();
+        assert_eq!(classify_on(&off, 2099, &block), Kind::FirewallChanged);
+        let allow = [
+            ("RuleName", "IPBan_GlobalWhitelist_0"),
+            ("ModifyingApplication", APP),
+        ];
+        assert_eq!(classify_on(&off, 2099, &allow), Kind::FirewallChanged);
+        // IPBan elsewhere is IPBan only where the config says so.
+        let moved = HostRules::with(
+            crate::logins::Logins::default(),
+            Vec::new(),
+            Some("D:\\IPBan\\Example.IPBan.exe"),
+        );
+        assert_eq!(classify_on(&moved, 2099, &block), Kind::FirewallChanged);
+        // The allow-list keeps alerting.
+        let allow = [
+            ("RuleName", "IPBan_GlobalWhitelist_0"),
+            ("ModifyingApplication", APP),
+        ];
+        assert_eq!(rule(2099, &allow), Kind::IpBanRuleChanged);
+        // Another process, a case variant of the path, or of the prefix.
+        let other = [
+            ("RuleName", "IPBan_Block_0"),
+            ("ModifyingApplication", "C:\\x.exe"),
+        ];
+        assert_eq!(rule(2099, &other), Kind::FirewallChanged);
+        let cased = [
+            ("RuleName", "IPBan_Block_0"),
+            (
+                "ModifyingApplication",
+                "c:\\program files\\ipban\\Example.IPBan.exe",
+            ),
+        ];
+        assert_eq!(rule(2099, &cased), Kind::FirewallChanged);
+        let prefix = [("RuleName", "ipban_block_0"), ("ModifyingApplication", APP)];
+        assert_eq!(rule(2099, &prefix), Kind::FirewallChanged);
+        // A missing or repeated field is not evidence.
+        assert_eq!(
+            rule(2099, &[("RuleName", "IPBan_Block_0")]),
+            Kind::FirewallChanged
+        );
+        let twice = [
+            ("RuleName", "IPBan_Block_0"),
+            ("ModifyingApplication", APP),
+            ("ModifyingApplication", APP),
+        ];
+        assert_eq!(rule(2099, &twice), Kind::FirewallChanged);
+        // A profile setting is never a block rule.
+        assert_eq!(rule(2003, &block), Kind::FirewallChanged);
+    }
+
+    #[test]
+    fn only_the_firewall_service_adding_or_deleting_a_rule_is_counted() {
+        let logins = HostRules::default();
+        const SERVICE: &str = "S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052";
+        let rule = |id, name: &str, app: &str, user: &str| {
+            classify(
+                FIREWALL_CHANNEL,
+                FIREWALL_PROVIDER,
+                id,
+                &[
+                    ("RuleId", "{r}"),
+                    ("RuleName", name),
+                    ("ModifyingUser", user),
+                    ("ModifyingApplication", app),
+                ],
+                &logins,
+            )
+            .0
+        };
+        let name = "Usermode Font Driver Host";
+        let svchost = "C:\\Windows\\System32\\svchost.exe";
+        for id in [2004, 2071, 2097, 2006, 2052] {
+            assert_eq!(
+                rule(id, name, svchost, SERVICE),
+                Kind::WindowsSessionRule,
+                "{id}"
+            );
+        }
+        // Whatever the rule's name: per-app rules too.
+        for other in [
+            "1_https___addin.insights.static.microsoft",
+            "Adobe Acrobat Reader Protected Mode",
+            "OICE_16_974FA576_32C1D314_1",
+        ] {
+            assert_eq!(
+                rule(2097, other, svchost, SERVICE),
+                Kind::WindowsSessionRule
+            );
+        }
+        // A modify, another program, another service SID, or not a service.
+        let fw = Kind::FirewallChanged;
+        assert_eq!(rule(2099, name, svchost, SERVICE), fw);
+        assert_eq!(rule(2005, name, svchost, SERVICE), fw);
+        assert_eq!(rule(2073, name, svchost, SERVICE), fw);
+        assert_eq!(rule(2097, name, "C:\\x.exe", SERVICE), fw);
+        assert_eq!(rule(2097, name, svchost, "S-1-5-18"), fw);
+        assert_eq!(rule(2097, name, svchost, "S-1-5-80-0"), fw);
+        // The font driver rule by another, well-formed service SID warns now.
+        assert_eq!(rule(2097, name, svchost, "S-1-5-80-1-2-3-4-5"), fw);
+        assert_eq!(rule(2097, name, svchost, &SERVICE.to_lowercase()), fw);
+    }
+
+    #[test]
+    fn a_reconnect_is_a_logon_notice_unless_its_account_is_excluded() {
+        let logins = HostRules::with(
+            crate::logins::tests::rules(&["DOM\\svc-import"], &["DOM\\userb"]),
+            Vec::new(),
+            None,
+        );
+        let reconnect = |pairs: &[(&str, &str)]| {
+            classify(SECURITY, AUDITING_PROVIDER, RECONNECT, pairs, &logins)
+        };
+        let account = |name| [("AccountDomain", "DOM"), ("AccountName", name)];
+        assert_eq!(reconnect(&account("Administrator")), (Kind::Logon, None));
+        assert_eq!(
+            reconnect(&account("svc-import")),
+            (Kind::LogonExcluded, None)
+        );
+        assert_eq!(
+            reconnect(&account("userb")),
+            (Kind::StaffLogon, Some("DOM\\userb".to_owned()))
+        );
+        // Missing, empty or repeated: no evidence for a list, so it notifies.
+        assert_eq!(reconnect(&[]).0, Kind::Logon);
+        assert_eq!(
+            reconnect(&[("AccountDomain", "DOM"), ("AccountName", "")]).0,
+            Kind::Logon
+        );
+        let twice = [
+            ("AccountDomain", "DOM"),
+            ("AccountName", "svc-import"),
+            ("AccountName", "svc-import"),
+        ];
+        assert_eq!(reconnect(&twice).0, Kind::Logon);
+        assert!(AlertKind::new(Kind::Logon).is_none());
+    }
+
+    #[test]
+    fn only_a_hash_keyed_on_both_sides_is_bookkeeping() {
+        let logins = HostRules::default();
+        const HASH: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\WdConfigHash";
+        let change = |old: &str, new: &str| {
+            classify(
+                DEFENDER_CHANNEL,
+                DEFENDER_PROVIDER,
+                5007,
+                &[("Old Value", old), ("New Value", new)],
+                &logins,
+            )
+            .0
+        };
+        let old = format!("{HASH} = 0x757B5A69");
+        let new = format!("{HASH} = 0x72F25FDF");
+        assert_eq!(change(&old, &new), Kind::DefenderBookkeeping);
+        let lower = new.to_ascii_lowercase();
+        assert_eq!(change(&old, &lower), Kind::DefenderBookkeeping);
+        // A creation, a removal or a change from another key keeps its judgment.
+        assert_eq!(change("", &new), Kind::DefenderChanged);
+        assert_eq!(change(&old, ""), Kind::DefenderChanged);
+        let other = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\Other = 0x1";
+        assert_eq!(change(other, &new), Kind::DefenderChanged);
+        // The toast flag is bookkeeping too; a move between two listed keys
+        // is not, nor is another UX Configuration value.
+        let ux = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\UX Configuration";
+        let toast = |v| format!("{ux}\\ToastOrSsoTrigger = {v}");
+        assert_eq!(
+            change(&toast("0x1"), &toast("0x0")),
+            Kind::DefenderBookkeeping
+        );
+        assert_eq!(change(&old, &toast("0x0")), Kind::DefenderChanged);
+        assert_eq!(change(&toast("0x1"), &new), Kind::DefenderChanged);
+        let quiet = |v| format!("{ux}\\Notification_Suppress = {v}");
+        assert_eq!(change(&quiet("0x0"), &quiet("0x1")), Kind::DefenderChanged);
+    }
+
+    #[test]
+    fn a_configured_known_process_is_counted_on_its_host_and_nothing_else_is() {
+        let process = crate::sysmon::KnownProcess::new(
+            "w3wp.exe",
+            "IIS APPPOOL\\Pool".to_owned(),
+            "C:\\Windows\\System32\\cmd.exe".to_owned(),
+            "\"cmd.exe\" /c NET SHARE Pool".to_owned(),
+        )
+        .expect("valid");
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert(
+            crate::config::HostKey::from_name("server-01"),
+            crate::site::HostSite {
+                processes: vec![process],
+                ipban: None,
+            },
+        );
+        let site = crate::site::SiteRules::new(crate::logins::LoginRules::default(), hosts);
+        let host = |name: &str| site.for_host(&crate::config::HostKey::from_name(name));
+        let known = [
+            ("ParentImage", "C:\\Windows\\System32\\inetsrv\\w3wp.exe"),
+            ("User", "IIS APPPOOL\\Pool"),
+            ("Image", "C:\\Windows\\System32\\cmd.exe"),
+            ("CommandLine", "\"cmd.exe\" /c NET SHARE Pool"),
+        ];
+        let kind = |on: &str, fields: &[(&str, &str)]| {
+            classify(SYSMON_CHANNEL, SYSMON_PROVIDER, 1, fields, &host(on)).0
+        };
+        assert_eq!(kind("server-01", &known), Kind::KnownProcess);
+        assert_eq!(kind("SERVER-01", &known), Kind::KnownProcess);
+        // Only on the host it is configured for.
+        assert_eq!(kind("server-02", &known), Kind::ProcessStart);
+        assert_eq!(
+            classify(
+                SYSMON_CHANNEL,
+                SYSMON_PROVIDER,
+                1,
+                &known,
+                &HostRules::default()
+            )
+            .0,
+            Kind::ProcessStart
+        );
+        // Only a Sysmon 1: the same fields under another source or ID are
+        // judged as their own.
+        assert_eq!(
+            classify(
+                SYSMON_CHANNEL,
+                SYSMON_PROVIDER,
+                11,
+                &known,
+                &host("server-01")
+            )
+            .0,
+            Kind::FileDrop
+        );
+        assert_eq!(
+            classify("Other", SYSMON_PROVIDER, 1, &known, &host("server-01")).0,
+            Kind::Unrecognised
+        );
+        // Any other command line, user, image or parent stays critical.
+        let with = |name: &str, value: &'static str| {
+            let mut f = known.to_vec();
+            for pair in &mut f {
+                if pair.0 == name {
+                    pair.1 = value;
+                }
+            }
+            f
+        };
+        for (name, value) in [
+            ("CommandLine", "\"cmd.exe\" /c NET SHARE Pool /delete"),
+            ("CommandLine", "\"cmd.exe\" /c net share Pool"),
+            ("User", "IIS APPPOOL\\Other"),
+            ("Image", "C:\\Windows\\System32\\cmd2.exe"),
+            ("ParentImage", "C:\\x\\notw3wp.exe"),
+            ("ParentImage", "C:\\x\\w3wp.exe\\"),
+        ] {
+            assert_eq!(
+                kind("server-01", &with(name, value)),
+                Kind::ProcessStart,
+                "{value}"
+            );
+        }
+        // A repeated or missing field is not evidence.
+        let mut twice = known.to_vec();
+        twice.push(("CommandLine", "\"cmd.exe\" /c NET SHARE Pool"));
+        assert_eq!(kind("server-01", &twice), Kind::ProcessStart);
+        let mut twice = known.to_vec();
+        twice.push(("ParentImage", "C:\\Windows\\System32\\inetsrv\\w3wp.exe"));
+        assert_eq!(kind("server-01", &twice), Kind::ProcessStart);
+        assert_eq!(kind("server-01", &known[1..]), Kind::ProcessStart);
+        // The parent is matched by file name, case-insensitively.
+        assert_eq!(
+            kind("server-01", &with("ParentImage", "D:\\iis\\W3WP.EXE")),
+            Kind::KnownProcess
+        );
+    }
+
+    #[test]
+    fn a_failed_stop_check_has_no_threat_and_a_stop_keys_on_its_service() {
+        let logins = HostRules::default();
+        let check = |name| {
+            classify(
+                SENDER,
+                SENDER,
+                4,
+                &[
+                    ("record", "77"),
+                    ("reason", "undecodable"),
+                    ("param1", name),
+                    ("param2", "running"),
+                    ("Threat ID", "x"),
+                ],
+                &logins,
+            )
+        };
+        assert_eq!(
+            check("SQL Server (SQLEXPRESS)"),
+            (Kind::SqlStopCheckFailed, None)
+        );
+        assert_eq!(check("Print Spooler"), (Kind::SqlStopCheckFailed, None));
+        let stop = classify(
+            SYSTEM,
+            SCM_PROVIDER,
+            7036,
+            &[("param1", "SQL Server (SQLEXPRESS)"), ("param2", "stopped")],
+            &logins,
+        );
+        assert_eq!(
+            stop,
+            (
+                Kind::SqlServerStopped,
+                Some("SQL Server (SQLEXPRESS)".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn severity_by_kind() {
+        let k = |c, p, i| classify(c, p, i, &[], &HostRules::default()).0;
+        assert_eq!(
+            k(DEFENDER_CHANNEL, DEFENDER_PROVIDER, 1118),
+            Kind::DefenderThreat
+        );
+        assert_eq!(k(DEFENDER_CHANNEL, DEFENDER_PROVIDER, 1121), Kind::AsrBlock);
+        let alert = Disposition::Alert;
+        assert_eq!(Kind::AsrBlock.disposition(), alert(Severity::Warning));
+        assert_eq!(k(SYSTEM, EVENTLOG_PROVIDER, 104), Kind::LogCleared);
+        assert_eq!(k(SYSTEM, "Other", 104), Kind::Unrecognised);
+        assert_eq!(k(SECURITY, EVENTLOG_PROVIDER, 104), Kind::Unrecognised);
+        assert_eq!(k(SENDER, SENDER, 2), Kind::CollectionGap);
+        assert_eq!(k(SENDER, SENDER, 3), Kind::FileBurst);
+        assert_eq!(k(SYSMON_CHANNEL, SYSMON_PROVIDER, 1), Kind::ProcessStart);
+        assert_eq!(k(SYSMON_CHANNEL, SYSMON_PROVIDER, 11), Kind::FileDrop);
+        assert_eq!(k(SYSMON_CHANNEL, SYSMON_PROVIDER, 25), Kind::Unrecognised);
+        assert_eq!(k(SYSTEM, SCM_PROVIDER, 7036), Kind::SqlServerStopped);
+        assert_eq!(
+            Kind::SqlServerStopped.disposition(),
+            alert(Severity::Warning)
+        );
+        assert_eq!(k(SENDER, SENDER, 4), Kind::SqlStopCheckFailed);
+        assert_eq!(
+            Kind::SqlStopCheckFailed.disposition(),
+            alert(Severity::Critical)
+        );
+        assert_eq!(
+            k(DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5007),
+            Kind::DefenderChangeUnreadable
+        );
+        assert_eq!(
+            k(DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5013),
+            Kind::TamperBlocked
+        );
+        assert_eq!(
+            k(SECURITY, AUDITING_PROVIDER, 4719),
+            Kind::AuditPolicyChanged
+        );
+        let fw = |i| k(FIREWALL_CHANNEL, FIREWALL_PROVIDER, i);
+        assert_eq!(fw(2099), Kind::FirewallChanged);
+        assert_eq!(fw(2002), Kind::Unrecognised);
+        assert_eq!(
+            Kind::FirewallChanged.disposition(),
+            alert(Severity::Warning)
+        );
+        assert_eq!(
+            Kind::DefenderWeakened.disposition(),
+            alert(Severity::Critical)
+        );
+        assert_eq!(Kind::Unrecognised.disposition(), alert(Severity::Critical));
+        assert_eq!(Kind::LogonExcluded.disposition(), Disposition::Store);
+        assert_eq!(Kind::IpBanBlockRule.disposition(), Disposition::Count);
+        assert_eq!(Kind::DefenderBookkeeping.disposition(), Disposition::Count);
+        // Only alerting kinds other than a logon may hold an R5 key.
+        for &kind in KINDS {
+            let keyed = AlertKind::new(kind).is_some();
+            let alerts = matches!(kind.disposition(), Disposition::Alert(_));
+            assert_eq!(keyed, alerts && kind != Kind::Logon, "{kind:?}");
+        }
+        assert_eq!(Kind::from_code(0), None);
+        for &kind in KINDS {
+            assert_eq!(Kind::from_code(kind.code()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn threat_follows_the_contract() {
+        let f = [("Channel", ""), ("Channel", SECURITY), ("Threat ID", "42")];
+        assert_eq!(threat(Kind::LogCleared, 104, Fields(&f)), None);
+        let f = [("Channel", SECURITY)];
+        assert_eq!(
+            threat(Kind::LogCleared, 104, Fields(&f)).as_deref(),
+            Some(SECURITY)
+        );
+        let f = [("Threat Name", "n"), ("Threat ID", "")];
+        assert_eq!(
+            threat(Kind::DefenderThreat, 1116, Fields(&f)).as_deref(),
+            Some("")
+        );
+        let f = [("Threat Name", "n")];
+        assert_eq!(
+            threat(Kind::DefenderThreat, 1116, Fields(&f)).as_deref(),
+            Some("n")
+        );
+        let f = [
+            ("Channel", "Other"),
+            ("Threat ID", "42"),
+            ("Threat Name", "n"),
+        ];
+        assert_eq!(threat(Kind::LogCleared, 1102, Fields(&f)), None);
+        let f = [("channel", SECURITY), ("Threat ID", "1")];
+        assert_eq!(
+            threat(Kind::CollectionGap, 1, Fields(&f)).as_deref(),
+            Some(SECURITY)
+        );
+        assert_eq!(
+            threat(Kind::CollectionGap, 2, Fields(&[("channel", "")])),
+            None
+        );
+    }
+
+    #[test]
+    fn long_event_threats_are_bounded_after_classification() {
+        let prefix = "x".repeat(1024 * 1024 - 4096);
+        let guid = "0cce922b-69ae-11d9-bed3-505054503030";
+        let logins = HostRules::default();
+        let classify_long = |suffix| {
+            let raw = format!("{prefix}{suffix}");
+            let file = format!("file.{raw}");
+            let setting = format!("{raw} = 1");
+            let log = |channel, provider, id, name, value| {
+                classify(channel, provider, id, &[(name, value)], &logins)
+            };
+            [
+                log(
+                    DEFENDER_CHANNEL,
+                    DEFENDER_PROVIDER,
+                    1116,
+                    "Threat ID",
+                    raw.as_str(),
+                ),
+                log(
+                    DEFENDER_CHANNEL,
+                    DEFENDER_PROVIDER,
+                    1116,
+                    "Threat Name",
+                    &raw,
+                ),
+                log(SYSMON_CHANNEL, SYSMON_PROVIDER, 1, "Image", &raw),
+                log(SYSMON_CHANNEL, SYSMON_PROVIDER, 11, "TargetFilename", &file),
+                log(SYSTEM, SCM_PROVIDER, 7036, "param1", &raw),
+                log(DEFENDER_CHANNEL, DEFENDER_PROVIDER, 5013, "Value", &raw),
+                classify(
+                    DEFENDER_CHANNEL,
+                    DEFENDER_PROVIDER,
+                    5007,
+                    &[("Old Value", ""), ("New Value", &setting)],
+                    &logins,
+                ),
+                classify(
+                    SECURITY,
+                    AUDITING_PROVIDER,
+                    4719,
+                    &[("SubcategoryGuid", guid), ("AuditPolicyChanges", &raw)],
+                    &logins,
+                ),
+                log(
+                    FIREWALL_CHANNEL,
+                    FIREWALL_PROVIDER,
+                    2003,
+                    "SettingValueString",
+                    &raw,
+                ),
+                log(FIREWALL_CHANNEL, FIREWALL_PROVIDER, 2004, "RuleId", &raw),
+                log(SYSTEM, EVENTLOG_PROVIDER, 104, "Channel", &raw),
+                log(SENDER, SENDER, 1, "channel", &raw),
+            ]
+        };
+        let left = classify_long("a");
+        assert_eq!(left, classify_long("a"));
+        for ((kind, a), (other_kind, b)) in left.into_iter().zip(classify_long("b")) {
+            assert_eq!(kind, other_kind);
+            assert_ne!(a, b);
+            assert!(a.is_some_and(|t| t.starts_with("sha256:") && t.len() == 71));
+        }
+    }
+
+    #[test]
+    fn threat_bound_counts_utf8_bytes_and_reserves_hash_prefix() {
+        let exact = "\u{e9}".repeat(THREAT_MAX_BYTES / 2);
+        assert_eq!(bounded_threat(exact.clone()), exact);
+        let hashed = bounded_threat(format!("{exact}x"));
+        assert!(hashed.starts_with(THREAT_HASH_PREFIX));
+        assert_ne!(bounded_threat(hashed.clone()), hashed);
+    }
+
+    fn sample(tamper: bool, signatures: Ticks) -> Sample {
+        Sample {
+            queue: Some(0),
+            rejected: Some(0),
+            defender: Reading::State {
+                realtime: true,
+                behavior: true,
+                tamper,
+                signatures,
+                threats: 0,
+            },
+            mail: None,
+            mail_failed: MailFailed::default(),
+        }
+    }
+
+    #[test]
+    fn mail_faults_alert_by_kind_and_only_their_own_success_ends_them() {
+        let with = |mail| Sample {
+            queue: Some(0),
+            rejected: Some(0),
+            defender: Reading::Absent,
+            mail,
+            mail_failed: MailFailed::default(),
+        };
+        let none = Defender::Absent;
+        assert_eq!(
+            state(&with(Some(contract::Mail::CheckFailed)), none, 0),
+            vec![StateFinding::MailCheckFailed]
+        );
+        assert_eq!(
+            state(&with(Some(contract::Mail::SendFailed)), none, 0),
+            vec![StateFinding::MailSendFailed]
+        );
+        assert!(state(&with(Some(contract::Mail::Ok)), none, 0).is_empty());
+        assert!(state(&with(None), none, 0).is_empty());
+        let ended = |mail| recovered(&with(mail), &state(&with(mail), none, 0), true);
+        let both = [StateRule::MailCheckFailed, StateRule::MailSendFailed];
+        assert!(
+            both.iter()
+                .all(|r| ended(Some(contract::Mail::Ok)).contains(r))
+        );
+        for mail in [
+            None,
+            Some(contract::Mail::CheckFailed),
+            Some(contract::Mail::SendFailed),
+        ] {
+            assert!(both.iter().all(|r| !ended(mail).contains(r)), "{mail:?}");
+        }
+        // A passing check proves the login, never a send.
+        let check_ok = Some(contract::Mail::CheckOk);
+        assert!(state(&with(check_ok), none, 0).is_empty());
+        assert!(ended(check_ok).contains(&StateRule::MailCheckFailed));
+        assert!(!ended(check_ok).contains(&StateRule::MailSendFailed));
+        assert_eq!(StateRule::MailCheckFailed.severity(), Severity::Critical);
+        assert_eq!(StateRule::MailSendFailed.severity(), Severity::Critical);
+    }
+
+    #[test]
+    fn reported_mail_failures_alert_unless_mail_reports_the_kind_failing() {
+        let with = |mail, check, send| Sample {
+            queue: Some(0),
+            rejected: Some(0),
+            defender: Reading::Absent,
+            mail,
+            mail_failed: MailFailed { check, send },
+        };
+        let none = Defender::Absent;
+        assert_eq!(
+            state(&with(Some(contract::Mail::Ok), true, true), none, 0),
+            vec![
+                StateFinding::MailCheckReported,
+                StateFinding::MailSendReported
+            ]
+        );
+        // A check failing now covers a reported check, never a send.
+        assert_eq!(
+            state(
+                &with(Some(contract::Mail::CheckFailed), true, true),
+                none,
+                0
+            ),
+            vec![
+                StateFinding::MailCheckFailed,
+                StateFinding::MailSendReported
+            ]
+        );
+        let s = with(None, true, true);
+        let found = state(&s, none, 0);
+        let ended = recovered(&s, &found, true);
+        assert!(!ended.contains(&StateRule::MailCheckReported));
+        assert!(!ended.contains(&StateRule::MailSendReported));
+        assert!(!StateRule::MailCheckReported.recovers());
+        assert_eq!(StateRule::MailSendReported.severity(), Severity::Critical);
+    }
+
+    #[test]
+    fn tamper_alerts_only_where_required() {
+        let required = Defender::Present { tamper: true };
+        let ignored = Defender::Present { tamper: false };
+        assert_eq!(
+            state(&sample(false, 0), required, 0),
+            vec![StateFinding::TamperOff]
+        );
+        assert!(state(&sample(false, 0), ignored, 0).is_empty());
+        assert!(state(&sample(true, 0), required, 0).is_empty());
+    }
+
+    #[test]
+    fn signatures_and_presence() {
+        let d = Defender::Present { tamper: true };
+        let day = DAY;
+        let now = 10 * day;
+        assert!(state(&sample(true, now - 3 * day), d, now).is_empty());
+        assert_eq!(
+            state(&sample(true, now - 3 * day - 1), d, now),
+            vec![StateFinding::SignaturesStale(now - 3 * day - 1)]
+        );
+        let hour = TICKS_PER_HOUR;
+        assert!(state(&sample(true, now + hour), d, now).is_empty());
+        assert_eq!(
+            state(&sample(true, now + hour + 1), d, now),
+            vec![StateFinding::SignaturesFuture(now + hour + 1)]
+        );
+        let absent = Sample {
+            queue: Some(0),
+            rejected: Some(3),
+            defender: Reading::Absent,
+            mail: None,
+            mail_failed: MailFailed::default(),
+        };
+        assert_eq!(
+            state(&absent, d, now),
+            vec![StateFinding::DefenderAbsent, StateFinding::Rejected(3)]
+        );
+        assert_eq!(
+            state(&absent, Defender::Absent, now),
+            vec![StateFinding::Rejected(3)]
+        );
+        let malformed = Sample {
+            defender: Reading::Malformed,
+            ..absent
+        };
+        assert_eq!(state(&malformed, d, now), vec![StateFinding::Rejected(3)]);
+    }
+}

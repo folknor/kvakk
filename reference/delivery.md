@@ -1,0 +1,273 @@
+# Delivery: alerts and the daily digest
+
+How kvakk gets alerts and the daily digest to the owner's phone (R1, R6 in
+`requirements.md`). kvakk is its own ntfy server: the official ntfy app on
+Android subscribes to it directly, and no other service carries the alerts.
+`protocol.md` is the senders' contract; this is the subscriber's.
+
+## Subscribing
+
+One topic, `alerts`, on kvakk's domain. In the app: add a subscription to
+`https://<kvakk domain>/alerts` with a user whose password is the ntfy
+token from kvakk's config (the user name is ignored). The token may also
+be sent as `Authorization: Bearer`. It can read and nothing else; on any
+other path it is refused with 403 and alerts, as a host token is on these.
+
+| Path (`GET` only) | What |
+|---|---|
+| `/alerts/json` | Newline-delimited JSON: an `open` event, then messages, a `keepalive` after 45 seconds without handing off a line, ending after 10 minutes. With `poll=1`, the retained messages at once |
+| `/alerts/ws` | The same as WebSocket text frames, the app's default connection |
+| `/alerts/auth` | `{"success":true}`, the app's credential check |
+
+`since` is a message id, `all`, `none` or Unix seconds. kvakk departs from
+ntfy in one place: `none`, like no `since` at all, replays everything
+retained, because the app sends `none` on a live reconnect when it has not
+saved an id yet. The app drops a message whose id it still holds, so
+replaying more than it needs costs bandwidth, not a second notification.
+
+There are eight subscription slots shared by JSON and WebSocket streams.
+When all are occupied, a new stream replaces the oldest. Polls take no
+slot, and WebSockets take one after the upgrade. Each stream reads the
+shared log at its own position, through a capacity-one handoff to the
+connection. Replacement drops a WebSocket or ends a JSON feed, whose
+body can still have buffered data to send.
+
+A live JSON stream keeps its HTTP connection open, so live JSON streams
+are also capped at sixteen open at once, apart from the server's general
+connection limit: eight in slots, with room for eight replaced ones whose
+bodies are still closing. Past the cap a new live JSON request is answered
+503 before it takes a slot, so it never replaces a live subscriber; the
+app retries. Polls and WebSockets do not count against it.
+
+WebSocket streams send a ping after 30 seconds and require a matching
+pong within 30 seconds of sending it. The next ping is due 30 seconds
+after the previous one was sent. An in-progress write can delay sending
+the ping and has its own timeout. A late pong ends the stream and gives
+its slot back without touching health: a phone that lost its network is
+routine. A JSON stream cannot be probed that way, since Caddy and TCP can
+keep taking writes after the phone is gone, so kvakk ends every JSON
+stream after 10 minutes; the app reconnects with its saved id and the
+margin above replays what it might have missed. A vanished phone's JSON
+stream therefore holds its slot, and counts as subscribed, for at most
+10 minutes, unless a close or a stalled handoff ends it sooner.
+
+The journal identifies each live stream by route and a process-local id,
+and records its initial publication position and why it ended. End reasons
+include replacement, connection close, shutdown, JSON lifetime, missed
+pong and delivery timeouts. Lag records the skipped message count and
+where the stream resumes. The publication log's stderr copy also reports
+how many messages it skipped if it fell behind. A failed WebSocket upgrade
+after the 101 response, and WebSocket receive, send or flush errors, are
+logged with their underlying transport error.
+
+On shutdown the JSON feed stops producing lines. The HTTP server drops
+connections still carrying a live JSON response, even if a write is
+stalled. A JSON response whose body finished before the server handles
+the stop can end cleanly. WebSockets drop without a close handshake
+when they see the stop, and process exit closes any still open.
+
+## Messages
+
+Every committed record that alerts becomes one or more messages. Its alerts
+are grouped by the host they are about, in the order they first appear,
+and cut into messages of at most eight; a message's priority is its worst
+alert's (critical 5 with `rotating_light`, warning 4 with `warning`,
+"back" 3 with `white_check_mark`). A logon (`protocol.md`, "Logons") is
+the exception: each is a message of its own at priority 3 with `key`,
+never grouped, so every logon is a notification; each counts against the
+retention's message limit like any other. Which alerts share a message is
+fixed by those counts and the stored decisions alone, never by how long
+the text is, so a later kvakk that words an alert differently publishes it
+under the same id.
+
+Each value an alert shows is cut to 200 characters. An alert, or a digest
+line, longer than 16 KiB of UTF-8 as rendered (a firewall rule change
+lists every property, for instance) is cut at a character boundary to fit
+and ends in ` [alert cut at 16 KiB]`. The cut changes only the text: the
+alert stays in its message under the same id, and its R5 key was decided
+from the whole event. Eight alerts at that bound, JSON-escaped, still fit
+one poll's 1 MiB, so a poll always moves past every message.
+
+A message id is 12 base62 characters of SHA-256 over the store's
+publication identity (16 random bytes stored once in the store), the
+record's sequence number, the host and the part's index (for a logon, the host and the event's place in
+its post, in a namespace no group shares). Ids therefore
+repeat exactly when the same record is published again, and a new store
+reuses one only by chance (71 bits). A store restored from a backup and
+then written to again can reuse ids the phone has seen, and those messages
+would be dropped by the app; that is accepted. If two retained messages
+share an id after applying the time and count limits of an append, kvakk
+keeps both, finds the later one by that id, and reports the collision in
+its health until restart. The publication logger writes both messages'
+subjects, record sequence numbers and part indices outside the store
+writer. It accepts up to 64 pending collision diagnostics, including
+ones from startup replay, and logs a count if further diagnostics were
+skipped. The health warning stays even after either message expires: the
+phone may already have dropped one, and kvakk cannot recover it under a
+distinct id. Restart resets the warning; if replay retains both colliding
+messages, kvakk detects and reports the collision again.
+
+## Replay
+
+The store writes and reads one payload format, named by the version byte
+`record.rs` writes first in every payload. Every stored tag namespace
+reserves code 0. On startup a complete frame with any other format byte makes kvakk refuse to start and report the
+frame's file offset. Replay uses the dedup decisions stored in each frame.
+A keyed alert appears only when its frame opened that key's window, and
+only the first occurrence of the key in the frame appears.
+
+kvakk keeps no delivery cursor; the phone's `since=<id>` is the cursor.
+Messages stay for replay for 7 days, at most 10,000 of them, the oldest
+by sequence leaving first when there are more. A message published while
+kvakk runs stays 7 days of elapsed time, so setting kvakk's clock forward
+or back never removes it early. After a restart kvakk publishes again the
+stored records that arrived within 7 days of its clock as read once at
+start, each until 7 days after its arrival (a record dated ahead of that
+reading gets the full 7 days), then ages them by elapsed time. A message
+never leaves before one ahead of it in sequence, so after the clock was
+set back between two arrivals the later-stored one can stay longer than
+its own 7 days, never shorter, within one run. An alert committed just
+before a crash is therefore there for the phone when it reconnects,
+within the replay rules below. The one thing kvakk cannot tell apart: a
+restart while its clock is wrong ahead looks like a restart after that
+much real downtime, so the alerts the wrong clock puts outside the 7
+days are not published again.
+
+Startup applies the same message cap while collecting replay drafts,
+before handing them to the writer to publish.
+
+A known id replays from before it: at least 50 messages and at least 10
+minutes earlier, the id's own message included, because the app can save
+a later id before it has stored an earlier message. That margin is a
+heuristic: an earlier message the app dropped further back is not
+repeated. Since message ids have 12 base62 characters, a 12-digit value
+is checked as an id first. An id kvakk does not hold, if all digits, is
+read as Unix seconds: replay starts at the first retained message at or
+after it in publication order. After a backward clock step, that can
+include subsequent messages with timestamps below the cursor. A live
+stream also sends all new publications, including those dated before a
+`since` that lies in the future. Any other unknown id replays everything
+retained. Relative durations such as `10m` are not supported; they also
+replay everything retained.
+
+The ntfy `time` field uses the Unix second containing the timestamp.
+An instant one tick before 1970 has `time: -1`.
+
+A poll answers at most 1 MiB. After a known id it answers the id's own
+message and those after it first, oldest first, and only then as much of
+the margin as still fits, so the margin never crowds out what the app has
+not seen; a later poll from the last id continues. Otherwise it answers the
+newest messages that fit. A live stream has no such cut.
+
+Each poll selects and captures its rendered lines from one view of the
+retained log. It assembles the response body after releasing the log lock.
+
+What replay cannot recover: anything older than the retention, and, after
+a poll without a known id, the older messages its 1 MiB cut off.
+
+## Retained history
+
+Alert text carries host names, account names, IP addresses and paths. It
+is kept in three places, each with its own readers:
+
+- The store in `./data` on the receiver host keeps every accepted post and every
+  decision for good (R7); whoever can read kvakk's data directory or its
+  backups can read all of it.
+- The retained log above holds the last 7 days of messages, at most
+  10,000; anyone holding the ntfy token can read all of it with
+  `since=all`. The phone's app keeps what it received for as long as the
+  app is set to.
+- The system journal, where it captures kvakk's stderr, gets no alert
+  text. Each publication is logged
+  by id, priority, record sequence number and part only, enough to find it
+  in the store. Stream lifecycle lines carry route, stream id and
+  positions. A collision line names both messages' subjects, which are
+  host names (and, for a logon, the event's place in its post), not alert
+  text.
+
+## The daily digest
+
+A digest is due every day at its slot, a time of day in UTC that kvakk's
+configuration sets (06:00 by default), and is a stored decision like a
+silence: what it reports, the hosts' order and which log clears it lists
+are fixed when it is committed. Publication shows each host by its
+display name in the current configuration, or by its stored key if it is
+no longer configured. The first
+is due at the first slot after the store's publication identity was
+written. It includes every host in the latest committed watch, even if
+the host has yet to post. On startup, before committing a changed watch,
+kvakk settles overdue silences, R5 summaries and any due digest. A host
+that the change removes can therefore appear in that startup digest.
+Committing the changed watch discards recent digest history for removed
+hosts. A host added back starts with empty digest history.
+
+The digest is one or more messages per watched host (the host's summary,
+then its log clears, eight lines to a message) and one for kvakk itself,
+all at priority 3 with `calendar`:
+
+- per host: its last fresh heartbeat, whether it is silent, the state its
+  current heartbeat showed, and the new events of an alerting or counted
+  kind received in the 24 hours before the slot, counted per kind by
+  kvakk's arrival time (interactive logons among them, and the kinds
+  `protocol.md` "Security settings" counts without alerting; repeats,
+  excluded logons and events kvakk could not judge not counted). A host
+  that is not silent, has a current state with nothing wrong and no such
+  events reads "all quiet", so a host with only counted events shows their
+  counts instead; a host with no current state never does. A host whose
+  staff logged on (`protocol.md`, "Logons") gets a line listing each staff
+  account by its config entry, in byte order, with its logons and its
+  session reconnects counted apart. Each log clear in that window listed with `SubjectUserName`,
+  `Channel` and `BackupPath` where the event has them (each cut to 200
+  characters, as alerts show them), at most 200 per host and 1,000 across
+  all hosts, with a count of the rest. The 1,000 are allocated to hosts
+  in byte order of their configured display names, using the stored
+  host key for a host that is no longer configured;
+- for kvakk: the window, the requests without a known token over the
+  interval this process counted them (the count lives in memory), and how
+  many earlier slots have no digest recorded (kvakk not running, a store
+  it could not write, a clock step). After such a gap only the latest due
+  slot gets a digest.
+
+A clock set back past the slot of the last digest makes a digest due at
+once, for the slot the clock now reads, with no slot counted as missed:
+a date can so get a second digest, which is preferred to a missing one.
+At most one digest is committed per command the store handles, so a
+clock wandering across the slot cannot loop. Counts are kept per host per
+digest window (slot to slot, by arrival), and old windows are
+dropped whole: an accepted post drops its own host's, a stored digest
+every watched host's. What stays is the window holding the moment two
+days before that arrival and every later window. A post or digest stored while the clock was
+ahead can so drop windows a clock set back then revisits; those windows
+start again empty, and their digests undercount.
+
+A changed slot takes effect at the next start, and every digest still
+covers the 24 hours before its own slot. Windows are rebuilt from the
+store under the new slot; stored digests never change. The first digest
+on the new schedule can therefore repeat part of a day the last digest
+on the old one covered, or leave the hours from the last old slot to 24
+hours before the first new slot in neither, and the count of slots without a digest runs on the new
+schedule from the last stored slot, so it can count a slot of the new
+schedule that fell before the change.
+
+A digest whose stored record would exceed the store's frame limit is not
+stored or sent. kvakk logs it, does not try that slot again in this run
+(not even when a clock set back makes it due again), and reports "the daily digest was too large to store" in its health until
+a later digest is stored; the 401 count keeps running from the last stored
+digest, and the next slot's digest counts the refused one as missed. The
+clear lists are capped, but nothing caps the number of hosts, so only a
+very large configuration could reach this.
+
+Seeing the digest arrive is the owner's proof that the whole chain works;
+kvakk's health cannot vouch for the phone.
+
+## Health
+
+The heartbeat answer (`protocol.md`) reports delivery as degraded when no
+subscription slot has been occupied for over 15 minutes (counted from kvakk's
+start after a restart, so a deploy gives the phone that long to
+reconnect), when a stream missed a 60-second handoff or WebSocket write
+deadline or fell behind the retained log in the last 15 minutes, or when
+two messages retained together got the same id. A missed pong and a JSON
+stream's lifetime end a stream but are not failures; a phone that stays
+away shows as no subscription once its last slot is given back. A digest
+too large to store (above) is reported in the same answer.

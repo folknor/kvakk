@@ -18,18 +18,18 @@ include = [
     "/CHANGELOG.md",
     "/LICENSE",
 ]
-# The pinned bifrost-smtp revision requires Rust 1.97. The standard library
+# bifrost-smtp requires Rust 1.97. The standard library
 # file locks used by kvakk require Rust 1.89.
 rust-version = "1.97"
 
 [dependencies]
 # The ntfy app's Basic credentials.
 base64 = "0.23"
-# The watcher's mail to the owner (src/watcher/mail.rs): Gmail over SMTP with
-# native-tls, which links the system's OpenSSL and builds no C, so every host
-# building kvakk needs OpenSSL's development headers. Pinned to a revision:
-# bifrost is pre-1.0 and its API moves.
-bifrost-smtp = { git = "https://github.com/folknor/bifrost", rev = "74d14d821ee3e640f7a6a553a192e61cc94a789b" }
+# The watcher's mail to the owner (src/watcher/mail.rs): a configured SMTP
+# relay over native-tls, which links the system's OpenSSL and builds no C, so
+# every host building kvakk needs OpenSSL's development headers. Pinned
+# exactly: bifrost is pre-1.0 and its API moves.
+bifrost-smtp = "=0.1.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 http-body-util = "0.1"

@@ -17,7 +17,8 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 [[package]]
 name = "bifrost-mime"
 version = "0.1.0"
-source = "git+https://github.com/folknor/bifrost?rev=74d14d821ee3e640f7a6a553a192e61cc94a789b#74d14d821ee3e640f7a6a553a192e61cc94a789b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efdb5c84b8072113cb096d58c01e7af44046e3771fd8a0d791d51c2e455a7432"
 dependencies = [
  "base64",
  "bifrost-types",
@@ -34,7 +35,8 @@ dependencies = [
 [[package]]
 name = "bifrost-net-core"
 version = "0.1.0"
-source = "git+https://github.com/folknor/bifrost?rev=74d14d821ee3e640f7a6a553a192e61cc94a789b#74d14d821ee3e640f7a6a553a192e61cc94a789b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85dc927dfd9b92add84b5dab11b0378fc0970c31f9d075ef110a9c1e267d6406"
 dependencies = [
  "base64",
  "bifrost-sasl",
@@ -52,7 +54,8 @@ dependencies = [
 [[package]]
 name = "bifrost-sasl"
 version = "0.1.0"
-source = "git+https://github.com/folknor/bifrost?rev=74d14d821ee3e640f7a6a553a192e61cc94a789b#74d14d821ee3e640f7a6a553a192e61cc94a789b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8e310b230352af92c9753e0c697649107aa1aaf6e0a76c242bb055edb3cbb0f"
 dependencies = [
  "base64",
  "hmac",
@@ -69,7 +72,8 @@ dependencies = [
 [[package]]
 name = "bifrost-smtp"
 version = "0.1.0"
-source = "git+https://github.com/folknor/bifrost?rev=74d14d821ee3e640f7a6a553a192e61cc94a789b#74d14d821ee3e640f7a6a553a192e61cc94a789b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "943a4cdce1d9637d1a1d6cf4eb921911f6d0f19dc2eaf980d8155480c1a480ad"
 dependencies = [
  "base64",
  "bifrost-mime",
@@ -95,7 +99,8 @@ dependencies = [
 [[package]]
 name = "bifrost-types"
 version = "0.1.0"
-source = "git+https://github.com/folknor/bifrost?rev=74d14d821ee3e640f7a6a553a192e61cc94a789b#74d14d821ee3e640f7a6a553a192e61cc94a789b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a5b33dc26698a00cecd8ccfcbde99fb5228410e034a1432b5fbbcfc9edd4c21"
 dependencies = [
  "bifrost-types-macros",
  "bytes",
@@ -110,7 +115,8 @@ dependencies = [
 [[package]]
 name = "bifrost-types-macros"
 version = "0.1.0"
-source = "git+https://github.com/folknor/bifrost?rev=74d14d821ee3e640f7a6a553a192e61cc94a789b#74d14d821ee3e640f7a6a553a192e61cc94a789b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1a2f48f9de0b92e470cfd43a1993119ce2d5b0d5c985a65f82470415677a855"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -276,9 +282,9 @@ dependencies = [
 
 [[package]]
 name = "email_address"
-version = "0.2.10"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
+checksum = "4776c70cd7caf4a3f3767b58ec74d35cad0ba67c978d21261046b0ec88e818d2"
 
 [[package]]
 name = "encoding_rs"

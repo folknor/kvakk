@@ -1296,8 +1296,11 @@ impl Writer {
         self
     }
 
-    /// Serves commands until every sender is gone or a stop arrives.
-    pub(crate) fn run(mut self, mut rx: mpsc::Receiver<Command>) {
+    /// Serves commands until every sender is gone or a stop arrives. Takes
+    /// the queue and drops it on return, so nothing more can be committed;
+    /// the writer itself stays with the caller, whose drop of a large index
+    /// can take longer than a stop allows.
+    pub(crate) fn run(&mut self, mut rx: mpsc::Receiver<Command>) {
         while let Some(cmd) = rx.blocking_recv() {
             match cmd {
                 Command::Post {
@@ -2180,6 +2183,9 @@ impl Writer {
         self.outbox.push(publish::render(frame, identity, &name));
     }
 }
+
+#[cfg(test)]
+mod generate;
 
 #[cfg(test)]
 mod tests {
@@ -4383,7 +4389,10 @@ mod tests {
     async fn the_thread_releases_the_permit() {
         let (w, _d) = writer("ledger-thread");
         let (tx, rx) = mpsc::channel(4);
-        let thread = std::thread::spawn(move || w.run(rx));
+        let thread = std::thread::spawn(move || {
+            let mut w = w;
+            w.run(rx);
+        });
         let sem = Arc::new(Semaphore::new(1));
         let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
         let body = ev("a", &[1]);

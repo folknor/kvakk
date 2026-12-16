@@ -971,7 +971,10 @@ mod tests {
                 crate::host_views(&config),
                 Default::default(),
             );
-            let writer = tokio::task::spawn_blocking(move || writer.run(rx));
+            let writer = tokio::task::spawn_blocking(move || {
+                let mut writer = writer;
+                writer.run(rx);
+            });
             let (done, started) = tokio::sync::oneshot::channel();
             tx.send(Command::Start { done })
                 .await

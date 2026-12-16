@@ -122,6 +122,12 @@ All notable changes to kvakk are recorded here. The format follows
   are (` (2x)`), so a change Windows logs twice reads once. Never across
   pushes, and which alerts share a push is unchanged.
 
+### Fixed
+
+- A stop on a store of years no longer exits as unclean: the store thread
+  reports itself stopped once it can commit nothing more, before freeing
+  an index of gigabytes, which took longer than the stop allows.
+
 ## [1.1.0] - 2026-12-16
 
 Quieter pushes after the first days in production, alert history for the

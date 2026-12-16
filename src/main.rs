@@ -239,8 +239,9 @@ fn replay(
     Ok((journal, index, retained.finish()))
 }
 
-/// Runs the writer on its own thread. `gone` is signalled once the writer and
-/// its receiver are dropped.
+/// Runs the writer on its own thread. `gone` is signalled once its command
+/// loop has returned and its receiver is dropped, before the writer itself
+/// is freed.
 fn spawn_store(
     writer: ledger::Writer,
     rx: tokio::sync::mpsc::Receiver<ledger::Command>,
@@ -252,9 +253,11 @@ fn spawn_store(
             // Request tasks, the ticker, and startup hold senders while
             // serving. A panic loses the sole writer and can leave a
             // stored frame unpublished.
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || writer.run(rx)))
-                .is_err()
-            {
+            // The writer is owned out here, so neither path waits on its
+            // drop: a store of years holds an index of gigabytes, whose
+            // freeing outlasts server::STOP_WAIT.
+            let mut writer = writer;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer.run(rx))).is_err() {
                 // The unit deploy writes has Restart=always, so
                 // systemd starts kvakk again.
                 log::error!(
@@ -263,12 +266,16 @@ fn spawn_store(
                 );
                 std::process::exit(1);
             }
-            // The writer and its receiver are dropped: the store's work
-            // is over, and shutdown waits only for this. A send error means
-            // nobody waits any more.
+            // The receiver is dropped, so the sole writer can commit
+            // nothing more: the store's work is over, and shutdown waits
+            // only for this. Every commit was synced before its answer, so
+            // freeing the writer afterwards owes the store nothing, and an
+            // exit may cut it short. A send error means nobody waits any
+            // more.
             if let Some(gone) = gone {
                 gone.send(()).ok();
             }
+            drop(writer);
         })
         .map(drop)
         .map_err(|e| format!("cannot start the store thread: {e}"))

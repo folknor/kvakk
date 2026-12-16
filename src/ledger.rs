@@ -2080,15 +2080,47 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_host_drops_its_gap_hold_live_and_on_replay() {
+        let d = dir("ledger-gap-watch");
+        let timing = crate::timing::DEFAULT;
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, timing, &clock);
+        assert!(
+            w.commit(Record::Watch(vec!["qa".to_owned()]), noon(), &[])
+                .is_ok()
+        );
+        let channel = crate::contract::channels::DEFENDER_CHANNEL;
+        let body = format!(
+            r#"{{"id":"g1","host":"qa","sent":"{0}","sender":"s","events":[{{"channel":"kvakk-sender","provider":"kvakk-sender","id":2,"record":0,"time":"{0}","level":1,"fields":[["channel","{channel}"]]}}]}}"#,
+            now_text(0)
+        );
+        send(&mut w, Endpoint::Events, &body);
+        let recorded = frames(&d);
+        let hold = &recorded[1].dedup.holds[0];
+        assert!(w.index.windows.pending(&hold.key).is_some());
+        assert!(w.commit(Record::Watch(Vec::new()), noon() + 1, &[]).is_ok());
+        assert!(w.index.windows.pending(&hold.key).is_none());
+        clock.store(hold.deadline + 1, Ordering::Relaxed);
+        assert!(w.settle().is_some());
+        assert_eq!(frames(&d).len(), 3, "no page after removal");
+        drop(w);
+        let mut w = timed(&d, timing, &clock);
+        assert!(w.index.windows.pending(&hold.key).is_none());
+        assert!(w.settle().is_some());
+        assert_eq!(frames(&d).len(), 3, "no page after replay");
+    }
+
+    #[test]
     fn a_gap_read_again_in_its_grace_is_a_digest_line_and_one_that_lasts_pages() {
         let d = dir("ledger-gap-grace");
         let timing = crate::timing::DEFAULT;
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
         let mut w = timed(&d, timing, &clock);
         let channel = crate::contract::channels::DEFENDER_CHANNEL;
+        let error = "x".repeat(crate::text::SHOWN + 1);
         let gap = |id: &str, time: &str| {
             format!(
-                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","events":[{{"channel":"kvakk-sender","provider":"kvakk-sender","id":2,"record":0,"time":"{time}","level":1,"fields":[["channel","{channel}"],["error","denied"]]}}]}}"#,
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","events":[{{"channel":"kvakk-sender","provider":"kvakk-sender","id":2,"record":0,"time":"{time}","level":1,"fields":[["channel","{channel}"],["error","{error}"]]}}]}}"#,
                 now_text(0)
             )
         };
@@ -2128,6 +2160,8 @@ mod tests {
         );
         // A gap that lasts: held, then paged once the grace has passed.
         send(&mut w, Endpoint::Events, &gap("g2", "2026-12-14T11:59:30Z"));
+        drop(w);
+        let mut w = timed(&d, timing, &clock);
         clock.store(noon() + timing.gap_grace, Ordering::Relaxed);
         w.settle();
         assert_eq!(frames(&d).len(), 4, "the deadline itself still holds");
@@ -2144,7 +2178,11 @@ mod tests {
         assert!(
             lines[0].starts_with("critical: collection gap: a channel could not be read")
                 && lines[0].contains("not read again within 10 minutes")
-                && lines[0].contains("1 report"),
+                && lines[0].contains("1 report")
+                && lines[0].ends_with(&format!(
+                    r#", error "{}"..."#,
+                    "x".repeat(crate::text::SHOWN)
+                )),
             "{lines:?}"
         );
         // Paged: a later report counts in its window, and a read ends it.

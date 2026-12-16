@@ -237,7 +237,7 @@ impl From<Held> for Open {
 }
 
 /// A collection-gap hold not yet resolved or paged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pending {
     /// The opening frame's arrival.
     pub(crate) start: Ticks,
@@ -246,6 +246,7 @@ pub(crate) struct Pending {
     pub(crate) since: Ticks,
     /// Reports it took in.
     pub(crate) count: u32,
+    error: Option<String>,
 }
 
 impl Pending {
@@ -394,8 +395,8 @@ impl Windows {
     }
 
     /// The hold pending under `key`, if any.
-    pub(crate) fn pending(&self, key: &Key) -> Option<Pending> {
-        self.holds.get(key_bytes(key)).map(|(_, p)| *p)
+    pub(crate) fn pending(&self, key: &Key) -> Option<&Pending> {
+        self.holds.get(key_bytes(key)).map(|(_, p)| p)
     }
 
     /// Folds in a committed frame: [`Self::transition`], then
@@ -552,15 +553,18 @@ impl Windows {
         };
         for (i, page) in pages.iter().enumerate() {
             let bytes = key_bytes(&page.key);
-            let expected = Pending {
-                start: page.start,
-                deadline: page.deadline,
-                since: page.since,
-                count: page.count,
-            };
-            let valid = delta
-                .hold(self, bytes)
-                .is_some_and(|(_, p)| *p == expected && !p.holds(frame.arrival));
+            let valid = delta.hold(self, bytes).is_some_and(|(_, p)| {
+                p.start == page.start
+                    && p.deadline == page.deadline
+                    && p.since == page.since
+                    && p.count == page.count
+                    // Pages written before errors were stored have no value to check.
+                    && page
+                        .error
+                        .as_ref()
+                        .is_none_or(|error| p.error.as_ref() == Some(error))
+                    && !p.holds(frame.arrival)
+            });
             if !valid {
                 return Err(ReplayError::for_frame(
                     frame,
@@ -596,18 +600,19 @@ impl Windows {
     /// a hold pending once the frame's holds are open.
     fn stage_holds(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
         let at = frame.arrival;
-        let reports: Vec<Key> = match &frame.record {
+        let reports: Vec<(usize, Key)> = match &frame.record {
             Record::Post(p) => match &p.outcome {
                 Outcome::Accepted {
                     detail: Detail::Events(verdicts),
                     ..
                 } => verdicts
                     .iter()
-                    .filter_map(|v| match v {
+                    .enumerate()
+                    .filter_map(|(i, v)| match v {
                         Verdict::New(f) if f.kind == Kind::CollectionGapHeld => {
                             let channel = unreadable_report(f)?;
                             let what = What::unreadable(channel.to_owned())?;
-                            Some(Key::new(Principal::Host(p.host.clone()), what))
+                            Some((i, Key::new(Principal::Host(p.host.clone()), what)))
                         }
                         _ => None,
                     })
@@ -616,11 +621,16 @@ impl Windows {
             },
             _ => Vec::new(),
         };
-        let reported: BTreeSet<&[u8]> = reports.iter().map(key_bytes).collect();
+        let mut events = None;
+        let mut reported = BTreeMap::new();
+        for (i, key) in &reports {
+            reported.entry(key_bytes(key)).or_insert(*i);
+        }
         for (i, h) in frame.dedup.holds.iter().enumerate() {
             let bytes = key_bytes(&h.key);
+            let event = reported.get(bytes);
             let valid = h.key.what().unreadable_channel().is_some()
-                && reported.contains(bytes)
+                && event.is_some()
                 && h.deadline > at
                 && delta.hold(self, bytes).is_none()
                 && !delta.episode(self, bytes)
@@ -632,17 +642,27 @@ impl Windows {
                     "invalid gap hold",
                 ));
             }
+            let error = match (&frame.record, event) {
+                (Record::Post(post), Some(&i)) => events
+                    .get_or_insert_with(|| crate::rules::event_list(&post.body))
+                    .get(i)
+                    .and_then(|event| crate::rules::field(event, "error"))
+                    .filter(|error| !error.is_empty())
+                    .map(|error| error.chars().take(crate::text::SHOWN + 1).collect()),
+                _ => None,
+            };
             let pending = Pending {
                 start: at,
                 deadline: h.deadline,
                 since: h.since,
                 count: 0,
+                error,
             };
             delta
                 .holds
                 .insert(bytes.to_vec(), Some((h.key.clone(), pending)));
         }
-        for key in &reports {
+        for (_, key) in &reports {
             let bytes = key_bytes(key);
             let Some((k, mut p)) = delta.hold(self, bytes).cloned() else {
                 return Err(ReplayError::for_frame(
@@ -915,7 +935,9 @@ impl Windows {
         let mut size = 0;
         for (_, key, p) in due {
             // A page and the opening mark it makes each hold the key once.
-            size += 2 * key_bytes(key).len() + MAX_WINDOW_OVERHEAD;
+            size += 2 * key_bytes(key).len()
+                + MAX_WINDOW_OVERHEAD
+                + p.error.as_ref().map_or(0, String::len);
             if size > BATCH && !out.is_empty() {
                 break;
             }
@@ -925,6 +947,7 @@ impl Windows {
                 deadline: p.deadline,
                 since: p.since,
                 count: p.count,
+                error: p.error.clone(),
             });
         }
         out

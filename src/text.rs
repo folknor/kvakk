@@ -220,7 +220,7 @@ fn render(
 /// A collection-gap page: the channel, how its grace ended (its stored
 /// span, or a clock set back, which proves no time passed), when the
 /// sender first reported it, by the sender's clock, and how many reports
-/// the hold took in.
+/// the hold took in. Includes the error from the opening report when stored.
 fn page_text(p: &Page, arrival: Ticks) -> String {
     let channel = p
         .key
@@ -235,8 +235,12 @@ fn page_text(p: &Page, arrival: Ticks) -> String {
     } else {
         "its grace ended when kvakk's clock was set back".to_owned()
     };
+    let error = p
+        .error
+        .as_deref()
+        .map_or_else(String::new, |e| format!(", error {}", shown(e)));
     format!(
-        "collection gap: a channel could not be read{channel}, {when}, first reported {}, {}",
+        "collection gap: a channel could not be read{channel}, {when}, first reported {}, {}{error}",
         time::show(p.since),
         counted(u64::from(p.count), "report", "reports")
     )

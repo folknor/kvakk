@@ -102,6 +102,10 @@ event names its channel and number). A line starts with its severity
 (`critical: `) only in a message that mixes severities. A post that is
 refused or breaks the contract still names its route (`/v1/events: ...`).
 
+A collection gap that pages after its grace includes the opening report's
+error when present, escaped and cut like other alert values. Previously
+stored pages without an error keep their original wording on replay.
+
 Each value an alert shows is cut to 200 characters, except where
 `protocol.md` says otherwise (a 5007's setting, a logon's values and a
 firewall rule's, at 80). An alert, or a digest line, longer than 16 KiB

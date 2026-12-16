@@ -79,6 +79,7 @@ pub(crate) struct Page {
     pub(crate) deadline: Ticks,
     pub(crate) since: Ticks,
     pub(crate) count: u32,
+    pub(crate) error: Option<String>,
 }
 
 /// One alerted live state rule reported cleared: its key, and the window
@@ -583,6 +584,8 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// [`RecordTag::DigestUpdates`] layout with each host's gap rows and
     /// the count beyond them after its updates.
     DigestGaps = 12,
+    /// Gap pages with an optional opening-report error after each page.
+    GapPagesWithErrors = 13,
 }
 }
 
@@ -687,10 +690,19 @@ impl Frame {
                 e.digest(dg, updates, gaps);
             }
             Record::GapPages(pages) => {
-                e.u8(RecordTag::GapPages.code());
+                let errors = pages.iter().any(|p| p.error.is_some());
+                let tag = if errors {
+                    RecordTag::GapPagesWithErrors
+                } else {
+                    RecordTag::GapPages
+                };
+                e.u8(tag.code());
                 e.len(pages.len());
                 for p in pages {
                     e.page(p);
+                    if errors {
+                        e.opt_str(p.error.as_deref());
+                    }
                 }
             }
             Record::Watch(hosts) => {
@@ -800,7 +812,8 @@ impl Frame {
 }
 
 fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
-    Some(match RecordTag::from_code(d.u8()?)? {
+    let tag = RecordTag::from_code(d.u8()?)?;
+    Some(match tag {
         RecordTag::Post => Record::Post(decode_post(d)?),
         RecordTag::PathRefused => Record::PathRefused(d.principal()?, None),
         RecordTag::PathRefusedWithPath => Record::PathRefused(d.principal()?, Some(d.str()?)),
@@ -828,9 +841,11 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         RecordTag::Digest => Record::Digest(d.digest(false, false)?),
         RecordTag::DigestUpdates => Record::Digest(d.digest(true, false)?),
         RecordTag::DigestGaps => Record::Digest(d.digest(true, true)?),
-        RecordTag::GapPages => {
+        RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
-            let pages: Vec<Page> = (0..n).map(|_| d.page()).collect::<Option<_>>()?;
+            let pages: Vec<Page> = (0..n)
+                .map(|_| d.page(tag == RecordTag::GapPagesWithErrors))
+                .collect::<Option<_>>()?;
             if pages.is_empty() {
                 return None;
             }
@@ -1475,13 +1490,14 @@ impl<'a> Dec<'a> {
             next: self.opt_i64()?,
         })
     }
-    fn page(&mut self) -> Option<Page> {
+    fn page(&mut self, errors: bool) -> Option<Page> {
         Some(Page {
             key: self.key()?,
             start: self.i64()?,
             deadline: self.i64()?,
             since: self.i64()?,
             count: self.u32()?,
+            error: if errors { self.opt_str()? } else { None },
         })
     }
     /// A digest; `updates` for [`RecordTag::DigestUpdates`], which must list
@@ -1876,6 +1892,7 @@ mod tests {
             deadline: 2,
             since: -3,
             count: 4,
+            error: None,
         }]));
         // A format 10 frame: no holds or resolutions after the clearings.
         let f = Frame {
@@ -2126,8 +2143,9 @@ mod tests {
                 RecordTag::PathRefusedWithPath.code(),
                 RecordTag::GapPages.code(),
                 RecordTag::DigestGaps.code(),
+                RecordTag::GapPagesWithErrors.code(),
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 

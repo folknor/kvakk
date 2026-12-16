@@ -401,8 +401,9 @@ daily digest lists the channel as briefly unreadable, "readable again
 after" the span from the first report's `time` to the read's, both by
 the sender's clock. Once the deadline has passed with the hold pending,
 kvakk pages at critical under the channel's R5 key, naming the channel,
-the grace, the first report's time and how many reports the hold took
-in, and the episode below begins as if the report had paged at once; a
+the grace, the first report's time, how many reports the hold took in,
+and the first report's error when given. The episode below begins as if
+the report had paged at once; a
 clock set back by more than the grace ends the hold too, and the page
 says so rather than claiming the grace elapsed. The page is decided by
 the passage of time, like a silence, so either can come first. A report

@@ -259,18 +259,47 @@ pub(crate) struct Publication<Id = String> {
 /// The single ntfy mapping used for alerts, logons and digests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Presentation {
-    Alert(Severity),
+    /// Alerts: the worst severity names the tag, and the priority is the
+    /// loudest of the alerts' own ([`Presentation::priority`]).
+    Alert {
+        severity: Severity,
+        priority: u8,
+    },
     Digest,
 }
 
 impl Presentation {
+    /// One alert's ntfy priority: its severity's, one lower for an R5
+    /// summary, which only counts repeats of an alert already sent.
+    pub(crate) const fn priority(severity: Severity, summary: bool) -> u8 {
+        let p = match severity {
+            Severity::Critical => 5,
+            Severity::Warning => 4,
+            Severity::Notice | Severity::Info => 3,
+        };
+        if summary { p - 1 } else { p }
+    }
+
+    /// A single alert's presentation.
+    pub(crate) const fn alert(severity: Severity, summary: bool) -> Self {
+        Self::Alert {
+            severity,
+            priority: Self::priority(severity, summary),
+        }
+    }
+
     /// The ntfy priority and tag.
     pub(crate) const fn ntfy(self) -> (u8, &'static str) {
         match self {
-            Self::Alert(Severity::Critical) => (5, "rotating_light"),
-            Self::Alert(Severity::Warning) => (4, "warning"),
-            Self::Alert(Severity::Notice) => (3, "key"),
-            Self::Alert(Severity::Info) => (3, "white_check_mark"),
+            Self::Alert { severity, priority } => (
+                priority,
+                match severity {
+                    Severity::Critical => "rotating_light",
+                    Severity::Warning => "warning",
+                    Severity::Notice => "key",
+                    Severity::Info => "white_check_mark",
+                },
+            ),
             Self::Digest => (3, "calendar"),
         }
     }
@@ -498,7 +527,7 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
                 0,
                 text::logon_title(&who),
                 capped(a.text.clone()),
-                Presentation::Alert(a.severity),
+                Presentation::alert(a.severity, a.summary),
             ));
             continue;
         }
@@ -516,6 +545,11 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
                 .map(|a| a.severity)
                 .min()
                 .unwrap_or(Severity::Info);
+            let priority = chunk
+                .iter()
+                .map(|a| Presentation::priority(a.severity, a.summary))
+                .max()
+                .unwrap_or(3);
             // The title and the ntfy priority already say the severity; a
             // line repeats it only where the message mixes severities.
             let mixed = chunk.iter().any(|a| a.severity != worst);
@@ -531,7 +565,10 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
                 i,
                 text::part(&text::group_title(&who, worst), i, chunks),
                 lines.join("\n"),
-                Presentation::Alert(worst),
+                Presentation::Alert {
+                    severity: worst,
+                    priority,
+                },
             ));
         }
     }
@@ -1283,7 +1320,9 @@ mod tests {
         assert!(publication.message.contains("\ncritical: "));
         let line: serde_json::Value =
             serde_json::from_str(&publication.line()).expect("ntfy message");
-        assert_eq!(line["priority"], 5);
+        // Summaries page one priority below their alerts: the critical's
+        // 4 is the loudest, the tag still the worst severity's.
+        assert_eq!(line["priority"], 4);
         assert_eq!(line["tags"], json!(["rotating_light"]));
 
         // One severity: the title and priority say it, the lines do not.
@@ -1303,6 +1342,19 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_pages_one_priority_below_its_alert() {
+        for (severity, alert, summary) in [
+            (Severity::Critical, 5, 4),
+            (Severity::Warning, 4, 3),
+            (Severity::Notice, 3, 2),
+            (Severity::Info, 3, 2),
+        ] {
+            assert_eq!(Presentation::alert(severity, false).ntfy().0, alert);
+            assert_eq!(Presentation::alert(severity, true).ntfy().0, summary);
+        }
+    }
+
+    #[test]
     fn identical_lines_in_one_message_share_a_line() {
         use crate::record::Principal;
 
@@ -1314,6 +1366,7 @@ mod tests {
             text: text.to_owned(),
             key: None,
             alone: false,
+            summary: false,
         };
         let chunk = [
             alert(Severity::Warning, "rule a"),

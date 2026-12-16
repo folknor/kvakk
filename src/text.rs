@@ -134,6 +134,9 @@ pub(crate) struct Alert {
     pub(crate) key: Option<Key>,
     /// A logon: published as a message of its own, never grouped.
     pub(crate) alone: bool,
+    /// An R5 window's summary: it adds a count to an alert the owner has
+    /// already seen, so it pages one ntfy priority below it.
+    pub(crate) summary: bool,
 }
 
 impl Alert {
@@ -155,7 +158,9 @@ pub(crate) fn alerts(frame: &Frame) -> Vec<Alert> {
         .into_iter()
         .map(|o| {
             let text = render(&o, frame.arrival, post, &mut listed);
+            let summary = matches!(o.fact, Fact::Window(_));
             Alert {
+                summary,
                 severity: o.severity,
                 subject: o.subject,
                 seq: frame.seq,
@@ -1413,7 +1418,7 @@ pub(crate) fn digest(
         .iter()
         .map(|h| {
             let title = format!("kvakk daily digest: {}", name(&h.host));
-            (h.host.clone(), title, host_lines(h, at, name))
+            (h.host.clone(), title, host_lines(h, at))
         })
         .collect();
     let mut own = vec![format!(
@@ -1436,7 +1441,7 @@ pub(crate) fn digest(
     out
 }
 
-fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<String> {
+fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     // Counted kinds are routine: they keep their counts but do not break
     // all quiet (kvakk#11). The stored kind's disposition decides, so an
     // alerting event held back by R5 still does.
@@ -1448,30 +1453,33 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
     // What the client filter counted (requirements, point 17) never breaks
     // it either: it is kept apart from `events`.
     let client = h.class == Class::Client;
-    let mut head = vec![format!("{}:", name(&h.host))];
+    // The overview is one fact per line, fragments like alert lines, with
+    // no host name (the title has it). It stays one digest slot, so a
+    // digest's parts and their ids hold the same lines whatever its wording.
+    let mut head = Vec::new();
     if client {
-        head.push("client.".to_owned());
+        head.push("client".to_owned());
     }
     if quiet {
-        head.push("all quiet.".to_owned());
+        head.push("all quiet".to_owned());
     }
     head.push(match h.last_fresh {
-        Some(t) => format!("last fresh heartbeat {}.", time::show(t)),
-        None => "no fresh heartbeat on record.".to_owned(),
+        Some(t) => format!("last fresh heartbeat {}", time::show(t)),
+        None => "no fresh heartbeat on record".to_owned(),
     });
     if h.silent {
-        head.push(if client { "ABSENT." } else { "SILENT." }.to_owned());
+        head.push(if client { "ABSENT" } else { "SILENT" }.to_owned());
     }
     match &h.state {
-        None => head.push("no current state.".to_owned()),
+        None => head.push("no current state".to_owned()),
         Some(f) if f.is_empty() => {
             if !quiet {
-                head.push("state ok.".to_owned());
+                head.push("state ok".to_owned());
             }
         }
         Some(f) => {
             let parts: Vec<String> = f.iter().map(|x| finding_text(x, at)).collect();
-            head.push(format!("state: {}.", parts.join("; ")));
+            head.push(format!("state: {}", parts.join("; ")));
         }
     }
     // A platform update is named by its version rather than counted; the
@@ -1501,7 +1509,7 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
             format!(", and {}", extras.join(", "))
         };
         head.push(format!(
-            "Defender updated to {}{extras}.",
+            "Defender updated to {}{extras}",
             versions.join(", ")
         ));
     }
@@ -1512,18 +1520,18 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
         .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
         .collect();
     if !parts.is_empty() {
-        head.push(format!("received {}.", parts.join(", ")));
+        head.push(format!("received {}", parts.join(", ")));
     }
     head.extend(client_counts(h));
     // A rise never breaks "all quiet": the host is judged more strictly.
     if h.rises > 0 {
         head.push(format!(
-            "class rose ({}), now {}.",
+            "class rose ({}), now {}",
             counted(u64::from(h.rises), "time", "times"),
             class_name(h.class)
         ));
     }
-    let mut lines = vec![head.join(" ")];
+    let mut lines = vec![head.join("\n")];
     lines.extend(staff_line(h));
     lines.extend(gaps_line(h));
     lines.extend(lag_line(&h.lag));
@@ -1558,7 +1566,7 @@ fn client_counts(h: &HostDigest) -> Vec<String> {
             .iter()
             .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
             .collect();
-        out.push(format!("counted on a client: {}.", parts.join(", ")));
+        out.push(format!("counted on a client: {}", parts.join(", ")));
     }
     if !h.openings.is_empty() {
         let parts: Vec<String> = h
@@ -1572,10 +1580,7 @@ fn client_counts(h: &HostDigest) -> Vec<String> {
                 )
             })
             .collect();
-        out.push(format!(
-            "warnings opened on a client: {}.",
-            parts.join(", ")
-        ));
+        out.push(format!("warnings opened on a client: {}", parts.join(", ")));
     }
     out
 }
@@ -2404,13 +2409,12 @@ mod tests {
             lag: crate::lag::Lag::default(),
             rises: 0,
         };
-        let name = |k: &str| k.to_ascii_uppercase();
         // Defender's own firewall rule rewrites go with the update line.
-        let lines = host_lines(&h, 0, &name);
-        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let lines = host_lines(&h, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert!(
-            lines[0].contains(
-                "Defender updated to 4.18.3.4-0, and 4 firewall rule rewrites by Defender."
+            lines[0].ends_with(
+                "\nDefender updated to 4.18.3.4-0, and 4 firewall rule rewrites by Defender"
             ),
             "{lines:?}"
         );
@@ -2424,12 +2428,12 @@ mod tests {
             ],
             ..h.clone()
         };
-        let lines = host_lines(&flagged, 0, &name);
-        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let lines = host_lines(&flagged, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert!(
             lines[0].contains(
                 "Defender updated to 4.18.3.4-0, and 4 firewall rule rewrites by Defender, \
-                 1 network sensor flag set by Defender while updating."
+                 1 network sensor flag set by Defender while updating"
             ),
             "{lines:?}"
         );
@@ -2440,10 +2444,10 @@ mod tests {
             updates: Vec::new(),
             ..h.clone()
         };
-        let lines = host_lines(&alone, 0, &name);
-        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let lines = host_lines(&alone, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert!(
-            lines[0].contains("received 1 firewall rule rewrite by Defender."),
+            lines[0].ends_with("\nreceived 1 firewall rule rewrite by Defender"),
             "{lines:?}"
         );
         // Brief collection gaps: their own line, still quiet.
@@ -2465,8 +2469,8 @@ mod tests {
             more_gaps: 2,
             ..h
         };
-        let lines = host_lines(&gapped, 0, &name);
-        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let lines = host_lines(&gapped, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert_eq!(
             lines[1],
             "briefly unreadable: \"Defender/Operational\" readable again after 2 seconds; \"System\" 3 times, the longest readable again after 4 minutes 5 seconds; 2 more on other channels"
@@ -2493,10 +2497,14 @@ mod tests {
             lag: crate::lag::Lag::default(),
             rises: 0,
         };
-        let name = |k: &str| k.to_ascii_uppercase();
-        let lines = host_lines(&h, 0, &name);
-        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let lines = host_lines(&h, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert_eq!(lines.len(), 1, "{lines:?}");
+        // One fact per line, no full stops, no host name: the title has it.
+        assert_eq!(
+            lines[0],
+            format!("all quiet\nlast fresh heartbeat {}", time::show(0))
+        );
         // A version lag is its own line and stays quiet.
         let behind = |own: &str, newest: &str| crate::lag::Behind {
             own: own.to_owned(),
@@ -2509,8 +2517,8 @@ mod tests {
             },
             ..h.clone()
         };
-        let lines = host_lines(&lagging, 0, &name);
-        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let lines = host_lines(&lagging, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert_eq!(
             lines[1],
             "versions behind the fleet: reporter kvakk-linux 1.0.0, newest 1.1; Tailscale 1.76.1, newest 1.78.0"
@@ -2524,36 +2532,34 @@ mod tests {
     /// A client says so; what its filter counted stays quiet, and its long
     /// absence reads ABSENT and breaks it.
     fn quiet_clients_say_so(h: &HostDigest) {
-        let name = |k: &str| k.to_ascii_uppercase();
         let client = HostDigest {
             class: Class::Client,
             quieted: vec![(Kind::AsrBlock, 2), (Kind::Logon, 1)],
             openings: vec![(StateRule::SignaturesStale, 1)],
             ..h.clone()
         };
-        let lines = host_lines(&client, 0, &name);
-        assert!(lines[0].starts_with("QA: client. all quiet."), "{lines:?}");
+        let lines = host_lines(&client, 0);
+        assert!(lines[0].starts_with("client\nall quiet\n"), "{lines:?}");
         assert!(
             lines[0].contains(
-                "counted on a client: 2 attack surface reduction blocks, 1 interactive logon or session reconnect."
+                "\ncounted on a client: 2 attack surface reduction blocks, 1 interactive logon or session reconnect\n"
             ),
             "{lines:?}"
         );
         assert!(
-            lines[0].contains("warnings opened on a client: signatures are stale 1 time."),
+            lines[0].ends_with("\nwarnings opened on a client: signatures are stale 1 time"),
             "{lines:?}"
         );
         let absent = HostDigest {
             silent: true,
             ..client
         };
-        let lines = host_lines(&absent, 0, &name);
+        let lines = host_lines(&absent, 0);
         assert!(!lines[0].contains("all quiet"), "{lines:?}");
-        assert!(lines[0].contains("ABSENT."), "{lines:?}");
+        assert!(lines[0].contains("\nABSENT\n"), "{lines:?}");
     }
 
     fn quiet_updates_and_staff(h: &HostDigest) {
-        let name = |k: &str| k.to_ascii_uppercase();
         let updated = HostDigest {
             events: vec![
                 (Kind::DefenderBookkeeping, 20),
@@ -2562,10 +2568,11 @@ mod tests {
             updates: vec!["4.18.3.4-0".to_owned()],
             ..h.clone()
         };
-        let lines = host_lines(&updated, 0, &name);
+        let lines = host_lines(&updated, 0);
         assert!(
-            lines[0]
-                .contains("Defender updated to 4.18.3.4-0. received 20 routine Defender changes."),
+            lines[0].ends_with(
+                "\nDefender updated to 4.18.3.4-0\nreceived 20 routine Defender changes"
+            ),
             "{lines:?}"
         );
         assert!(!lines[0].contains("platform update"), "{lines:?}");
@@ -2586,23 +2593,23 @@ mod tests {
             ..h.clone()
         };
         // Counted routine kinds keep their counts and leave the host quiet.
-        let lines = host_lines(&staffed, 0, &name);
-        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let lines = host_lines(&staffed, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert!(!lines[0].contains("state ok"), "{lines:?}");
         assert_eq!(
             lines[1],
             r"staff: TESTDOMAIN1\reader 1 logon, 2 reconnects; TESTDOMAIN1\ux 1 reconnect"
         );
-        let lines = host_lines(&updated, 0, &name);
-        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        let lines = host_lines(&updated, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         // An alerting kind breaks it, a notice-level logon among them.
         let logon = HostDigest {
             events: vec![(Kind::StaffLogon, 4), (Kind::Logon, 1)],
             ..staffed.clone()
         };
-        let lines = host_lines(&logon, 0, &name);
+        let lines = host_lines(&logon, 0);
         assert!(!lines[0].contains("all quiet"), "{lines:?}");
-        assert!(lines[0].contains("state ok."), "{lines:?}");
+        assert!(lines[0].contains("\nstate ok\n"), "{lines:?}");
         let busy = HostDigest {
             events: vec![(Kind::LogCleared, 1), (Kind::Logon, 2)],
             clears: vec![Clear {
@@ -2615,7 +2622,7 @@ mod tests {
             more_clears: 1,
             ..h.clone()
         };
-        let lines = host_lines(&busy, 0, &name);
+        let lines = host_lines(&busy, 0);
         assert!(
             lines[0].contains("received 1 log cleared, 2 interactive logons"),
             "{lines:?}"

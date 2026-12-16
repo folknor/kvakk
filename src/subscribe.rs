@@ -530,7 +530,10 @@ mod tests {
             time: crate::time::unix_seconds(crate::time::now()),
             title: "t".to_owned(),
             message: "m".to_owned(),
-            presentation: crate::publish::Presentation::Alert(crate::rules::Severity::Critical),
+            presentation: crate::publish::Presentation::alert(
+                crate::rules::Severity::Critical,
+                false,
+            ),
             origin: crate::publish::Origin::default(),
         }
     }

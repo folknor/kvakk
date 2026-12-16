@@ -176,12 +176,12 @@ fn down(i: &Incident, reported: bool, who: &Who) -> Draft {
     Draft {
         subject: subject.to_owned(),
         body: format!(
-            "The kvakk watcher on {} has had no healthy answer from the receiver at {} \
-             since {}.\n\nWhat it saw:\n{}\nWhile this lasts, alerts may not reach the \
+            "The kvakk watcher on {} first failed to get a healthy answer at {} from the receiver \
+             at {}.\n\nWhat it saw:\n{}\nWhile this lasts, alerts may not reach the \
              phone. Another mail follows when two consecutive probes answer ok.\n",
             who.host,
-            who.url,
             time::show(i.first),
+            who.url,
             lines(i)
         ),
     }
@@ -324,7 +324,10 @@ mod tests {
             panic!("no down mail");
         };
         assert!(down.subject.contains("cannot verify"));
-        assert!(down.body.contains("since 1970-01-01 00:00 UTC"));
+        assert!(
+            down.body
+                .contains("first failed to get a healthy answer at 1970-01-01 00:00 UTC")
+        );
         assert!(down.body.contains("HTTP 502"));
         let i = r.incident.clone().expect("open");
         assert_eq!(i.first, 0);

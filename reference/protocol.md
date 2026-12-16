@@ -1092,7 +1092,9 @@ nothing about kvakk's health. The watcher queues one mail to the owner when
 an incident opens: at the first `degraded`, or when heartbeats have had no
 answer of kvakk's for two minutes (a failed heartbeat at or after two
 minutes since the first, with no healthy answer between), so a deploy of
-the receiver shorter than that mails nothing. It queues one more when the
+the receiver shorter than that mails nothing. The opening mail dates the
+first unhealthy observation in the incident, including any failed probe
+that preceded a degraded answer. It queues one more when the
 incident closes, after two consecutive probes get kvakk's answer with
 `health` `ok`. A failed or degraded probe resets that confirmation, and
 a watcher restart requires two fresh healthy answers. The two minutes of

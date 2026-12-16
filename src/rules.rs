@@ -730,7 +730,7 @@ pub(crate) fn state(
 /// reads them from the frame's post.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Fact<'a> {
-    PathRefused,
+    PathRefused(Option<&'a str>),
     HostRefused {
         endpoint: Endpoint,
         claimed: Option<&'a Claim>,
@@ -822,9 +822,13 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
         fact,
     };
     match &frame.record {
-        Record::PathRefused(who) => {
+        Record::PathRefused(who, path) => {
             let key = Key::new(who.clone(), What::PathRefused);
-            vec![critical(who.clone(), Fact::PathRefused, Some(key))]
+            vec![critical(
+                who.clone(),
+                Fact::PathRefused(path.as_deref()),
+                Some(key),
+            )]
         }
         Record::HostRefused {
             host,

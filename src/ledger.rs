@@ -333,7 +333,7 @@ impl Index {
                 self.identity.get_or_insert(*id);
                 return;
             }
-            Record::PathRefused(_)
+            Record::PathRefused(..)
             | Record::HostRefused { .. }
             | Record::Summaries(_)
             | Record::Digest(_) => return,
@@ -1254,7 +1254,7 @@ mod tests {
         let frame = Frame {
             seq: journal.next_seq(),
             arrival: noon(),
-            record: Record::PathRefused(principal.clone()),
+            record: Record::PathRefused(principal.clone(), None),
             dedup: Dedup {
                 marks: vec![Mark {
                     key: Key::new(principal, What::PathRefused),

@@ -99,7 +99,10 @@ A request is handled in this order, and the first failing step answers:
    write any host name it likes.
 2. **Path.** A known token on a path it may not use (the ntfy token on
    any path here, a host token on a path that does not exist, or with a
-   method other than `POST`): 403, alerts. `Content-Type` is not checked.
+   method other than `POST`): 403, alerts. kvakk stores the URI path
+   without its query string and shows it in the opening alert. Repeat
+   counts are grouped by token principal across paths. `Content-Type`
+   is not checked.
 3. **Size and JSON.** Over 1 MiB: 413. Not a JSON object, or an object
    (at any depth) with a member name twice, nesting 128 or more arrays and
    objects (the body's own object counted), or a number beyond the range

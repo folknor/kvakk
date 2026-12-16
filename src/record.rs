@@ -202,7 +202,7 @@ pub(crate) struct Claim {
 pub(crate) enum Record {
     Post(Post),
     /// Step 2: a known token on a path it may not use. The body is not read.
-    PathRefused(Principal),
+    PathRefused(Principal, Option<String>),
     /// Step 4: a host token's post naming another host, or none.
     HostRefused {
         host: String,
@@ -231,7 +231,7 @@ impl Record {
     pub(crate) const fn kind(&self) -> &'static str {
         match self {
             Self::Post(_) => "post",
-            Self::PathRefused(_) => "path refusal",
+            Self::PathRefused(..) => "path refusal",
             Self::HostRefused { .. } => "host refusal",
             Self::Watch(_) => "watch",
             Self::Silence(_) => "silence",
@@ -488,6 +488,7 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// [`RecordTag::Digest`] layout with each host's updates after its
     /// staff rows.
     DigestUpdates = 9,
+    PathRefusedWithPath = 10,
 }
 }
 
@@ -545,10 +546,7 @@ impl Frame {
                 e.u8(RecordTag::Post.code());
                 encode_post(&mut e, p);
             }
-            Record::PathRefused(who) => {
-                e.u8(RecordTag::PathRefused.code());
-                e.principal(who);
-            }
+            Record::PathRefused(who, path) => e.path_refusal(who, path.as_deref()),
             Record::HostRefused {
                 host,
                 endpoint,
@@ -681,7 +679,8 @@ impl Frame {
 fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
     Some(match RecordTag::from_code(d.u8()?)? {
         RecordTag::Post => Record::Post(decode_post(d)?),
-        RecordTag::PathRefused => Record::PathRefused(d.principal()?),
+        RecordTag::PathRefused => Record::PathRefused(d.principal()?, None),
+        RecordTag::PathRefusedWithPath => Record::PathRefused(d.principal()?, Some(d.str()?)),
         RecordTag::HostRefused => Record::HostRefused {
             host: d.str()?,
             endpoint: Endpoint::from_code(d.u8()?)?,
@@ -994,6 +993,18 @@ impl Enc {
     fn str(&mut self, s: &str) {
         self.len(s.len());
         self.bytes(s.as_bytes());
+    }
+    fn path_refusal(&mut self, who: &Principal, path: Option<&str>) {
+        let tag = if path.is_some() {
+            RecordTag::PathRefusedWithPath
+        } else {
+            RecordTag::PathRefused
+        };
+        self.u8(tag.code());
+        self.principal(who);
+        if let Some(path) = path {
+            self.str(path);
+        }
     }
     fn opt_str(&mut self, s: Option<&str>) {
         match s {
@@ -1377,7 +1388,8 @@ mod tests {
     fn record_tag(record: &Record) -> u8 {
         match record {
             Record::Post(_) => 1,
-            Record::PathRefused(_) => 2,
+            Record::PathRefused(_, None) => 2,
+            Record::PathRefused(_, Some(_)) => 10,
             Record::HostRefused { .. } => 3,
             Record::Watch(_) => 4,
             Record::Silence(_) => 5,
@@ -1460,6 +1472,15 @@ mod tests {
     }
 
     #[test]
+    fn path_refusal_layouts_round_trip() {
+        round_trip(Record::PathRefused(Principal::Ntfy, None));
+        round_trip(Record::PathRefused(
+            Principal::Ntfy,
+            Some("/other%20topic".to_owned()),
+        ));
+    }
+
+    #[test]
     fn every_record_round_trips() {
         round_trip(Record::Summaries(
             every_key()
@@ -1467,7 +1488,6 @@ mod tests {
                 .map(|k| window(k, Some(77)))
                 .collect(),
         ));
-        round_trip(Record::PathRefused(Principal::Ntfy));
         round_trip(Record::Watch(vec!["qa".to_owned(), "srv002".to_owned()]));
         round_trip(Record::Silence(Silence {
             host: "qa".to_owned(),
@@ -1480,7 +1500,7 @@ mod tests {
                 other: 1,
             },
         }));
-        round_trip(Record::PathRefused(Principal::Host("qa".to_owned())));
+        round_trip(Record::PathRefused(Principal::Host("qa".to_owned()), None));
         round_trip(Record::Identity([4; 16]));
         let digest = Digest {
             slot: 21,
@@ -1663,8 +1683,9 @@ mod tests {
                 RecordTag::Identity.code(),
                 RecordTag::Digest.code(),
                 RecordTag::DigestUpdates.code(),
+                RecordTag::PathRefusedWithPath.code(),
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
     }
 
@@ -2008,7 +2029,7 @@ mod tests {
         let mut bytes = Frame {
             seq: 1,
             arrival: 1,
-            record: Record::PathRefused(Principal::Ntfy),
+            record: Record::PathRefused(Principal::Ntfy, None),
             dedup: Dedup::default(),
         }
         .encode(usize::MAX)

@@ -216,15 +216,13 @@ impl Ingest {
                     &self.streams,
                 ));
             }
-            self.record(Record::PathRefused(who), deadline).await;
-            return Ok(status(StatusCode::FORBIDDEN));
+            return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
         }
         let endpoint = route(req.method(), req.uri().path());
         let (host, endpoint) = match (who, endpoint) {
             (Principal::Host(h), Some(e)) => (h, e),
             (who, _) => {
-                self.record(Record::PathRefused(who), deadline).await;
-                return Ok(status(StatusCode::FORBIDDEN));
+                return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
             }
         };
         let declared = req
@@ -304,6 +302,12 @@ impl Ingest {
                 .entry(host.to_owned())
                 .or_insert_with(|| Arc::new(Semaphore::new(BODIES_PER_HOST))),
         )
+    }
+
+    async fn refuse_path(&self, who: Principal, path: &str, deadline: Instant) -> Response<Body> {
+        self.record(Record::PathRefused(who, Some(path.to_owned())), deadline)
+            .await;
+        status(StatusCode::FORBIDDEN)
     }
 
     /// Records a refusal; the 403 stands whatever becomes of it.
@@ -739,7 +743,7 @@ pub(crate) mod tests {
 
     fn refused(raw_token: &str) -> Vec<u8> {
         format!(
-            "POST /v1/events HTTP/1.1\r\nHost: kvakk\r\nAuthorization: Bearer {raw_token}\r\n\
+            "POST /v1/events?probe=1 HTTP/1.1\r\nHost: kvakk\r\nAuthorization: Bearer {raw_token}\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .into_bytes()
@@ -753,7 +757,13 @@ pub(crate) mod tests {
         let start = Instant::now();
         let task = request(&ingest, refused(&ntfy_token()));
         let held = next(&mut rx).await;
-        assert!(matches!(held, Command::Refusal { .. }));
+        assert!(matches!(
+            &held,
+            Command::Refusal {
+                record: Record::PathRefused(Principal::Ntfy, Some(path)),
+                ..
+            } if path == "/v1/events"
+        ));
         let (response, at) = task.await.expect("task");
         assert_eq!(status_of(&response), "403");
         assert_eq!(at - start, REQUEST_BUDGET);

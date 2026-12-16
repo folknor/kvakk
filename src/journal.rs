@@ -499,7 +499,7 @@ pub(crate) mod tests {
         Frame {
             seq,
             arrival,
-            record: Record::PathRefused(Principal::Host(format!("h{seq}"))),
+            record: Record::PathRefused(Principal::Host(format!("h{seq}")), None),
             dedup: Dedup::default(),
         }
     }

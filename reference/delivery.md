@@ -12,6 +12,9 @@ One topic, `alerts`, on kvakk's domain. In the app: add a subscription to
 token from kvakk's config (the user name is ignored). The token may also
 be sent as `Authorization: Bearer`. It can read and nothing else; on any
 other path it is refused with 403 and alerts, as a host token is on these.
+The journal stores the URI path without the query string, and the opening
+alert shows the path. Repeat counts are grouped by token principal across
+paths.
 These paths are every request the official app makes for this one
 subscription; it probes no `/v1/` path, so the refusal fires only when the
 token is used for something else (a publish from the app, a second topic

@@ -171,7 +171,13 @@ fn render(
         Outcome::Refused(_) => "",
     });
     match o.fact {
-        Fact::PathRefused => path_refusal_text(&o.subject).to_owned(),
+        Fact::PathRefused(path) => {
+            let reason = path_refusal_text(&o.subject);
+            path.map_or_else(
+                || reason.to_owned(),
+                |path| format!("{reason}: {}", shown(path)),
+            )
+        }
         Fact::HostRefused { endpoint, claimed } => {
             let target = claimed.map(|c| format!("host {}", shown(&c.shown)));
             host_refusal_text(endpoint, target.as_deref())
@@ -1216,6 +1222,23 @@ mod tests {
             key_text(key.subject(), key.what()),
             "/v1/events: an event is not an object"
         );
+    }
+
+    #[test]
+    fn path_refusal_occurrence_shows_the_stored_path() {
+        let f = frame(Record::PathRefused(
+            Principal::Ntfy,
+            Some("/other".to_owned()),
+        ));
+        let occurrences = rules::occurrences(&f);
+        let [o] = occurrences.as_slice() else {
+            panic!("expected one path refusal");
+        };
+        assert_eq!(
+            render(o, 0, None, &mut None),
+            "the ntfy token was used on a path it may not use: \"/other\""
+        );
+        assert_eq!(o.key, Some(Key::new(Principal::Ntfy, What::PathRefused)));
     }
 
     #[test]

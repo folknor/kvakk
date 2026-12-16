@@ -603,7 +603,8 @@ fn encoded(fields: Fields<'_>, names: &[&str]) -> String {
 
 /// Whether a firewall rule event's field is one of the rule's properties
 /// [`FirewallOperation::threat`] hashes: not `RuleId`, which the threat names
-/// already, nor a bookkeeping field. Alerts show the same set.
+/// already, nor a bookkeeping field. An alert shows only a few of them, in
+/// one line; a change to any of them is still a new threat.
 pub(crate) fn firewall_rule_property(name: &str) -> bool {
     !matches!(
         name,
@@ -697,6 +698,56 @@ pub(crate) fn windows_service_rule(operation: FirewallOperation, fields: Fields<
         && fields
             .one("ModifyingUser")
             .is_ok_and(|u| u == FIREWALL_SERVICE_SID)
+}
+
+/// The names Edge's mDNS rule has been reported under; the ticket's
+/// wording may have dropped the parentheses Windows shows.
+const EDGE_MDNS_NAMES: [&str; 2] = ["Microsoft Edge (mDNS-In)", "Microsoft Edge mDNS-In"];
+/// The folder Edge Update runs Edge's installer from, by component.
+const EDGE_INSTALL: [&str; 5] = [
+    "C:",
+    "Program Files (x86)",
+    "Microsoft",
+    "EdgeUpdate",
+    "Install",
+];
+/// The local system account.
+const SYSTEM_SID: &str = "S-1-5-18";
+
+/// Whether a rule event is Edge's installer adding Edge's mDNS rule (seen
+/// once per server overnight, kvakk#11): an add (never a change or a
+/// delete), `ModifyingUser` once and exactly SYSTEM, `ModifyingApplication`
+/// once and a `setup.exe` at least one folder below Edge Update's
+/// `Install` folder (components compared ASCII case-insensitively, none
+/// empty, `.` or `..`), `RuleName` once and exactly one of
+/// [`EDGE_MDNS_NAMES`], `RuleId` once and non-empty, and `LocalPorts`
+/// once and exactly `5353`. Direction, protocol, action, remote addresses
+/// and profiles are not checked, since their encodings were not seen in a
+/// stored event: such an add counts whatever they say. Matched from the
+/// report alone, not a stored event; one that does not match falls through
+/// to the other rule classifiers.
+pub(crate) fn edge_mdns_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+    let writer = |a: &str| {
+        let parts: Vec<&str> = a.split('\\').collect();
+        let Some((last, rest)) = parts.split_last() else {
+            return false;
+        };
+        rest.len() > EDGE_INSTALL.len()
+            && last.eq_ignore_ascii_case("setup.exe")
+            && rest
+                .iter()
+                .zip(EDGE_INSTALL)
+                .all(|(p, e)| p.eq_ignore_ascii_case(e))
+            && parts.iter().all(|p| !matches!(*p, "" | "." | ".."))
+    };
+    operation == FirewallOperation::Added
+        && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
+        && fields.one("ModifyingApplication").is_ok_and(writer)
+        && fields
+            .one("RuleName")
+            .is_ok_and(|n| EDGE_MDNS_NAMES.contains(&n))
+        && fields.one("RuleId").is_ok_and(|r| !r.is_empty())
+        && fields.one("LocalPorts").is_ok_and(|p| p == "5353")
 }
 
 /// The operation reported by a recognised Windows Firewall event.

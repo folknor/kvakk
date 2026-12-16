@@ -168,6 +168,10 @@ enum Kind: u8, inventory KINDS {
     /// Defender updating itself (kvakk#8). Counted, never alerted; its
     /// stored threat is the folder's name, which the digest shows.
     DefenderPlatformUpdate = 28,
+    /// Edge's installer, run by Edge Update as SYSTEM, adding Edge's mDNS
+    /// rule ([`crate::settings::edge_mdns_rule`], kvakk#11): counted, never
+    /// alerted. Edge warnings stored before keep their decision.
+    EdgeMdnsRule = 29,
 }
 }
 
@@ -192,7 +196,8 @@ impl Kind {
             | Self::DefenderPlatformUpdate
             | Self::WindowsSessionRule
             | Self::StaffLogon
-            | Self::KnownProcess => Disposition::Count,
+            | Self::KnownProcess
+            | Self::EdgeMdnsRule => Disposition::Count,
             Self::AsrBlock
             | Self::SqlServerStopped
             | Self::DefenderChanged
@@ -344,6 +349,8 @@ fn classify_fields(
             Kind::IpBanBlockRule
         } else if settings::windows_service_rule(operation, fields) {
             Kind::WindowsSessionRule
+        } else if settings::edge_mdns_rule(operation, fields) {
+            Kind::EdgeMdnsRule
         } else if ipban.is_some_and(|a| settings::ipban_rule(operation, fields, a)) {
             Kind::IpBanRuleChanged
         } else {
@@ -1163,6 +1170,89 @@ mod tests {
         // The font driver rule by another, well-formed service SID warns now.
         assert_eq!(rule(2097, name, svchost, "S-1-5-80-1-2-3-4-5"), fw);
         assert_eq!(rule(2097, name, svchost, &SERVICE.to_lowercase()), fw);
+    }
+
+    #[test]
+    fn only_edges_installer_adding_its_mdns_rule_is_counted() {
+        let logins = HostRules::default();
+        const SETUP: &str = "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\{F3C4FE00-EFD5-403B-9569-398A20F1BA4A}\\EDGEMITMP_1.tmp\\setup.exe";
+        let base = [
+            ("RuleId", "{r}"),
+            ("RuleName", "Microsoft Edge (mDNS-In)"),
+            ("LocalPorts", "5353"),
+            ("ModifyingUser", "S-1-5-18"),
+            ("ModifyingApplication", SETUP),
+        ];
+        let kind = |id, fields: &[(&str, &str)]| {
+            classify(FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, fields, &logins).0
+        };
+        fn replaced<'a>(
+            base: &[(&'a str, &'a str)],
+            name: &str,
+            value: &'a str,
+        ) -> Vec<(&'a str, &'a str)> {
+            base.iter()
+                .map(|&(n, v)| (n, if n == name { value } else { v }))
+                .collect()
+        }
+        let with = |name: &str, value: &'static str| replaced(&base, name, value);
+        for id in [2004, 2071, 2097] {
+            assert_eq!(kind(id, &base), Kind::EdgeMdnsRule, "{id}");
+        }
+        assert_eq!(
+            kind(2097, &with("RuleName", "Microsoft Edge mDNS-In")),
+            Kind::EdgeMdnsRule
+        );
+        let lower = SETUP.to_ascii_lowercase();
+        assert_eq!(
+            kind(2097, &replaced(&base, "ModifyingApplication", &lower)),
+            Kind::EdgeMdnsRule
+        );
+        let fw = Kind::FirewallChanged;
+        // A change or a delete, never.
+        for id in [2099, 2005, 2006, 2052] {
+            assert_eq!(kind(id, &base), fw, "{id}");
+        }
+        for (name, value) in [
+            ("ModifyingUser", "S-1-5-19"),
+            ("RuleName", "Microsoft Edge (mDNS-In) 2"),
+            ("RuleName", "microsoft edge (mdns-in)"),
+            ("LocalPorts", "5353,443"),
+            ("LocalPorts", "*"),
+            ("RuleId", ""),
+            // No folder between Install and setup.exe.
+            (
+                "ModifyingApplication",
+                "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\setup.exe",
+            ),
+            (
+                "ModifyingApplication",
+                "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\..\\x\\setup.exe",
+            ),
+            (
+                "ModifyingApplication",
+                "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\a\\\\setup.exe",
+            ),
+            (
+                "ModifyingApplication",
+                "C:\\Temp\\EdgeUpdate\\Install\\a\\setup.exe",
+            ),
+            (
+                "ModifyingApplication",
+                "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\a\\setup.exe",
+            ),
+            (
+                "ModifyingApplication",
+                "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\a\\other.exe",
+            ),
+        ] {
+            assert_eq!(kind(2097, &with(name, value)), fw, "{name} {value}");
+        }
+        // A repeated field is not evidence, even when both say 5353.
+        let mut twice = base.to_vec();
+        twice.push(("LocalPorts", "5353"));
+        assert_eq!(kind(2097, &twice), fw);
+        assert_eq!(Kind::EdgeMdnsRule.disposition(), Disposition::Count);
     }
 
     #[test]

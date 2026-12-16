@@ -26,8 +26,8 @@ use crate::{
         Window,
     },
     rules::{
-        self, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Fact, Fields, Kind, Occurrence,
-        RECONNECT, Severity, StateFinding, StateRule,
+        self, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Disposition, Fact, Fields, Kind,
+        Occurrence, RECONNECT, Severity, StateFinding, StateRule,
     },
     settings::{self, FirewallOperation},
     time::{self, TICKS_PER_DAY as DAY, TICKS_PER_MINUTE as MINUTE, Ticks, split_tick_duration},
@@ -51,35 +51,52 @@ pub(crate) fn shown(s: &str) -> String {
     }
 }
 
-/// A sender-controlled value as a push shows it in running text: no quotes
-/// and backslashes as written, so a registry path reads as Windows writes
-/// it, but every control and line-separating character escaped, so it
-/// stays on its line, and cut to [`PLAIN`] characters, the end kept (a
-/// registry path's last component names it).
-pub(crate) fn plain(s: &str) -> String {
-    let escaped: String = s
-        .chars()
-        .flat_map(|c| {
-            let escape = c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}');
-            let out: Vec<char> = if escape {
-                c.escape_default().collect()
-            } else {
-                vec![c]
-            };
-            out
-        })
-        .collect();
-    let count = escaped.chars().count();
-    if count > PLAIN {
-        let tail: String = escaped.chars().skip(count - PLAIN).collect();
-        format!("...{tail}")
+/// One character of a value as a push shows it in running text: as
+/// written, unless it is a control or line-separating character, which is
+/// escaped so the value stays on its line.
+fn unquoted(c: char) -> String {
+    if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}') {
+        c.escape_default().collect()
     } else {
-        escaped
+        c.to_string()
     }
 }
 
-/// Display policy: how long a value [`plain`] shows may be, in characters.
-/// A push is one short line; the stored event keeps everything.
+/// A sender-controlled value as a push shows it in running text: no quotes
+/// and backslashes as written, so a registry path reads as Windows writes
+/// it ([`unquoted`]), cut to its last [`PLAIN`] characters (a registry
+/// path's last component names it). The cut counts the value's own
+/// characters, so it never splits an escape; an escaped character is
+/// longer than one, and the publication's byte bound still holds the line.
+pub(crate) fn plain(s: &str) -> String {
+    let count = s.chars().count();
+    let tail: String = s
+        .chars()
+        .skip(count.saturating_sub(PLAIN))
+        .map(unquoted)
+        .collect();
+    if count > PLAIN {
+        format!("...{tail}")
+    } else {
+        tail
+    }
+}
+
+/// [`plain`] keeping the start instead: an account, a rule name or a
+/// program reads from its head, and two long names that differ only at the
+/// start must not look alike.
+pub(crate) fn named(s: &str) -> String {
+    let head: String = s.chars().take(PLAIN).map(unquoted).collect();
+    if s.chars().nth(PLAIN).is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+/// Display policy: how many of a value's characters [`plain`] and
+/// [`named`] show. A push is one short line; the stored event keeps
+/// everything.
 pub(crate) const PLAIN: usize = 80;
 
 const fn severity_word(severity: Severity) -> &'static str {
@@ -343,6 +360,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::IpBanRuleChanged => "IPBan rule changes",
         Kind::IpBanRewrite => "IPBan rule rewrites seen before",
         Kind::WindowsSessionRule => "Windows Firewall service rule additions and deletions",
+        Kind::EdgeMdnsRule => "Edge mDNS rules added by Edge's installer",
         Kind::StaffLogon => "staff logons and reconnects",
         Kind::KnownProcess => "known process starts",
         Kind::DefenderWeakened => "Defender settings weakened",
@@ -377,6 +395,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::IpBanRuleChanged => "IPBan rule change",
         Kind::IpBanRewrite => "IPBan rule rewrite seen before",
         Kind::WindowsSessionRule => "Windows Firewall service rule addition or deletion",
+        Kind::EdgeMdnsRule => "Edge mDNS rule added by Edge's installer",
         Kind::StaffLogon => "staff logon or reconnect",
         Kind::KnownProcess => "known process start",
         Kind::DefenderWeakened => "Defender setting weakened",
@@ -451,6 +470,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::DefenderPlatformUpdate
         | Kind::IpBanRewrite
         | Kind::WindowsSessionRule
+        | Kind::EdgeMdnsRule
         | Kind::StaffLogon
         | Kind::KnownProcess => &[],
     }
@@ -488,11 +508,38 @@ fn event_headline(
             text.push_str(&format!(": {scope}{}{gone}", plain(short)));
         }
         (Kind::DefenderThreat, Some(t)) => text.push_str(&format!(", threat {}", shown(t))),
+        // A rule's threat is its id and the hash of its properties; the
+        // owner reads the id, and two hashes of one rule are two windows
+        // whose summaries read alike (kvakk#11). A profile threat, a
+        // defect, or a threat already cut to `sha256:` shows as it is.
+        (Kind::FirewallChanged | Kind::IpBanRuleChanged, Some(t))
+            if let Some(rule) = rule_id_of_threat(number, t) =>
+        {
+            text.push_str(&format!(", rule {}", named(rule)));
+        }
         // What the R5 bucket is about (a channel, a rule, an image): a
         // summary has nothing else to tell its buckets apart.
         (_, Some(t)) => text.push_str(&format!(", {}", shown(t))),
     }
     text
+}
+
+/// The `RuleId` of a rule event's threat as
+/// [`FirewallOperation::threat`] builds it, `rule <RuleId> <64 hex>`,
+/// split from the right so an id with spaces survives.
+fn rule_id_of_threat(id: u64, threat: &str) -> Option<&str> {
+    if matches!(
+        FirewallOperation::from_id(id),
+        None | Some(FirewallOperation::Profile)
+    ) {
+        return None;
+    }
+    let (rule, hash) = threat.strip_prefix("rule ")?.rsplit_once(' ')?;
+    let hex = hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    hex.then_some(rule)
 }
 
 fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
@@ -548,8 +595,8 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
             Some(
                 FirewallOperation::Added | FirewallOperation::Changed | FirewallOperation::Deleted,
             ) => {
-                append_firewall_rule_properties(&mut text, fields);
-                &["RuleId", "ModifyingUser", "ModifyingApplication"]
+                append_firewall_rule(&mut text, fields);
+                return text;
             }
             None => &[],
         }
@@ -654,14 +701,33 @@ fn defender_change_text(kind: Kind, fields: Fields<'_>) -> Option<String> {
     })
 }
 
-/// Show the properties hashed by `FirewallOperation::threat`, including
-/// repeated values because their order within a property affects the hash.
-fn append_firewall_rule_properties(text: &mut String, fields: Fields<'_>) {
-    for &(name, value) in fields.0 {
-        if settings::firewall_rule_property(name) {
-            text.push_str(&format!(", {} {}", shown(name), shown(value)));
+/// A rule event as one short line (kvakk#11): the rule by its name, what
+/// it lets through (program, local ports, remote addresses) and who wrote
+/// it. The R5 threat still hashes every property, so a change to one this
+/// line leaves out is still a new alert; the store keeps them all. Each
+/// field shows once: a repeated one is named as repeated, and its value is
+/// in the store. `RuleId` shows only where the name cannot stand for it.
+fn append_firewall_rule(text: &mut String, fields: Fields<'_>) {
+    // Whether the field showed one value.
+    let mut part = |label: &str, name: &str| match fields.one(name) {
+        Ok("") | Err(DefectReason::Missing | DefectReason::Invalid) => false,
+        Ok(value) => {
+            text.push_str(&format!(", {label}{}", named(value)));
+            true
         }
+        Err(DefectReason::Repeated) => {
+            text.push_str(&format!(", {name} repeated"));
+            false
+        }
+    };
+    if !part("", "RuleName") {
+        part("rule ", "RuleId");
     }
+    part("program ", "ApplicationPath");
+    part("ports ", "LocalPorts");
+    part("remote ", "RemoteAddresses");
+    part("by ", "ModifyingApplication");
+    part("as ", "ModifyingUser");
 }
 
 /// An unknown event has no reviewed schema, so nothing of its content is
@@ -711,6 +777,12 @@ fn shown_field(kind: Kind, name: &str, value: &str) -> String {
             }
             _ => shown(value),
         },
+        // Logon and firewall values read as Windows writes them (kvakk#11):
+        // an account `DOMAIN\user`, a program's path.
+        (
+            Kind::Logon | Kind::LogonUnexpected | Kind::FirewallChanged | Kind::IpBanRuleChanged,
+            _,
+        ) => named(value),
         _ => shown(value),
     }
 }
@@ -741,6 +813,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::DefenderPlatformUpdate
         | Kind::IpBanRewrite
         | Kind::WindowsSessionRule
+        | Kind::EdgeMdnsRule
         | Kind::StaffLogon
         | Kind::KnownProcess => label_one(kind),
         Kind::DefenderThreat
@@ -780,21 +853,21 @@ fn logon_text(event: &Value, id: u64, fields: Fields<'_>) -> String {
             text.push_str(&format!(
                 ", {} (LogonType {})",
                 logins::type_word(t).unwrap_or("other"),
-                shown(t)
+                named(t)
             ));
         }
         "TargetUserName"
     };
     let mut users = fields.all(account);
     for u in users.by_ref().take(USERS) {
-        text.push_str(&format!(", {account} {}", shown(u)));
+        text.push_str(&format!(", {account} {}", named(u)));
     }
     let more = users.count();
     if more > 0 {
         text.push_str(&format!(" and {more} more"));
     }
     if let Some(t) = event.get("time").and_then(Value::as_str) {
-        text.push_str(&format!(", at {}", shown(t)));
+        text.push_str(&format!(", at {}", named(t)));
     }
     text
 }
@@ -978,7 +1051,14 @@ pub(crate) fn digest(
 }
 
 fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<String> {
-    let quiet = !h.silent && h.state.as_ref().is_some_and(Vec::is_empty) && h.events.is_empty();
+    // Counted kinds are routine: they keep their counts but do not break
+    // all quiet (kvakk#11). The stored kind's disposition decides, so an
+    // alerting event held back by R5 still does.
+    let quiet = !h.silent
+        && h.state.as_ref().is_some_and(Vec::is_empty)
+        && h.events
+            .iter()
+            .all(|(k, _)| k.disposition() == Disposition::Count);
     let mut head = vec![format!("{}:", name(&h.host))];
     if quiet {
         head.push("all quiet.".to_owned());
@@ -1004,15 +1084,15 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
     }
     // A platform update is named by its version rather than counted; the
     // routine changes around it stay one count.
-    let named = !h.updates.is_empty();
-    if named {
+    let versioned = !h.updates.is_empty();
+    if versioned {
         let versions: Vec<String> = h.updates.iter().map(String::as_str).map(plain).collect();
         head.push(format!("Defender updated to {}.", versions.join(", ")));
     }
     let parts: Vec<String> = h
         .events
         .iter()
-        .filter(|(k, _)| !(named && *k == Kind::DefenderPlatformUpdate))
+        .filter(|(k, _)| !(versioned && *k == Kind::DefenderPlatformUpdate))
         .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
         .collect();
     if !parts.is_empty() {
@@ -1031,7 +1111,7 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
                 if s.reconnects > 0 {
                     parts.push(counted(u64::from(s.reconnects), "reconnect", "reconnects"));
                 }
-                format!("{} {}", shown(&s.account), parts.join(", "))
+                format!("{} {}", named(&s.account), parts.join(", "))
             })
             .collect();
         lines.push(format!("staff: {}", rows.join("; ")));
@@ -1303,6 +1383,91 @@ mod tests {
             ),
             "firewall change"
         );
+    }
+
+    #[test]
+    fn a_firewall_rule_change_is_one_short_line() {
+        let facts = EventFacts {
+            identity: [0; 32],
+            kind: Kind::FirewallChanged,
+            threat: None,
+            channel: FIREWALL_CHANNEL.to_owned(),
+            provider: FIREWALL_PROVIDER.to_owned(),
+            id: 2097,
+        };
+        let event = serde_json::json!({
+            "fields": [
+                ["RuleId", "{abc}"],
+                ["RuleName", "Example (TCP-In)"],
+                ["Origin", "1"],
+                ["ApplicationPath", "C:\\Program Files\\x\\x.exe"],
+                ["Direction", "1"],
+                ["LocalPorts", "443"],
+                ["EdgeTraversal", "0"],
+                ["Profiles", "7"],
+                ["ModifyingUser", "S-1-5-18"],
+                ["ModifyingApplication", "C:\\Windows\\System32\\netsh.exe"]
+            ]
+        });
+        assert_eq!(
+            event_text(&facts, Some(&event)),
+            r"firewall rule added, Example (TCP-In), program C:\Program Files\x\x.exe, ports 443, by C:\Windows\System32\netsh.exe, as S-1-5-18"
+        );
+        // No name: the id stands for it; a repeated field is only named.
+        let event = serde_json::json!({
+            "fields": [
+                ["RuleId", "{abc}"],
+                ["RuleName", ""],
+                ["LocalPorts", "1"],
+                ["LocalPorts", "2"]
+            ]
+        });
+        assert_eq!(
+            event_text(&facts, Some(&event)),
+            "firewall rule added, rule {abc}, LocalPorts repeated"
+        );
+    }
+
+    #[test]
+    fn a_rule_summary_names_the_rule_without_its_hash() {
+        let hash = "0123456789abcdef".repeat(4);
+        let head = |id, threat: &str| {
+            event_headline(
+                Kind::FirewallChanged,
+                FIREWALL_CHANNEL,
+                FIREWALL_PROVIDER,
+                id,
+                Some(threat),
+            )
+        };
+        assert_eq!(
+            head(2097, &format!("rule a b {hash}")),
+            "firewall rule added, rule a b"
+        );
+        // A profile setting, a defect, a short hash or a cut threat as is.
+        for (id, threat) in [
+            (2003, "profile [[\"1\"]]".to_owned()),
+            (2097, "defect: RuleId missing".to_owned()),
+            (2097, "rule a 0123".to_owned()),
+            (2097, format!("sha256:{hash}")),
+            (2097, format!("rule a {}", hash.to_uppercase())),
+        ] {
+            assert!(head(id, &threat).ends_with(&shown(&threat)), "{threat}");
+        }
+    }
+
+    #[test]
+    fn named_keeps_the_start_and_never_splits_an_escape() {
+        assert_eq!(named(r"DOM\user"), r"DOM\user");
+        let long = format!("Head{}", "x".repeat(200));
+        let n = named(&long);
+        assert!(n.starts_with("Head") && n.ends_with("..."), "{n}");
+        assert_eq!(n.chars().count(), PLAIN + 3);
+        // The cut falls between characters of the value, not of its escape.
+        let nl = format!("{}\n", "x".repeat(PLAIN - 1));
+        assert!(named(&nl).ends_with("x\\n"), "{}", named(&nl));
+        let tail = format!("\n{}", "x".repeat(PLAIN - 1));
+        assert!(plain(&tail).starts_with("\\nx"), "{}", plain(&tail));
     }
 
     #[test]
@@ -1628,12 +1793,24 @@ mod tests {
             ],
             ..h.clone()
         };
+        // Counted routine kinds keep their counts and leave the host quiet.
         let lines = host_lines(&staffed, 0, &name);
-        assert!(!lines[0].contains("all quiet"), "{lines:?}");
+        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        assert!(!lines[0].contains("state ok"), "{lines:?}");
         assert_eq!(
             lines[1],
-            "staff: \"TESTDOMAIN1\\\\reader\" 1 logon, 2 reconnects; \"TESTDOMAIN1\\\\ux\" 1 reconnect"
+            r"staff: TESTDOMAIN1\reader 1 logon, 2 reconnects; TESTDOMAIN1\ux 1 reconnect"
         );
+        let lines = host_lines(&updated, 0, &name);
+        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        // An alerting kind breaks it, a notice-level logon among them.
+        let logon = HostDigest {
+            events: vec![(Kind::StaffLogon, 4), (Kind::Logon, 1)],
+            ..staffed.clone()
+        };
+        let lines = host_lines(&logon, 0, &name);
+        assert!(!lines[0].contains("all quiet"), "{lines:?}");
+        assert!(lines[0].contains("state ok."), "{lines:?}");
         let busy = HostDigest {
             events: vec![(Kind::LogCleared, 1), (Kind::Logon, 2)],
             clears: vec![Clear {

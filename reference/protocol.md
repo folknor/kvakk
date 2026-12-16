@@ -398,7 +398,10 @@ kvakk sorts each such event, once, when it is stored:
   every one of them: R5 does not fold logons. The message shows every
   `TargetUserName` (the first three if the name repeats, and how many
   more), `TargetDomainName`, `IpAddress`, `WorkstationName`, the logon type
-  and the event's own `time`.
+  and the event's own `time`. A logon's or reconnect's values, and a staff
+  row's account in the digest, are written as Windows writes them: no
+  quotes, backslashes single, control and line-separating characters
+  escaped, each cut to its first 80 characters and `...`.
 - **An excluded logon** is stored and neither alerts nor counts in the
   digest. Either of these conditions is sufficient:
   - Exactly one `TargetUserSid` identifies SYSTEM (`S-1-5-18`), LOCAL
@@ -666,8 +669,22 @@ kvakk decides:
 | Firewall 2003 | warning | `profile ` and the JSON array of the value lists of `Profiles`, `SettingType`, `SettingValue`, `SettingValueString` | the setting's fields, `ModifyingUser`, `ModifyingApplication` |
 | Firewall rule events, an IPBan block rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a Windows Firewall service rule (below) | counted, not alerted | none (no R5 key) | nothing |
+| Firewall rule events, Edge's installer adding Edge's mDNS rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, IPBan's other rules, a property hash already stored for that rule (below) | stored only | none (no R5 key) | nothing |
-| Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | every hashed property (below) in XML order, repeats included, then `RuleId`, `ModifyingUser`, `ModifyingApplication` |
+| Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | one line (below): `RuleName` (or `rule <RuleId>` where the name is missing, empty or repeated), `program <ApplicationPath>`, `ports <LocalPorts>`, `remote <RemoteAddresses>`, `by <ModifyingApplication>`, `as <ModifyingUser>` |
+
+A rule event's line shows each of those fields that is present once and
+non-empty, a repeated one as `<name> repeated`, each value as Windows
+writes it: no quotes, backslashes single, control and line-separating
+characters escaped, cut to its first 80 characters and `...`. The
+properties it leaves out are still hashed, so a change to any of them is
+still a new threat, and the store keeps them all. In an R5 summary a rule
+threat of that form shows as `rule <RuleId>`, without its hash, so two
+windows of one rule with different properties read alike; a profile
+threat, a `defect:` threat and one replaced by its SHA-256 show as they
+are. For example: `firewall rule added, Example (TCP-In), program
+C:\Program Files\x\x.exe, ports 443, by C:\Windows\System32\netsh.exe, as
+S-1-5-18`.
 
 **Counted, not alerted** (each of these is routine and would page many
 times a day): such an event is stored and deduplicated
@@ -705,6 +722,20 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   another service SID, or the SID spelled otherwise is an ordinary rule
   event and warns. (The first ruling covered only `Usermode Font Driver
   Host` by any service SID; events stored under it keep that decision.)
+- **Edge's mDNS rule added by Edge's installer**: an add (2004, 2071,
+  2097; never a change or a delete) whose `ModifyingUser`, present once, is
+  exactly `S-1-5-18` (SYSTEM); whose `ModifyingApplication`, present once,
+  is a `setup.exe` at least one folder below `C:\Program Files
+  (x86)\Microsoft\EdgeUpdate\Install\` (each component compared ASCII
+  case-insensitively, none empty, `.` or `..`); whose `RuleName`, present
+  once, is exactly `Microsoft Edge (mDNS-In)` or `Microsoft Edge mDNS-In`;
+  whose `RuleId` is present once and non-empty; and whose `LocalPorts`,
+  present once, is exactly `5353`. Edge Update adds it on every server it
+  updates Edge on, overnight. Direction, protocol, action, remote
+  addresses and profiles are not checked: such an add counts whatever they
+  say. The match was written from the owner's report of the alerts, not a
+  stored event; an event it misses is judged by the other rules above and
+  warns. Edge warnings stored before keep their decision.
 - **Defender bookkeeping**: a 5007 about one of Defender's own
   housekeeping values below `HKLM\SOFTWARE\Microsoft\Windows Defender\`
   (chosen from captured events; a platform update alone wrote about 20):
@@ -983,8 +1014,8 @@ rightly: it was built by a running sender within those two minutes.
   a notice (see "Logons"); an excluded logon and an IPBan rule event whose
   hash was stored before are stored only, and a staff logon or reconnect
   (see "Logons"), a known process (see "Sysmon and services"), an IPBan
-  block rule event, a Windows Firewall service rule event, a Defender
-  bookkeeping update and a Defender platform update are counted, not
+  block rule event, a Windows Firewall service rule event, Edge's
+  installer adding its mDNS rule, a Defender bookkeeping update and a Defender platform update are counted, not
   alerted (see "Security settings");
   every other event is critical.
 

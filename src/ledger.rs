@@ -1680,7 +1680,7 @@ mod tests {
         let alerts = crate::text::alerts(&f[0]);
         assert_eq!(alerts.len(), 1);
         assert!(
-            alerts[0].text.contains("\"TESTDOMAIN1\""),
+            alerts[0].text.contains("TargetDomainName TESTDOMAIN1"),
             "{}",
             alerts[0].text
         );
@@ -1710,11 +1710,11 @@ mod tests {
         let t = &alerts[0].text;
         for part in [
             "session reconnected",
-            "AccountName \"Administrator\"",
-            "at \"2026-12-15T11:34:30Z\"",
-            "SessionName \"RDP-Tcp#3\"",
-            "ClientName \"laptop\"",
-            "ClientAddress \"192.0.2.7\"",
+            "AccountName Administrator,",
+            "at 2026-12-15T11:34:30Z",
+            "SessionName RDP-Tcp#3",
+            "ClientName laptop",
+            "ClientAddress 192.0.2.7",
         ] {
             assert!(t.contains(part), "{part}: {t}");
         }
@@ -2269,11 +2269,7 @@ mod tests {
         assert_ne!(out[0].p.id, out[1].p.id);
         // The two type 3 logons share one R5 bucket: one line.
         assert_eq!(out[2].p.message.lines().count(), 1, "{:?}", out[2].p);
-        assert!(
-            out[2].p.message.contains(r#"LogonType "3""#),
-            "{:?}",
-            out[2].p
-        );
+        assert!(out[2].p.message.contains("(LogonType 3)"), "{:?}", out[2].p);
     }
 
     #[test]

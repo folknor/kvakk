@@ -457,7 +457,7 @@ def local_cases(k, r):
     ])
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 2, 0)
-    k.expect_messages(1, 5, "rotating_light", contains=["Trojan:Win32/Grouped", rule, "warning:", "critical:"])
+    k.expect_messages(1, 5, "rotating_light", contains=["Trojan:Win32/Grouped", "grouped", "warning:", "critical:"])
 
     def logon(user, sid, kind="10"):
         return event("Security", AUDITING_P, 4624, [
@@ -468,7 +468,7 @@ def local_cases(k, r):
     p = events_post("qa", [logon("alice", "S-1-5-21-1-2-3-1001")])
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    k.expect_messages(1, 3, "key", contains=['"alice"', "100.64.0.7"])
+    k.expect_messages(1, 3, "key", contains=["TargetUserName alice", "100.64.0.7"])
 
     r.start("excluded logon by SID: DWM-1 as Window Manager")
     p = events_post("qa", [logon("DWM-1", "S-1-5-90-0-1", "2")])
@@ -481,7 +481,7 @@ def local_cases(k, r):
     p = events_post("qa", [logon("DWM-1", "S-1-5-21-1-2-3-1002", "2")])
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    k.expect_messages(1, 3, "key", contains=['"DWM-1"'])
+    k.expect_messages(1, 3, "key", contains=["TargetUserName DWM-1"])
 
     r.start("excluded logon by configured DOMAIN\\name")
     p = events_post("qa", [logon(k.EXCLUDED.upper(), "S-1-5-21-1-2-3-1003")])
@@ -501,7 +501,7 @@ def local_cases(k, r):
     p = events_post("lab-02", [logon(k.STAFF, "S-1-5-21-1-2-3-1004")])
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    k.expect_messages(1, 3, "key", contains=[f'"{k.STAFF}"'])
+    k.expect_messages(1, 3, "key", contains=[f"TargetUserName {k.STAFF}"])
 
     r.start("Security 1102, then another with a different Threat ID folds")
     first = events_post("lab-02", [event("Security", EVENTLOG_P, 1102, [
@@ -516,17 +516,17 @@ def local_cases(k, r):
     k.expect_stored(data)
     k.expect_messages(0)
 
-    r.start("firewall rule change with very many properties: cut at 16 KiB")
+    r.start("firewall rule change with very many properties: still one short line")
     rule = f"{{rule-{uuid.uuid4()}}}"
     fields = [("RuleId", rule)] + [("LocalPorts", f"{i}-" + "9" * 250) for i in range(120)]
     fields += [("ModifyingUser", "S-1-5-18"), ("ModifyingApplication", "x.exe")]
     p = events_post("lab-02", [event(FIREWALL, FIREWALL_P, 2004, fields)])
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    msgs = k.expect_messages(1, 4, "warning", contains=["[alert cut at 16 KiB]"])
+    msgs = k.expect_messages(1, 4, "warning", contains=[f"rule {rule}", "LocalPorts repeated"],
+                             absent=["[alert cut at", "999"])
     if msgs:
-        r.check(msgs[0]["message"].rstrip().endswith("[alert cut at 16 KiB]"),
-                "the cut marker ends the alert")
+        r.check(len(msgs[0]["message"]) < 500, "the alert stays short")
 
     r.start("Defender 5007 adding an exclusion")
     n = _record[0]
@@ -593,7 +593,7 @@ def local_cases(k, r):
     k.expect_answer(s, a, 200, p, 1, 0)
     k.expect_messages(1, 5, "rotating_light", contains=[f"b{n}"])
 
-    r.start("a firewall rule change shows every property; EdgeTraversal alone is a new alert")
+    r.start("a firewall rule change is one short line; EdgeTraversal alone is a new alert")
     rule = f"{{rule-{uuid.uuid4()}}}"
 
     def fw(edge):
@@ -605,12 +605,12 @@ def local_cases(k, r):
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
     k.expect_messages(1, 4, "warning", contains=[
-        rule, '"RuleName"', '"Direction"', '"LocalPorts"', '"EdgeTraversal"', "ModifyingUser",
-        "ModifyingApplication"])
+        "firewall rule changed, edge, ports 443, by x.exe, as S-1-5-18"],
+        absent=[rule, "EdgeTraversal", '"'])
     p = fw("1")
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    k.expect_messages(1, 4, "warning", contains=[rule])
+    k.expect_messages(1, 4, "warning", contains=["firewall rule changed, edge"])
 
     r.start("a kvakk-sender 3 report with Image twice")
     guid = str(uuid.uuid4())

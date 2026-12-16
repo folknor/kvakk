@@ -34,79 +34,68 @@ Rules for the IDs:
 
 ### TE-7: Windows sender into the repo
 
-Brought in from the operator's tooling with every host, domain, company
-and person removed, plus tests against the receiver. Starts by proposing
-how PowerShell is tested from this repo, for the owner to decide, before
-building it. For a node no `[[host]]` pins, the sender's `host` must be
-the first label of its tailnet name, lowercased: that is the name it
-enrolls under.
+Built: `reporters/windows/` holds the scrubbed sender (kvakk-sender
+3.4.0), its trigger query and an example config; its tests run in
+`brokkr check`, and `scripts/session.py local` runs it against kvakk.
+What remains is below.
 
-#### OPEN DECISION FOR THE OWNER: how the Windows reporter is tested
+#### Decided by the owner
 
-Proposed, argued with a codex partner to agreement; nothing is built.
-The sender's source was not on the build host when this was written, so
-the proposal is about the testing method, not about that script.
+- PowerShell 7 only, never Windows PowerShell 5.1: the servers run pwsh
+  7.6.11, the task action is pwsh.exe 7, the sender starts with
+  `#Requires -Version 7`. The Linux gate tests the same runtime; the
+  acceptance run repeats nothing under powershell.exe. Stated durably in
+  reference/requirements.md "The sender" and AGENTS.md.
+- The gate calls pwsh at /opt/microsoft/powershell/7/pwsh and fails
+  unless it is exactly 7.6.11; PSScriptAnalyzer 1.25.0 must load. A
+  missing tool fails, never skips.
+- Python-driven behaviour tests against a fake receiver, each case a
+  fresh pwsh running the real script with the task's argument shape.
+  Defender stand-ins are CIM-shaped (MSFT_MpComputerStatus,
+  MSFT_MpThreat over Get-CimInstance in the child pwsh), not cmdlets.
+- Install scripts and update channels stay in the operator's tooling.
 
-Proposal:
+#### Decided in the build (sparred to agreement)
 
-- `reporters/windows/` holds the reporter, split into a definitions file
-  and a thin entry script, plus the Task Scheduler event subscription XML
-  (the trigger selection is contract, so it is a reporter artifact; the
-  task's registration, install and update stay in the operator's tooling).
-- PowerShell 7 (`pwsh`) and PSScriptAnalyzer, pinned versions, become
-  required dev tools on the build host. `brokkr check` fails, never
-  skips, when either is missing, on a parse error, an analyzer finding,
-  or a suite that ran zero cases. Today neither is installed here.
-- Layer 1: parse every `.ps1` with the pwsh parser; PSScriptAnalyzer with
-  compatibility rules for the chosen edition (weak evidence for Defender
-  and Event Log commands, which its profiles may not know).
-- Layer 2: behaviour tests driven from Python, as for the Linux reporter,
-  with a Python fake receiver, wired as a `script_check`. Each case runs
-  the real entry script in a fresh pwsh process with the production
-  argument shape. Windows-only commands are replaced at one seam by
-  stand-ins that feed raw event XML and record metadata and Defender
-  cmdlet-shaped objects and errors, never pre-filtered records; HTTP,
-  serialization, queue files, cursors and locks stay real. No Pester:
-  the cases need raw request bytes, dropped or stalled answers, process
-  kills and concurrent runs, which a Python driver gives directly.
-- Required cases beyond answer classification and heartbeat contents:
-  two runs with one answer blocked (capture serialized, sending
-  independent, heartbeat-first periodic run, event run with no
-  heartbeat); kills between queue write and anchor move and between split
-  writes and original removal; a lost answer then byte-exact resend;
-  continuity changing between the before and after checks, with the
-  discarded pass adding neither Sysmon counts nor a `read` time; gap ids
-  1, 2, 3 and 4; answers truncated against Content-Length, missing the
-  last chunk, or stalling after headers, each keeping the post queued.
-- HTTP through `System.Net.Http.HttpClient` (SendAsync, no
-  EnsureSuccessStatusCode, whole body read under its own deadline), not
-  Invoke-WebRequest, so answer classification does not depend on web
-  cmdlet error shapes that differ between editions.
-- The subscription XML is tested by channel, provider, event ID and
-  data predicates, with negative cases (same ID on another channel,
-  firewall events that are periodic only), not by a flat ID set.
-- Layer 3: `scripts/session.py` runs the real sender under pwsh against a
-  real kvakk, as it does the Linux hooks.
-- `.ps1` joins the gremlin scan and `scripts/check_doc_links.py`.
-- Outside the gate, a recorded acceptance run before Windows support is
-  claimed: the real task action as SYSTEM on a disposable Windows
-  instance with the chosen edition, native Event Log and Defender data,
-  trigger delivery and overlap, token and queue ACLs, HTTPS with normal
-  certificate validation on the Server 2019 baseline, the HTTP fault
-  cases, and the subscription through the native query engine. No
-  credential to a deployed server is needed.
+- One deployable file, no definitions/entry split. The seam needs no
+  test hook: the state root is `%ProgramData%\kvakk`, and Get-WinEvent
+  and Get-CimInstance come from a stand-in module on PSModulePath that
+  command autoload finds (neither exists in Linux pwsh), in the Defender
+  child pwsh too. Tailscale's version is read from
+  `%ProgramFiles%\Tailscale\tailscale.exe version`.
+- Off Windows only, for the gate: a plain rename instead of MoveFileEx
+  (atomic, no power-loss claim), lock contention is error 11 rather than
+  32, and a queued file's claim is an exclusive lock rechecked against
+  the queue after it is taken, since .NET's Linux lock for a
+  delete-sharing open is shared and two drains could both split a post.
+- id 2 stays for thrown read errors only; deferral (budget, full slice),
+  a log moving during recovery and continuity breaking after progress are
+  not read errors and move no read time.
+- New config key `run_budget_seconds` (1 to 240, default 240), a soft
+  cutoff, so the budget case runs in seconds.
+- The 2.x `anchors.json` migration was dropped: every deployed sender is
+  3.x.
 
-Sub-decision for the owner: the edition the task runs, Windows
-PowerShell 5.1 (`powershell.exe`) or PowerShell 7. No document says.
-With 5.1 the Linux gate tests on a different runtime, and the Windows
-acceptance run must repeat the HTTP fault cases under `powershell.exe`.
+#### Remaining
 
-Weighed and set aside: Pester that skips where pwsh is absent (the gate
-would pass by skipping on the build host); no execution, only static
-checks and wire fixtures (misses the scoping and binding bugs real runs
-catch); the gate running on a remote Windows host (the gate would depend
-on a credentialed machine); rewriting the reporter in another language
-(the servers have no Python).
+- The recorded Windows acceptance run, not done: the real task action as
+  SYSTEM on a disposable instance, native Event Log and Defender data,
+  the trigger query through the native engine, trigger delivery and
+  overlap, token and queue ACLs, HTTPS with normal certificate validation
+  on Server 2019, MoveFileEx replacing a file a reader holds open, lock
+  contention (error 32), the HTTP fault cases, and how much
+  PowerShellCore log a day of heartbeats writes.
+- Not in the gate: a kill between split writes and the original's
+  removal, and an answer missing its last chunk (chunked encoding).
+- The tailnet route: the sender always sends a bearer token, so it cannot
+  post to the tailnet listener, which refuses Authorization. For that it
+  would need a tokenless mode over plain HTTP to a tailnet address, and,
+  for a node no `[[host]]` pins, `host` set to the first label of its
+  tailnet name, lowercased: the name it enrolls under.
+- Sender text for the owner to forward: 3.4.0 adds the heartbeat
+  `version` (reporter name and version, Tailscale as a plain dotted
+  decimal, left out when absent); id 2 on every failed pass and `read`
+  were already in 3.3.0.
 
 Each slice keeps `reference/` in step and says what reporters must
 change.

@@ -15,6 +15,11 @@ debug = true
 [rustdoc]
 document_private_items = true
 
+# The Windows reporter's PowerShell, its example config and its trigger
+# query are text the owner and the servers read, like any other source.
+[gremlins]
+include = ["reporters/**/*.ps1", "reporters/**/*.psm1", "reporters/**/*.psd1", "reporters/**/*.json", "reporters/**/*.xml"]
+
 [[textlint]]
 name = "event source names"
 paths = ["src/**/*.rs"]
@@ -166,6 +171,16 @@ message = "read the wall clock through crate::time"
 name = "linux-reporter"
 command = "python3 -B reporters/linux/test_kvakk_linux.py"
 expect = "linux reporter tests ok"
+match = "last-line"
+stage = "pre-clippy"
+
+# The reference Windows reporter under the servers' own PowerShell, pinned
+# with PSScriptAnalyzer; a missing or other version fails, never skips. The
+# script's docstring says what it needs.
+[[script_check]]
+name = "windows-reporter"
+command = "python3 -B reporters/windows/test_kvakk_sender.py"
+expect = "windows reporter tests ok"
 match = "last-line"
 stage = "pre-clippy"
 

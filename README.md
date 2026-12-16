@@ -16,8 +16,9 @@ It is one Linux binary with two roles:
   answer, and mails the operator when the receiver stops answering or
   reports itself unhealthy, and again when it recovers.
 
-Operators build and deploy a separate scheduled task on each Windows
-server. Its wire contract is in [`reference/protocol.md`](reference/protocol.md).
+Operators deploy a scheduled task on each Windows server; the reference
+sender it runs is in [`reporters/windows/`](reporters/windows/). Its wire
+contract is in [`reference/protocol.md`](reference/protocol.md).
 
 ```
  Windows server (SYSTEM task)          receiver host (public, reverse proxy)
@@ -328,8 +329,13 @@ paths and startup steps are in [the watcher runbook](src/watcher.rs).
 
 ## The sender contract
 
-The sender is a SYSTEM scheduled task on each Windows server, maintained
-outside this repository. [`reference/protocol.md`](reference/protocol.md)
+The sender is a SYSTEM scheduled task on each Windows server. The
+reference sender is `reporters/windows/kvakk-sender.ps1` (PowerShell 7
+only), with its event trigger query and an example config beside it;
+installing and updating it is the operator's own tooling. Its tests run
+in `brokkr check` under PowerShell 7.6.11 at
+`/opt/microsoft/powershell/7/pwsh` with PSScriptAnalyzer 1.25.0, and fail
+without them. [`reference/protocol.md`](reference/protocol.md)
 is the full contract; in short, a sender:
 
 - posts to one fixed `https://<receiver domain>/v1/` base over TLS 1.2 or

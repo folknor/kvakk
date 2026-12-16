@@ -1,8 +1,9 @@
 # kvakk: security alerts from the servers to the owner
 
 What the receiver must do. kvakk is the receiver; the sender on each
-Windows server is built and deployed separately, and `protocol.md` is the
-wire contract it implements. "The owner" throughout is the person kvakk
+Windows server is deployed by the operator's own tooling, `protocol.md` is
+the wire contract it implements, and its reference implementation lives
+in this repository ("The sender"). "The owner" throughout is the person kvakk
 alerts: whoever runs the deployment and holds the phone.
 
 ## Why
@@ -42,10 +43,42 @@ Push, not pull, because the receiver is the one internet-facing host:
 
 ## The sender
 
-A scheduled task on each Windows server, running as SYSTEM, built and
-deployed by the operator. Its obligations on the wire are `protocol.md`'s;
+A scheduled task on each Windows server, running as SYSTEM, deployed by
+the operator. Its obligations on the wire are `protocol.md`'s;
 the operator's own tooling should check that the task is present, enabled,
 last ran successfully and last posted recently.
+
+The reference sender is `reporters/windows/kvakk-sender.ps1`, with its
+trigger query (`subscription.xml`) and the channel selection that goes
+with it (`config.example.json`); the script's header gives the task
+action, the state folder and the config. Installing it (the tasks, the
+folder's ACL, the token) and updating it are the operator's tooling and
+stay out of this repository.
+
+It is PowerShell 7 only, never Windows PowerShell 5.1: the servers run
+the 7.6 LTS line, the task's action is `pwsh.exe` 7, and the script
+starts with `#Requires -Version 7`. Its tests in `brokkr check`
+(`reporters/windows/test_kvakk_sender.py`) therefore run it under that
+same runtime, PowerShell 7.6.11 at `/opt/microsoft/powershell/7/pwsh`,
+with PSScriptAnalyzer 1.25.0; a missing or different version fails the
+gate. Each case runs the script in a fresh process as the task does,
+against a test receiver. Only the Windows-only commands are stood in for
+(`reporters/windows/stub/`): Get-WinEvent with raw event XML, and
+Get-CimInstance with Defender's `MSFT_MpComputerStatus` and
+`MSFT_MpThreat`, in the sender's Defender child process too. HTTP, JSON,
+the queue, the state file and the locks are the script's own.
+`scripts/session.py local` runs it against kvakk itself.
+
+What the Linux gate cannot show is left to a recorded acceptance run on
+a disposable Windows instance, before a release of the sender is called
+supported there: the real task action as SYSTEM, native Event Log and
+Defender data, the trigger query through the native query engine,
+trigger delivery and overlapping runs, the token and queue ACLs, HTTPS
+with normal certificate validation on the oldest supported Windows,
+MoveFileEx replacing a file a reader holds open, lock contention (a
+sharing violation, error 32, where the tests see error 11 from Linux's
+file lock), the HTTP fault cases, and how much PowerShellCore log a day
+of heartbeats writes. Nothing of it is repeated under `powershell.exe`.
 
 Triggers:
 
@@ -64,10 +97,14 @@ Triggers:
   - Possible later: Defender 1121 (ASR block) once ASR rules move from
     audit to block; Sysmon 25 (process tampering). kvakk today treats a
     Sysmon 25 as an unrecognised event, critical.
-- **Every 5 minutes**: heartbeat carrying state from
-  `Get-MpComputerStatus`: real-time protection, behaviour monitoring,
-  Tamper Protection, antivirus signature age, count of active threats
-  (`Get-MpThreat`), plus the sender's queue length. Its version rides
+- **Every 5 minutes**: heartbeat carrying Defender's state as
+  `Get-MpComputerStatus` reports it: real-time protection, behaviour
+  monitoring, Tamper Protection, antivirus signature age, count of active
+  threats (`Get-MpThreat`), plus the sender's queue length. The reference
+  sender reads the CIM classes behind those cmdlets
+  (`MSFT_MpComputerStatus`, `MSFT_MpThreat`) instead: under PowerShell 7
+  the cmdlets load through the Windows PowerShell compatibility layer,
+  which floods the PowerShellCore log. Its version rides
   the envelope's `sender` text, never interpreted; the heartbeat's
   `version` field is what the digest compares (point 19).
 

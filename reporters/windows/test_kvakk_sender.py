@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Tests of the Windows reporter (kvakk-sender.ps1) against a test receiver.
+
+The sender runs as the scheduled task runs it, `pwsh -NoProfile
+-NonInteractive -File kvakk-sender.ps1 -Mode <mode>`, in a fresh process per
+run, under the PowerShell the servers run. Only the Windows-only commands
+are stood in for: stub/KvakkStub, put on PSModulePath, answers Get-WinEvent
+with raw event XML and Get-CimInstance with CIM-shaped Defender objects, in
+the run and in its Defender child pwsh alike. HTTP, JSON, the queue, the
+state file and the locks are the sender's own. scripts/session.py local
+runs the same script against kvakk itself.
+
+Before any case: pwsh at PWSH must be exactly PWSH_VERSION and
+PSScriptAnalyzer exactly ANALYZER_VERSION; every PowerShell file must parse
+and pass the analyzer with PSScriptAnalyzerSettings.psd1. A missing tool
+fails, never skips. Scratch files live under .test-scratch/ at the
+repository root. Prints "windows reporter tests ok" as its last line when
+everything passed.
+"""
+
+import datetime
+import http.server
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+SENDER = os.path.join(HERE, "kvakk-sender.ps1")
+STUB = os.path.join(HERE, "stub")
+PWSH = "/opt/microsoft/powershell/7/pwsh"
+PWSH_VERSION = "7.6.11"
+ANALYZER_VERSION = "1.25.0"
+TOKEN = "cd" * 32
+REPORTER_VERSION = "3.4.0"
+
+DEFENDER = "Microsoft-Windows-Windows Defender/Operational"
+SYSMON = "Microsoft-Windows-Sysmon/Operational"
+FIREWALL = "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall"
+PROVIDERS = {
+    "Security": "Microsoft-Windows-Security-Auditing",
+    "System": "Service Control Manager",
+    DEFENDER: "Microsoft-Windows-Windows Defender",
+    SYSMON: "Microsoft-Windows-Sysmon",
+    FIREWALL: "Microsoft-Windows-Windows Firewall With Advanced Security",
+}
+NS = "http://schemas.microsoft.com/win/2004/08/events/event"
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def rtime(record, shift=0):
+    t = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(seconds=record + shift)
+    return t.strftime("%Y-%m-%dT%H:%M:%S") + ".1234567Z"
+
+
+def event(channel, record, number, fields=(), provider=None, binary=None, shift=0):
+    data = "".join(f'<Data Name="{esc(n)}">{esc(v)}</Data>' for n, v in fields)
+    if binary is not None:
+        data += f"<Binary>{binary}</Binary>"
+    xml = (f'<Event xmlns="{NS}"><System><Provider Name="{esc(provider or PROVIDERS.get(channel, "x"))}"/>'
+           f"<EventID>{number}</EventID><Level>4</Level>"
+           f'<TimeCreated SystemTime="{rtime(record, shift)}"/><EventRecordID>{record}</EventRecordID>'
+           f"<Channel>{esc(channel)}</Channel><Computer>WIN-TEST</Computer></System>"
+           f"<EventData>{data}</EventData></Event>")
+    return {"xml": xml}
+
+
+def utf16hex(s):
+    return (s.encode("utf-16-le") + b"\0\0").hex().upper()
+
+
+def stored(endpoint, post_id):
+    body = {"ok": True, "id": post_id}
+    if endpoint == "heartbeat":
+        body.update(health="ok", problems=[], mail_open=[])
+    else:
+        body.update(new=1, known=0)
+    return 200, json.dumps(body).encode()
+
+
+def refused(status):
+    return status, b'{"ok":false,"refused":"not readable"}'
+
+
+class Receiver:
+    """Answers each request with `answer(endpoint, body)`: (status, bytes),
+    (status, bytes, content_length), "drop" (close with no answer) or
+    "stall" (headers, then nothing)."""
+
+    def __init__(self):
+        self.requests = []
+        self.answer = lambda endpoint, body: stored(endpoint, body["id"])
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                endpoint = self.path.removeprefix("/v1/")
+                with outer.lock:
+                    outer.requests.append((endpoint, data, self.headers.get("Authorization")))
+                a = outer.answer(endpoint, json.loads(data))
+                if a == "drop":
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.close_connection = True
+                    return
+                if a == "stall":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.flush()
+                    time.sleep(40)
+                    self.close_connection = True
+                    return
+                status, answer, *length = a
+                self.send_response(status)
+                self.send_header("Content-Length", str(length[0] if length else len(answer)))
+                self.end_headers()
+                try:
+                    self.wfile.write(answer)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.server.block_on_close = False
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def bodies(self, endpoint=None):
+        with self.lock:
+            return [json.loads(d) for e, d, _ in self.requests if endpoint in (None, e)]
+
+    def events(self):
+        return [e for b in self.bodies("events") for e in b["events"]]
+
+
+DEFENDER_OK = {
+    "status": {"RealTimeProtectionEnabled": True, "BehaviorMonitorEnabled": True,
+               "IsTamperProtected": True, "AntivirusSignatureLastUpdated": "2025-01-01T06:00:00Z"},
+    "threats": [{"ThreatID": 1, "IsActive": False}, {"ThreatID": 2, "IsActive": True}],
+}
+
+
+class Base(unittest.TestCase):
+    channels = {"Security": [1102, 4624, 4719, 4778]}
+
+    def setUp(self):
+        self.root = os.path.join(ROOT, ".test-scratch", f"windows-reporter-{uuid.uuid4().hex}")
+        self.state = os.path.join(self.root, "programdata", "kvakk")
+        self.stub = os.path.join(self.root, "stub")
+        self.files = os.path.join(self.root, "programfiles")
+        for d in (self.state, self.stub, os.path.join(self.files, "Tailscale")):
+            os.makedirs(d)
+        self.rx = Receiver()
+        self.config()
+        with open(os.path.join(self.state, "token"), "w") as f:
+            f.write(TOKEN + "\r\n")
+        self.scenario = {"channels": {ch: {"records": []} for ch in self.channels},
+                         "defender": json.loads(json.dumps(DEFENDER_OK)), "holds": []}
+        self.save()
+        self.tailscale("1.80.3\n  tailscale commit: x\n")
+
+    def tearDown(self):
+        self.rx.close()
+        shutil.rmtree(self.root)
+
+    def config(self, **extra):
+        cfg = {"url": f"http://127.0.0.1:{self.rx.port}/v1/", "host": "server-01",
+               "channels": self.channels}
+        cfg.update(extra)
+        with open(os.path.join(self.state, "config.json"), "w") as f:
+            json.dump(cfg, f)
+
+    def save(self):
+        path = os.path.join(self.stub, "scenario.json")
+        with open(path + ".new", "w") as f:
+            json.dump(self.scenario, f)
+        os.replace(path + ".new", path)
+
+    def records(self, channel, recs):
+        self.scenario["channels"][channel] = {"records": recs}
+        self.save()
+
+    def tailscale(self, output, code=0):
+        path = os.path.join(self.files, "Tailscale", "tailscale.exe")
+        if output is None:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        with open(path + ".out", "w") as f:
+            f.write(output)
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\ncat '{path}.out'\nexit {code}\n")
+        os.chmod(path, 0o755)
+
+    def env(self):
+        return {"PATH": os.environ.get("PATH", ""), "HOME": self.root,
+                "ProgramData": os.path.join(self.root, "programdata"), "ProgramFiles": self.files,
+                "PSModulePath": STUB + os.pathsep + os.path.join(os.path.dirname(PWSH), "Modules"),
+                "KVAKK_STUB": self.stub, "POWERSHELL_TELEMETRY_OPTOUT": "1",
+                "POWERSHELL_UPDATECHECK": "Off", "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
+
+    def start(self, mode="periodic", out=subprocess.DEVNULL):
+        """A run left going; its failures show in sender.log."""
+        return subprocess.Popen([PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", mode],
+                                env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=out, text=True)
+
+    def run_sender(self, mode="periodic", code=0):
+        p = self.start(mode, subprocess.PIPE)
+        out, err = p.communicate(timeout=180)
+        self.assertEqual(p.returncode, code, f"stdout {out!r} stderr {err!r} log {self.log()!r}")
+        return p
+
+    def log(self):
+        try:
+            with open(os.path.join(self.state, "sender.log")) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.stub, "calls.log")) as f:
+                return [json.loads(x) for x in f if x.strip()]
+        except FileNotFoundError:
+            return []
+
+    def wait_held(self, kind, nth, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(n.startswith(f"held-{kind}-{nth}-") for n in os.listdir(self.stub)):
+                return
+            time.sleep(0.02)
+        self.fail(f"no hold reached at {kind} {nth}; log {self.log()!r}")
+
+    def release(self, kind, nth):
+        open(os.path.join(self.stub, f"release-{kind}-{nth}"), "w").close()
+
+    def queued(self):
+        return sorted(n for n in os.listdir(os.path.join(self.state, "queue")) if n.endswith(".json"))
+
+    def rejected(self):
+        return sorted(n for n in os.listdir(os.path.join(self.state, "rejected")) if n.endswith(".json"))
+
+    def read_state(self):
+        with open(os.path.join(self.state, "state.json")) as f:
+            return json.load(f)
+
+    def write_state(self, state):
+        with open(os.path.join(self.state, "state.json"), "w") as f:
+            json.dump(state, f)
+
+    def gaps(self, number):
+        return [e for e in self.rx.events() if e["channel"] == "kvakk-sender" and e["id"] == number]
+
+
+class Heartbeat(Base):
+    def test_contents_defender_over_cim_in_a_child_and_versions(self):
+        p = self.run_sender()
+        (endpoint, data, auth), = self.rx.requests
+        self.assertEqual((endpoint, auth), ("heartbeat", f"Bearer {TOKEN}"))
+        hb = json.loads(data)
+        self.assertEqual((hb["host"], hb["sender"]), ("server-01", f"kvakk-sender {REPORTER_VERSION}"))
+        self.assertRegex(hb["sent"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z$")
+        self.assertEqual((hb["queue"], hb["rejected"]), (0, 0))
+        self.assertEqual(hb["defender"], {"realtime": True, "behavior": True, "tamper": True,
+                                          "signatures": "2025-01-01T06:00:00.0000000Z", "threats": 1})
+        self.assertEqual(hb["version"], {"reporter": {"name": "kvakk-sender", "version": REPORTER_VERSION},
+                                         "tailscale": "1.80.3"})
+        self.assertNotIn("read", hb)
+        cim = [c for c in self.calls() if c["kind"] == "cim"]
+        self.assertEqual([c["class"] for c in cim], ["MSFT_MpComputerStatus", "MSFT_MpThreat"])
+        self.assertTrue(all(c["pid"] != p.pid for c in cim), "CIM queried in a child pwsh")
+        self.assertEqual(self.queued(), [])
+
+    def test_defender_errors_are_reported_alone(self):
+        self.scenario["defender"] = {"error": "Invalid namespace"}
+        self.save()
+        self.run_sender()
+        self.assertEqual(set(self.rx.bodies("heartbeat")[0]["defender"]), {"error"})
+        self.assertIn("Invalid namespace", self.rx.bodies("heartbeat")[0]["defender"]["error"])
+        status = dict(DEFENDER_OK["status"])
+        del status["IsTamperProtected"]
+        self.scenario["defender"] = {"status": status, "threats": []}
+        self.save()
+        self.run_sender()
+        self.assertIn("IsTamperProtected", self.rx.bodies("heartbeat")[1]["defender"]["error"])
+        self.scenario["defender"] = {"status": DEFENDER_OK["status"], "threats": [{"ThreatID": 3}]}
+        self.save()
+        self.run_sender()
+        self.assertIn("IsActive", self.rx.bodies("heartbeat")[2]["defender"]["error"])
+
+    def test_tailscale_left_out_unless_a_version(self):
+        for output in (None, "1.80.3-t1234\n", "v1.80\n", "1.4294967296\n", ""):
+            self.tailscale(output)
+            self.run_sender()
+            self.assertNotIn("tailscale", self.rx.bodies("heartbeat")[-1]["version"], output)
+        self.tailscale("1.4294967295\n")
+        self.run_sender()
+        self.assertEqual(self.rx.bodies("heartbeat")[-1]["version"]["tailscale"], "1.4294967295")
+
+    def test_unacknowledged_heartbeat_is_queued_and_resent_byte_for_byte(self):
+        self.rx.answer = lambda e, b: (200, b'{"ok":true,"id":"someone-else"}')
+        self.run_sender()
+        self.assertEqual(len(self.queued()), 1)
+        first = self.rx.requests[0][1]
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.run_sender()
+        sent = [d for _, d, _ in self.rx.requests]
+        self.assertEqual(sent[-1], first, "fresh heartbeat first, then the queued one as it was")
+        self.assertEqual(json.loads(sent[-2])["queue"], 1)
+        self.assertEqual(self.queued(), [])
+
+    def test_refused_heartbeat_goes_to_rejected_and_is_counted(self):
+        self.rx.answer = lambda e, b: refused(400)
+        self.run_sender()
+        self.assertEqual((self.queued(), len(self.rejected())), ([], 1))
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.run_sender()
+        self.assertEqual(self.rx.bodies("heartbeat")[-1]["rejected"], 1)
+
+    def test_no_token_queues_and_sends_nothing(self):
+        os.remove(os.path.join(self.state, "token"))
+        self.run_sender()
+        self.assertEqual((self.rx.requests, len(self.queued())), ([], 1))
+
+
+class Answers(Base):
+    """Every answer but kvakk's own leaves the post queued, and the next run
+    sends it again, byte for byte."""
+
+    def kept_then_resent(self, answer):
+        self.rx.answer = answer
+        self.run_sender()
+        self.assertEqual(len(self.queued()), 1)
+        first = self.rx.requests[0][1]
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.run_sender()
+        self.assertEqual(self.rx.requests[-1][1], first)
+        self.assertEqual(self.queued(), [])
+
+    def test_lost_answer(self):
+        self.kept_then_resent(lambda e, b: "drop")
+
+    def test_truncated_answer(self):
+        def short(e, b):
+            status, data = stored(e, b["id"])
+            return status, data, len(data) + 10
+        self.kept_then_resent(short)
+
+    def test_answers_that_are_not_kvakks(self):
+        for answer in ((200, b"<html>proxy</html>"), (502, b""), (401, b""),
+                       (403, b'{"ok":false,"refused":"x"}'), (400, b"Bad Request"),
+                       (400, b'{"ok":false,"refused":3}'), (200, b'{"ok":1,"id":"x"}')):
+            self.rx.answer = lambda e, b, a=answer: a
+            self.run_sender()
+        self.assertEqual(len(self.queued()), 7)
+        self.assertEqual(self.rejected(), [])
+
+    def test_duplicate_member_names_are_not_kvakks(self):
+        self.rx.answer = lambda e, b: (200, ('{"ok":true,"id":"%s","x":{"a":1,"a":2}}' % b["id"]).encode())
+        self.run_sender()
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_stalled_answer_is_cut_off_and_kept(self):
+        self.kept_then_resent(lambda e, b: "stall")
+
+
+class Capture(Base):
+    channels = {"Security": [1102, 4624, 4719, 4778], "System": [104, 7036]}
+
+    def test_first_run_starts_at_the_newest_and_includes_it(self):
+        self.records("Security", [event("Security", 10, 1102), event("Security", 11, 1102)])
+        self.run_sender("events")
+        self.assertEqual([e["record"] for e in self.rx.events()], [11])
+        self.assertEqual(self.rx.bodies("heartbeat"), [], "an event run builds no heartbeat")
+        self.assertEqual(self.read_state()["anchors"]["Security"], {"record": 11, "time": rtime(11)})
+
+    def test_event_wire_shape_and_selection(self):
+        sec = [event("Security", 1, 4719)]
+        sec += [event("Security", r, 4624, [("TargetUserSid", "S-1-5-21-1"), ("LogonType", lt)])
+                for r, lt in ((2, "2"), (3, "3"), (4, "10"), (5, "11"), (6, " 2"))]
+        sec += [event("Security", 7, 4624, [("LogonType", "2"), ("LogonType", "2")]),
+                event("Security", 8, 4624, [("LogonType", "2")], provider="Other"),
+                event("Security", 9, 4688), event("Security", 10, 1102, [("", "unnamed"), ("x", "1"), ("x", "2")])]
+        self.records("Security", sec[:1])
+        self.run_sender("events")
+        self.records("Security", sec)
+        self.run_sender("events")
+        got = self.rx.events()
+        self.assertEqual([e["record"] for e in got], [1, 2, 4, 5, 10])
+        last = got[-1]
+        self.assertEqual(last, {"channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
+                                "id": 1102, "record": 10, "time": rtime(10), "level": 4,
+                                "fields": [["", "unnamed"], ["x", "1"], ["x", "2"]]})
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 10)
+
+    def test_7036_sql_stop_and_unreadable_binary(self):
+        self.records("System", [event("System", 1, 104)])
+        self.run_sender("events")
+        recs = [event("System", 1, 104),
+                event("System", 2, 7036, [("param1", "SQL Server"), ("param2", "stopped")], binary=utf16hex("MSSQL$INST/1")),
+                event("System", 3, 7036, [("param1", "Print"), ("param2", "stopped")], binary=utf16hex("Spooler/1")),
+                event("System", 4, 7036, [("param1", "SQL Server"), ("param2", "stopped")], binary="ABC"),
+                event("System", 5, 7036, [("param1", "x")])]
+        self.records("System", recs)
+        self.rx.requests.clear()
+        self.run_sender("events")
+        got = self.rx.events()
+        self.assertEqual([(e["id"], e["record"]) for e in got], [(7036, 2), (4, 0), (4, 0)])
+        self.assertEqual(got[1]["fields"], [["record", "4"], ["reason", "undecodable"],
+                                            ["param1", "SQL Server"], ["param2", "stopped"]])
+        self.assertEqual(got[2]["fields"], [["record", "5"], ["reason", "missing"], ["param1", "x"]])
+
+    def test_cleared_log_is_gap_1_and_reads_the_new_log(self):
+        self.records("Security", [event("Security", 50, 1102)])
+        self.run_sender("events")
+        self.records("Security", [event("Security", 1, 1102, shift=900), event("Security", 2, 4719, shift=900)])
+        self.run_sender("events")
+        gap, = self.gaps(1)
+        self.assertEqual(gap["fields"], [["channel", "Security"], ["anchor record", "50"],
+                                         ["anchor time", rtime(50)], ["oldest", "1"], ["newest", "2"]])
+        self.assertEqual([e["record"] for e in self.rx.events() if e["channel"] == "Security"], [50, 1, 2])
+
+    def test_every_failed_pass_sends_gap_2_and_no_read_time(self):
+        self.scenario["channels"]["System"] = {"error": "The RPC server is unavailable"}
+        self.save()
+        self.run_sender("events")
+        self.run_sender("periodic")
+        gaps = self.gaps(2)
+        self.assertEqual(len(gaps), 2)
+        self.assertEqual(gaps[0]["fields"], [["channel", "System"], ["error", "The RPC server is unavailable"]])
+        self.run_sender("periodic")
+        self.assertEqual(set(self.rx.bodies("heartbeat")[-1]["read"]), {"Security"})
+
+    def test_continuity_changing_during_the_read_discards_the_pass(self):
+        self.records("Security", [event("Security", 5, 1102)])
+        self.run_sender("events")
+        self.records("Security", [event("Security", r, 1102) for r in (5, 6, 7)])
+        self.scenario["holds"] = [{"kind": "range", "nth": 1}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("range", 1)
+        # The log is cleared and refilled while the range is being read: the
+        # anchor's record is gone when the after-check runs.
+        self.scenario["holds"] = []
+        self.records("Security", [event("Security", r, 1102, shift=500) for r in (1, 2)])
+        self.release("range", 1)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        recs = [e["record"] for e in self.rx.events() if e["channel"] == "Security"]
+        self.assertEqual(recs, [5, 1, 2], "nothing of the discarded read, the new log after id 1")
+        self.assertEqual(len(self.gaps(1)), 1)
+
+
+class ReadTimes(Base):
+    def test_complete_pass_sets_read_and_heartbeat_carries_it(self):
+        self.run_sender("events")
+        before = self.read_state()["read"]["Security"]
+        self.run_sender("periodic")
+        hb = self.rx.bodies("heartbeat")[-1]
+        self.assertEqual(hb["read"], {"Security": before})
+
+    def test_full_slice_leaves_read_time(self):
+        seeded = "2025-01-01T00:00:00.0000000Z"
+        self.records("Security", [event("Security", r, 4688) for r in range(1, 2502)])
+        self.write_state({"anchors": {"Security": {"record": 9000, "time": rtime(9000)}},
+                          "counts": {}, "read": {"Security": seeded}})
+        self.run_sender("events")
+        st = self.read_state()
+        self.assertEqual(st["anchors"]["Security"]["record"], 2000, "the recovery read one full slice")
+        self.assertEqual(st["read"]["Security"], seeded)
+        self.run_sender("events")
+        st = self.read_state()
+        self.assertEqual(st["anchors"]["Security"]["record"], 2501)
+        self.assertNotEqual(st["read"]["Security"], seeded)
+
+    def test_run_budget_stops_after_a_full_slice_and_leaves_read_time(self):
+        seeded = "2025-01-01T00:00:00.0000000Z"
+        self.config(run_budget_seconds=2)
+        self.records("Security", [event("Security", r, 4688) for r in range(1, 4502)])
+        self.write_state({"anchors": {"Security": {"record": 1, "time": rtime(1)}},
+                          "counts": {}, "read": {"Security": seeded}})
+        self.scenario["holds"] = [{"kind": "range", "nth": 1}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("range", 1)
+        time.sleep(2.5)
+        self.release("range", 1)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        st = self.read_state()
+        self.assertEqual(st["anchors"]["Security"]["record"], 2001, "the slice committed")
+        self.assertEqual(len([c for c in self.calls() if c["kind"] == "range"]), 1, "no next slice")
+        self.assertEqual(st["read"]["Security"], seeded)
+
+    def test_failed_save_of_read_time_is_logged_not_a_gap(self):
+        self.write_state({"anchors": {}, "counts": {}, "read": {}})
+        self.scenario["holds"] = [{"kind": "newest", "nth": 1}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("newest", 1)
+        os.remove(os.path.join(self.state, "state.json"))
+        os.makedirs(os.path.join(self.state, "state.json", "in-the-way"))
+        self.release("newest", 1)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        self.assertIn("read time not saved", self.log())
+        self.assertEqual((self.gaps(2), self.queued()), ([], []))
+
+    def test_heartbeat_leaves_read_out_while_capture_holds_the_lock(self):
+        self.run_sender("events")
+        self.assertIn("Security", self.read_state()["read"])
+        self.scenario["holds"] = [{"kind": "newest", "nth": 1}]
+        self.save()
+        held = self.start("events")
+        self.wait_held("newest", 1)
+        self.scenario["holds"] = []
+        self.save()
+        periodic = self.start("periodic")
+        deadline = time.monotonic() + 60
+        while not self.rx.bodies("heartbeat") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        hb, = self.rx.bodies("heartbeat")
+        self.assertNotIn("read", hb)
+        self.release("newest", 1)
+        self.assertEqual(held.wait(timeout=120), 0, self.log())
+        self.assertEqual(periodic.wait(timeout=120), 0, self.log())
+
+
+class Sysmon(Base):
+    channels = {SYSMON: [1, 11]}
+
+    def test_process_and_file_selection_and_file_report(self):
+        self.records(SYSMON, [event(SYSMON, 1, 5)])
+        self.run_sender("events")
+        guid = "{11111111-2222-3333-4444-555555555555}"
+        recs = [event(SYSMON, 2, 1, [("Image", "C:\\x\\MSBuild.exe"), ("ParentImage", "C:\\x\\explorer.exe")]),
+                event(SYSMON, 3, 1, [("Image", "C:\\x\\cmd.exe"), ("ParentImage", "C:\\x\\w3wp.exe")]),
+                event(SYSMON, 4, 1, [("Image", "C:\\x\\cmd.exe"), ("ParentImage", "C:\\x\\explorer.exe")]),
+                event(SYSMON, 5, 11, [("ProcessGuid", guid), ("TargetFilename", "C:\\d\\a.sorry")])]
+        recs += [event(SYSMON, r, 11, [("ProcessGuid", guid), ("Image", "C:\\x\\enc.exe"),
+                                       ("UtcTime", "2025-01-01 00:00:01.000"), ("TargetFilename", f"C:\\d\\f{r}.txt")])
+                 for r in range(6, 6 + 499)]
+        self.records(SYSMON, [event(SYSMON, 1, 5)] + recs)
+        self.run_sender("events")
+        got = self.rx.events()
+        self.assertEqual([(e["id"], e["record"]) for e in got if e["channel"] == SYSMON],
+                         [(1, 2), (1, 3), (11, 5)])
+        report, = [e for e in got if e["channel"] == "kvakk-sender"]
+        self.assertEqual(report["id"], 3)
+        self.assertEqual(dict(report["fields"])["count"], "500")
+        self.assertEqual(self.read_state()["counts"][guid]["files"], 500)
+
+
+class Queue(Base):
+    def queue_post(self, n_events, name_no=1):
+        post = {"id": f"post-{uuid.uuid4().hex}", "host": "server-01", "sent": rtime(0),
+                "sender": "test", "events": [{"n": i} for i in range(n_events)]}
+        path = os.path.join(self.state, "queue", f"{name_no:012d}-events-{post['id']}.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(post, f)
+        with open(os.path.join(self.state, "queue.counter"), "w") as f:
+            f.write(str(name_no))
+        return post
+
+    def test_split_on_413_and_reject_on_400(self):
+        self.queue_post(5)
+        self.rx.answer = lambda e, b: (refused(413) if e == "events" and len(b["events"]) > 2
+                                       else refused(400) if e == "events" and {"n": 4} in b["events"]
+                                       else stored(e, b["id"]))
+        self.run_sender("events")
+        self.run_sender("events")
+        self.run_sender("events")
+        sent = [x["n"] for b in self.rx.bodies("events") if len(b["events"]) == 1 or b["events"] == [{"n": 0}, {"n": 1}]
+                for x in b["events"]]
+        self.assertEqual(sorted(set(sent)), [0, 1, 2], "[3, 4] was refused")
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(len(self.rejected()), 1)
+
+    def test_overlapping_drains_split_once(self):
+        post = self.queue_post(4)
+        gate = threading.Event()
+
+        def answer(e, b):
+            if b["id"] == post["id"]:
+                gate.wait(10)
+                return refused(413)
+            return stored(e, b["id"])
+        self.rx.answer = answer
+        runs = [self.start("events") for _ in range(3)]
+        time.sleep(3)
+        gate.set()
+        for p in runs:
+            self.assertEqual(p.wait(timeout=120), 0, self.log())
+        tries = [b for b in self.rx.bodies("events") if b["id"] == post["id"]]
+        halves = [b for b in self.rx.bodies("events") if b["id"] != post["id"]]
+        self.assertEqual(len(tries), 1, "one run held the claim; the others found it busy")
+        self.assertEqual(len(halves) + len(self.queued()), 2, "two halves, sent or queued")
+
+    def test_kill_after_queue_write_before_anchor_move(self):
+        self.records("Security", [event("Security", 5, 4719)])
+        self.run_sender("events")
+        self.records("Security", [event("Security", 5, 4719), event("Security", 6, 1102)])
+        # toxml: before-check 1, after-check 2, the record read 3, the anchor's time 4.
+        self.scenario["holds"] = [{"kind": "toxml", "nth": 4}]
+        self.save()
+        self.rx.answer = lambda e, b: (503, b"")
+        p = self.start("events")
+        self.wait_held("toxml", 4)
+        self.assertEqual(len(self.queued()), 1, "the post is durable first")
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 5, "the anchor has not moved")
+        p.kill()
+        p.wait()
+        self.scenario["holds"] = []
+        self.save()
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.run_sender("events")
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 6)
+        self.assertIn(6, [e["record"] for e in self.rx.events()])
+
+    def test_lock_contention_waits_and_gives_up(self):
+        """A capture lock held elsewhere (EWOULDBLOCK here, a sharing
+        violation on Windows) is contention, not an error: the periodic
+        run waits its 30 s, then captures nothing and still drains."""
+        import fcntl
+        with open(os.path.join(self.state, "capture.lock"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            started = time.monotonic()
+            self.run_sender("periodic")
+            self.assertGreater(time.monotonic() - started, 30)
+        self.assertIn("capture.lock held by another run", self.log())
+        self.assertNotIn("run failed", self.log())
+
+
+class Subscription(unittest.TestCase):
+    """subscription.xml's queries, evaluated by .NET's XPath on events with
+    their namespace removed. The native Event Log engine is the Windows
+    acceptance run's to check."""
+
+    def test_selects(self):
+        def ev(channel, number, fields=()):
+            return event(channel, 1, number, fields)["xml"].replace(f' xmlns="{NS}"', "")
+        cases = [
+            (ev(DEFENDER, 1116), True), (ev(DEFENDER, 5007), True), (ev(DEFENDER, 2000), False),
+            (ev("Security", 1116), False), (ev("Security", 1102), True),
+            (ev("Security", 4624, [("LogonType", "10")]), True),
+            (ev("Security", 4624, [("LogonType", "3")]), False),
+            (ev("System", 104), True), (ev("System", 7036), False),
+            (ev(FIREWALL, 2004), False), (ev(SYSMON, 11), False),
+            (ev(SYSMON, 1, [("OriginalFileName", "MSBuild.exe")]), True),
+            (ev(SYSMON, 1, [("ParentImage", "C:\\Windows\\System32\\inetsrv\\w3wp.exe"),
+                            ("OriginalFileName", "pwsh.dll")]), True),
+            (ev(SYSMON, 1, [("ParentImage", "C:\\Windows\\System32\\svchost.exe"),
+                            ("OriginalFileName", "pwsh.dll")]), False),
+        ]
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$q = [xml][IO.File]::ReadAllText($env:KVAKK_T0)
+$cases = [IO.File]::ReadAllText($env:KVAKK_T1) | ConvertFrom-Json
+foreach ($c in $cases) {
+    $doc = [xml]$c
+    $ch = $doc.Event.System.Channel
+    $hit = $false
+    foreach ($s in $q.QueryList.Query.Select) {
+        if ($s.Path -ceq $ch -and $doc.SelectSingleNode('/' + $s.InnerText.Substring(1).Insert(0, 'Event'))) { $hit = $true }
+    }
+    [Console]::Out.WriteLine($hit.ToString().ToLowerInvariant())
+}
+"""
+        root = os.path.join(ROOT, ".test-scratch", f"windows-subscription-{uuid.uuid4().hex}")
+        os.makedirs(root)
+        try:
+            cases_path = os.path.join(root, "cases.json")
+            with open(cases_path, "w") as f:
+                json.dump([c for c, _ in cases], f)
+            env = dict(os.environ, NO_COLOR="1", KVAKK_T0=os.path.join(HERE, "subscription.xml"),
+                       KVAKK_T1=cases_path)
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
+                               capture_output=True, text=True, timeout=120, check=False, env=env)
+        finally:
+            shutil.rmtree(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), [str(w).lower() for _, w in cases])
+
+
+PREFLIGHT = r"""
+$ErrorActionPreference = 'Stop'
+$v = $PSVersionTable.PSVersion.ToString()
+if ($v -cne $env:KVAKK_T1) { throw "pwsh is $v, the gate needs exactly $($env:KVAKK_T1)" }
+Import-Module PSScriptAnalyzer -RequiredVersion $env:KVAKK_T2
+$a = (Get-Module PSScriptAnalyzer).Version.ToString()
+if ($a -cne $env:KVAKK_T2) { throw "PSScriptAnalyzer is $a, the gate needs exactly $($env:KVAKK_T2)" }
+$files = @(Get-ChildItem -LiteralPath $env:KVAKK_T0 -Recurse -File -Include *.ps1, *.psm1, *.psd1)
+if ($files.Count -lt 4) { throw "only $($files.Count) PowerShell files found" }
+$bad = 0
+foreach ($f in $files) {
+    $errs = $null; $null = [Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs)
+    foreach ($e in $errs) { "parse: $($f.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $bad++ }
+}
+$found = @(Invoke-ScriptAnalyzer -Path $env:KVAKK_T0 -Recurse -Settings (Join-Path $env:KVAKK_T0 'PSScriptAnalyzerSettings.psd1'))
+foreach ($x in $found) { "analyzer: $($x.ScriptName):$($x.Line): $($x.RuleName): $($x.Message)"; $bad++ }
+if ($bad) { exit 1 }
+"preflight ok $v $a $($files.Count)"
+"""
+
+
+def preflight():
+    """The tools at their pinned versions, every file parsed and analysed.
+    Any failure here fails the gate; nothing is skipped."""
+    if not os.access(PWSH, os.X_OK):
+        print(f"{PWSH} not found: install PowerShell {PWSH_VERSION} there")
+        return False
+    env = dict(os.environ, POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
+    env.update(NO_COLOR="1", KVAKK_T0=HERE, KVAKK_T1=PWSH_VERSION, KVAKK_T2=ANALYZER_VERSION)
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", PREFLIGHT],
+                       capture_output=True, text=True, timeout=600, check=False, env=env)
+    lines = r.stdout.strip().splitlines()
+    if r.returncode != 0 or not lines or not lines[-1].startswith("preflight ok"):
+        print(r.stdout + r.stderr)
+        return False
+    return True
+
+
+if __name__ == "__main__":
+    if not preflight():
+        sys.exit(1)
+    result = unittest.main(exit=False, verbosity=1).result
+    if result.wasSuccessful() and result.testsRun > 0:
+        print("windows reporter tests ok")
+        sys.exit(0)
+    sys.exit(1)

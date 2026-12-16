@@ -1,0 +1,27 @@
+<!--
+The event trigger of the sender's event task (Task Scheduler, an
+MSFT_TaskEventTrigger Subscription), for a host with Sysmon. What starts an
+event-triggered run beyond the 5-minute periodic run; config.example.json
+says what each run reads. On a host without Sysmon, drop the two Sysmon
+Selects here and, in config.json, the Sysmon channel and System 7036.
+
+Not triggers: Sysmon 11 (the contract forbids a run per file creation),
+System 7036 (any service change would start one), the Firewall channel
+(rule rewrites come in bursts); the periodic run reads them. Sysmon 1 and
+4624 trigger only for the values that select them; Event Log XPath
+compares exactly, so other spellings wait for the periodic run, which
+applies the contract's own predicates. The event trigger must never match
+the sender's own process starts: pwsh under any parent would feed itself.
+One Select per query: Event Log XPath refuses a top-level "or" between two
+*[...].
+-->
+<QueryList>
+  <Query Id="0">
+    <Select Path="Microsoft-Windows-Windows Defender/Operational">*[System[EventID=1006 or EventID=1015 or EventID=1116 or EventID=1117 or EventID=1118 or EventID=1119 or EventID=1121 or EventID=5001 or EventID=5007 or EventID=5010 or EventID=5012 or EventID=5013]]</Select>
+    <Select Path="Security">*[System[EventID=1102 or EventID=4719 or EventID=4778]]</Select>
+    <Select Path="Security">*[System[EventID=4624] and EventData[Data[@Name='LogonType']='2' or Data[@Name='LogonType']='10' or Data[@Name='LogonType']='11']]</Select>
+    <Select Path="System">*[System[EventID=104]]</Select>
+    <Select Path="Microsoft-Windows-Sysmon/Operational">*[System[EventID=1] and EventData[Data[@Name='OriginalFileName']='MSBuild.exe']]</Select>
+    <Select Path="Microsoft-Windows-Sysmon/Operational">*[System[EventID=1] and EventData[Data[@Name='ParentImage']='C:\Windows\System32\inetsrv\w3wp.exe'] and EventData[Data[@Name='OriginalFileName']='Cmd.Exe' or Data[@Name='OriginalFileName']='PowerShell.EXE' or Data[@Name='OriginalFileName']='pwsh.dll']]</Select>
+  </Query>
+</QueryList>

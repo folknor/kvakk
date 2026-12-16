@@ -1,7 +1,8 @@
 # The sender contract
 
 The wire contract between kvakk and everything that posts to it: the sender
-on the Windows servers (built and deployed separately from kvakk), the
+on the Windows servers (deployed separately from kvakk; the reference
+implementation is `reporters/windows/kvakk-sender.ps1`), the
 hooks of a Linux reporter ("`POST linux`") and kvakk's own watcher on the
 watcher host. It fixes every decision two independent
 implementations could otherwise make differently: what a client may delete,

@@ -39,7 +39,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TRANSIENT = "notes"
-SUFFIXES = {".rs", ".md", ".toml", ".py"}
+SUFFIXES = {".rs", ".md", ".toml", ".py", ".ps1", ".psm1"}
 SKIPPED = {"brokkr.toml"}
 PATHS_ONLY = {"AGENTS.md", "CLAUDE.md"}
 BARE_NAME_DIRS = ("src", "reference", "docs", "scripts")

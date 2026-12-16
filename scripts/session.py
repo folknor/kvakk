@@ -197,6 +197,8 @@ class Local:
         "mon2": (False, None),
         # The Linux reporter's host (reporters/linux/kvakk_linux.py).
         "lnx": (False, None),
+        # The Windows sender's host (reporters/windows/kvakk-sender.ps1).
+        "win": (True, True),
     }
     # Config accounts are exact DOMAIN\name; the logons below use the fixture domain.
     EXCLUDED = "svc-import"
@@ -768,6 +770,7 @@ def local_cases(k, r):
             "a line counts the four held back")
 
     linux_reporter_cases(k, r)
+    windows_reporter_cases(k, r)
 
     r.start("slow connections: idle headers and a stalled body")
     slow_cases(k, r)
@@ -893,6 +896,92 @@ def linux_reporter_cases(k, r):
     # counted, before the drain), so the contract's queue growing warning
     # fires beside the SMART one.
     k.expect_messages(2, 4, "warning", contains=["/dev/sdy", "queue grew from 0 to 1"])
+
+
+WINDOWS = os.path.join(ROOT, "reporters", "windows")
+PWSH = "/opt/microsoft/powershell/7/pwsh"
+
+
+def windows_reporter_cases(k, r):
+    """The Windows sender itself, run as its scheduled task runs it, under
+    the servers' PowerShell, against this kvakk. Only Get-WinEvent and
+    Get-CimInstance are stood in for (reporters/windows/stub), with raw
+    event XML and CIM-shaped Defender state."""
+    data = os.path.join(k.root, "win-programdata")
+    state = os.path.join(data, "kvakk")
+    stub = os.path.join(k.root, "win-stub")
+    files = os.path.join(k.root, "win-programfiles")
+    for d in (state, stub, os.path.join(files, "Tailscale")):
+        os.makedirs(d)
+    with open(os.path.join(state, "config.json"), "w") as f:
+        json.dump({"url": f"http://127.0.0.1:{k.port}/v1/", "host": "win",
+                   "channels": {"Security": [1102, 4624, 4719, 4778]}}, f)
+    with open(os.path.join(state, "token"), "w") as f:
+        f.write(k.tokens["win"])
+    with open(os.path.join(files, "Tailscale", "tailscale.exe"), "w") as f:
+        f.write("#!/bin/sh\necho 1.80.3\n")
+    os.chmod(os.path.join(files, "Tailscale", "tailscale.exe"), 0o755)
+    ns = "http://schemas.microsoft.com/win/2004/08/events/event"
+
+    base = now()[:19]
+
+    def xml(record, number, fields):
+        # One time per record, as a real log keeps it: the continuity check
+        # compares it run to run.
+        stamp = f"{base}.{record:07d}Z"
+        data_xml = "".join(f'<Data Name="{n}">{v}</Data>' for n, v in fields)
+        return {"xml": f'<Event xmlns="{ns}"><System><Provider Name="{EVENTLOG_P}"/>'
+                       f"<EventID>{number}</EventID><Level>4</Level>"
+                       f'<TimeCreated SystemTime="{stamp}"/><EventRecordID>{record}</EventRecordID>'
+                       f"<Channel>Security</Channel><Computer>WIN-TEST</Computer></System>"
+                       f"<EventData>{data_xml}</EventData></Event>"}
+
+    def scenario(records, realtime=True):
+        with open(os.path.join(stub, "scenario.json"), "w") as f:
+            json.dump({"channels": {"Security": {"records": records}}, "holds": [],
+                       "defender": {"status": {"RealTimeProtectionEnabled": realtime,
+                                               "BehaviorMonitorEnabled": True, "IsTamperProtected": True,
+                                               "AntivirusSignatureLastUpdated": now()},
+                                    "threats": []}}, f)
+
+    def run(mode):
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": k.root, "ProgramData": data,
+               "ProgramFiles": files, "KVAKK_STUB": stub, "POWERSHELL_TELEMETRY_OPTOUT": "1",
+               "PSModulePath": os.path.join(WINDOWS, "stub") + os.pathsep
+               + os.path.join(os.path.dirname(PWSH), "Modules")}
+        return subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File",
+                               os.path.join(WINDOWS, "kvakk-sender.ps1"), "-Mode", mode],
+                              cwd=state, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=300, check=False)
+
+    def queue_empty():
+        return not [n for n in os.listdir(os.path.join(state, "queue")) if n.endswith(".json")]
+
+    r.start("windows sender: a healthy heartbeat with versions is stored and pages nothing")
+    scenario([xml(1, 4719, [("SubjectUserName", "admin")])])
+    p = run("periodic")
+    r.check(p.returncode == 0 and queue_empty(), f"heartbeat acknowledged ({p.stderr.strip()!r})")
+    store = k.store_bytes()
+    r.check(b'"host":"win"' in store and b'"reporter":{"name":"kvakk-sender"' in store
+            and b'"tailscale":"1.80.3"' in store, "the store holds the heartbeat with its versions")
+    k.expect_messages(0)
+
+    r.start("windows sender: an event run sends a Security 1102 and kvakk pages")
+    scenario([xml(1, 4719, [("SubjectUserName", "admin")]),
+              xml(2, 1102, [("SubjectUserName", "intruder"), ("SubjectDomainName", "LAB")])])
+    p = run("events")
+    r.check(p.returncode == 0 and queue_empty(), f"posted and dequeued ({p.stderr.strip()!r})")
+    k.expect_messages(1, 5, "rotating_light", contains=["intruder"])
+
+    r.start("windows sender: real-time protection off in the heartbeat pages")
+    scenario([xml(1, 4719, []), xml(2, 1102, [])], realtime=False)
+    p = run("periodic")
+    r.check(p.returncode == 0 and queue_empty(), "heartbeat acknowledged")
+    k.expect_messages(1, 5, "rotating_light")
+    scenario([xml(1, 4719, []), xml(2, 1102, [])])
+    p = run("periodic")
+    r.check(p.returncode == 0, "heartbeat acknowledged")
+    k.expect_messages(1, 3, "white_check_mark")
 
 
 def _wait_count(self, needle, count, seconds):

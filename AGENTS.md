@@ -5,7 +5,9 @@ owner within minutes: Defender detections, disabled protection, cleared
 logs, and servers that go silent. The receiver runs on an internet-facing
 host behind Caddy, deployed with `deploy` (`~/Programs/deploy`, project
 type `rust`); the watcher runs on a second host. The sender is a
-PowerShell scheduled task that lives in a separate project, not here.
+PowerShell scheduled task; its reference implementation is in
+`reporters/windows/`, while installing and updating it is the owner's
+operations tooling, not here.
 
 The repository is public: nothing in it names the owner's hosts, domains,
 companies or people. Deployment facts live in the owner's private
@@ -51,6 +53,7 @@ src/
   publish.rs, subscribe.rs                           # ntfy delivery to the phone
   watcher.rs, watcher/                               # the watcher: probe, judge, state, mail, tuning
 reporters/linux/                                     # the reference Linux reporter: ZED and smartd hooks, heartbeat
+reporters/windows/                                   # the reference Windows sender (pwsh 7), trigger query, test stand-ins
 ```
 
 ## Build & run

@@ -289,7 +289,9 @@ Requirements, not design; how it's built is this project's business.
     some 20 values never pages, and Defender's engine, as SYSTEM, deleting
     firewall rules and adding or changing its WinDefend rules, which it
     does on every platform update (a WinDefend rule written by anything
-    else warns).
+    else warns), and the network sensor flag Defender sets for itself
+    within 2 minutes of a platform update kvakk already holds or receives
+    in the same post (the same flag set anywhere else warns).
     IPBan's other rules (its allow-list and its static deny list) warn on
     a property hash not stored before for that rule and are stored only,
     neither alerted nor summarised, on one already stored, a return to an

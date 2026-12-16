@@ -734,6 +734,7 @@ kvakk decides:
 | 5007, weakening (below) | critical | the setting (below) | one line: the setting, its new value and what it was (below) |
 | 5007, Defender bookkeeping (below) | counted, not alerted | none (no R5 key) | nothing |
 | 5007, a Defender platform update (below) | counted, not alerted | none (no R5 key); the stored threat is the version | nothing; the digest names the version |
+| 5007, Defender's network sensor flag near a platform update (below) | counted, not alerted | none (no R5 key) | nothing; the digest counts it beside the version |
 | 5007, other | warning | the setting | one line, as for a weakening |
 | 5007, unreadable | critical | `defect: 5007 <field> missing`, `repeated` or `invalid`, or `defect: 5007 both values empty` | `Old Value`, `New Value` |
 | 5013 | critical | `value ` and the compact JSON array of `Value` and `Changed Type`, `null` for a missing `Changed Type` (`value ["x = 1",null]`), so no `Value` can impersonate another pair; `defect: Changed Type repeated` for a repeated one | `Value`, `Changed Type` |
@@ -890,6 +891,21 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   its threat the folder's name; the digest names each version installed
   in its window once ("Defender updated to 4.18.1.2-0"), up to 8 per
   host, instead of counting the kind.
+- **Defender's network sensor flag while it updates**: a 5007 whose
+  `New Value` sets `NIS\Consumers\IPS\DisableBmNetworkSensor`, by its
+  full key below Defender's own root, to a non-zero number, with an
+  empty `Old Value`, the same key, or its `Default\` form. Defender sets
+  it for itself while it swaps platforms and drops it again with no
+  5007. kvakk counts it, in its own kind, beside the platform update line
+  when the same post carries a platform update (above) on that host, or
+  the store took one in from that host no more than 10 minutes before
+  the post arrived, whose event `time` is within 2 minutes of the
+  flag's. Every other such set is judged as below, a warning: one that
+  arrives before its update's post still pages, since no alert waits for
+  evidence that may follow, and one with an update counts even if the
+  value stays set, which no event or heartbeat shows. Its threat is that
+  of any 5007; it makes no R5 key. The decision is made once, at commit,
+  and stored.
 
 **IPBan's other rules, stored only when seen before** (IPBan rewrites
 its allow-list `IPBan_GlobalWhitelist_0` unchanged every few minutes, and
@@ -1176,7 +1192,9 @@ rightly: it was built by a running sender within those two minutes.
   hash was stored before are stored only, and a staff logon or reconnect
   (see "Logons"), a known process (see "Sysmon and services"), an IPBan
   block rule event, a Windows Firewall service rule event, Edge's
-  installer adding its mDNS rule, Defender's engine rewriting its rules, a Defender bookkeeping update and a Defender platform update are counted, not
+  installer adding its mDNS rule, Defender's engine rewriting its rules,
+  a Defender bookkeeping update, a Defender platform update and
+  Defender's network sensor flag near one are counted, not
   alerted (see "Security settings"); an id 2 naming a channel is held
   under the collection-gap grace (see "Collection gaps");
   every other event is critical.

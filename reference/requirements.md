@@ -111,7 +111,13 @@ Requirements, not design; how it's built is this project's business.
    counted in the digest and never alerted: staff logons (point 11),
    known processes (point 12) and point 13's routine families. Some are
    stored only, neither alerted nor counted: excluded logons (point 11)
-   and IPBan rule rewrites already seen (point 13).
+   and IPBan rule rewrites already seen (point 13). One critical alert
+   is held back, and only this one: a channel the sender reports it could
+   not read pages only if it is not read again within the configured
+   collection-gap grace (10 minutes by default, 0 pages at once); one read
+   again in time is listed in the digest as briefly unreadable, and one
+   still unreadable at the end of the grace pages at critical
+   (`protocol.md`, "Collection gaps").
 3. **State rules** on each heartbeat: alert if real-time protection or
    behaviour monitoring is off, Tamper Protection is off on a host whose
    config requires it, signatures are older than the configured age (3
@@ -237,9 +243,13 @@ Requirements, not design; how it's built is this project's business.
     housekeeping values (its configuration hash, toast flag, diagnostics,
     feature controls, cloud-pushed configuration, install and data
     folders, service state and last cloud failure time; the list is
-    `protocol.md`'s, "Security settings"), and Defender updating its own
+    `protocol.md`'s, "Security settings", which also lists the one
+    cloud-pushed `MpDisable` value counted), Defender updating its own
     platform, which the digest names by version, so an update that writes
-    some 20 values never pages.
+    some 20 values never pages, and Defender's engine, as SYSTEM, deleting
+    firewall rules and adding or changing its WinDefend rules, which it
+    does on every platform update (a WinDefend rule written by anything
+    else warns).
     IPBan's other rules (its allow-list and its static deny list) warn on
     a property hash not stored before for that rule and are stored only,
     neither alerted nor summarised, on one already stored, a return to an
@@ -252,7 +262,9 @@ each validated at startup and applied from the next start on, never to
 decisions already stored: `digest_at`, the digest slot as `HH:MM` UTC
 (point 6, default `"06:00"`); `dedup_window_minutes`, 1 to 1440 (point 5,
 default 60); `silent_after_minutes`, 12 to 1440 (point 4, default 15);
-`signatures_stale_days`, 1 to 365 (point 3, default 3). The phone's
+`signatures_stale_days`, 1 to 365 (point 3, default 3);
+`gap_grace_minutes`, 0 to less than the silence threshold (point 2,
+default 10; each hold keeps the deadline it was given). The phone's
 replay window is the optional `[outbox]` table (`delivery.md`, "Replay"),
 and the fill thresholds Linux storage is judged against the optional
 `[storage]` table (point 18).
@@ -351,7 +363,9 @@ that report to it.
     applied to heartbeats committed from then on). Fill is state rather
     than an event, so one full disk is one alert per level reached, and
     clears (`protocol.md`, "`POST heartbeat`" and "`POST linux`"). A Linux server is configured with `defender =
-    false`. Still specified, not built: a Linux server is class `server`
+    false`. The reference reporter, the two hooks and the heartbeat with
+    its pools and filesystems, is `reporters/linux/kvakk_linux.py`; its
+    client side is `protocol.md` "Linux reporters". Still specified, not built: a Linux server is class `server`
     and a Linux laptop a client.
 
 19. **Versions.** A heartbeat may carry the reporter's version and the

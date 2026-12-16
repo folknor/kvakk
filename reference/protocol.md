@@ -380,20 +380,46 @@ kvakk alerts both at critical: a gap is the situation in which a detection
 could have been missed. A gap that coincides with a log-cleared event for
 that channel is still a gap, alerted on its own: events may have been
 cleared before the sender read them, and whatever backup the clear made,
-if any, is then the only copy. Neither is ever held back or folded into
-another event: a channel unreadable while Defender updates its own
-platform still pages, because the update's 5007s are in that same
-channel and reach kvakk only after it is readable again.
+if any, is then the only copy. Neither is ever folded into another event.
+An id 1, and an id 2 without `channel`, page at once.
+
+An id 2 naming a channel is held for the collection-gap grace
+(`gap_grace_minutes` in `[timing]`, 10 minutes by default; 0 pages at
+once): the one critical alert kvakk holds back. A two-second blip, read
+again on the next pass with nothing missed, is not something the owner
+acts on; a channel that stays unreadable is. When the report's channel has
+no episode open (below), no R5 window open and no hold pending, it is
+stored as held (not alerted, not counted by kind) and opens a hold whose
+deadline, its arrival plus the grace then configured, is stored with it;
+every later id 2 for that channel joins the hold while it is pending, and
+a changed grace applies only to holds opened after it. A fresh heartbeat
+that becomes current and shows the channel read again (as below) at or
+before the deadline resolves the hold: nothing is pushed, and the next
+daily digest lists the channel as briefly unreadable, "readable again
+after" the span from the first report's `time` to the read's, both by
+the sender's clock. Once the deadline has passed with the hold pending,
+kvakk pages at critical under the channel's R5 key, naming the channel,
+the grace, the first report's time and how many reports the hold took
+in, and the episode below begins as if the report had paged at once; a
+clock set back by more than the grace ends the hold too, and the page
+says so rather than claiming the grace elapsed. The page is decided by
+the passage of time, like a silence, so either can come first. A report
+that reaches kvakk after a heartbeat already showed a later read is held
+all the same, and pages unless a later heartbeat shows a read after it. A
+host removed from the watch drops its pending holds; one already due when
+the new watch is stored has paged first. A gap paged in the digest counts
+as one collection gap; held reports count nothing.
 
 The sender reports id 2 on every pass that fails to read the channel,
 not only the first, so R5 summarises a failure that goes on at critical,
-once per window. An id 2 naming a channel opens an episode, as a live
+once per window. An id 2 naming a channel that pages (at once, or by its
+hold's page) opens an episode, as a live
 state rule's alert does (see "State rules (R3)"): it ends when a fresh
 heartbeat that becomes current carries, in `read`, a time for that
 channel strictly later than the `time` of the latest id 2 stored for it
 from that host. kvakk then says "readable again" for the channel, at
 the priority of the "back" message, with any repeats the ending window
-counted, and a later id 2 pages at once. Both times are the sender's
+counted, and a later id 2 is held afresh under the grace. Both times are the sender's
 own; a sender clock stepped back can delay or bring forward that ending,
 the same tradeoff as current state's. A `read` that is not an object of
 channel names to times is judged as absent and raises no alert of its
@@ -698,6 +724,7 @@ kvakk decides:
 | 5013 | critical | `value ` and the compact JSON array of `Value` and `Changed Type`, `null` for a missing `Changed Type` (`value ["x = 1",null]`), so no `Value` can impersonate another pair; `defect: Changed Type repeated` for a repeated one | `Value`, `Changed Type` |
 | 4719 | critical | `SubcategoryGuid` lowercased without braces, a space, then the `AuditPolicyChanges` tokens trimmed, sorted, deduplicated and joined by `,`; `defect: SubcategoryGuid invalid` if it is not one GUID, with or without braces, or is all zeros | `SubjectUserName`, `SubjectDomainName`, `SubcategoryGuid`, `AuditPolicyChanges` (its `%%8448` to `%%8451` also in words) |
 | Firewall 2003 | warning | `profile ` and the JSON array of the value lists of `Profiles`, `SettingType`, `SettingValue`, `SettingValueString` | the setting's fields, `ModifyingUser`, `ModifyingApplication` |
+| Firewall rule events, Defender's engine rewriting its rules (below) | counted, not alerted | none (no R5 key) | nothing; the digest puts the count with the platform update |
 | Firewall rule events, an IPBan block rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a Windows Firewall service rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, Edge's installer adding Edge's mDNS rule (below) | counted, not alerted | none (no R5 key) | nothing |
@@ -722,6 +749,25 @@ times a day): such an event is stored and deduplicated
 like any other and counted in the daily digest by kind, but makes no alert
 and no R5 window, so neither it nor a later summary ever reaches the phone.
 
+- **Defender's engine rewriting its rules**: on a platform update
+  Defender deletes its WinDefend rules and adds them again with the new
+  platform path, under rule names Windows localizes. A rule event (not
+  2003) whose `ModifyingUser`, present once, is exactly `S-1-5-18` and
+  whose `ModifyingApplication`, present once, is
+  `<drive>:\ProgramData\Microsoft\Windows Defender\Platform\<version>\MsMpEng.exe`
+  (each component compared ASCII case-insensitively, the version at
+  least two dot-separated decimal groups with an optional `-` and decimal
+  suffix) is counted when it is a delete, whatever the rule (a delete
+  carries only the rule's name and ID, so the writer is the match), and
+  when it is an add or a change whose `ServiceName`, present once, is
+  `WinDefend` (ASCII case-insensitively). This is judged before every
+  other rule below. An add or a change carrying a `ServiceName` of
+  `WinDefend` that does not match is an ordinary rule event and warns; it
+  never reaches the other exceptions, so a WinDefend rule written by
+  anything but Defender's engine as SYSTEM alerts. The digest puts the
+  count beside the platform update it names, or counts it on its own in
+  a window without one. Events stored before this rule keep their
+  decision.
 - **An IPBan block rule**, on a host whose config says it runs IPBan
   (`ipban` under its `[[host]]`, the executable's path as the firewall
   logs it, for example `C:\Program Files\IPBan\DigitalRuby.IPBan.exe`;
@@ -801,7 +847,11 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   starts with `MpDisable` (any ASCII case) is never bookkeeping, even
   below a listed subtree: on a host without Tamper Protection a local
   admin can write one, so it is judged as below and warns, also when
-  Microsoft flips one from the cloud. Every side that is
+  Microsoft flips one from the cloud. The one exception is exactly
+  `Features\EcsConfigs\MpDisableEngineControlledResolveVid` (any ASCII
+  case), an internal engine switch Microsoft pushes to every server some
+  time after a platform update: it is bookkeeping like the rest of that
+  subtree, so it counts with the routine Defender changes. Every side that is
   not empty must name the same listed value, and at least one by its full
   key: Defender writes `Default\<path below its root>` for a side where
   it uses its built-in default, so `Default\Diagnostics\X` on one side
@@ -1107,8 +1157,9 @@ rightly: it was built by a running sender within those two minutes.
   hash was stored before are stored only, and a staff logon or reconnect
   (see "Logons"), a known process (see "Sysmon and services"), an IPBan
   block rule event, a Windows Firewall service rule event, Edge's
-  installer adding its mDNS rule, a Defender bookkeeping update and a Defender platform update are counted, not
-  alerted (see "Security settings");
+  installer adding its mDNS rule, Defender's engine rewriting its rules, a Defender bookkeeping update and a Defender platform update are counted, not
+  alerted (see "Security settings"); an id 2 naming a channel is held
+  under the collection-gap grace (see "Collection gaps");
   every other event is critical.
 
 **Order on the wire.** On its periodic run the sender sends the fresh
@@ -1233,8 +1284,8 @@ own. As with any send, an attempt recorded as failed may still have been
 delivered, so the owner can get more proving mails than successes
 recorded. A mistyped recipient that the server accepts and
 later bounces cannot be seen at all.
-Windows senders ignore
-`health`, `problems` and `mail_open`.
+Windows senders and Linux reporters ignore `health`, `problems` and
+`mail_open`, beyond checking that the answer is kvakk's.
 
 ## `POST linux`
 
@@ -1253,7 +1304,7 @@ event not conform.
 | `source` | Fields | Duplicate when equal | R5 threat |
 |---|---|---|---|
 | `zed` | `class` (`ZEVENT_CLASS`, required), `eid` (integer, required), `pool`, `pool_guid`, `vdev_path` and `vdev_state` (strings, where ZED gives them) | `pool_guid` (or its absence), `eid`, `time` | `class` and `vdev_path`, or `class` and `pool` without one |
-| `smartd` | `device`, `failtype` (`SMARTD_FAILTYPE`) and `message`, all required strings | `device`, `failtype`, `message`, `time` | `device` and `failtype` |
+| `smartd` | `device` (`SMARTD_DEVICESTRING`, which keeps disks behind one controller apart, or `SMARTD_DEVICE` without it), `failtype` (`SMARTD_FAILTYPE`) and `message` (`SMARTD_MESSAGE`), all required strings | `device`, `failtype`, `message`, `time` | `device` and `failtype` |
 | anything else | none read | the whole entry, members in any order, numbers as kvakk's JSON parser reads them | the source |
 
 Duplicates are remembered for good, rebuilt from the store, as for
@@ -1280,6 +1331,37 @@ type is keyed by itself alone, without a target.
   are warnings. Any other fail type is critical as unrecognised.
 - A source kvakk does not recognise is critical; its alert shows only
   the source and the event's time, as for an unrecognised Windows event.
+
+### Linux reporters
+
+The reference reporter is `reporters/linux/kvakk_linux.py`. What any
+Linux reporter owes, beyond "The answers" and "Resending":
+
+- **Capture first.** A hook writes its post durably into its queue before
+  sending anything, so a fault outlives a receiver outage, a crash or a
+  reboot. A ZED hook sends one post per event it takes, with that one
+  event; it takes only the classes under "Severity" and ignores the rest.
+- **Triggering events first.** As for the Windows sender's event-triggered
+  run ("Order on the wire"), a post never yet attempted is tried before
+  older queued posts are retried oldest first; a queued post that stays
+  unacknowledged ends that replay until the next run. One sender at a
+  time sends queued posts, so a post is never deliberately sent twice at
+  once; with the fresh heartbeat, a reporter has at most two requests in
+  flight, within kvakk's two per host. A hook gives up sending after a
+  short budget, so `zed` and `smartd` are not held up, and leaves the
+  rest to the next run.
+- **The periodic run** comes every 5 minutes and is the one that builds a
+  heartbeat: it sends it first, outside the queue, queues it only if the
+  answer leaves it unacknowledged (a refusal of kvakk's goes to
+  `rejected`), then sends the queue. A heartbeat lost to a crash while in
+  flight is not resent; the next one replaces it. `queue` and `rejected`
+  count posts in each, this heartbeat not counted.
+- **Storage readings** are left out rather than guessed: a filesystem not
+  mounted at its mount point now is left out of `filesystems` (its
+  directory would report the filesystem beneath), and `pools` is left out
+  when `zpool` could not be asked. Either ends nothing at kvakk.
+- **Plain HTTP** only to a loopback address; every other base URL is
+  HTTPS.
 
 ## Log-cleared events
 

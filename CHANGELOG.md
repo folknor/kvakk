@@ -16,12 +16,28 @@ All notable changes to kvakk are recorded here. The format follows
   fill alerts once per level reached (warning, then critical) against the
   new optional `[storage]` table, until a current heartbeat shows it below
   the warning level. `version` is stored and not yet read.
+- The reference Linux reporter in `reporters/linux/`: a ZED hook and a
+  smartd hook that queue each event durably and send it at once, and a
+  5-minute heartbeat with the host's pools and watched filesystems.
 
 ### Changed
 
 - IPBan refreshing its Emerging Threats blocklist (`IPBan_EmergingThreats_*`
   block rules written by IPBan as SYSTEM) is counted in the digest with its
   block rules instead of paging; another writer or an allow rule still warns.
+- Defender's engine rewriting its own firewall rules on a platform update
+  (any delete, and adds and changes of its WinDefend rules, by MsMpEng.exe
+  in its platform folder as SYSTEM) is counted with the digest's platform
+  update line; a WinDefend rule written by anything else still warns. New
+  stored kind 36.
+- Microsoft's cloud-pushed `Features\EcsConfigs\MpDisableEngineControlledResolveVid`
+  counts as a routine Defender change; every other `MpDisable` value still
+  alerts.
+- A channel the sender cannot read pages only if it is not read again
+  within the new `[timing] gap_grace_minutes` (default 10, 0 pages at
+  once); one read again in time is a "briefly unreadable" digest line.
+  New stored kind 37, record tags 11 and 12, and store format 11, which
+  still reads format 10.
 
 ### Changed
 

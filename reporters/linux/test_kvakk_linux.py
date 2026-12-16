@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Tests of the Linux reporter against a test receiver on loopback.
+
+The test receiver answers as a script tells it to, kvakk's way or a proxy's,
+and records every request. scripts/session.py local runs the same hooks
+against the real kvakk binary. Scratch files live under .test-scratch/ at
+the repository root. Prints "linux reporter tests ok" as its last line when
+every test passed.
+"""
+
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import kvakk_linux as kl  # noqa: E402
+
+TOKEN = "ab" * 32
+
+
+def stored(endpoint, post_id):
+    body = {"ok": True, "id": post_id}
+    if endpoint == "heartbeat":
+        body.update(health="ok", problems=[], mail_open=[])
+    else:
+        body.update(new=1, known=0)
+    return 200, json.dumps(body).encode()
+
+
+def refused(status):
+    return status, b'{"ok":false,"refused":"not readable"}'
+
+
+class Receiver:
+    """Answers each request with `answer(endpoint, body)` -> (status, bytes)."""
+
+    def __init__(self):
+        self.requests = []
+        self.answer = lambda endpoint, body: stored(endpoint, body["id"])
+        self.delay = 0.0
+        self.drip = 0.0
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                endpoint = self.path.removeprefix("/v1/")
+                outer.requests.append((endpoint, data, self.headers.get("Authorization")))
+                time.sleep(outer.delay)
+                status, answer, *length = outer.answer(endpoint, json.loads(data))
+                self.send_response(status)
+                self.send_header("Content-Length", str(length[0] if length else len(answer)))
+                self.end_headers()
+                if outer.drip:
+                    try:
+                        for byte in answer:
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
+                            time.sleep(outer.drip)
+                    except BrokenPipeError:
+                        pass  # the client gave up, as it should
+                else:
+                    self.wfile.write(answer)
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.server.block_on_close = False
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def bodies(self, endpoint=None):
+        return [json.loads(d) for e, d, _ in self.requests if endpoint in (None, e)]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = os.path.join(ROOT, ".test-scratch", f"linux-reporter-{uuid.uuid4().hex}")
+        os.makedirs(self.root)
+        self.rx = Receiver()
+        self.cfg = kl.Config({
+            "url": f"http://127.0.0.1:{self.rx.port}",
+            "host": "server-01",
+            "token": TOKEN,
+            "state": os.path.join(self.root, "state"),
+            "zpool": [os.path.join(self.root, "no-zpool")],
+        })
+        self.spool = kl.Spool(self.cfg.state)
+
+    def tearDown(self):
+        self.rx.close()
+        shutil.rmtree(self.root)
+
+    def queued(self):
+        return kl.Spool.entries(self.spool.queue)
+
+    def rejected(self):
+        return kl.Spool.entries(self.spool.rejected)
+
+    def fake_zpool(self, lines, code=0):
+        script = os.path.join(self.root, "zpool.py")
+        with open(script, "w") as f:
+            f.write(f"import sys\nsys.stdout.write({lines!r})\nsys.exit({code})\n")
+        self.cfg.zpool = [sys.executable, script]
+
+
+ZED_ENV = {
+    "ZEVENT_CLASS": "resource.fs.zfs.statechange",
+    "ZEVENT_EID": "42",
+    "ZEVENT_TIME_SECS": "1765400000",
+    "ZEVENT_TIME_NSECS": "5",
+    "ZEVENT_POOL": "tank",
+    "ZEVENT_POOL_GUID": "0x1234ABCD",
+    "ZEVENT_VDEV_PATH": "/dev/disk/by-id/test-disk-1",
+    "ZEVENT_VDEV_STATE_STR": "DEGRADED",
+}
+
+
+class Config(unittest.TestCase):
+    def test_http_only_to_loopback(self):
+        base = {"host": "h", "token": TOKEN}
+        kl.Config(dict(base, url="https://kvakk.example.org"))
+        kl.Config(dict(base, url="http://[::1]:8080"))
+        for url in ("http://kvakk.example.org", "http://localhost:8080", "ftp://x",
+                    "https://kvakk.example.org/v1/"):
+            with self.assertRaises(kl.ConfigError, msg=url):
+                kl.Config(dict(base, url=url))
+
+    def test_filesystems_checked(self):
+        base = {"host": "h", "token": TOKEN, "url": "https://kvakk.example.org"}
+        with self.assertRaises(kl.ConfigError):
+            kl.Config(dict(base, filesystems=["/", "/"]))
+        with self.assertRaises(kl.ConfigError):
+            kl.Config(dict(base, filesystems=[f"/m{i}" for i in range(101)]))
+
+
+class Events(unittest.TestCase):
+    def test_zed_event(self):
+        e = kl.zed_event(ZED_ENV)
+        self.assertEqual(e, {
+            "source": "zed", "time": "2025-12-10T20:53:20.000000005Z",
+            "class": "resource.fs.zfs.statechange", "eid": 42, "pool": "tank",
+            "pool_guid": "0x1234ABCD", "vdev_path": "/dev/disk/by-id/test-disk-1",
+            "vdev_state": "DEGRADED",
+        })
+
+    def test_zed_classes_filtered(self):
+        for cls, taken in (("sysevent.fs.zfs.scrub_finish", True),
+                           ("sysevent.fs.zfs.resilver_finish", True),
+                           ("ereport.fs.zfs.checksum", True),
+                           ("sysevent.fs.zfs.pool_import", False),
+                           ("sysevent.fs.zfs.history_event", False),
+                           ("sysevent.fs.zfs.config_sync", False),
+                           ("", False)):
+            got = kl.zed_event(dict(ZED_ENV, ZEVENT_CLASS=cls))
+            self.assertEqual(got is not None, taken, cls)
+
+    def test_zed_empty_fields_left_out_and_eid_required(self):
+        e = kl.zed_event({"ZEVENT_CLASS": "sysevent.fs.zfs.scrub_finish", "ZEVENT_EID": "7",
+                          "ZEVENT_POOL": ""})
+        self.assertEqual(set(e), {"source", "time", "class", "eid"})
+        with self.assertRaises(ValueError):
+            kl.zed_event({"ZEVENT_CLASS": "sysevent.fs.zfs.scrub_finish"})
+
+    def test_smartd_event(self):
+        e = kl.smartd_event({"SMARTD_DEVICE": "/dev/sda", "SMARTD_FAILTYPE": "Health",
+                             "SMARTD_MESSAGE": "Device: /dev/sda, FAILED SMART self-check"})
+        self.assertEqual((e["source"], e["device"], e["failtype"]), ("smartd", "/dev/sda", "Health"))
+        e = kl.smartd_event({"SMARTD_DEVICE": "/dev/sda",
+                             "SMARTD_DEVICESTRING": "/dev/sda [megaraid_disk_01]",
+                             "SMARTD_FAILTYPE": "Temperature", "SMARTD_MESSAGE": "hot"})
+        self.assertEqual(e["device"], "/dev/sda [megaraid_disk_01]")
+
+    def test_timestamp_grammar(self):
+        self.assertRegex(kl.timestamp(), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z$")
+
+
+class Answers(unittest.TestCase):
+    post = json.dumps({"id": "p1", "events": [{}]}).encode()
+    pair = json.dumps({"id": "p2", "events": [{}, {}]}).encode()
+    beat = json.dumps({"id": "h1"}).encode()
+
+    def test_classification(self):
+        ok_events = b'{"ok":true,"id":"p1","new":1,"known":0}'
+        cases = [
+            ("linux", self.post, 200, ok_events, kl.DONE),
+            ("linux", self.post, 200, b'{"ok":true,"id":"other"}', kl.KEEP),
+            ("linux", self.post, 200, b'{"ok":1,"id":"p1"}', kl.KEEP),
+            ("linux", self.post, 200, b"<html>proxy</html>", kl.KEEP),
+            ("linux", self.post, 200, b'{"ok":true,"id":"p1","x":{"a":1,"a":2}}', kl.KEEP),
+            ("linux", self.post, 400, b'{"ok":false,"refused":"bad"}', kl.REJECT),
+            ("linux", self.post, 400, b"Bad Request", kl.KEEP),
+            ("linux", self.post, 400, b'{"ok":false,"refused":3}', kl.KEEP),
+            ("linux", self.post, 413, b'{"ok":false,"refused":"big"}', kl.REJECT),
+            ("linux", self.pair, 413, b'{"ok":false,"refused":"big"}', kl.SPLIT),
+            ("linux", self.post, 401, b"", kl.KEEP),
+            ("linux", self.post, 403, b'{"ok":false,"refused":"x"}', kl.KEEP),
+            ("linux", self.post, 503, b"", kl.KEEP),
+            ("linux", self.post, None, None, kl.KEEP),
+            ("heartbeat", self.beat, 200,
+             b'{"ok":true,"id":"h1","health":"degraded","problems":["x"],"mail_open":[]}', kl.DONE),
+            ("heartbeat", self.beat, 200, b'{"ok":true,"id":"h1"}', kl.KEEP),
+            ("heartbeat", self.beat, 200,
+             b'{"ok":true,"id":"h1","health":"ok","mail_open":["ok"]}', kl.KEEP),
+            ("heartbeat", self.beat, 413, b'{"ok":false,"refused":"big"}', kl.REJECT),
+        ]
+        for endpoint, data, status, answer, want in cases:
+            self.assertEqual(kl.classify(endpoint, data, status, answer), want, (status, answer))
+
+
+class Delivery(Base):
+    def test_hook_sends_and_empties_the_queue(self):
+        kl.hook(self.cfg, kl.zed_event(ZED_ENV))
+        self.assertEqual(self.queued(), [])
+        endpoint, data, auth = self.rx.requests[0]
+        body = json.loads(data)
+        self.assertEqual((endpoint, auth), ("linux", f"Bearer {TOKEN}"))
+        self.assertEqual((body["host"], body["sender"]), ("server-01", kl.SENDER))
+        self.assertEqual(body["events"], [kl.zed_event(ZED_ENV)])
+
+    def test_unacknowledged_stays_and_is_resent_byte_for_byte(self):
+        self.rx.answer = lambda e, b: (502, b"bad gateway")
+        kl.hook(self.cfg, kl.smartd_event({"SMARTD_DEVICE": "/dev/sda",
+                                           "SMARTD_FAILTYPE": "Health", "SMARTD_MESSAGE": "m"}))
+        self.assertEqual(len(self.queued()), 1)
+        self.assertTrue(self.queued()[0].endswith(".linux.tried"))
+        first = self.rx.requests[0][1]
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        kl.deliver(self.cfg, self.spool, self.spool.send_lock(0), 10)
+        self.assertEqual(self.rx.requests[1][1], first)
+        self.assertEqual(self.queued(), [])
+
+    def test_kvakk_refusal_is_rejected_and_counted(self):
+        self.rx.answer = lambda e, b: refused(400) if e == "linux" else stored(e, b["id"])
+        kl.hook(self.cfg, kl.zed_event(ZED_ENV))
+        self.assertEqual((self.queued(), len(self.rejected())), ([], 1))
+        kl.periodic(self.cfg)
+        self.assertEqual(self.rx.bodies("heartbeat")[0]["rejected"], 1)
+
+    def test_split_on_413(self):
+        post = kl.envelope(self.cfg, events=[{"source": "zed", "n": i} for i in range(5)])
+        self.spool.add("linux", kl.encode(post), tried=True)
+        self.rx.answer = lambda e, b: refused(413) if len(b["events"]) > 2 else stored(e, b["id"])
+        kl.deliver(self.cfg, self.spool, self.spool.send_lock(0), 30)
+        self.assertEqual(self.queued(), [])
+        sent = self.rx.bodies()
+        delivered = [x for b in sent[1:] if len(b["events"]) <= 2 for x in b["events"]]
+        self.assertEqual(sorted(x["n"] for x in delivered), list(range(5)))
+        self.assertEqual(len({b["id"] for b in sent}), len(sent))
+
+    def test_split_halves_go_before_younger_posts(self):
+        big = kl.envelope(self.cfg, events=[{"source": "zed", "n": i} for i in range(4)])
+        young = kl.envelope(self.cfg, events=[{"source": "zed", "n": "young"}])
+        self.spool.add("linux", kl.encode(big), tried=True)
+        self.spool.add("linux", kl.encode(young), tried=True)
+        self.rx.answer = lambda e, b: refused(413) if len(b["events"]) > 2 else stored(e, b["id"])
+        kl.deliver(self.cfg, self.spool, self.spool.send_lock(0), 30)
+        order = [[x["n"] for x in b["events"]] for b in self.rx.bodies()]
+        self.assertEqual(order, [[0, 1, 2, 3], [0, 1], [2, 3], ["young"]])
+
+    def test_split_done_again_keeps_a_written_half(self):
+        big = kl.envelope(self.cfg, events=[{"source": "zed", "n": i} for i in range(2)])
+        name = self.spool.add("linux", kl.encode(big), tried=True)
+        seq = name.split(".")[0]
+        self.spool.add("linux", b'{"id":"kept"}', sequence=seq + "a")
+        kl._split(self.spool, name, kl.encode(big))
+        halves = self.queued()
+        self.assertEqual(len(halves), 2)
+        self.assertEqual(self.spool.read(halves[0]), b'{"id":"kept"}')
+
+    def test_a_truncated_answer_keeps_the_post(self):
+        def answer(endpoint, body):
+            status, data = stored(endpoint, body["id"])
+            return status, data, len(data) + 10
+        self.rx.answer = answer
+        kl.hook(self.cfg, kl.zed_event(ZED_ENV))
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_a_dripping_answer_is_cut_off(self):
+        self.rx.drip = 0.5
+        started = time.monotonic()
+        status, _ = kl.send(self.cfg, "linux", b'{"id":"x"}', limit=2)
+        self.assertIsNone(status)
+        self.assertLess(time.monotonic() - started, 4)
+
+    def test_queue_resent_oldest_first_and_stops_at_the_first_kept(self):
+        posts = [kl.envelope(self.cfg, events=[{"source": "zed", "n": i}]) for i in range(3)]
+        for p in posts:
+            self.spool.add("linux", kl.encode(p), tried=True)
+        self.rx.answer = lambda e, b: (503, b"") if b["events"][0]["n"] == 1 else stored(e, b["id"])
+        kl.deliver(self.cfg, self.spool, self.spool.send_lock(0), 30)
+        self.assertEqual([b["events"][0]["n"] for b in self.rx.bodies()], [0, 1])
+        self.assertEqual(len(self.queued()), 2)
+
+    def test_new_fault_goes_before_a_stuck_head(self):
+        stuck = kl.envelope(self.cfg, events=[{"source": "zed", "n": "stuck"}])
+        self.spool.add("linux", kl.encode(stuck), tried=True)
+        self.rx.answer = lambda e, b: ((403, b"") if b["events"][0].get("n") == "stuck"
+                                       else stored(e, b["id"]))
+        kl.hook(self.cfg, kl.zed_event(ZED_ENV))
+        sent = self.rx.bodies()
+        self.assertEqual(sent[0]["events"][0]["class"], "resource.fs.zfs.statechange")
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_a_hook_without_the_lock_leaves_its_post_to_the_holder(self):
+        lock = self.spool.send_lock(0)
+        kl.hook(self.cfg, kl.zed_event(ZED_ENV))
+        self.assertEqual((len(self.rx.requests), len(self.queued())), (0, 1))
+        kl.deliver(self.cfg, self.spool, lock, 10)
+        self.assertEqual((len(self.rx.requests), self.queued()), (1, []))
+
+    def test_handoff_picks_up_a_post_written_during_the_run(self):
+        """A post written while the holder sends gets its first try from the
+        holder after it releases the lock."""
+        written = []
+
+        def answer(endpoint, body):
+            if not written:
+                written.append(self.spool.add(
+                    "linux", kl.encode(kl.envelope(self.cfg, events=[{"source": "zed"}]))))
+            return stored(endpoint, body["id"])
+
+        self.rx.answer = answer
+        kl.hook(self.cfg, kl.zed_event(ZED_ENV))
+        self.assertEqual((len(self.rx.requests), self.queued()), (2, []))
+
+    def test_concurrent_hooks_lose_nothing_and_send_each_once(self):
+        self.rx.delay = 0.05
+        env = dict(os.environ, KVAKK_LINUX_CONFIG=self.write_config())
+        procs = [subprocess.Popen([sys.executable, os.path.join(HERE, "kvakk_linux.py"), "zed"],
+                                  env=dict(env, **dict(ZED_ENV, ZEVENT_EID=str(i))))
+                 for i in range(8)]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=60), 0)
+        # No drain afterwards: the holders' handoff alone must send them all.
+        eids = sorted(b["events"][0]["eid"] for b in self.rx.bodies())
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(sorted(set(eids)), list(range(8)))
+        self.assertEqual(len(eids), 8)
+
+    def write_config(self):
+        path = os.path.join(self.root, "linux.toml")
+        with open(path, "w") as f:
+            f.write(f'url = "{self.cfg.url}"\nhost = "server-01"\ntoken = "{TOKEN}"\n'
+                    f'state = "{self.cfg.state}"\n')
+        return path
+
+    def test_bytes_that_are_not_utf8_are_still_captured(self):
+        env = dict(os.environb, KVAKK_LINUX_CONFIG=self.write_config().encode(),
+                   SMARTD_DEVICE=b"/dev/sdb", SMARTD_FAILTYPE=b"Temperature",
+                   SMARTD_MESSAGE=b"bad \xff byte")
+        r = subprocess.run([sys.executable, os.path.join(HERE, "kvakk_linux.py"), "smartd"],
+                           env=env, stdin=subprocess.DEVNULL, check=False)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.rx.bodies("linux")[0]["events"][0]["message"], "bad " + chr(0xFFFD) + " byte")
+
+    def test_smartd_wrapper_shape_through_main(self):
+        env = dict(os.environ, KVAKK_LINUX_CONFIG=self.write_config(), SMARTD_DEVICE="/dev/sdb",
+                   SMARTD_FAILTYPE="EmailTest", SMARTD_MESSAGE="test")
+        r = subprocess.run([sys.executable, os.path.join(HERE, "kvakk_linux.py"), "smartd"],
+                           env=env, stdin=subprocess.DEVNULL, check=False)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.rx.bodies("linux")[0]["events"][0]["failtype"], "EmailTest")
+
+
+class Heartbeat(Base):
+    def test_fresh_first_then_queue(self):
+        old = kl.envelope(self.cfg, events=[{"source": "zed"}])
+        self.spool.add("linux", kl.encode(old), tried=True)
+        self.fake_zpool("tank\t123\tONLINE\t41\nbackup\t456\tDEGRADED\t85\n")
+        self.assertEqual(kl.periodic(self.cfg), kl.DONE)
+        endpoints = [e for e, _, _ in self.rx.requests]
+        self.assertEqual(endpoints, ["heartbeat", "linux"])
+        hb = self.rx.bodies("heartbeat")[0]
+        self.assertEqual((hb["queue"], hb["rejected"]), (1, 0))
+        self.assertNotIn("defender", hb)
+        self.assertEqual(hb["pools"], [
+            {"name": "tank", "guid": "123", "health": "ONLINE", "used": 41},
+            {"name": "backup", "guid": "456", "health": "DEGRADED", "used": 85}])
+        self.assertEqual(hb["version"], {"reporter": {"name": kl.NAME, "version": kl.VERSION}})
+
+    def test_unacknowledged_heartbeat_is_queued_and_resent(self):
+        self.rx.answer = lambda e, b: (200, b'{"ok":true,"id":"' + b["id"].encode() + b'"}')
+        self.assertEqual(kl.periodic(self.cfg), kl.KEEP)
+        self.assertEqual(len(self.queued()), 1)
+        self.assertTrue(self.queued()[0].endswith(".heartbeat.tried"))
+        first = self.rx.requests[0][1]
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        kl.periodic(self.cfg)
+        self.assertEqual(self.rx.requests[2][1], first)
+        self.assertEqual(self.queued(), [])
+
+    def test_zpool_failure_or_absence_leaves_pools_out(self):
+        self.fake_zpool("", code=1)
+        self.assertNotIn("pools", kl.heartbeat_body(self.cfg, self.spool))
+        self.cfg.zpool = [os.path.join(self.root, "no-such-zpool")]
+        self.assertNotIn("pools", kl.heartbeat_body(self.cfg, self.spool))
+        self.fake_zpool("")
+        self.assertEqual(kl.heartbeat_body(self.cfg, self.spool)["pools"], [])
+
+    def test_bad_pool_lines_left_out(self):
+        self.fake_zpool("a\t1\tONLINE\t50\nb\t2\tONLINE\tx\nc\t3\tONLINE\t101\na\t4\tONLINE\t1\n"
+                        "short\tline\n")
+        names = [p["name"] for p in kl.heartbeat_body(self.cfg, self.spool)["pools"]]
+        self.assertEqual(names, ["a"])
+
+    def test_filesystems_only_when_mounted(self):
+        not_mounted = os.path.join(self.root, "not-a-mount")
+        os.makedirs(not_mounted)
+        self.cfg.filesystems = ["/", not_mounted]
+        fs = kl.heartbeat_body(self.cfg, self.spool)["filesystems"]
+        self.assertEqual([f["mount"] for f in fs], ["/"])
+        self.assertTrue(0 <= fs[0]["used"] <= 100)
+
+
+if __name__ == "__main__":
+    result = unittest.main(exit=False, verbosity=1).result
+    if result.wasSuccessful():
+        print("linux reporter tests ok")
+        sys.exit(0)
+    sys.exit(1)

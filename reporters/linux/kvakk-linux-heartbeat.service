@@ -1,0 +1,8 @@
+[Unit]
+Description=kvakk heartbeat with pools and filesystems, and the queue
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/kvakk-linux/kvakk_linux.py heartbeat

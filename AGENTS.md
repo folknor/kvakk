@@ -46,6 +46,7 @@ src/
   text.rs                                            # every word the owner reads
   publish.rs, subscribe.rs                           # ntfy delivery to the phone
   watcher.rs, watcher/                               # the watcher: probe, judge, state, mail, tuning
+reporters/linux/                                     # the reference Linux reporter: ZED and smartd hooks, heartbeat
 ```
 
 ## Build & run

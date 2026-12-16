@@ -195,6 +195,8 @@ class Local:
         "lab-02": (True, False),
         "mon": (False, None),
         "mon2": (False, None),
+        # The Linux reporter's host (reporters/linux/kvakk_linux.py).
+        "lnx": (False, None),
     }
     # Config accounts are exact DOMAIN\name; the logons below use the fixture domain.
     EXCLUDED = "svc-import"
@@ -765,6 +767,8 @@ def local_cases(k, r):
     r.check(k.wait_journal("refused 4 requests without a known token", max(left, 1)),
             "a line counts the four held back")
 
+    linux_reporter_cases(k, r)
+
     r.start("slow connections: idle headers and a stalled body")
     slow_cases(k, r)
 
@@ -782,6 +786,113 @@ def local_cases(k, r):
     r.check("refused 2 requests without a known token" in tail,
             "the two held back are logged at shutdown")
     r.check("not held" in k.status(), "--status reports the lock free")
+
+
+REPORTER = os.path.join(ROOT, "reporters", "linux", "kvakk_linux.py")
+
+
+def linux_reporter_cases(k, r):
+    """The Linux reporter's own hooks, run as zed, smartd and the timer run
+    them, against this kvakk. A fake zpool stands in for ZFS."""
+    state = os.path.join(k.root, "linux-reporter")
+    zpool_out = os.path.join(k.root, "zpool-out")
+    zpool = os.path.join(k.root, "zpool.py")
+    with open(zpool, "w") as f:
+        f.write(f"import sys\nsys.stdout.write(open({zpool_out!r}).read())\n")
+    config = os.path.join(k.root, "linux.toml")
+    with open(config, "w") as f:
+        f.write(f'url = "http://127.0.0.1:{k.port}"\nhost = "lnx"\n'
+                f'token = "{k.tokens["lnx"]}"\nstate = "{state}"\n'
+                f'zpool = ["{sys.executable}", "{zpool}"]\n')
+
+    def run(mode, **env):
+        e = {"PATH": os.environ.get("PATH", ""), "KVAKK_LINUX_CONFIG": config}
+        e.update(env)
+        return subprocess.run([sys.executable, REPORTER, mode], env=e, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=120, check=False)
+
+    def pools(text):
+        with open(zpool_out, "w") as f:
+            f.write(text)
+
+    def queue_empty():
+        q = os.path.join(state, "queue")
+        return not [n for n in os.listdir(q) if not n.startswith(".")]
+
+    zed = {"ZEVENT_EID": "1", "ZEVENT_TIME_SECS": str(int(time.time())), "ZEVENT_TIME_NSECS": "0",
+           "ZEVENT_POOL": "tank", "ZEVENT_POOL_GUID": "0x5EEDF00D"}
+
+    r.start("linux reporter: a healthy heartbeat is stored and pages nothing")
+    pools("tank\t1111\tONLINE\t40\n")
+    p = run("heartbeat")
+    r.check(p.returncode == 0, f"heartbeat run acknowledged (stderr {p.stderr.strip()!r})")
+    r.check(b'"host":"lnx"' in k.store_bytes() and b'"pools":[{"name":"tank"' in k.store_bytes(),
+            "the store holds the heartbeat with its pools")
+    k.expect_messages(0)
+
+    r.start("linux reporter: zed statechange to DEGRADED pages at critical")
+    p = run("zed", **zed, ZEVENT_CLASS="resource.fs.zfs.statechange",
+            ZEVENT_VDEV_PATH="/dev/disk/by-id/test-disk-1", ZEVENT_VDEV_STATE_STR="DEGRADED")
+    r.check(p.returncode == 0 and queue_empty(), f"posted and dequeued ({p.stderr.strip()!r})")
+    k.expect_messages(1, 5, "rotating_light", contains=["tank", "test-disk-1", "DEGRADED"])
+
+    r.start("linux reporter: the same zed event again is a repeat")
+    p = run("zed", **zed, ZEVENT_CLASS="resource.fs.zfs.statechange",
+            ZEVENT_VDEV_PATH="/dev/disk/by-id/test-disk-1", ZEVENT_VDEV_STATE_STR="DEGRADED")
+    r.check(p.returncode == 0 and queue_empty(), "posted and dequeued")
+    k.expect_messages(0)
+
+    r.start("linux reporter: scrub_finish counts, an unlisted class is never sent")
+    before = len(k.store_bytes())
+    p = run("zed", **dict(zed, ZEVENT_EID="2"), ZEVENT_CLASS="sysevent.fs.zfs.scrub_finish")
+    r.check(p.returncode == 0 and queue_empty(), "scrub_finish posted and dequeued")
+    k.expect_messages(0)
+    mid = len(k.store_bytes())
+    r.check(mid > before, "scrub_finish is stored")
+    run("zed", **dict(zed, ZEVENT_EID="3"), ZEVENT_CLASS="sysevent.fs.zfs.history_event")
+    r.check(len(k.store_bytes()) == mid, "history_event is not posted")
+    k.expect_messages(0)
+
+    r.start("linux reporter: smartd Health pages at critical")
+    p = run("smartd", SMARTD_DEVICE="/dev/sdz", SMARTD_FAILTYPE="Health",
+            SMARTD_MESSAGE="Device: /dev/sdz, FAILED SMART self-check. BACK UP DATA NOW!")
+    r.check(p.returncode == 0 and queue_empty(), "posted and dequeued")
+    k.expect_messages(1, 5, "rotating_light", contains=["/dev/sdz", "FAILED SMART self-check"])
+
+    r.start("linux reporter: a pool at 85 percent warns from the heartbeat")
+    pools("tank\t1111\tONLINE\t85\n")
+    p = run("heartbeat")
+    r.check(p.returncode == 0, "heartbeat run acknowledged")
+    k.expect_messages(1, 4, "warning", contains=["tank"])
+
+    r.start("linux reporter: the pool DEGRADED pages at critical")
+    pools("tank\t1111\tDEGRADED\t85\n")
+    p = run("heartbeat")
+    r.check(p.returncode == 0, "heartbeat run acknowledged")
+    k.expect_messages(1, 5, "rotating_light", contains=["tank"])
+
+    r.start("linux reporter: ONLINE and below warning clears both")
+    pools("tank\t1111\tONLINE\t40\n")
+    p = run("heartbeat")
+    r.check(p.returncode == 0, "heartbeat run acknowledged")
+    msgs = k.expect_messages(1, 3, "white_check_mark", contains=["tank"])
+    r.check(msgs and msgs[0]["message"].count("tank") >= 2, "both rules reported cleared")
+
+    r.start("linux reporter: a post queued while kvakk was unreachable is sent by the next run")
+    wrong = os.path.join(k.root, "linux-wrong.toml")
+    with open(config) as f, open(wrong, "w") as g:
+        g.write(f.read().replace(f":{k.port}\"", f":{free_port()}\""))
+    e = {"PATH": os.environ.get("PATH", ""), "KVAKK_LINUX_CONFIG": wrong,
+         "SMARTD_DEVICE": "/dev/sdy", "SMARTD_FAILTYPE": "Temperature", "SMARTD_MESSAGE": "hot"}
+    subprocess.run([sys.executable, REPORTER, "smartd"], env=e, stdin=subprocess.DEVNULL,
+                   capture_output=True, timeout=120, check=False)
+    r.check(not queue_empty(), "the post stays queued")
+    p = run("heartbeat")
+    r.check(p.returncode == 0 and queue_empty(), "the heartbeat run drains it")
+    # The heartbeat reports the queue as it stood when built (the held post
+    # counted, before the drain), so the contract's queue growing warning
+    # fires beside the SMART one.
+    k.expect_messages(2, 4, "warning", contains=["/dev/sdy", "queue grew from 0 to 1"])
 
 
 def _wait_count(self, needle, count, seconds):

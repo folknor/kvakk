@@ -52,7 +52,7 @@ message = "Handle the store commit result; do not discard it with drop()."
 [[textlint]]
 name = "durable files never cite notes"
 pattern = '\bnotes/'
-paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "README.md", "CHANGELOG.md", "Cargo.toml"]
+paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "reporters/**", "README.md", "CHANGELOG.md", "Cargo.toml"]
 must_scan = ["src/main.rs", "reference/protocol.md", "README.md"]
 message = "notes/ is transient; a durable file carries its own context"
 
@@ -73,7 +73,7 @@ message = "source line numbers drift; cite the file and the symbol instead"
 [[textlint]]
 name = "work-slice labels stay in notes"
 pattern = '\bTE-\d+\b'
-paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "*.md", "*.toml"]
+paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "reporters/**", "*.md", "*.toml"]
 exclude = ["brokkr.toml"]
 must_scan = ["src/main.rs", "reference/protocol.md", "AGENTS.md"]
 message = "a plan's work-slice label means nothing outside notes/; say what the work is"
@@ -83,7 +83,7 @@ message = "a plan's work-slice label means nothing outside notes/; say what the 
 [[textlint]]
 name = "no machine-local paths"
 pattern = '/home/|/Users/'
-paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "*.md", "*.toml"]
+paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "reporters/**", "*.md", "*.toml"]
 exclude = ["brokkr.toml"]
 must_scan = ["src/main.rs", "reference/protocol.md", "README.md"]
 message = "durable files use portable paths; deployment facts live in the owner's operations project"
@@ -161,6 +161,14 @@ message = "read the wall clock through crate::time"
 
 # Every path and section that a durable file cites in reference/, docs/, src/
 # or scripts/ still exists. The script's docstring says what it reads.
+# The reference Linux reporter's tests, against a test receiver on loopback.
+[[script_check]]
+name = "linux-reporter"
+command = "python3 -B reporters/linux/test_kvakk_linux.py"
+expect = "linux reporter tests ok"
+match = "last-line"
+stage = "pre-clippy"
+
 [[script_check]]
 name = "doc-links"
 command = "python3 -B scripts/check_doc_links.py"

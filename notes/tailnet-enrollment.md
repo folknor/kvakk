@@ -32,15 +32,6 @@ Rules for the IDs:
 - IDs are stable: a slice keeps its ID if the order changes, and a new
   slice gets the next unused number. A dropped slice's ID is not reused.
 
-### TE-2: Linux reference hooks
-
-ZED hook, smartd exec hook and the heartbeat's `pools` and
-`filesystems` under `reporters/linux/`, with tests that post to a test
-receiver. The receiver side is built (protocol.md "`POST linux`" and
-"`POST heartbeat`"): the ZED hook sends only the classes listed there,
-since any other is critical. After this a Linux host can be
-enrolled with a token.
-
 ### TE-3: classes in config
 
 Tag-to-class map, owner classes, `class` and `node` on `[[host]]`, optional

@@ -190,6 +190,7 @@ exclude = ["DOMAIN\\svc-account"]   # logons stored only, on every host
 # dedup_window_minutes = 60       # 1 to 1440
 # silent_after_minutes = 15       # 12 to 1440
 # signatures_stale_days = 3       # 1 to 365
+# gap_grace_minutes = 10          # 0 (page at once) to below silent_after_minutes
 
 # [outbox]                       # the phone's replay; optional, defaults shown
 # retain_days = 7                 # 1 to 90
@@ -313,6 +314,17 @@ is the full contract; in short, a sender:
 
 The `/v1/` prefix keeps its meaning; an incompatible contract gets a new
 prefix.
+
+A Linux host reports through the reference reporter in `reporters/linux/`
+(Python 3.11 or later, standard library only): a ZED hook
+(`zed.d/all-kvakk.sh`), a smartd hook (`kvakk-smartd`, with
+`-m <nomailer> -M exec`), and a heartbeat every 5 minutes from
+`kvakk-linux-heartbeat.timer` carrying the host's ZFS pools and the
+filesystems listed in its config. The module's docstring gives the config
+and what each piece needs; configure the host in kvakk with
+`defender = false`. Its tests run in `brokkr check` against a test
+receiver, and `scripts/session.py local` runs the hooks against kvakk
+itself.
 
 ## Compatibility
 

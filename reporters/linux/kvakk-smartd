@@ -1,0 +1,5 @@
+#!/bin/sh
+# smartd's warning hook. In smartd.conf:
+#   DEVICESCAN -a -m <nomailer> -M exec /usr/local/lib/kvakk-linux/kvakk-smartd
+# Adjust the path below to where kvakk_linux.py is installed.
+exec /usr/local/lib/kvakk-linux/kvakk_linux.py smartd

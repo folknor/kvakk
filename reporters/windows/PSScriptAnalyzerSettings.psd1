@@ -5,9 +5,11 @@
 #   helper functions, never exported or run interactively.
 #   Overwriting built-in cmdlets is the stand-in module's whole purpose.
 # No compatibility rules: the newest PowerShell profile PSScriptAnalyzer
-# ships is 7.0, older than the servers' 7.6, and flags what 7.6 has (such as
-# ConvertFrom-Json -DateKind). The tests run the sender under the servers'
-# own PowerShell version instead.
+# ships is 7.0, older than any line the servers run, and it flags what those
+# lines have (such as ConvertFrom-Json -DateKind). Instead, the tests run
+# the sender under a release of an accepted line (powershell-lines.psd1).
+# test/compat.ps1 refuses what the list there names as new or changed since
+# the oldest accepted line, the one the servers run.
 @{
     ExcludeRules = @(
         'PSUseShouldProcessForStateChangingFunctions',

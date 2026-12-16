@@ -58,11 +58,12 @@ stay out of this repository.
 It is PowerShell 7 only, never Windows PowerShell 5.1: the servers run
 the 7.6 LTS line, the task's action is `pwsh.exe` 7, and the script
 starts with `#Requires -Version 7`. Its tests in `brokkr check`
-(`reporters/windows/test_kvakk_sender.py`) therefore run it under that
-same runtime, PowerShell 7.6.11 at `/opt/microsoft/powershell/7/pwsh`,
-with PSScriptAnalyzer 1.25.0; a missing or different version fails the
-gate. Each case runs the script in a fresh process as the task does,
-against a test receiver. Only the Windows-only commands are stood in for
+(`reporters/windows/test_kvakk_sender.py`) run it under the installed
+PowerShell at `/opt/microsoft/powershell/7/pwsh`, which must be a
+release of a line that `reporters/windows/powershell-lines.psd1` accepts,
+with PSScriptAnalyzer 1.25.0. A missing tool, a preview, or a line not
+accepted fails the gate. Each case runs the script in a fresh process as
+the task does, against a test receiver. Only the Windows-only commands are stood in for
 (`reporters/windows/stub/`): Get-WinEvent with raw event XML, and
 Get-CimInstance with Defender's `MSFT_MpComputerStatus` and
 `MSFT_MpThreat`, in the sender's Defender child process too. HTTP, JSON,
@@ -72,6 +73,27 @@ that unlink through strace's signal injection, so the gate also needs
 strace and fails without it. `scripts/session.py local` runs it against
 kvakk itself. It posts with its token to the public endpoint, or with
 none to the tailnet listener (`protocol.md` "The tailnet listener").
+
+The accepted lines are the one the servers run and any newer line
+Microsoft has shipped since. The code must keep to the oldest accepted
+line. When a new line ships, it is added to `powershell-lines.psd1`
+together with what it adds or changes. When the servers move on, the
+oldest line is dropped. A pass on a newer line therefore does not show
+that the code works on the oldest. The `windows-compat` check
+(`reporters/windows/test/compat.ps1`) covers what of that shows in the
+source: it fails on any use, in the sender, its stand-in module or the
+harness's scripts, of a construct the file lists as new or changed since
+the oldest accepted line. It is a static scan of a hand-written list, and
+it has these limits:
+
+- It cannot see a .NET API that only a newer line's runtime has (7.6
+  runs on .NET 10, 7.7 on .NET 11).
+- It cannot see behaviour that differs only at run time.
+- It cannot see indirect use, such as computed names or splatting.
+- It cannot see what nobody has listed.
+
+Those, like every Windows-only path, are left to review and the
+Windows acceptance run.
 
 The operator's deploy reads these files, and every change keeps them as
 it reads them (the gate's `OperatorContract` cases check the first two):

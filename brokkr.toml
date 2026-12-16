@@ -164,8 +164,6 @@ require_live_paths = true
 must_scan = ["src/ledger.rs", "src/watcher.rs"]
 message = "read the wall clock through crate::time"
 
-# Every path and section that a durable file cites in reference/, docs/, src/
-# or scripts/ still exists. The script's docstring says what it reads.
 # The reference Linux reporter's tests, against a test receiver on loopback.
 [[script_check]]
 name = "linux-reporter"
@@ -174,9 +172,10 @@ expect = "linux reporter tests ok"
 match = "last-line"
 stage = "pre-clippy"
 
-# The reference Windows reporter under the servers' own PowerShell, pinned
-# with PSScriptAnalyzer; a missing or other version fails, never skips. The
-# script's docstring says what it needs.
+# The reference Windows reporter under the installed pwsh, which must be a
+# release of a line reporters/windows/powershell-lines.psd1 accepts, with
+# PSScriptAnalyzer pinned; a missing or other version fails, never skips.
+# The script's docstring says what it needs.
 [[script_check]]
 name = "windows-reporter"
 command = "python3 -B reporters/windows/test_kvakk_sender.py"
@@ -184,6 +183,22 @@ expect = "windows reporter tests ok"
 match = "last-line"
 stage = "pre-clippy"
 
+# The Windows reporter's PowerShell kept to the oldest accepted line, the one
+# the servers run: a static scan for what powershell-lines.psd1 lists as new
+# or changed in a newer line. Source only. It cannot see .NET APIs that only
+# a newer runtime has, behaviour that differs only at run time, indirect
+# use, or what nobody has listed. reporters/windows/test/compat.ps1 says
+# what it covers.
+[[script_check]]
+name = "windows-compat"
+command = "/opt/microsoft/powershell/7/pwsh -NoProfile -NonInteractive -File reporters/windows/test/compat.ps1"
+expect = "windows compat ok"
+match = "last-line"
+stage = "pre-clippy"
+note = "compat:"
+
+# Every path and section that a durable file cites in reference/, docs/, src/
+# or scripts/ still exists. The script's docstring says what it reads.
 [[script_check]]
 name = "doc-links"
 command = "python3 -B scripts/check_doc_links.py"

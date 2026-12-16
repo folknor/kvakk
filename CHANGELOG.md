@@ -27,8 +27,8 @@ All notable changes to kvakk are recorded here. The format follows
   config; installing it stays with the operator. New in it: the heartbeat
   `version` (reporter and Tailscale), the optional `run_budget_seconds`,
   and a queued post claimed by an exclusive lock off Windows. Its tests
-  run in `brokkr check` under PowerShell 7.6.11 with PSScriptAnalyzer
-  1.25.0, which the build host now needs.
+  run in `brokkr check` under PowerShell 7 with PSScriptAnalyzer 1.25.0,
+  which the build host now needs.
 - kvakk-sender 3.5.0 posts to the tailnet listener with `"tailnet": true`:
   no token, plain HTTP, no proxy, and for an unpinned node the first
   label of its tailnet name, kept once kvakk stores a post under it. A
@@ -121,6 +121,13 @@ All notable changes to kvakk are recorded here. The format follows
 - Identical lines within one push share one line ending in how many they
   are (` (2x)`), so a change Windows logs twice reads once. Never across
   pushes, and which alerts share a push is unchanged.
+- The Windows reporter's gate accepts any release of the PowerShell lines
+  listed in `reporters/windows/powershell-lines.psd1`, starting with 7.6
+  and 7.7, not one exact version. The new `windows-compat` check fails on any use
+  of what that file lists as new or changed since the oldest accepted
+  line, which is the line the servers run. .NET APIs that only a newer
+  runtime has, and behaviour that differs only at run time, stay outside
+  what it can see.
 
 ### Fixed
 

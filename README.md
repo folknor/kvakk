@@ -333,9 +333,12 @@ The sender is a SYSTEM scheduled task on each Windows server. The
 reference sender is `reporters/windows/kvakk-sender.ps1` (PowerShell 7
 only), with its event trigger query and an example config beside it;
 installing and updating it is the operator's own tooling. Its tests run
-in `brokkr check` under PowerShell 7.6.11 at
-`/opt/microsoft/powershell/7/pwsh` with PSScriptAnalyzer 1.25.0, and fail
-without them. [`reference/protocol.md`](reference/protocol.md)
+in `brokkr check` under the PowerShell at
+`/opt/microsoft/powershell/7/pwsh`, which must be a release of a line
+`reporters/windows/powershell-lines.psd1` accepts, with PSScriptAnalyzer
+1.25.0, and fail without them. A static check keeps the sender to the oldest
+accepted line, the one the servers run.
+[`reference/protocol.md`](reference/protocol.md)
 is the full contract; in short, a sender:
 
 - posts to one fixed `https://<receiver domain>/v1/` base over TLS 1.2 or

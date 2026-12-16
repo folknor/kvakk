@@ -3,20 +3,23 @@
 
 The sender runs as the scheduled task runs it, `pwsh -NoProfile
 -NonInteractive -File kvakk-sender.ps1 -Mode <mode>`, in a fresh process per
-run, under the PowerShell the servers run. Only the Windows-only commands
+run, under the installed pwsh at PWSH. Only the Windows-only commands
 are stood in for: stub/KvakkStub, put on PSModulePath, answers Get-WinEvent
 with raw event XML and Get-CimInstance with CIM-shaped Defender objects, in
 the run and in its Defender child pwsh alike. HTTP, JSON, the queue, the
 state file and the locks are the sender's own. scripts/session.py local
 runs the same script against kvakk itself.
 
-Before any case: pwsh at PWSH must be exactly PWSH_VERSION and
-PSScriptAnalyzer exactly ANALYZER_VERSION; every PowerShell file must parse
-and pass the analyzer with PSScriptAnalyzerSettings.psd1, and strace must
-be able to kill a process at an unlink (the split-kill case). A missing tool
-fails, never skips. Scratch files live under .test-scratch/ at the
-repository root. Prints "windows reporter tests ok" as its last line when
-everything passed.
+Before any case, test/preflight.ps1 checks four things. pwsh at PWSH must
+be a release of a line that powershell-lines.psd1 accepts. PSScriptAnalyzer
+must be exactly ANALYZER_VERSION. Every PowerShell file must parse and pass
+the analyzer with PSScriptAnalyzerSettings.psd1. strace must be able to kill
+a process at an unlink, for the split-kill case. A missing tool fails, never
+skips. The servers run the oldest accepted line, and a pass on a newer one
+says nothing about what that line lacks. The windows-compat script check
+(test/compat.ps1) covers what of that shows in the source. Scratch files
+live under .test-scratch/ at the repository root. Prints "windows reporter
+tests ok" as its last line when everything passed.
 """
 
 import datetime
@@ -36,8 +39,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 SENDER = os.path.join(HERE, "kvakk-sender.ps1")
 STUB = os.path.join(HERE, "stub")
+PREFLIGHT = os.path.join(HERE, "test", "preflight.ps1")
+SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
-PWSH_VERSION = "7.6.11"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
 REPORTER_VERSION = "3.5.0"
@@ -875,29 +879,14 @@ class Subscription(unittest.TestCase):
             (ev(SYSMON, 1, [("ParentImage", "C:\\Windows\\System32\\svchost.exe"),
                             ("OriginalFileName", "pwsh.dll")]), False),
         ]
-        script = r"""
-$ErrorActionPreference = 'Stop'
-$q = [xml][IO.File]::ReadAllText($env:KVAKK_T0)
-$cases = [IO.File]::ReadAllText($env:KVAKK_T1) | ConvertFrom-Json
-foreach ($c in $cases) {
-    $doc = [xml]$c
-    $ch = $doc.Event.System.Channel
-    $hit = $false
-    foreach ($s in $q.QueryList.Query.Select) {
-        if ($s.Path -ceq $ch -and $doc.SelectSingleNode('/' + $s.InnerText.Substring(1).Insert(0, 'Event'))) { $hit = $true }
-    }
-    [Console]::Out.WriteLine($hit.ToString().ToLowerInvariant())
-}
-"""
         root = os.path.join(ROOT, ".test-scratch", f"windows-subscription-{uuid.uuid4().hex}")
         os.makedirs(root)
         try:
             cases_path = os.path.join(root, "cases.json")
             with open(cases_path, "w") as f:
                 json.dump([c for c, _ in cases], f)
-            env = dict(os.environ, NO_COLOR="1", KVAKK_T0=os.path.join(HERE, "subscription.xml"),
-                       KVAKK_T1=cases_path)
-            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
+            env = dict(os.environ, NO_COLOR="1", KVAKK_CASES=cases_path)
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", SUBSCRIPTION],
                                capture_output=True, text=True, timeout=120, check=False, env=env)
         finally:
             shutil.rmtree(root)
@@ -905,36 +894,17 @@ foreach ($c in $cases) {
         self.assertEqual(r.stdout.split(), [str(w).lower() for _, w in cases])
 
 
-PREFLIGHT = r"""
-$ErrorActionPreference = 'Stop'
-$v = $PSVersionTable.PSVersion.ToString()
-if ($v -cne $env:KVAKK_T1) { throw "pwsh is $v, the gate needs exactly $($env:KVAKK_T1)" }
-Import-Module PSScriptAnalyzer -RequiredVersion $env:KVAKK_T2
-$a = (Get-Module PSScriptAnalyzer).Version.ToString()
-if ($a -cne $env:KVAKK_T2) { throw "PSScriptAnalyzer is $a, the gate needs exactly $($env:KVAKK_T2)" }
-$files = @(Get-ChildItem -LiteralPath $env:KVAKK_T0 -Recurse -File -Include *.ps1, *.psm1, *.psd1)
-if ($files.Count -lt 4) { throw "only $($files.Count) PowerShell files found" }
-$bad = 0
-foreach ($f in $files) {
-    $errs = $null; $null = [Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs)
-    foreach ($e in $errs) { "parse: $($f.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $bad++ }
-}
-$found = @(Invoke-ScriptAnalyzer -Path $env:KVAKK_T0 -Recurse -Settings (Join-Path $env:KVAKK_T0 'PSScriptAnalyzerSettings.psd1'))
-foreach ($x in $found) { "analyzer: $($x.ScriptName):$($x.Line): $($x.RuleName): $($x.Message)"; $bad++ }
-if ($bad) { exit 1 }
-"preflight ok $v $a $($files.Count)"
-"""
-
-
 def preflight():
-    """The tools at their pinned versions, every file parsed and analysed.
+    """pwsh of an accepted line, the analyzer at its pinned version, every
+    file parsed and analysed (test/preflight.ps1), and strace able to kill.
     Any failure here fails the gate; nothing is skipped."""
     if not os.access(PWSH, os.X_OK):
-        print(f"{PWSH} not found: install PowerShell {PWSH_VERSION} there")
+        print(f"{PWSH} not found: install a release of a PowerShell line that "
+              "reporters/windows/powershell-lines.psd1 accepts there")
         return False
     env = dict(os.environ, POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
-    env.update(NO_COLOR="1", KVAKK_T0=HERE, KVAKK_T1=PWSH_VERSION, KVAKK_T2=ANALYZER_VERSION)
-    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", PREFLIGHT],
+    env.update(NO_COLOR="1", KVAKK_ANALYZER=ANALYZER_VERSION)
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", PREFLIGHT],
                        capture_output=True, text=True, timeout=600, check=False, env=env)
     lines = r.stdout.strip().splitlines()
     if r.returncode != 0 or not lines or not lines[-1].startswith("preflight ok"):
@@ -945,7 +915,10 @@ def preflight():
 
 def strace_kills():
     """The split-kill case kills the sender at an unlink through strace's
-    signal injection: strace must be on PATH and able to do it here."""
+    signal injection: strace must be on PATH and able to do it here. The
+    probe's victim unlinks by full path, as .NET's File.Delete does; not
+    rm, since uutils rm unlinks relative to the parent directory's fd,
+    which strace's -P filter does not match."""
     root = os.path.join(ROOT, ".test-scratch", f"windows-strace-{uuid.uuid4().hex}")
     os.makedirs(root)
     try:
@@ -953,7 +926,8 @@ def strace_kills():
         open(victim, "w").close()
         try:
             r = subprocess.run([STRACE, "-f", "-qq", "-o", os.devnull, "-P", victim, "-e", "trace=unlink,unlinkat",
-                                "-e", "inject=unlink,unlinkat:signal=KILL", "rm", "-f", victim],
+                                "-e", "inject=unlink,unlinkat:signal=KILL",
+                                sys.executable, "-I", "-c", "import os, sys; os.unlink(sys.argv[1])", victim],
                                capture_output=True, text=True, timeout=60, check=False)
         except FileNotFoundError:
             print("strace not found: the split-kill case needs it on PATH")

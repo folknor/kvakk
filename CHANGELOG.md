@@ -82,6 +82,11 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- One request per connection: every answer but a WebSocket upgrade closes
+  its connection. An idle kept-alive proxy connection no longer ends as a
+  header timeout every minute, so a header timeout in the log now means
+  headers that never arrived. The log's failure counts are per listener,
+  public or tailnet, and count the failures since the last line.
 - An R5 summary pages one ntfy priority below the alert it counts
   repeats of: a critical's summary is priority 4, no longer 5.
 - Digest lines read like alert lines: one fact per line, no full stops,

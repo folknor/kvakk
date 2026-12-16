@@ -28,6 +28,10 @@ Points cited as R1 and so on are the numbered receiver requirements in
   proxy limit tightened somewhat does not strand them.
 - Clients bound every request: 30 seconds for the whole request is the
   recommended value.
+- kvakk serves one request per connection: every answer but a WebSocket
+  upgrade carries `Connection: close` and the connection ends with it.
+  A client opens a new connection for each post. Behind the proxy this
+  concerns only the proxy's hop to kvakk.
 - kvakk's own bounds: a request's headers must arrive within 30 seconds.
   From then on one 15-second deadline covers kvakk's waits: for room to
   buffer the body, for the body itself, for room in the store's queue, and

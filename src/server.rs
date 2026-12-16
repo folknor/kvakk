@@ -455,7 +455,7 @@ async fn connection(
             let mut response = ingest
                 .handle(req, &flag, listener)
                 .await
-                .inspect_err(|error| drops.service(error))?;
+                .inspect_err(|error| drops.on(listener).service(error))?;
             let is_stream = flag.load(Ordering::Relaxed);
             if is_stream {
                 response
@@ -499,25 +499,56 @@ async fn connection(
         result = conn.as_mut() => result,
     };
     if let Err(error) = result {
-        drops.hyper(&error);
+        drops.on(listener).hyper(&error);
     }
 }
 
+/// One request per connection: keep-alive is off, so every ordinary answer
+/// carries `Connection: close` and the connection ends with it. Hyper's
+/// header-read timer also runs while a kept-alive connection waits for its
+/// next request, and Caddy holds an idle upstream connection longer than
+/// [`HEADER_READ`], so with keep-alive every quiet pooled connection ended
+/// as a header timeout. Now a header timeout is only a connection whose
+/// first request's headers never completed. A `101` upgrade is exempt from
+/// the close in hyper, so the WebSocket handoff is unaffected.
 fn http1_builder(header_read_timeout: Duration) -> http1::Builder {
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
+        .keep_alive(false)
         .header_read_timeout(header_read_timeout);
     builder
 }
 
 /// Connection failures are routine behind a public proxy. Report aggregate
-/// counts to the daemon log without emitting a record per connection. They
-/// reach neither heartbeat health nor the digest (protocol.md, "The answer
-/// carries kvakk's health"): Caddy resetting idle connections would make
-/// either noise, and a dropped post stays queued on its sender.
+/// counts to the daemon log without emitting a record per connection, per
+/// listener: the public one's peer is always Caddy, so the listener is what
+/// says where to look. They reach neither heartbeat health nor the digest
+/// (protocol.md, "The answer carries kvakk's health"), and a dropped post
+/// stays queued on its sender. Each line counts the failures since the
+/// last one; counts are reset as they are logged.
 #[derive(Default)]
 struct DropCounts {
+    public: Counts,
+    tailnet: Counts,
+}
+
+impl DropCounts {
+    const fn on(&self, listener: Listener) -> &Counts {
+        match listener {
+            Listener::Public => &self.public,
+            Listener::Tailnet(_) => &self.tailnet,
+        }
+    }
+
+    fn flush(&self) {
+        self.public.flush("public");
+        self.tailnet.flush("tailnet");
+    }
+}
+
+#[derive(Default)]
+struct Counts {
     header_timeout: AtomicU64,
     reset: AtomicU64,
     incomplete: AtomicU64,
@@ -526,7 +557,7 @@ struct DropCounts {
     other: AtomicU64,
 }
 
-impl DropCounts {
+impl Counts {
     fn service(&self, error: &Dropped) {
         let count = match error {
             Dropped::BodyTimeout => &self.body_timeout,
@@ -554,7 +585,7 @@ impl DropCounts {
         count.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn flush(&self) {
+    fn flush(&self, listener: &str) {
         let header_timeout = self.header_timeout.swap(0, Ordering::Relaxed);
         let reset = self.reset.swap(0, Ordering::Relaxed);
         let incomplete = self.incomplete.swap(0, Ordering::Relaxed);
@@ -572,7 +603,7 @@ impl DropCounts {
         {
             log::warning!(
                 "ingress",
-                "HTTP failures: {header_timeout} header timeouts, {reset} resets, {incomplete} incomplete messages, {body_timeout} body timeouts, {body_read} body read failures, {other} other"
+                "HTTP failures on the {listener} listener since the last report: {header_timeout} header timeouts, {reset} resets, {incomplete} incomplete messages, {body_timeout} body timeouts, {body_read} body read failures, {other} other"
             );
         }
     }
@@ -624,7 +655,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn header_timeout_closes_an_idle_keep_alive_connection() {
+    async fn a_keep_alive_request_is_answered_and_closed() {
         let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await {
             Ok(listener) => listener,
             Err(error) => panic!("cannot bind test listener: {error}"),
@@ -676,17 +707,102 @@ mod tests {
             Ok(Err(error)) => panic!("test client failed: {error}"),
             Err(error) => panic!("test client task failed: {error}"),
         };
-        // The client must stay connected and silent: dropping it would end the
-        // connection with a clean EOF instead of exercising the timeout.
-        let (response, client) = response;
+        // The client stays connected and silent: under keep-alive the server
+        // would wait for a next request until its header timer fired.
+        let (response, mut client) = response;
         assert!(response.starts_with(b"HTTP/1.1 200"));
+        let headers = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(headers.contains("connection: close"), "{headers}");
 
         match tokio::time::timeout(Duration::from_secs(1), server).await {
-            Ok(Ok(Err(error))) => assert!(error.is_timeout()),
-            Ok(Ok(Ok(()))) => panic!("connection ended without a header timeout"),
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => panic!("connection ended with an error: {error}"),
             Ok(Err(error)) => panic!("test server task failed: {error}"),
-            Err(_) => panic!("idle keep-alive connection did not time out"),
+            Err(_) => panic!("the answered connection was not closed"),
         }
+        let eof = tokio::task::spawn_blocking(move || client.read(&mut [0; 1]))
+            .await
+            .expect("client task");
+        assert!(matches!(eof, Ok(0)), "{eof:?}");
+    }
+
+    /// With keep-alive off, a WebSocket upgrade still hands the connection
+    /// over: the 101 does not close it, and the first frame (the `open`
+    /// event, unmasked text) arrives on the same socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_websocket_upgrade_survives_one_request_connections() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (ingest, _rx, stop) = fixture("server-websocket", 4);
+        let (address, serving) = start(ingest, stop.subscribe(), DRAIN).await;
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let request = format!(
+            "GET /alerts/ws HTTP/1.1\r\nHost: kvakk\r\nAuthorization: Bearer {}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            crate::ingest::tests::ntfy_token()
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write upgrade");
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.expect("read answer"));
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            assert!(head.starts_with("http/1.1 101"), "{head}");
+            assert!(!head.contains("connection: close"), "{head}");
+            stream.read_u8().await.expect("first frame")
+        })
+        .await
+        .expect("no frame after the upgrade");
+        assert_eq!(frame, 0x81, "a final text frame");
+        stop.send_replace(true);
+        drop(stream);
+        drop(tokio::time::timeout(Duration::from_secs(10), serving).await);
+    }
+
+    /// Headers that never complete on a fresh connection still end it as a
+    /// header timeout, counted on its listener.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incomplete_headers_count_as_a_header_timeout() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let drops = Arc::new(DropCounts::default());
+        let counted = Arc::clone(&drops);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let service = service_fn(|_: Request<Incoming>| async {
+                Ok::<_, Infallible>(hyper::Response::new(
+                    http_body_util::Full::new(Bytes::new()),
+                ))
+            });
+            if let Err(error) = http1_builder(Duration::from_millis(25))
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                counted.on(Listener::Public).hyper(&error);
+            }
+        });
+        let client = tokio::task::spawn_blocking(move || -> io::Result<std::net::TcpStream> {
+            let mut client = std::net::TcpStream::connect(address)?;
+            client.write_all(b"POST /v1/heartbeat HTTP/1.1\r\nHost: localhost\r\n")?;
+            Ok(client)
+        })
+        .await
+        .expect("client task")
+        .expect("client");
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("the stalled connection did not time out")
+            .expect("server task");
+        assert_eq!(drops.public.header_timeout.load(Ordering::Relaxed), 1);
+        assert_eq!(drops.tailnet.header_timeout.load(Ordering::Relaxed), 0);
         drop(client);
     }
 

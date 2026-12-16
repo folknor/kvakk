@@ -330,10 +330,18 @@ fn window_text(w: &Window) -> String {
 /// A clearing. The count covers the window still open at the clearing
 /// only, never the whole episode: earlier windows had their own summaries.
 fn cleared_text(c: &Clearing) -> String {
-    let what = key_text(c.key.subject(), c.key.what());
+    // A channel the sender could not read, shown read again in a pass
+    // after its latest failure (crate::ledger).
+    let what = match c.key.what().unreadable_channel() {
+        Some(channel) => format!("readable again: {}", shown(channel)),
+        None => format!(
+            "cleared in current state: {}",
+            key_text(c.key.subject(), c.key.what())
+        ),
+    };
     match c.held.map_or(0, |h| h.count) {
-        0 => format!("cleared in current state: {what}"),
-        n => format!("cleared in current state: {what} ({n} more observations in this window)"),
+        0 => what,
+        n => format!("{what} ({n} more observations in this window)"),
     }
 }
 
@@ -1288,6 +1296,21 @@ mod tests {
             held: None,
         };
         assert_eq!(cleared_text(&lapsed), plain);
+        let channel = Clearing {
+            key: Key::new(
+                Principal::Host("qa".to_owned()),
+                What::unreadable("Application".to_owned()).expect("gap key"),
+            ),
+            held: Some(Held {
+                start: 0,
+                deadline: TICKS_PER_HOUR,
+                count: 3,
+            }),
+        };
+        assert_eq!(
+            cleared_text(&channel),
+            "readable again: \"Application\" (3 more observations in this window)"
+        );
     }
 
     #[test]

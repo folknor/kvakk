@@ -375,7 +375,29 @@ kvakk alerts both at critical: a gap is the situation in which a detection
 could have been missed. A gap that coincides with a log-cleared event for
 that channel is still a gap, alerted on its own: events may have been
 cleared before the sender read them, and whatever backup the clear made,
-if any, is then the only copy.
+if any, is then the only copy. Neither is ever held back or folded into
+another event: a channel unreadable while Defender updates its own
+platform still pages, because the update's 5007s are in that same
+channel and reach kvakk only after it is readable again.
+
+The sender reports id 2 on every pass that fails to read the channel,
+not only the first, so R5 summarises a failure that goes on at critical,
+once per window. An id 2 naming a channel opens an episode, as a live
+state rule's alert does (see "State rules (R3)"): it ends when a fresh
+heartbeat that becomes current carries, in `read`, a time for that
+channel strictly later than the `time` of the latest id 2 stored for it
+from that host. kvakk then says "readable again" for the channel, at
+the priority of the "back" message, with any repeats the ending window
+counted, and a later id 2 pages at once. Both times are the sender's
+own; a sender clock stepped back can delay or bring forward that ending,
+the same tradeoff as current state's. A `read` that is not an object of
+channel names to times is judged as absent and raises no alert of its
+own: such a heartbeat ends nothing, which only keeps an episode open.
+An id 2 with no `channel`, and an id 1, have no episode: an id 1 means
+records may be lost, which no later read undoes. A channel the sender
+stops reading keeps its episode open and is never called readable. An
+id 2 stored before kvakk knew `read` has its episode open too, and the
+first heartbeat showing a later read of its channel ends it.
 
 ### Logons
 
@@ -934,6 +956,7 @@ mail rules below.
 | `rejected` | integer | Posts in the `rejected` folder; 0 from the watcher |
 | `mail` | string, optional | The watcher's mail path: `ok` (a send succeeded), `check-ok` (only a check has), `check-failed` (its check of connect, TLS, login and NOOP failed) or `send-failed` (a send failed); absent from Windows senders |
 | `mail_failed` | array, optional | The watcher's failures not yet acknowledged: `check-failed` and `send-failed`, each at most once; absent or empty when none, and from Windows senders |
+| `read` | object, optional | Windows senders: each channel the sender has read in a complete collection pass without a read error, to the time (sender clock) that pass finished; see "Collection gaps". A channel whose reads keep failing keeps its old time. Absent from the watcher |
 | `defender` | object, optional | Absent on a host without Defender (the watcher) |
 | `defender.realtime` | bool | `Get-MpComputerStatus` `RealTimeProtectionEnabled` |
 | `defender.behavior` | bool | `BehaviorMonitorEnabled` |

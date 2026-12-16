@@ -307,7 +307,7 @@ pub(crate) fn classify(
 const THREAT_MAX_BYTES: usize = 1024;
 const THREAT_HASH_PREFIX: &str = "sha256:";
 
-fn bounded_threat(threat: String) -> String {
+pub(crate) fn bounded_threat(threat: String) -> String {
     // Reserve the hash prefix even for raw sender values, so a literal
     // cannot occupy the same bucket as a shortened threat.
     if threat.len() > THREAT_MAX_BYTES || threat.starts_with(THREAT_HASH_PREFIX) {

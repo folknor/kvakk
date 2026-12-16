@@ -39,6 +39,14 @@
 //! are never closed by recovery, so an old sample can neither hide nor be
 //! hidden by a live relapse.
 //!
+//! One event key has an episode too: `kvakk-sender` 2, the sender's report
+//! that it could not read a named channel. It ends when a fresh heartbeat
+//! that becomes current shows, in `read`, a complete pass of that channel
+//! later than the latest stored report (`reference/protocol.md`,
+//! "Collection gaps"), and is then reported "readable again". Episodes are
+//! derived by replay, not stored, so a report stored before this rule has
+//! its episode open too, and the first such heartbeat ends it.
+//!
 //! Episodes, like windows, are keyed by host name and outlive a host's
 //! removal from the config: a name enrolled again is the same name to the
 //! owner, and its first current heartbeat that shows the condition gone
@@ -214,9 +222,12 @@ impl Default for Windows {
 }
 
 /// Whether alerting on `key` begins an episode: a live state rule that a
-/// heartbeat can show to be over.
+/// heartbeat can show to be over, or a sender's report that it could not
+/// read a named channel, which a heartbeat's `read` evidence shows to be
+/// over ([`crate::ledger`]).
 fn episodic(key: &Key) -> bool {
     matches!(key.what(), What::State { rule, live: true } if rule.recovers())
+        || key.what().unreadable_channel().is_some()
 }
 
 /// A frame's arrival and checked edits: each key it touches, with the

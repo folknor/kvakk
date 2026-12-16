@@ -34,9 +34,9 @@ pub(crate) struct Frame {
 pub(crate) struct Dedup {
     /// One per distinct key among the frame's alerts.
     pub(crate) marks: Vec<Mark>,
-    /// Live state episodes this frame's recovery evidence ended (a fresh,
-    /// current heartbeat showing a condition gone), in rule order, applied
-    /// before `marks`.
+    /// Episodes this frame's recovery evidence ended (a fresh, current
+    /// heartbeat showing a live state rule's condition gone, or a channel
+    /// read again), state rules first, applied before `marks`.
     pub(crate) cleared: Vec<Clearing>,
 }
 
@@ -144,6 +144,46 @@ pub(crate) enum What {
         endpoint: Endpoint,
         claim: Option<[u8; 32]>,
     },
+}
+
+/// The sender event that reports a channel it could not read
+/// (`kvakk-sender` 2): the one event key with an episode
+/// ([`crate::dedup`]), ended by a heartbeat's `read` evidence.
+const UNREADABLE_ID: u64 = 2;
+
+impl What {
+    /// The key of `kvakk-sender` 2 for the channel whose stored threat is
+    /// `channel` (as classification bounded it).
+    pub(crate) fn unreadable(channel: String) -> Option<Self> {
+        Some(Self::Event {
+            kind: AlertKind::new(Kind::CollectionGap)?,
+            channel: crate::contract::channels::SENDER.to_owned(),
+            provider: crate::contract::channels::SENDER.to_owned(),
+            id: UNREADABLE_ID,
+            threat: Some(channel),
+        })
+    }
+
+    /// The channel (its stored threat) if this is the key of a
+    /// `kvakk-sender` 2 naming one; a 2 with no `channel` has no episode,
+    /// since no heartbeat evidence can name it.
+    pub(crate) fn unreadable_channel(&self) -> Option<&str> {
+        match self {
+            Self::Event {
+                kind,
+                channel,
+                provider,
+                id: UNREADABLE_ID,
+                threat: Some(t),
+            } if kind.kind() == Kind::CollectionGap
+                && channel == crate::contract::channels::SENDER
+                && provider == crate::contract::channels::SENDER =>
+            {
+                Some(t)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A claimed host name in a host refusal.

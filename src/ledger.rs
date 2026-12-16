@@ -219,6 +219,17 @@ pub(crate) struct Index {
     /// one whose threat is here is a rewrite seen before (owner's ruling,
     /// 2026-12-15). It grows with distinct rules and hashes, like `events`.
     ipban: HashMap<String, HashSet<String>>,
+    /// Per (host, channel as stored threat), the latest `time` of any
+    /// stored new `kvakk-sender` 2, read from the stored body. A heartbeat
+    /// ends that channel's gap episode only with a `read` time strictly
+    /// later, so a pass that finished before the failure, whatever its
+    /// heartbeat's `sent`, never calls the channel readable again. Raw
+    /// sender times on both sides: a sender clock stepped back can delay
+    /// or advance a clearing, the same inversion [`Self::becomes_current`]
+    /// accepts. Never capped, since a rewritten failure time would make an
+    /// older pass look newer. It grows with distinct channels a host
+    /// failed to read.
+    unreadable: HashMap<(String, String), Ticks>,
     /// Each host's current heartbeat (the contract's "current state"): the
     /// fresh one with the latest `sent`, the later in the store among
     /// equals.
@@ -272,6 +283,7 @@ impl Index {
             ids: HashSet::new(),
             events: HashMap::new(),
             ipban: HashMap::new(),
+            unreadable: HashMap::new(),
             current: HashMap::new(),
             deadman: Deadman::new(timing.silent_after),
             windows: Windows::new(timing.dedup_window),
@@ -363,6 +375,13 @@ impl Index {
                             {
                                 ipban.insert(threat.to_owned());
                             }
+                        }
+                        for (channel, at) in unreadable_reports(verdicts, &p.body) {
+                            let latest = self
+                                .unreadable
+                                .entry((p.host.clone(), channel))
+                                .or_insert(at);
+                            *latest = (*latest).max(at);
                         }
                     }
                     // The stored decision, never decided again.
@@ -460,14 +479,20 @@ impl Index {
                         Some(sample),
                     ) => {
                         let has_queue_baseline = self.current_at(&host, arrival).is_some();
-                        rules::recovered(sample, findings, has_queue_baseline)
+                        let states = rules::recovered(sample, findings, has_queue_baseline)
                             .into_iter()
-                            .map(|rule| {
-                                Key::new(
-                                    Principal::Host(host.clone()),
-                                    What::State { rule, live: true },
-                                )
-                            })
+                            .map(|rule| What::State { rule, live: true });
+                        // A channel read in a complete pass that finished
+                        // after its latest reported failure.
+                        let channels = a.read.iter().filter_map(|(channel, at)| {
+                            let failed = self.unreadable.get(&(host.clone(), channel.clone()))?;
+                            (at > failed)
+                                .then(|| What::unreadable(channel.clone()))
+                                .flatten()
+                        });
+                        states
+                            .chain(channels)
+                            .map(|what| Key::new(Principal::Host(host.clone()), what))
                             .collect()
                     }
                     _ => Vec::new(),
@@ -568,6 +593,46 @@ fn ipban_threat(f: &EventFacts) -> Option<&str> {
     matches!(f.kind, Kind::IpBanRuleChanged | Kind::IpBanRewrite)
         .then_some(f.threat.as_deref())
         .flatten()
+}
+
+/// Each new `kvakk-sender` 2 naming a channel, as (its stored threat, its
+/// `time` from the stored body). Content checked the `time` at commit, so
+/// a stored body always has it; the body is parsed only when a post holds
+/// such a report.
+fn unreadable_reports(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)> {
+    let reports: Vec<(usize, &str)> = verdicts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| match v {
+            Verdict::New(f) => {
+                let what = rules::AlertKind::new(f.kind).map(|kind| What::Event {
+                    kind,
+                    channel: f.channel.clone(),
+                    provider: f.provider.clone(),
+                    id: f.id,
+                    threat: f.threat.clone(),
+                })?;
+                what.unreadable_channel()?;
+                Some((i, f.threat.as_deref()?))
+            }
+            _ => None,
+        })
+        .collect();
+    if reports.is_empty() {
+        return Vec::new();
+    }
+    let events = rules::event_list(body);
+    reports
+        .into_iter()
+        .filter_map(|(i, channel)| {
+            let at = events
+                .get(i)?
+                .get("time")
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::time::parse)?;
+            Some((channel.to_owned(), at))
+        })
+        .collect()
 }
 
 /// The answer a stored post got, and every exact resend of it gets.
@@ -1366,6 +1431,7 @@ mod tests {
             findings: Vec::new(),
             events: Vec::new(),
             sample: None,
+            read: Vec::new(),
         });
         let again = w.post(
             "qa".to_owned(),
@@ -1804,6 +1870,58 @@ mod tests {
                 .any(|a| a.text.contains("1 more observations")),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn a_later_complete_read_ends_an_unreadable_channel_and_a_relapse_pages() {
+        let (mut w, d) = writer("ledger-unreadable");
+        let channel = crate::contract::channels::DEFENDER_CHANNEL;
+        let gap = |id: &str, time: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","events":[{{"channel":"kvakk-sender","provider":"kvakk-sender","id":2,"record":0,"time":"{time}","level":1,"fields":[["channel","{channel}"],["error","denied"]]}}]}}"#,
+                now_text(0)
+            )
+        };
+        let beat = |id: &str, read: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0{read}}}"#,
+                now_text(0)
+            )
+        };
+        let read = |minute: u32| format!(r#","read":{{"{channel}":"2026-12-14T11:{minute}:00Z"}}"#);
+        send(&mut w, Endpoint::Events, &gap("g1", "2026-12-14T11:50:00Z"));
+        // A pass that finished before the failure, and no evidence at all.
+        send(&mut w, Endpoint::Heartbeat, &beat("h1", &read(40)));
+        send(&mut w, Endpoint::Heartbeat, &beat("h2", ""));
+        // A pass after it.
+        send(&mut w, Endpoint::Heartbeat, &beat("h3", &read(55)));
+        send(&mut w, Endpoint::Heartbeat, &beat("h4", &read(55)));
+        send(&mut w, Endpoint::Events, &gap("g2", "2026-12-14T11:58:00Z"));
+        drop(w);
+        // The failure time is rebuilt by replay.
+        let mut w = reopen(&d);
+        send(&mut w, Endpoint::Heartbeat, &beat("h5", &read(56)));
+        send(&mut w, Endpoint::Heartbeat, &beat("h6", &read(59)));
+        drop(w);
+        let f = frames(&d);
+        let cleared: Vec<usize> = f.iter().map(|x| x.dedup.cleared.len()).collect();
+        assert_eq!(cleared, vec![0, 0, 0, 1, 0, 0, 0, 1]);
+        let readable = |x: &Frame| {
+            crate::text::alerts(x)
+                .iter()
+                .filter(|a| a.text.contains("readable again"))
+                .count()
+        };
+        assert_eq!(readable(&f[3]), 1);
+        let gaps = |x: &Frame| {
+            crate::text::alerts(x)
+                .iter()
+                .filter(|a| a.key.is_some() && a.text.contains("could not be read"))
+                .count()
+        };
+        // The relapse after the clearing pages at once.
+        assert_eq!(gaps(&f[0]), 1);
+        assert_eq!(gaps(&f[5]), 1);
     }
 
     #[test]

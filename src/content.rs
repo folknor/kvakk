@@ -138,6 +138,12 @@ pub(crate) struct Accepted {
     pub(crate) events: Vec<Option<EventFacts>>,
     /// For `heartbeat`: its values, each read on its own.
     pub(crate) sample: Option<Sample>,
+    /// For `heartbeat`: its `read`, each channel (bounded as a collection
+    /// gap's stored threat is, so it compares with one) and the time its
+    /// last complete pass without a read error finished. Empty when absent
+    /// or malformed: such a heartbeat ends no gap, and nothing else reads
+    /// it, so a malformed one is no contract finding.
+    pub(crate) read: Vec<(String, Ticks)>,
 }
 
 /// Reads the envelope and, if it holds, the content.
@@ -174,11 +180,13 @@ pub(crate) fn prepare(
         findings: Vec::new(),
         events: Vec::new(),
         sample: None,
+        read: Vec::new(),
     };
     match endpoint {
         Endpoint::Events => events(body, &mut accepted, rules),
         Endpoint::Heartbeat => {
             accepted.sample = Some(heartbeat(body, &mut accepted.findings));
+            accepted.read = body.get("read").and_then(read).unwrap_or_default();
         }
     }
     Prepared::Accepted(accepted)
@@ -330,6 +338,20 @@ fn mail_failed(v: &Value) -> Option<MailFailed> {
         }
     }
     Some(out)
+}
+
+/// `read`: an object from channel name to a `time`; anything else is
+/// malformed as a whole and judged as absent. An empty name has no gap
+/// episode to end and is skipped.
+fn read(v: &Value) -> Option<Vec<(String, Ticks)>> {
+    v.as_object()?
+        .iter()
+        .filter(|(channel, _)| !channel.is_empty())
+        .map(|(channel, t)| {
+            let at = t.as_str().and_then(time::parse)?;
+            Some((rules::bounded_threat(channel.clone()), at))
+        })
+        .collect()
 }
 
 /// Either `error` alone (of the known fields) or all five state fields;

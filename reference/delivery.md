@@ -85,7 +85,12 @@ never grouped, so every logon is a notification; each counts against the
 retention's message limit like any other. Which alerts share a message is
 fixed by those counts and the stored decisions alone, never by how long
 the text is, so a later kvakk that words an alert differently publishes it
-under the same id.
+under the same id. Within one message, alerts whose lines are identical
+(same severity, same text, compared before any cut) share one line ending
+in how many they are (` (2x)`), at the first one's place: Windows can log
+two events for one change whose lines read the same. Only lines within a
+message merge, never across messages or posts, and merging changes no
+message's alerts or id.
 
 A message's title is the host's name and its worst severity (`db:
 critical`), or for a logon `db: logon`. Each alert is one line saying what

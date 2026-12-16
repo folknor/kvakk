@@ -17,6 +17,12 @@ All notable changes to kvakk are recorded here. The format follows
   new optional `[storage]` table, until a current heartbeat shows it below
   the warning level. `version` is stored and not yet read.
 
+### Changed
+
+- Identical lines within one push share one line ending in how many they
+  are (` (2x)`), so a change Windows logs twice reads once. Never across
+  pushes, and which alerts share a push is unchanged.
+
 ## [1.1.0] - 2026-12-16
 
 Quieter pushes after the first days in production, alert history for the

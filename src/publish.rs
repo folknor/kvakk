@@ -7,6 +7,8 @@
 //! function of those stored decisions alone: which alerts a frame shows,
 //! in [`text::alerts`] order, grouped by the host they are about in order
 //! of first appearance, cut into publications of at most [`PER`] alerts.
+//! Within one publication, alerts whose lines are identical share one line
+//! ending in how many they are ([`merged`]); that changes no membership.
 //! Membership is fixed by counts, never by rendered length, so a later
 //! kvakk that words an alert differently still puts it under the same id.
 //! A digest is one publication per host plus one for kvakk itself, cut the
@@ -103,16 +105,42 @@ const TITLE_ROOM: usize = 1024;
 const _: () = assert!(6 * (PER * (LINE_MAX + 1) + TITLE_ROOM) + 256 <= POLL_BYTES);
 
 /// `line` cut to [`LINE_MAX`] bytes at a character boundary, with [`CUT`].
-fn capped(mut line: String) -> String {
-    if line.len() > LINE_MAX {
-        let mut end = LINE_MAX - CUT.len();
+fn capped(line: String) -> String {
+    capped_with(line, "")
+}
+
+/// `line` with `suffix` after it, the line cut (with [`CUT`]) so that the
+/// whole stays within [`LINE_MAX`] bytes and the suffix is never cut.
+fn capped_with(mut line: String, suffix: &str) -> String {
+    let room = LINE_MAX - suffix.len();
+    if line.len() > room {
+        let mut end = room - CUT.len();
         while !line.is_char_boundary(end) {
             end -= 1;
         }
         line.truncate(end);
         line.push_str(CUT);
     }
+    line.push_str(suffix);
     line
+}
+
+/// A message's alerts with identical lines merged: each distinct
+/// (severity, text), compared whole before any cut, at its first
+/// appearance with how many alerts share it. Only within one message, so
+/// which alerts share a message, and its id, never depend on the wording.
+fn merged(chunk: &[text::Alert]) -> Vec<(&text::Alert, usize)> {
+    let mut out: Vec<(&text::Alert, usize)> = Vec::new();
+    for a in chunk {
+        match out
+            .iter_mut()
+            .find(|(b, _)| b.severity == a.severity && b.text == a.text)
+        {
+            Some((_, n)) => *n += 1,
+            None => out.push((a, 1)),
+        }
+    }
+    out
 }
 
 /// How long publications stay for replay by default.
@@ -489,9 +517,12 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
             // The title and the ntfy priority already say the severity; a
             // line repeats it only where the message mixes severities.
             let mixed = chunk.iter().any(|a| a.severity != worst);
-            let lines: Vec<String> = chunk
-                .iter()
-                .map(|a| capped(if mixed { a.line() } else { a.text.clone() }))
+            let lines: Vec<String> = merged(chunk)
+                .into_iter()
+                .map(|(a, n)| {
+                    let text = if mixed { a.line() } else { a.text.clone() };
+                    capped_with(text, &text::repeated(n))
+                })
                 .collect();
             out.push(draft(
                 key.clone(),
@@ -1267,6 +1298,52 @@ mod tests {
             !publication.message.contains("critical: "),
             "{publication:?}"
         );
+    }
+
+    #[test]
+    fn identical_lines_in_one_message_share_a_line() {
+        use crate::record::Principal;
+
+        let alert = |severity, text: &str| text::Alert {
+            severity,
+            subject: Principal::Host("qa".to_owned()),
+            seq: 1,
+            event: None,
+            text: text.to_owned(),
+            key: None,
+            alone: false,
+        };
+        let chunk = [
+            alert(Severity::Warning, "rule a"),
+            alert(Severity::Warning, "rule b"),
+            alert(Severity::Warning, "rule a"),
+            alert(Severity::Critical, "rule a"),
+            alert(Severity::Warning, "rule b"),
+            alert(Severity::Warning, "rule a"),
+        ];
+        let m: Vec<(&str, Severity, usize)> = merged(&chunk)
+            .into_iter()
+            .map(|(a, n)| (a.text.as_str(), a.severity, n))
+            .collect();
+        assert_eq!(
+            m,
+            vec![
+                ("rule a", Severity::Warning, 3),
+                ("rule b", Severity::Warning, 2),
+                ("rule a", Severity::Critical, 1),
+            ]
+        );
+        assert_eq!(text::repeated(1), "");
+        assert_eq!(text::repeated(3), " (3x)");
+
+        // The count is never cut, and the line stays within the bound.
+        let long = capped_with("a".repeat(LINE_MAX), " (2x)");
+        assert!(long.len() <= LINE_MAX);
+        assert!(long.ends_with(&format!("{CUT} (2x)")));
+        // Lines that differ only past the cut are not merged.
+        let x = alert(Severity::Warning, &format!("{}x", "a".repeat(LINE_MAX)));
+        let y = alert(Severity::Warning, &format!("{}y", "a".repeat(LINE_MAX)));
+        assert_eq!(merged(&[x, y]).len(), 2);
     }
 
     #[test]

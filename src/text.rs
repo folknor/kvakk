@@ -109,6 +109,16 @@ const fn severity_word(severity: Severity) -> &'static str {
     }
 }
 
+/// What ends a line that `n` identical alerts in one message share:
+/// nothing for one, ` (2x)` for two.
+pub(crate) fn repeated(n: usize) -> String {
+    if n > 1 {
+        format!(" ({n}x)")
+    } else {
+        String::new()
+    }
+}
+
 /// One alert as the owner reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Alert {

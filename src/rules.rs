@@ -219,6 +219,12 @@ enum Kind: u8, inventory KINDS {
     /// update if one follows that matches every flag it holds, or the
     /// warning when its deadline passes.
     DefenderUpdateFlagHeld = 39,
+    /// A browser's updater, as SYSTEM, adding, changing or deleting that
+    /// browser's own firewall rule as it installs a new version
+    /// ([`crate::settings::browser_updater_rule`], kvakk#17): counted,
+    /// never alerted. Such warnings stored before keep their decision, and
+    /// Edge's mDNS add stays [`Kind::EdgeMdnsRule`].
+    BrowserUpdaterRule = 40,
 }
 }
 
@@ -273,6 +279,7 @@ impl Kind {
             | Self::StaffLogon
             | Self::KnownProcess
             | Self::EdgeMdnsRule
+            | Self::BrowserUpdaterRule
             | Self::ZfsRoutine
             | Self::SmartTest => Disposition::Count,
             Self::AsrBlock
@@ -442,6 +449,8 @@ fn classify_fields(
             Kind::WindowsSessionRule
         } else if settings::edge_mdns_rule(operation, fields) {
             Kind::EdgeMdnsRule
+        } else if settings::browser_updater_rule(operation, fields) {
+            Kind::BrowserUpdaterRule
         } else if ipban.is_some_and(|a| settings::ipban_rule(operation, fields, a)) {
             Kind::IpBanRuleChanged
         } else {
@@ -1704,9 +1713,13 @@ mod tests {
             Kind::EdgeMdnsRule
         );
         let fw = Kind::FirewallChanged;
-        // A change or a delete, never.
-        for id in [2099, 2005, 2006, 2052] {
+        // A change, never; a delete by Edge Update is a browser updater's
+        // (kvakk#17), and a change naming no program of Edge's warns.
+        for id in [2099, 2005] {
             assert_eq!(kind(id, &base), fw, "{id}");
+        }
+        for id in [2006, 2052] {
+            assert_eq!(kind(id, &base), Kind::BrowserUpdaterRule, "{id}");
         }
         for (name, value) in [
             ("ModifyingUser", "S-1-5-19"),
@@ -1748,6 +1761,106 @@ mod tests {
         twice.push(("LocalPorts", "5353"));
         assert_eq!(kind(2097, &twice), fw);
         assert_eq!(Kind::EdgeMdnsRule.disposition(), Disposition::Count);
+    }
+
+    #[test]
+    fn only_a_browsers_updater_rewriting_that_browsers_own_rule_is_counted() {
+        let logins = HostRules::default();
+        // kvakk#17: Brave Update changing, deleting and re-adding Brave's
+        // mDNS rule. The report cut the writer's path short; the file below
+        // its GUID folder stands in for it.
+        const BRAVE_UPDATE: &str = "C:\\Program Files (x86)\\BraveSoftware\\Update\\Install\\{53DEEF01-0000-0000-0000-000000000000}\\CR_1A2B3.tmp\\setup.exe";
+        const BRAVE: &str =
+            "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe";
+        let kind = |id, fields: &[(&str, &str)]| {
+            classify(FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, fields, &logins).0
+        };
+        let rule = |writer: &'static str, program: Option<&'static str>| {
+            let mut f = vec![
+                ("RuleId", "e4f076fd-ca3c-446c-9676-90a204038b1d"),
+                ("RuleName", "Brave (mDNS-Inn)"),
+                ("LocalPorts", "5353"),
+                ("RemoteAddresses", "*"),
+                ("ModifyingUser", "S-1-5-18"),
+                ("ModifyingApplication", writer),
+            ];
+            if let Some(p) = program {
+                f.push(("ApplicationPath", p));
+            }
+            f
+        };
+        let counted = Kind::BrowserUpdaterRule;
+        let fw = Kind::FirewallChanged;
+        for id in [2004, 2071, 2097, 2005, 2073, 2099] {
+            assert_eq!(kind(id, &rule(BRAVE_UPDATE, Some(BRAVE))), counted, "{id}");
+        }
+        // A delete names no program: the writer is the match.
+        for id in [2006, 2052] {
+            assert_eq!(kind(id, &rule(BRAVE_UPDATE, None)), counted, "{id}");
+        }
+        assert_eq!(kind(2003, &rule(BRAVE_UPDATE, Some(BRAVE))), fw);
+
+        // Chrome in either Program Files folder, Edge in its own.
+        const GOOGLE_UPDATE: &str =
+            "C:\\Program Files (x86)\\Google\\Update\\Install\\{G}\\CR_1.tmp\\setup.exe";
+        const EDGE_UPDATE: &str = "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\{E}\\EDGEMITMP_1.tmp\\setup.exe";
+        for program in [
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            "c:\\program files (x86)\\google\\chrome\\application\\chrome.exe",
+        ] {
+            assert_eq!(kind(2099, &rule(GOOGLE_UPDATE, Some(program))), counted);
+        }
+        let edge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+        assert_eq!(kind(2099, &rule(EDGE_UPDATE, Some(edge))), counted);
+
+        // Each updater only for its own browser's program.
+        assert_eq!(kind(2099, &rule(GOOGLE_UPDATE, Some(BRAVE))), fw);
+        assert_eq!(kind(2099, &rule(BRAVE_UPDATE, Some(edge))), fw);
+        for program in [
+            "C:\\Windows\\System32\\svchost.exe",
+            "C:\\Program Files\\BraveSoftware\\Brave-Browser\\brave.exe",
+            "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application",
+            "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\..\\x.exe",
+            "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\\\x.exe",
+            "D:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+            "",
+        ] {
+            assert_eq!(
+                kind(2097, &rule(BRAVE_UPDATE, Some(program))),
+                fw,
+                "{program}"
+            );
+        }
+        // An add or change naming no program, or one twice.
+        assert_eq!(kind(2097, &rule(BRAVE_UPDATE, None)), fw);
+        let mut twice = rule(BRAVE_UPDATE, Some(BRAVE));
+        twice.push(("ApplicationPath", BRAVE));
+        assert_eq!(kind(2097, &twice), fw);
+
+        // Any other writer or user, even for Brave's own program.
+        for writer in [
+            "C:\\Program Files (x86)\\BraveSoftware\\Update\\Install\\setup.exe",
+            "C:\\Program Files (x86)\\BraveSoftware\\Update\\BraveUpdate.exe",
+            "C:\\Program Files (x86)\\BraveSoftware\\Update\\Install\\..\\x\\setup.exe",
+            "C:\\Temp\\BraveSoftware\\Update\\Install\\{G}\\setup.exe",
+            "C:\\Windows\\System32\\netsh.exe",
+            BRAVE,
+        ] {
+            assert_eq!(kind(2097, &rule(writer, Some(BRAVE))), fw, "{writer}");
+            assert_eq!(kind(2052, &rule(writer, None)), fw, "{writer}");
+        }
+        let swap = |name: &str, value: &'static str| {
+            rule(BRAVE_UPDATE, Some(BRAVE))
+                .into_iter()
+                .map(|(n, v)| (n, if n == name { value } else { v }))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kind(2097, &swap("ModifyingUser", "S-1-5-21-1-2-3-1001")),
+            fw
+        );
+        assert_eq!(kind(2097, &swap("RuleId", "")), fw);
+        assert_eq!(counted.disposition(), Disposition::Count);
     }
 
     #[test]

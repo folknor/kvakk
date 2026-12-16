@@ -604,6 +604,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::IpBanRewrite => "IPBan rule rewrites seen before",
         Kind::WindowsSessionRule => "Windows Firewall service rule additions and deletions",
         Kind::EdgeMdnsRule => "Edge mDNS rules added by Edge's installer",
+        Kind::BrowserUpdaterRule => "browser firewall rules rewritten by their updaters",
         Kind::StaffLogon => "staff logons and reconnects",
         Kind::KnownProcess => "known process starts",
         Kind::DefenderWeakened => "Defender settings weakened",
@@ -649,6 +650,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::IpBanRewrite => "IPBan rule rewrite seen before",
         Kind::WindowsSessionRule => "Windows Firewall service rule addition or deletion",
         Kind::EdgeMdnsRule => "Edge mDNS rule added by Edge's installer",
+        Kind::BrowserUpdaterRule => "browser firewall rule rewritten by its updater",
         Kind::StaffLogon => "staff logon or reconnect",
         Kind::KnownProcess => "known process start",
         Kind::DefenderWeakened => "Defender setting weakened",
@@ -734,6 +736,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::IpBanRewrite
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
+        | Kind::BrowserUpdaterRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
         | Kind::DefenderUpdateFlagHeld
@@ -1168,6 +1171,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::IpBanRewrite
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
+        | Kind::BrowserUpdaterRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
         | Kind::DefenderUpdateFlagHeld

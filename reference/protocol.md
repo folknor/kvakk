@@ -749,6 +749,7 @@ kvakk decides:
 | Firewall rule events, an IPBan block rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a Windows Firewall service rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, Edge's installer adding Edge's mDNS rule (below) | counted, not alerted | none (no R5 key) | nothing |
+| Firewall rule events, a browser's updater rewriting that browser's own rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, IPBan's other rules, a property hash already stored for that rule (below) | stored only | none (no R5 key) | nothing |
 | Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | one line (below): `RuleName` (or `rule <RuleId>` where the name is missing, empty or repeated), `program <ApplicationPath>`, `ports <LocalPorts>`, `remote <RemoteAddresses>`, `by <ModifyingApplication>`, `as <ModifyingUser>` |
 
@@ -852,6 +853,36 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   say. The match was written from the owner's report of the alerts, not a
   stored event; an event it misses is judged by the other rules above and
   warns. Edge warnings stored before keep their decision.
+- **A browser's updater rewriting that browser's own rule**: installing a
+  new version, a browser's updater changes, deletes and adds the
+  browser's own rules (Brave's mDNS rule, in one update). Judged after
+  the rules above, so Edge's mDNS add stays that rule's: a rule event
+  (not 2003) whose `ModifyingUser`, present once, is exactly `S-1-5-18`;
+  whose `RuleId` is present once and non-empty; whose
+  `ModifyingApplication`, present once, is any file at least one folder
+  below one of these updaters' folders; and, for an add or a change,
+  whose `ApplicationPath`, present once, is below one of that same
+  browser's program folders:
+
+  | Browser | Updater folder | Program folders |
+  |---|---|---|
+  | Brave | `C:\Program Files (x86)\BraveSoftware\Update\Install\` | `C:\Program Files\BraveSoftware\Brave-Browser\Application\` |
+  | Chrome | `C:\Program Files (x86)\Google\Update\Install\` | `C:\Program Files\Google\Chrome\Application\`, `C:\Program Files (x86)\Google\Chrome\Application\` |
+  | Edge | `C:\Program Files (x86)\Microsoft\EdgeUpdate\Install\` | `C:\Program Files (x86)\Microsoft\Edge\Application\` |
+
+  Every path component is compared ASCII case-insensitively, and none may
+  be empty, `.` or `..`. A delete carries only the rule's name and ID, so
+  any delete by such an updater as SYSTEM counts, whatever the rule.
+  Ports, remote addresses, direction and action are not checked: the
+  browser's own program is the boundary, by the owner's ruling (kvakk#17),
+  so an updater widening its own browser's rule counts too. The updater
+  writing a rule for any other program, an add or a change naming no
+  program or one twice, another user, or any other writer is judged by
+  the other rules and warns. Only Brave's writes were seen; Chrome's and
+  Edge's change and delete were written from their updaters' layout, and
+  an event the match misses warns, its `by` naming the path to add. No
+  Firefox updater has been seen writing a rule, so none is listed.
+  Warnings stored before keep their decision.
 - **Defender bookkeeping**: a 5007 about one of Defender's own
   housekeeping values below `HKLM\SOFTWARE\Microsoft\Windows Defender\`
   (chosen from captured events; a platform update alone wrote about 20):
@@ -1211,7 +1242,8 @@ rightly: it was built by a running sender within those two minutes.
   hash was stored before are stored only, and a staff logon or reconnect
   (see "Logons"), a known process (see "Sysmon and services"), an IPBan
   block rule event, a Windows Firewall service rule event, Edge's
-  installer adding its mDNS rule, Defender's engine rewriting its rules,
+  installer adding its mDNS rule, a browser's updater rewriting that
+  browser's own rule, Defender's engine rewriting its rules,
   a Defender bookkeeping update, a Defender platform update and
   Defender's network sensor flag near one are counted, not
   alerted (see "Security settings"), and that flag on a server with no

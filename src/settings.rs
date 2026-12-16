@@ -957,17 +957,10 @@ const SYSTEM_SID: &str = "S-1-5-18";
 /// to the other rule classifiers.
 pub(crate) fn edge_mdns_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
     let writer = |a: &str| {
-        let parts: Vec<&str> = a.split('\\').collect();
-        let Some((last, rest)) = parts.split_last() else {
-            return false;
-        };
-        rest.len() > EDGE_INSTALL.len()
-            && last.eq_ignore_ascii_case("setup.exe")
-            && rest
-                .iter()
-                .zip(EDGE_INSTALL)
-                .all(|(p, e)| p.eq_ignore_ascii_case(e))
-            && parts.iter().all(|p| !matches!(*p, "" | "." | ".."))
+        below(a, &EDGE_INSTALL).is_some_and(|n| n > 1)
+            && a.rsplit('\\')
+                .next()
+                .is_some_and(|f| f.eq_ignore_ascii_case("setup.exe"))
     };
     operation == FirewallOperation::Added
         && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
@@ -977,6 +970,108 @@ pub(crate) fn edge_mdns_rule(operation: FirewallOperation, fields: Fields<'_>) -
             .is_ok_and(|n| EDGE_MDNS_NAMES.contains(&n))
         && fields.one("RuleId").is_ok_and(|r| !r.is_empty())
         && fields.one("LocalPorts").is_ok_and(|p| p == "5353")
+}
+
+/// How many components `path` has below `folder`, each compared ASCII
+/// case-insensitively; `None` unless `path` starts with every component of
+/// `folder` and no component of it is empty, `.` or `..`.
+fn below(path: &str, folder: &[&str]) -> Option<usize> {
+    let parts: Vec<&str> = path.split('\\').collect();
+    let well_formed = parts.len() > folder.len()
+        && parts.iter().all(|p| !matches!(*p, "" | "." | ".."))
+        && parts
+            .iter()
+            .zip(folder)
+            .all(|(p, f)| p.eq_ignore_ascii_case(f));
+    well_formed.then(|| parts.len() - folder.len())
+}
+
+/// A browser whose updater, as SYSTEM, rewrites the browser's own firewall
+/// rules when it installs a new version (kvakk#17).
+struct Browser {
+    /// The folder the updater runs the browser's installer from.
+    updater: &'static [&'static str],
+    /// The folders the browser's program is installed in.
+    programs: &'static [&'static [&'static str]],
+}
+
+/// The browsers whose updaters' rule writes are counted. Brave's was seen
+/// changing, deleting and adding its mDNS rule in one update; Edge Update
+/// is the updater [`edge_mdns_rule`] was written for; Google Update is the
+/// updater Brave's is built from, with the same folder layout. Chrome may
+/// sit in either Program Files folder, by when it was first installed.
+const BROWSERS: [Browser; 3] = [
+    Browser {
+        updater: &[
+            "C:",
+            "Program Files (x86)",
+            "BraveSoftware",
+            "Update",
+            "Install",
+        ],
+        programs: &[&[
+            "C:",
+            "Program Files",
+            "BraveSoftware",
+            "Brave-Browser",
+            "Application",
+        ]],
+    },
+    Browser {
+        updater: &["C:", "Program Files (x86)", "Google", "Update", "Install"],
+        programs: &[
+            &["C:", "Program Files", "Google", "Chrome", "Application"],
+            &[
+                "C:",
+                "Program Files (x86)",
+                "Google",
+                "Chrome",
+                "Application",
+            ],
+        ],
+    },
+    Browser {
+        updater: &EDGE_INSTALL,
+        programs: &[&[
+            "C:",
+            "Program Files (x86)",
+            "Microsoft",
+            "Edge",
+            "Application",
+        ]],
+    },
+];
+
+/// Whether a rule event is a browser's updater rewriting that browser's
+/// own rule (kvakk#17): not a profile change; `ModifyingUser` once and
+/// exactly SYSTEM; `ModifyingApplication` once and at least one folder
+/// below a [`BROWSERS`] updater's folder (whatever its file name, which
+/// was not seen whole); `RuleId` once and non-empty; and for an add or a
+/// change, `ApplicationPath` once and below one of that same browser's
+/// program folders, so the updater writing a rule for any other program
+/// warns. A delete carries only the rule's name and ID, so for a delete
+/// the writer is the whole match. Ports, addresses and action are not
+/// checked: the owner ruled the browser's own program the boundary.
+pub(crate) fn browser_updater_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+    if operation == FirewallOperation::Profile
+        || !fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
+        || !fields.one("RuleId").is_ok_and(|r| !r.is_empty())
+    {
+        return false;
+    }
+    let Ok(writer) = fields.one("ModifyingApplication") else {
+        return false;
+    };
+    let Some(browser) = BROWSERS
+        .iter()
+        .find(|b| below(writer, b.updater).is_some_and(|n| n > 1))
+    else {
+        return false;
+    };
+    operation == FirewallOperation::Deleted
+        || fields
+            .one("ApplicationPath")
+            .is_ok_and(|p| browser.programs.iter().any(|f| below(p, f).is_some()))
 }
 
 /// The operation reported by a recognised Windows Firewall event.

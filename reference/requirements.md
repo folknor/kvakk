@@ -324,7 +324,10 @@ Requirements, not design; how it's built is this project's business.
     an allow rule or another writer warns), the Windows Firewall service (svchost as one exact service SID)
     adding and deleting rules, which it does for Windows' own per-app and
     per-session rules (a change still warns), Edge's installer, run as
-    SYSTEM by Edge Update, adding Edge's mDNS rule, Defender writing its own
+    SYSTEM by Edge Update, adding Edge's mDNS rule, a browser's updater
+    (Brave's, Google's or Edge's), as SYSTEM, writing a rule for that
+    browser's own program or deleting a rule (a rule for any other program
+    warns), Defender writing its own
     housekeeping values (its configuration hash, toast flag, diagnostics,
     feature controls, cloud-pushed configuration, install and data
     folders, service state and last cloud failure time; the list is

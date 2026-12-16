@@ -110,6 +110,12 @@ All notable changes to kvakk are recorded here. The format follows
   in its platform folder as SYSTEM) is counted with the digest's platform
   update line; a WinDefend rule written by anything else still warns. New
   stored kind 36.
+- A browser's updater rewriting that browser's own firewall rules as it
+  installs a new version (Brave Update, Google Update or Edge Update, as
+  SYSTEM, adding or changing a rule for the browser's own program, or
+  deleting a rule) is counted in the digest instead of warning; the same
+  updater writing a rule for any other program still warns. New stored
+  kind 40.
 - Microsoft's cloud-pushed `Features\EcsConfigs\MpDisableEngineControlledResolveVid`
   counts as a routine Defender change; every other `MpDisable` value still
   alerts.

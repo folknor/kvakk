@@ -84,7 +84,7 @@ Every post body is a JSON object with:
 | `id` | string, 1 to 64 chars of `A-Za-z0-9-_` | The post's identity, chosen by the client when it first writes the post (a GUID). Never reused for another post |
 | `host` | string | The host the post is about. It must equal the token's host |
 | `sent` | time | When the client built this post, by its own clock |
-| `sender` | string | The client's name and version, e.g. `kvakk-sender 1.4.0`. Stored and shown, never interpreted |
+| `sender` | string | The client's name and version, e.g. `kvakk-sender 1.4.0`. Stored, never interpreted |
 
 The envelope is what kvakk needs to route, store and acknowledge a post.
 Everything else in the body is content. Fields kvakk does not know, in the

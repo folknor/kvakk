@@ -88,7 +88,7 @@ Behaviour:
   sender to the receiver's address on 443 only.
 - Reads events with record-ID cursors (per channel), so a missed trigger
   is caught by the next heartbeat run. Delivery is at least once; kvakk
-  absorbs a repeat (`protocol.md`, "Duplicate events").
+  absorbs a repeat (`protocol.md`, "POST events", under **Duplicate events**).
 
 ## The receiver (this project)
 
@@ -215,9 +215,9 @@ Requirements, not design; how it's built is this project's business.
     file activity (`protocol.md`, "Sysmon and services"). The receiver
     classifies what arrives; it has no per-host switch for this. Processes
     the config lists as known on a host are counted, not alerted, matched
-    exactly as `protocol.md` "Known processes" states (the parent by file
-    name, account, image and command line byte for byte); any other
-    command line stays critical.
+    exactly as `protocol.md` "Sysmon and services" states under **Known processes**
+    (the parent by file name, account, image and command line byte for
+    byte); any other command line stays critical.
 
 13. **Security settings**: alert when Windows security settings change.
     Defender 5007 (configuration changed) is critical when it adds an
@@ -277,7 +277,7 @@ extensions, not yet built" section describe what kvakk does; each part
 becomes binding when it lands, and this marker is then removed from it.
 Where a point below qualifies an earlier one (R1, R2, R3, R4, R5, R6 and
 R11 above, and in `protocol.md` "Transport", "Authentication", "The
-envelope", "The answers" and "Retries"), the earlier text keeps holding
+envelope", "The answers" and "Resending"), the earlier text keeps holding
 for hosts the qualification does not reach. The wire paths stay under
 `/v1/`: nothing here changes what an existing client sends or receives.
 

@@ -561,7 +561,7 @@ const VERSION: u8 = 11;
 const VERSION_NO_HOLDS: u8 = 10;
 
 // Each stored byte has its own namespace. The explicit repr and values are
-// part of payload format 7; changing one changes replay's meaning. Code 0 is
+// part of the payload format; changing one changes replay's meaning. Code 0 is
 // reserved in every namespace, so a zero byte at a tag position never decodes.
 stored_codes! {
 enum RecordTag: u8, inventory RECORD_TAGS {

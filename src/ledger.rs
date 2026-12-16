@@ -2561,7 +2561,7 @@ mod tests {
 
     #[test]
     fn a_silence_refused_for_space_holds_new_posts_but_not_retries() {
-        let (mut w, d) = db_writer("ledger-full-silence");
+        let (mut w, d) = server_01_writer("ledger-full-silence");
         // Stored while nothing is watched, so no silence is due yet.
         assert_eq!(
             send(&mut w, Endpoint::Events, &ev("a", &[1])),
@@ -2607,7 +2607,7 @@ mod tests {
 
     #[test]
     fn a_digest_refused_for_space_stays_due_and_does_not_hold_posts() {
-        let (mut w, d) = db_writer("ledger-full-digest");
+        let (mut w, d) = server_01_writer("ledger-full-digest");
         let then = noon() - 2 * TICKS_PER_DAY;
         assert!(w.commit(Record::Identity([1; 16]), then, &[]).is_ok());
         w.reported = (0, then);
@@ -2631,7 +2631,7 @@ mod tests {
         assert_eq!(kinds, [false, false, true]);
     }
 
-    fn db_writer(name: &str) -> (Writer, std::path::PathBuf) {
+    fn server_01_writer(name: &str) -> (Writer, std::path::PathBuf) {
         let d = dir(name);
         let mut index = Index::default();
         let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
@@ -2648,7 +2648,7 @@ mod tests {
 
     #[test]
     fn a_late_fresh_heartbeat_finds_its_silence_committed_and_is_back() {
-        let (mut w, d) = db_writer("ledger-deadman");
+        let (mut w, d) = server_01_writer("ledger-deadman");
         let watched = noon() - 20 * TICKS_PER_MINUTE;
         assert!(
             w.commit(Record::Watch(vec!["qa".to_owned()]), watched, &[])
@@ -2686,7 +2686,7 @@ mod tests {
 
     #[test]
     fn a_silence_that_poisons_refuses_the_post_behind_it() {
-        let (mut w, _d) = db_writer("ledger-deadman-poison");
+        let (mut w, _d) = server_01_writer("ledger-deadman-poison");
         let watched = noon() - 20 * TICKS_PER_MINUTE;
         assert!(
             w.commit(Record::Watch(vec!["qa".to_owned()]), watched, &[])
@@ -2702,7 +2702,7 @@ mod tests {
 
     #[test]
     fn the_watch_is_stored_once_per_change() {
-        let (mut w, d) = db_writer("ledger-watch");
+        let (mut w, d) = server_01_writer("ledger-watch");
         w.start(|| Ok([1; 16])).expect("start");
         w.start(|| panic!("existing store must reuse its identity"))
             .expect("start");
@@ -2715,7 +2715,7 @@ mod tests {
 
     #[test]
     fn alerts_are_published_and_replay_publishes_them_again() {
-        let (mut w, d) = db_writer("ledger-publish");
+        let (mut w, d) = server_01_writer("ledger-publish");
         w.start(|| Ok([1; 16])).expect("start");
         send(&mut w, Endpoint::Events, &ev("p", &[1]));
         let first = w.outbox.poll(&publish::Since::All);
@@ -2763,7 +2763,7 @@ mod tests {
 
     #[test]
     fn each_logon_is_its_own_message_and_exclusions_are_silent() {
-        let (mut w, _d) = db_writer("ledger-logons");
+        let (mut w, _d) = server_01_writer("ledger-logons");
         w.start(|| Ok([1; 16])).expect("start");
         let logon = |r: u32, t: &str, user: &str, sid: &str| {
             format!(
@@ -2800,7 +2800,7 @@ mod tests {
 
     #[test]
     fn startup_settles_the_old_watch_before_storing_its_replacement() {
-        let (mut w, d) = db_writer("ledger-digest");
+        let (mut w, d) = server_01_writer("ledger-digest");
         let now = crate::time::parse("2026-12-14T07:00:00Z").expect("time");
         w.started = now;
         w.clock = Box::new(move || now);
@@ -2834,7 +2834,7 @@ mod tests {
 
     #[test]
     fn a_failed_watch_commit_does_not_change_digest_membership() {
-        let (mut w, _d) = db_writer("ledger-watch-poison");
+        let (mut w, _d) = server_01_writer("ledger-watch-poison");
         let now = w.started;
         assert!(w.commit(Record::Identity([1; 16]), now, &[]).is_ok());
         assert!(
@@ -2853,7 +2853,7 @@ mod tests {
 
     #[test]
     fn a_digest_not_stored_keeps_the_401_baseline() {
-        let (mut w, _d) = db_writer("ledger-digest-poison");
+        let (mut w, _d) = server_01_writer("ledger-digest-poison");
         let then = noon() - 2 * TICKS_PER_DAY;
         assert!(w.commit(Record::Identity([1; 16]), then, &[]).is_ok());
         w.reported = (0, then);
@@ -2870,7 +2870,7 @@ mod tests {
     fn an_oversized_digest_skips_its_slot_and_preserves_the_401_baseline() {
         use std::sync::atomic::AtomicI64;
 
-        let (mut w, d) = db_writer("ledger-digest-oversized");
+        let (mut w, d) = server_01_writer("ledger-digest-oversized");
         let first = crate::time::parse("2026-12-14T06:00:00Z").expect("time");
         let day = TICKS_PER_DAY;
         let refused = first + day;

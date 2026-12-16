@@ -92,9 +92,10 @@ two events for one change whose lines read the same. Only lines within a
 message merge, never across messages or posts, and merging changes no
 message's alerts or id.
 
-A message's title is the host's name and its worst severity (`db:
-critical`), or for a logon `db: logon`. Each alert is one line saying what
-happened in plain words; the post's route and id, the event's channel and
+A message's title is the host's name and its worst severity
+(`server-01: critical`), or for a logon `server-01: logon`. Each alert is one
+line saying what happened in plain words; the post's route and id, the event's
+channel and
 number, and its R5 threat stay in the store, where the post is found by
 host and time (an event's own fields still show, and an unrecognised
 event names its channel and number). A line starts with its severity

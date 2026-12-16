@@ -1,9 +1,6 @@
 # kvakk todo
 
-The receiver as `reference/requirements.md` specifies it, cut into items. Points
-cited as "R1" and so on are that document's numbered receiver requirements.
-
-Standing rulings from the owner (2026-12-14):
+This file records standing rulings from the owner (2026-12-14).
 
 - No axum. HTTP is served without a web framework.
 - No dependency that compiles C or assembly into kvakk: no aws-lc-rs or

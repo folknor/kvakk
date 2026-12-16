@@ -316,15 +316,14 @@ fn key_text(subject: &Principal, what: &What) -> String {
     }
 }
 
-/// A window's summary: repeats counted after its alert, up to its
-/// deadline. A late summary still names the original window because only
-/// repeats in that window contribute to its count.
+/// A window's summary names its stored span. A clock rollback can put
+/// a counted repeat's timestamp before the opening alert.
 fn window_text(w: &Window) -> String {
     let what = key_text(w.key.subject(), w.key.what());
     // The stored span, so a late summary or a clock step does not change
     // it; abs_diff holds at the tick range's ends.
     let span = duration_text(w.deadline.abs_diff(w.start));
-    format!("{} more within {span}: {what}", w.count)
+    format!("{} more in the window ({span}): {what}", w.count)
 }
 
 /// A clearing. The count covers the window still open at the clearing
@@ -899,12 +898,16 @@ pub(crate) fn silence_text(s: &Silence, at: Ticks) -> String {
             "kvakk began watching the host"
         };
         format!(
-            "silent: kvakk's clock now reads {elapsed} before {what}; it was set back, and how long the host has been quiet is unknown"
+            "silent: at detection, kvakk's clock read {elapsed} before {what}; it was set back, and how long the host has been quiet is unknown"
         )
     } else if s.heard {
-        format!("silent: no fresh heartbeat for {elapsed}")
+        format!(
+            "silent: at detection, the last fresh heartbeat was {elapsed} earlier by kvakk's clock"
+        )
     } else {
-        format!("silent: no fresh heartbeat since kvakk began watching it {elapsed} ago")
+        format!(
+            "silent: no fresh heartbeat since watching began, {elapsed} before detection by kvakk's clock"
+        )
     };
     let e = &s.evidence;
     if e.late > 0 {
@@ -929,13 +932,12 @@ pub(crate) fn silence_text(s: &Silence, at: Ticks) -> String {
     }
     // `started` is captured for the process that commits this silence. When
     // it falls after the host's baseline, that is useful evidence kvakk
-    // restarted during the silence. The text uses the silence frame's
-    // arrival, including on replay, so `ago` is historical and never claims
-    // current process uptime. A never-fresh host's text names the stored
+    // restarted during the silence. The comparison uses the stored detection
+    // time, including on replay. A never-fresh host's text names the stored
     // watch baseline; late or faulty arrivals since it are included above.
     if s.started > since && at >= s.started {
         text.push_str(&format!(
-            "; kvakk itself started {} ago",
+            "; kvakk itself started {} before detection by its clock",
             age_text(at.abs_diff(s.started))
         ));
     }
@@ -1255,17 +1257,18 @@ mod tests {
         };
         assert_eq!(
             window_text(&w(0, TICKS_PER_HOUR)),
-            "2 more within 60 minutes: the ntfy token was used on a path it may not use"
+            "2 more in the window (60 minutes): the ntfy token was used on a path it may not use"
         );
         // A fractional stored span is shown exactly, never floored: a
         // floored bound would claim more than the count supports.
         assert!(
-            window_text(&w(0, TICKS_PER_HOUR / 7200)).starts_with("2 more within 0.5 seconds:"),
+            window_text(&w(0, TICKS_PER_HOUR / 7200))
+                .starts_with("2 more in the window (0.5 seconds):"),
             "{}",
             window_text(&w(0, TICKS_PER_HOUR / 7200))
         );
         // A stored window may span the tick range's ends.
-        assert!(window_text(&w(Ticks::MIN, 0)).starts_with("2 more within "));
+        assert!(window_text(&w(Ticks::MIN, 0)).starts_with("2 more in the window ("));
     }
 
     #[test]
@@ -1670,7 +1673,7 @@ mod tests {
         // still measures the rollback from the exact baseline: one tick past
         // 15 minutes, the strict crossing said as `over`.
         let t = silence_text(&due[0], rollback_boundary - 1);
-        assert!(t.contains("reads over 15 minutes before"), "{t}");
+        assert!(t.contains("read over 15 minutes before"), "{t}");
     }
 
     #[test]
@@ -1683,7 +1686,10 @@ mod tests {
             evidence: Evidence::default(),
         };
         let text = silence_text(&s, Ticks::MIN + SILENT_AFTER);
-        assert_eq!(text, "silent: no fresh heartbeat for 15 minutes");
+        assert_eq!(
+            text,
+            "silent: at detection, the last fresh heartbeat was 15 minutes earlier by kvakk's clock"
+        );
     }
 
     #[test]
@@ -1711,7 +1717,10 @@ mod tests {
         };
         let t = silence_text(&s, 16 * M);
         assert!(t.contains("16 minutes"), "{t}");
-        assert!(t.contains("kvakk itself started 6 minutes ago"), "{t}");
+        assert!(
+            t.contains("kvakk itself started 6 minutes before detection by its clock"),
+            "{t}"
+        );
     }
 
     #[test]
@@ -1726,11 +1735,15 @@ mod tests {
         let at = 15 * M + ticks_from_seconds(5) + ticks_from_seconds(37) / 100;
         let t = silence_text(&s, at);
         assert!(
-            t.contains("since kvakk began watching it over 15 minutes 5 seconds ago"),
+            t.contains(
+                "watching began, over 15 minutes 5 seconds before detection by kvakk's clock"
+            ),
             "{t}"
         );
         assert!(
-            t.contains("kvakk itself started over 13 minutes 35 seconds ago"),
+            t.contains(
+                "kvakk itself started over 13 minutes 35 seconds before detection by its clock"
+            ),
             "{t}"
         );
     }
@@ -1773,7 +1786,7 @@ mod tests {
         };
         let t = silence_text(&s, at);
         assert!(
-            t.contains("no fresh heartbeat for 15 minutes 59 seconds"),
+            t.contains("the last fresh heartbeat was 15 minutes 59 seconds earlier"),
             "{t}"
         );
         assert!(
@@ -1782,7 +1795,10 @@ mod tests {
         );
         assert!(t.contains("120.9 seconds behind its arrival"), "{t}");
         assert!(t.contains("1 heartbeat arrived with a reused id"), "{t}");
-        assert!(t.contains("kvakk itself started 1 minute ago"), "{t}");
+        assert!(
+            t.contains("kvakk itself started 1 minute before detection by its clock"),
+            "{t}"
+        );
         assert_eq!(
             seconds_text(ticks_from_seconds(9).unsigned_abs() / 10),
             "0.9 seconds"

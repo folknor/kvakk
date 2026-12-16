@@ -125,12 +125,18 @@ Requirements, not design; how it's built is this project's business.
 4. **Dead-man per host**: no heartbeat for the configured threshold (15
    minutes by default, at least 12: two sender intervals plus a margin)
    -> alert; recovery
-   -> a "back" message. Every server with a sender, and the watcher, is a
-   configured host. An unknown host posting is an alert, not a new host.
+   -> a "back" message. The silence text compares kvakk's wall-clock
+   readings at detection and at the last fresh heartbeat or start of
+   watching. When it reports kvakk's own start, that comparison also uses
+   the detection time, including on replay. Every server with a sender,
+   and the watcher, is a configured host. An unknown host posting is an
+   alert, not a new host.
 5. **Dedup and rate limiting**: one alert per (host, event ID, threat)
    within a window (configured, an hour by default), with a count; a
    storm (e.g. a scanner tripping ASR hundreds of times) becomes one alert
-   plus a summary. Logons (point 11)
+   plus a summary. The summary gives the count and stored window length.
+   After a clock rollback, a counted repeat can have a timestamp earlier
+   than the opening alert. Logons (point 11)
    are the exception: every one notifies. Events counted without alerting
    never open a window.
 6. **Delivery** to the owner's phone for alerts, and a **daily digest**

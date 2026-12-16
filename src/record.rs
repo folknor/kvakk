@@ -16,6 +16,7 @@
 use crate::{
     content::{Endpoint, EventFacts, Finding, Problem},
     rules::{AlertKind, Kind, StateFinding, StateRule},
+    storage::Level,
     time::Ticks,
 };
 
@@ -131,6 +132,14 @@ pub(crate) enum What {
     /// own windows, so an old sample cannot hide a live relapse.
     State {
         rule: StateRule,
+        live: bool,
+    },
+    /// A per-resource state rule ([`StateRule::per_resource`]) on one
+    /// pool (its `guid`) or filesystem (its `mount`), as bounded at
+    /// ingest. `live` as for [`What::State`].
+    Resource {
+        rule: StateRule,
+        resource: String,
         live: bool,
     },
     /// Content breaking the contract.
@@ -499,6 +508,7 @@ enum KeyTag: u8, inventory KEY_TAGS {
     Content = 3,
     Path = 4,
     Host = 5,
+    Resource = 6,
 }
 }
 
@@ -798,20 +808,37 @@ fn encode_detail(e: &mut Enc, detail: &Detail) {
             }
             e.len(findings.len());
             for f in findings {
-                encode_state(e, *f);
+                encode_state(e, f);
             }
         }
     }
 }
 
-fn encode_state(e: &mut Enc, f: StateFinding) {
+fn encode_state(e: &mut Enc, f: &StateFinding) {
     e.u8(f.rule().code());
     match f {
-        StateFinding::Threats(n) | StateFinding::Rejected(n) => e.u64(n),
-        StateFinding::SignaturesStale(t) | StateFinding::SignaturesFuture(t) => e.i64(t),
+        StateFinding::Threats(n) | StateFinding::Rejected(n) => e.u64(*n),
+        StateFinding::SignaturesStale(t) | StateFinding::SignaturesFuture(t) => e.i64(*t),
         StateFinding::QueueGrowing { from, to } => {
-            e.u64(from);
-            e.u64(to);
+            e.u64(*from);
+            e.u64(*to);
+        }
+        StateFinding::PoolUnhealthy { guid, name, health } => {
+            e.str(guid);
+            e.str(name);
+            e.str(health);
+        }
+        // The level is the rule's code.
+        StateFinding::PoolFill {
+            guid, name, used, ..
+        } => {
+            e.str(guid);
+            e.str(name);
+            e.u8(*used);
+        }
+        StateFinding::FilesystemFill { mount, used, .. } => {
+            e.str(mount);
+            e.u8(*used);
         }
         StateFinding::RealtimeOff
         | StateFinding::BehaviorOff
@@ -844,6 +871,32 @@ fn decode_state(d: &mut Dec<'_>) -> Option<StateFinding> {
         StateRule::MailSendFailed => StateFinding::MailSendFailed,
         StateRule::MailCheckReported => StateFinding::MailCheckReported,
         StateRule::MailSendReported => StateFinding::MailSendReported,
+        StateRule::PoolUnhealthy => StateFinding::PoolUnhealthy {
+            guid: d.str()?,
+            name: d.str()?,
+            health: d.str()?,
+        },
+        StateRule::PoolFillWarning => pool_fill(d, Level::Warning)?,
+        StateRule::PoolFillCritical => pool_fill(d, Level::Critical)?,
+        StateRule::FilesystemFillWarning => filesystem_fill(d, Level::Warning)?,
+        StateRule::FilesystemFillCritical => filesystem_fill(d, Level::Critical)?,
+    })
+}
+
+fn pool_fill(d: &mut Dec<'_>, level: Level) -> Option<StateFinding> {
+    Some(StateFinding::PoolFill {
+        guid: d.str()?,
+        name: d.str()?,
+        level,
+        used: d.u8()?,
+    })
+}
+
+fn filesystem_fill(d: &mut Dec<'_>, level: Level) -> Option<StateFinding> {
+    Some(StateFinding::FilesystemFill {
+        mount: d.str()?,
+        level,
+        used: d.u8()?,
     })
 }
 
@@ -1059,6 +1112,16 @@ impl Enc {
                 self.u8(rule.code());
                 self.u8(u8::from(*live));
             }
+            What::Resource {
+                rule,
+                resource,
+                live,
+            } => {
+                self.u8(KeyTag::Resource.code());
+                self.u8(rule.code());
+                self.str(resource);
+                self.u8(u8::from(*live));
+            }
             What::Content { endpoint, problem } => {
                 self.u8(KeyTag::Content.code());
                 self.u8(endpoint.code());
@@ -1100,7 +1163,7 @@ impl Enc {
                     self.u8(1);
                     self.len(findings.len());
                     for f in findings {
-                        encode_state(self, *f);
+                        encode_state(self, f);
                     }
                 }
                 None => self.u8(0),
@@ -1204,8 +1267,15 @@ impl<'a> Dec<'a> {
                 id: self.u64()?,
                 threat: self.opt_str()?,
             },
+            // Each rule has one key shape: a per-resource rule never
+            // decodes without its resource, nor another rule with one.
             KeyTag::State => What::State {
-                rule: StateRule::from_code(self.u8()?)?,
+                rule: StateRule::from_code(self.u8()?).filter(|r| !r.per_resource())?,
+                live: self.flag()?,
+            },
+            KeyTag::Resource => What::Resource {
+                rule: StateRule::from_code(self.u8()?).filter(|r| r.per_resource())?,
+                resource: self.str()?,
                 live: self.flag()?,
             },
             KeyTag::Content => What::Content {
@@ -1339,6 +1409,60 @@ pub(crate) fn window_size(w: &Window) -> usize {
 mod tests {
     use super::*;
 
+    fn pool_unhealthy() -> StateFinding {
+        StateFinding::PoolUnhealthy {
+            guid: "1234".to_owned(),
+            name: "tank".to_owned(),
+            health: "DEGRADED".to_owned(),
+        }
+    }
+
+    fn pool_fill(level: Level) -> StateFinding {
+        StateFinding::PoolFill {
+            guid: "1234".to_owned(),
+            name: "tank".to_owned(),
+            level,
+            used: 91,
+        }
+    }
+
+    fn filesystem_fill(level: Level) -> StateFinding {
+        StateFinding::FilesystemFill {
+            mount: "/srv".to_owned(),
+            level,
+            used: 85,
+        }
+    }
+
+    #[test]
+    fn a_state_key_and_its_rule_agree_on_a_resource() {
+        let host = Principal::Host("qa".to_owned());
+        let per = Key::new(
+            host.clone(),
+            What::Resource {
+                rule: StateRule::PoolUnhealthy,
+                resource: "1".to_owned(),
+                live: false,
+            },
+        );
+        assert_eq!(Dec(per.canonical_bytes()).key(), Some(per.clone()));
+        // Host principal: tag, u32 length, "qa"; then the key tag, then the rule.
+        let at = 1 + 4 + 2 + 1;
+        let mut bytes = per.canonical_bytes().to_vec();
+        bytes[at] = StateRule::Rejected.code();
+        assert_eq!(Dec(&bytes).key(), None);
+        let plain = Key::new(
+            host,
+            What::State {
+                rule: StateRule::Rejected,
+                live: true,
+            },
+        );
+        let mut bytes = plain.canonical_bytes().to_vec();
+        bytes[at] = StateRule::PoolUnhealthy.code();
+        assert_eq!(Dec(&bytes).key(), None);
+    }
+
     fn every_key() -> Vec<Key> {
         let host = Principal::Host("qa".to_owned());
         let whats = [
@@ -1365,6 +1489,11 @@ mod tests {
             What::HostRefused {
                 endpoint: Endpoint::Events,
                 claim: None,
+            },
+            What::Resource {
+                rule: StateRule::FilesystemFillCritical,
+                resource: "/srv".to_owned(),
+                live: true,
             },
         ];
         let mut keys: Vec<Key> = whats
@@ -1465,6 +1594,8 @@ mod tests {
             Kind::KnownProcess,
             Kind::DefenderPlatformUpdate,
             Kind::EdgeMdnsRule,
+            Kind::ZfsRoutine,
+            Kind::SmartTest,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -1515,6 +1646,8 @@ mod tests {
                     state: Some(vec![
                         StateFinding::Threats(1),
                         StateFinding::QueueGrowing { from: 1, to: 2 },
+                        pool_unhealthy(),
+                        filesystem_fill(Level::Critical),
                     ]),
                     events: vec![(Kind::LogCleared, 2), (Kind::AsrBlock, 7)],
                     clears: vec![Clear {
@@ -1662,8 +1795,36 @@ mod tests {
                         StateFinding::MailSendFailed,
                         StateFinding::MailCheckReported,
                         StateFinding::MailSendReported,
+                        pool_unhealthy(),
+                        pool_fill(Level::Warning),
+                        pool_fill(Level::Critical),
+                        filesystem_fill(Level::Warning),
+                        filesystem_fill(Level::Critical),
                     ],
                 },
+            },
+            body: b"{}".to_vec(),
+        }));
+    }
+
+    #[test]
+    fn a_linux_post_round_trips() {
+        round_trip(Record::Post(Post {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Linux,
+            digest: [8; 32],
+            outcome: Outcome::Accepted {
+                id: "l".to_owned(),
+                reused: false,
+                findings: Vec::new(),
+                detail: Detail::Events(vec![Verdict::New(EventFacts {
+                    identity: [3; 32],
+                    kind: Kind::ZfsFault,
+                    threat: Some("vdev /dev/sda".to_owned()),
+                    channel: "zed".to_owned(),
+                    provider: "ereport.fs.zfs.io".to_owned(),
+                    id: 0,
+                })]),
             },
             body: b"{}".to_vec(),
         }));
@@ -1698,8 +1859,9 @@ mod tests {
                 KeyTag::Content.code(),
                 KeyTag::Path.code(),
                 KeyTag::Host.code(),
+                KeyTag::Resource.code(),
             ],
-            [1, 2, 3, 4, 5]
+            [1, 2, 3, 4, 5, 6]
         );
         assert_eq!(
             [OutcomeTag::Refused.code(), OutcomeTag::Accepted.code()],
@@ -1762,15 +1924,22 @@ mod tests {
                 StateRule::MailSendFailed.code(),
                 StateRule::MailCheckReported.code(),
                 StateRule::MailSendReported.code(),
+                StateRule::PoolUnhealthy.code(),
+                StateRule::PoolFillWarning.code(),
+                StateRule::PoolFillCritical.code(),
+                StateRule::FilesystemFillWarning.code(),
+                StateRule::FilesystemFillCritical.code(),
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+            ]
         );
     }
 
     #[test]
     fn endpoint_problem_and_kind_codes_are_pinned() {
-        let endpoints = [Endpoint::Events, Endpoint::Heartbeat];
-        assert_eq!(endpoints.map(Endpoint::code), [1, 2]);
+        let endpoints = [Endpoint::Events, Endpoint::Heartbeat, Endpoint::Linux];
+        assert_eq!(endpoints.map(Endpoint::code), [1, 2, 3]);
         let problems = [
             Problem::Id,
             Problem::Sent,
@@ -1792,11 +1961,16 @@ mod tests {
             Problem::Defender,
             Problem::Mail,
             Problem::MailFailed,
+            Problem::EventSource,
+            Problem::EventSourceFields,
+            Problem::Pools,
+            Problem::Filesystems,
         ];
         assert_eq!(
             problems.map(Problem::code),
             [
-                1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34
+                1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 22,
+                23, 35, 36
             ]
         );
         let kinds = [
@@ -1829,12 +2003,18 @@ mod tests {
             Kind::KnownProcess,
             Kind::DefenderPlatformUpdate,
             Kind::EdgeMdnsRule,
+            Kind::ZfsFault,
+            Kind::ZfsRoutine,
+            Kind::SmartFailing,
+            Kind::SmartWarning,
+            Kind::SmartTest,
+            Kind::LinuxUnrecognised,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);
@@ -1863,6 +2043,10 @@ mod tests {
             Problem::Defender,
             Problem::Mail,
             Problem::MailFailed,
+            Problem::EventSource,
+            Problem::EventSourceFields,
+            Problem::Pools,
+            Problem::Filesystems,
         ];
         let refusal = Frame {
             seq: 1,
@@ -1881,10 +2065,10 @@ mod tests {
         assert_eq!(bytes[24], 1); // events endpoint
         assert_eq!(bytes[57], 1); // refused outcome
         assert_eq!(
-            &bytes[62..102],
+            &bytes[62..110],
             &[
                 1, 0, 2, 0, 3, 0, 10, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16, 0, 17, 0, 18, 0,
-                19, 0, 20, 0, 21, 0, 30, 0, 31, 0, 32, 0, 33, 0, 34, 0,
+                19, 0, 20, 0, 21, 0, 30, 0, 31, 0, 32, 0, 33, 0, 34, 0, 22, 0, 23, 0, 35, 0, 36, 0,
             ]
         );
     }
@@ -1914,7 +2098,7 @@ mod tests {
 
     #[test]
     fn state_code_bytes_are_golden() {
-        let findings: [(StateFinding, u8); 14] = [
+        let findings: [(StateFinding, u8); 19] = [
             (StateFinding::MailSendReported, 14),
             (StateFinding::MailCheckReported, 13),
             (StateFinding::MailCheckFailed, 11),
@@ -1929,10 +2113,15 @@ mod tests {
             (StateFinding::SignaturesFuture(1), 8),
             (StateFinding::Rejected(1), 9),
             (StateFinding::QueueGrowing { from: 1, to: 2 }, 10),
+            (pool_unhealthy(), 15),
+            (pool_fill(Level::Warning), 16),
+            (pool_fill(Level::Critical), 17),
+            (filesystem_fill(Level::Warning), 18),
+            (filesystem_fill(Level::Critical), 19),
         ];
         for (finding, code) in findings {
             let mut encoded = Enc::new(usize::MAX);
-            encode_state(&mut encoded, finding);
+            encode_state(&mut encoded, &finding);
             assert_eq!(encoded.finish().expect("encode")[0], code);
         }
     }
@@ -1951,9 +2140,9 @@ mod tests {
                 bytes[at]
             })
             .collect();
-        assert_eq!(key_tags.as_slice(), &[1, 2, 3, 4, 5, 5, 4]);
+        assert_eq!(key_tags.as_slice(), &[1, 2, 3, 4, 5, 5, 6, 4]);
         let principal_tags: Vec<u8> = keys.iter().map(|key| key_bytes(key)[0]).collect();
-        assert_eq!(principal_tags.as_slice(), &[1, 1, 1, 1, 1, 1, 2]);
+        assert_eq!(principal_tags.as_slice(), &[1, 1, 1, 1, 1, 1, 1, 2]);
     }
 
     #[test]

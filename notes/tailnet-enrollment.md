@@ -13,7 +13,7 @@ with a pointer in reference/delivery.md "The daily digest". It differs
 from the first sketch of this note: two classes (server, client) as role,
 not a linux class; space is heartbeat state, not an event; identity binds
 the node's stable ID, never its name; tokens are refused on the tailnet
-listener. Owner review pending before any code. AGENTS.md's invariant
+listener. The owner approved it. AGENTS.md's invariant
 "An unknown host is an alert, never a new host" stays until enrollment
 lands; that slice rewrites it.
 
@@ -32,17 +32,13 @@ Rules for the IDs:
 - IDs are stable: a slice keeps its ID if the order changes, and a new
   slice gets the next unused number. A dropped slice's ID is not reused.
 
-### TE-1: Linux event kind
-
-The new kind through the existing token path: contract, envelope, record
-(new codes appended), rules, wording. Pool health and fill as heartbeat
-state. Optional reporter and Tailscale versions in the heartbeat. No
-tailnet work.
-
 ### TE-2: Linux reference hooks
 
-ZED hook, smartd exec hook and space check under `reporters/linux/`,
-with tests that post to a test receiver. After this a Linux host can be
+ZED hook, smartd exec hook and the heartbeat's `pools` and
+`filesystems` under `reporters/linux/`, with tests that post to a test
+receiver. The receiver side is built (protocol.md "`POST linux`" and
+"`POST heartbeat`"): the ZED hook sends only the classes listed there,
+since any other is critical. After this a Linux host can be
 enrolled with a token.
 
 ### TE-3: classes in config

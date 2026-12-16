@@ -37,6 +37,7 @@ use crate::{
     },
     settings::{self, Change, FirewallOperation},
     site::HostRules,
+    storage::{Filesystem, Level, ONLINE, Pool, Storage},
     sysmon,
     time::{TICKS_PER_HOUR, Ticks},
 };
@@ -172,6 +173,21 @@ enum Kind: u8, inventory KINDS {
     /// rule ([`crate::settings::edge_mdns_rule`], kvakk#11): counted, never
     /// alerted. Edge warnings stored before keep their decision.
     EdgeMdnsRule = 29,
+    /// A ZED event ([`crate::linux`]): a vdev changing to any state but
+    /// `ONLINE`, or a ZFS error report. Critical.
+    ZfsFault = 30,
+    /// A ZED scrub or resilver finishing, or a vdev back `ONLINE`: counted.
+    ZfsRoutine = 31,
+    /// smartd: the device's SMART health says it is failing, or the health
+    /// command itself failed. Critical.
+    SmartFailing = 32,
+    /// smartd: any other documented fail type. Warning.
+    SmartWarning = 33,
+    /// smartd's test message: counted.
+    SmartTest = 34,
+    /// A Linux source, ZED class or smartd fail type kvakk does not know:
+    /// critical, so a hook sending something new is never quiet.
+    LinuxUnrecognised = 35,
 }
 }
 
@@ -197,12 +213,15 @@ impl Kind {
             | Self::WindowsSessionRule
             | Self::StaffLogon
             | Self::KnownProcess
-            | Self::EdgeMdnsRule => Disposition::Count,
+            | Self::EdgeMdnsRule
+            | Self::ZfsRoutine
+            | Self::SmartTest => Disposition::Count,
             Self::AsrBlock
             | Self::SqlServerStopped
             | Self::DefenderChanged
             | Self::FirewallChanged
-            | Self::IpBanRuleChanged => Disposition::Alert(Severity::Warning),
+            | Self::IpBanRuleChanged
+            | Self::SmartWarning => Disposition::Alert(Severity::Warning),
             Self::Logon => Disposition::Alert(Severity::Notice),
             Self::DefenderThreat
             | Self::ProtectionDisabled
@@ -217,7 +236,10 @@ impl Kind {
             | Self::TamperBlocked
             | Self::AuditPolicyChanged
             | Self::DefenderChangeUnreadable
-            | Self::SqlStopCheckFailed => Disposition::Alert(Severity::Critical),
+            | Self::SqlStopCheckFailed
+            | Self::ZfsFault
+            | Self::SmartFailing
+            | Self::LinuxUnrecognised => Disposition::Alert(Severity::Critical),
         }
     }
 }
@@ -493,7 +515,7 @@ pub(crate) enum Reading {
 }
 
 /// A heartbeat's values as rules judge them, each usable on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sample {
     /// Used by the ledger to compare current heartbeats and by recovery
     /// to require a usable queue reading.
@@ -506,6 +528,11 @@ pub(crate) struct Sample {
     /// has yet acknowledged storing; none of either when absent or
     /// malformed.
     pub(crate) mail_failed: MailFailed,
+    /// A Linux reporter's ZFS pools; empty when absent or malformed.
+    pub(crate) pools: Vec<Pool>,
+    /// A Linux reporter's watched filesystems; empty when absent or
+    /// malformed.
+    pub(crate) filesystems: Vec<Filesystem>,
 }
 
 /// Which kinds a heartbeat's `mail_failed` lists.
@@ -517,7 +544,7 @@ pub(crate) struct MailFailed {
 
 /// An R3 state rule that fired, with what the alert shows. Codes are
 /// stored; never renumber one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StateFinding {
     RealtimeOff,
     BehaviorOff,
@@ -546,6 +573,28 @@ pub(crate) enum StateFinding {
     MailCheckReported,
     /// As [`Self::MailCheckReported`], for a send.
     MailSendReported,
+    /// A ZFS pool whose `health` is not `ONLINE`, keyed by its `guid`.
+    PoolUnhealthy {
+        guid: String,
+        name: String,
+        health: String,
+    },
+    /// A pool at or above a fill threshold, keyed by its `guid`. `level` is
+    /// the episode's: a current reading at warning while the pool's
+    /// critical episode is open stays critical, so stepping down pages
+    /// nothing; `used` is what this heartbeat reported.
+    PoolFill {
+        guid: String,
+        name: String,
+        level: Level,
+        used: u8,
+    },
+    /// As [`Self::PoolFill`], for a filesystem keyed by its `mount`.
+    FilesystemFill {
+        mount: String,
+        level: Level,
+        used: u8,
+    },
 }
 
 crate::record::stored_codes! {
@@ -566,6 +615,11 @@ crate::record::stored_codes! {
         MailSendFailed = 12,
         MailCheckReported = 13,
         MailSendReported = 14,
+        PoolUnhealthy = 15,
+        PoolFillWarning = 16,
+        PoolFillCritical = 17,
+        FilesystemFillWarning = 18,
+        FilesystemFillCritical = 19,
     }
 }
 
@@ -583,12 +637,27 @@ impl StateRule {
         !self.historical()
     }
 
+    /// A rule held once per pool or filesystem: its key names the
+    /// resource ([`What::Resource`]).
+    pub(crate) const fn per_resource(self) -> bool {
+        matches!(
+            self,
+            Self::PoolUnhealthy
+                | Self::PoolFillWarning
+                | Self::PoolFillCritical
+                | Self::FilesystemFillWarning
+                | Self::FilesystemFillCritical
+        )
+    }
+
     const fn severity(self) -> Severity {
         match self {
             Self::SignaturesStale
             | Self::SignaturesFuture
             | Self::Rejected
-            | Self::QueueGrowing => Severity::Warning,
+            | Self::QueueGrowing
+            | Self::PoolFillWarning
+            | Self::FilesystemFillWarning => Severity::Warning,
             Self::RealtimeOff
             | Self::BehaviorOff
             | Self::TamperOff
@@ -601,7 +670,10 @@ impl StateRule {
             | Self::MailSendFailed
             // Even a short failure may have hidden a receiver incident.
             | Self::MailCheckReported
-            | Self::MailSendReported => Severity::Critical,
+            | Self::MailSendReported
+            | Self::PoolUnhealthy
+            | Self::PoolFillCritical
+            | Self::FilesystemFillCritical => Severity::Critical,
         }
     }
 
@@ -633,13 +705,20 @@ impl StateRule {
                 Some(contract::Mail::Ok | contract::Mail::CheckOk)
             ),
             Self::MailSendFailed => sample.mail == Some(contract::Mail::Ok),
-            Self::MailCheckReported | Self::MailSendReported => false,
+            // Per resource: see [`recovered`].
+            Self::MailCheckReported
+            | Self::MailSendReported
+            | Self::PoolUnhealthy
+            | Self::PoolFillWarning
+            | Self::PoolFillCritical
+            | Self::FilesystemFillWarning
+            | Self::FilesystemFillCritical => false,
         }
     }
 }
 
 impl StateFinding {
-    pub(crate) const fn rule(self) -> StateRule {
+    pub(crate) const fn rule(&self) -> StateRule {
         match self {
             Self::RealtimeOff => StateRule::RealtimeOff,
             Self::BehaviorOff => StateRule::BehaviorOff,
@@ -655,6 +734,75 @@ impl StateFinding {
             Self::MailSendFailed => StateRule::MailSendFailed,
             Self::MailCheckReported => StateRule::MailCheckReported,
             Self::MailSendReported => StateRule::MailSendReported,
+            Self::PoolUnhealthy { .. } => StateRule::PoolUnhealthy,
+            Self::PoolFill {
+                level: Level::Warning,
+                ..
+            } => StateRule::PoolFillWarning,
+            Self::PoolFill {
+                level: Level::Critical,
+                ..
+            } => StateRule::PoolFillCritical,
+            Self::FilesystemFill {
+                level: Level::Warning,
+                ..
+            } => StateRule::FilesystemFillWarning,
+            Self::FilesystemFill {
+                level: Level::Critical,
+                ..
+            } => StateRule::FilesystemFillCritical,
+        }
+    }
+
+    /// The pool's `guid` or the filesystem's `mount` a per-resource
+    /// finding is about.
+    pub(crate) fn resource(&self) -> Option<&str> {
+        match self {
+            Self::PoolUnhealthy { guid, .. } | Self::PoolFill { guid, .. } => Some(guid),
+            Self::FilesystemFill { mount, .. } => Some(mount),
+            _ => None,
+        }
+    }
+
+    /// The finding's R5 key, `live` when its heartbeat became current.
+    pub(crate) fn what(&self, live: bool) -> What {
+        let rule = self.rule();
+        match self.resource() {
+            Some(resource) => What::Resource {
+                rule,
+                resource: resource.to_owned(),
+                live,
+            },
+            None => What::State { rule, live },
+        }
+    }
+
+    /// A fill finding at warning, raised to critical: what a current
+    /// reading at warning becomes while its resource's critical episode is
+    /// open. None for anything else.
+    pub(crate) fn raised(&self) -> Option<Self> {
+        match self {
+            Self::PoolFill {
+                guid,
+                name,
+                level: Level::Warning,
+                used,
+            } => Some(Self::PoolFill {
+                guid: guid.clone(),
+                name: name.clone(),
+                level: Level::Critical,
+                used: *used,
+            }),
+            Self::FilesystemFill {
+                mount,
+                level: Level::Warning,
+                used,
+            } => Some(Self::FilesystemFill {
+                mount: mount.clone(),
+                level: Level::Critical,
+                used: *used,
+            }),
+            _ => None,
         }
     }
 }
@@ -668,8 +816,9 @@ pub(crate) fn state(
     sample: &Sample,
     defender: Defender,
     arrival: Ticks,
-    stale: Ticks,
+    thresholds: (Ticks, Storage),
 ) -> Vec<StateFinding> {
+    let (stale, storage) = thresholds;
     let mut out = Vec::new();
     match (sample.defender, defender) {
         (Reading::Absent, Defender::Present { .. }) => out.push(StateFinding::DefenderAbsent),
@@ -722,6 +871,32 @@ pub(crate) fn state(
     if sample.mail_failed.send && sample.mail != Some(contract::Mail::SendFailed) {
         out.push(StateFinding::MailSendReported);
     }
+    for p in &sample.pools {
+        if p.health != ONLINE {
+            out.push(StateFinding::PoolUnhealthy {
+                guid: p.guid.clone(),
+                name: p.name.clone(),
+                health: p.health.clone(),
+            });
+        }
+        if let Some(level) = storage.level(p.used) {
+            out.push(StateFinding::PoolFill {
+                guid: p.guid.clone(),
+                name: p.name.clone(),
+                level,
+                used: p.used,
+            });
+        }
+    }
+    for f in &sample.filesystems {
+        if let Some(level) = storage.level(f.used) {
+            out.push(StateFinding::FilesystemFill {
+                mount: f.mount.clone(),
+                level,
+                used: f.used,
+            });
+        }
+    }
     out
 }
 
@@ -743,7 +918,7 @@ pub(crate) enum Fact<'a> {
     Content(Problem),
     /// A fresh heartbeat that ends a silence.
     Back,
-    State(StateFinding),
+    State(&'a StateFinding),
     /// A new event, at the occurrence's position in the post's `events`.
     Event(&'a EventFacts),
     Silence(&'a Silence),
@@ -921,11 +1096,8 @@ fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
                 // A report of the past is one bucket whatever its
                 // heartbeat's standing: a retry that became current
                 // must not page again.
-                let what = What::State {
-                    rule,
-                    live: *current && !rule.historical(),
-                };
-                put(rule.severity(), None, Fact::State(*f), Some(what), false);
+                let what = f.what(*current && !rule.historical());
+                put(rule.severity(), None, Fact::State(f), Some(what), false);
             }
         }
         Detail::Events(verdicts) => {
@@ -965,7 +1137,7 @@ fn event_what(e: &EventFacts, kind: AlertKind) -> What {
 fn key_severity(what: &What) -> Severity {
     match what {
         What::Event { kind, .. } => kind.severity(),
-        What::State { rule, .. } => rule.severity(),
+        What::State { rule, .. } | What::Resource { rule, .. } => rule.severity(),
         What::Content { .. } | What::PathRefused | What::HostRefused { .. } => Severity::Critical,
     }
 }
@@ -984,16 +1156,55 @@ fn key_severity(what: &What) -> Severity {
 /// Tamper Protection off window until its deadline. Considered and kept:
 /// no further heartbeat yields that finding there, so the window counts
 /// nothing more and only expires.
+///
+/// A pool or filesystem is over only where this heartbeat's conforming
+/// array lists it with no finding of that family: health `ONLINE` ends its
+/// health rule, fill below `warn_percent` both fill levels. One the array
+/// leaves out ends nothing.
 pub(crate) fn recovered(
     sample: &Sample,
     findings: &[StateFinding],
     has_queue_baseline: bool,
-) -> Vec<StateRule> {
-    STATE_RULES
+) -> Vec<What> {
+    let live = |rule| What::State { rule, live: true };
+    let mut out: Vec<What> = STATE_RULES
         .iter()
         .copied()
+        .filter(|rule| !rule.per_resource())
         .filter(|rule| rule.is_recovered(sample, findings, has_queue_baseline))
-        .collect()
+        .map(live)
+        .collect();
+    let held = |resource: &str, rules: &[StateRule]| {
+        findings
+            .iter()
+            .any(|f| f.resource() == Some(resource) && rules.contains(&f.rule()))
+    };
+    let mut over = |resource: &str, rules: &[StateRule]| {
+        if !held(resource, rules) {
+            out.extend(rules.iter().map(|&rule| What::Resource {
+                rule,
+                resource: resource.to_owned(),
+                live: true,
+            }));
+        }
+    };
+    for p in &sample.pools {
+        over(&p.guid, &[StateRule::PoolUnhealthy]);
+        over(
+            &p.guid,
+            &[StateRule::PoolFillWarning, StateRule::PoolFillCritical],
+        );
+    }
+    for f in &sample.filesystems {
+        over(
+            &f.mount,
+            &[
+                StateRule::FilesystemFillWarning,
+                StateRule::FilesystemFillCritical,
+            ],
+        );
+    }
+    out
 }
 
 /// The first value of the field `name` in a stored event.
@@ -1042,7 +1253,10 @@ mod tests {
             sample,
             defender,
             arrival,
-            crate::timing::DEFAULT.signatures_stale,
+            (
+                crate::timing::DEFAULT.signatures_stale,
+                crate::storage::DEFAULT,
+            ),
         )
     }
 
@@ -1050,9 +1264,9 @@ mod tests {
     fn the_signature_age_is_configured() {
         let s = sample(true, 0);
         let d = Defender::Present { tamper: true };
-        assert!(super::state(&s, d, DAY, DAY).is_empty());
+        assert!(super::state(&s, d, DAY, (DAY, crate::storage::DEFAULT)).is_empty());
         assert_eq!(
-            super::state(&s, d, DAY + 1, DAY),
+            super::state(&s, d, DAY + 1, (DAY, crate::storage::DEFAULT)),
             vec![StateFinding::SignaturesStale(0)]
         );
     }
@@ -1676,6 +1890,10 @@ mod tests {
         assert_ne!(bounded_threat(hashed.clone()), hashed);
     }
 
+    const fn live(rule: StateRule) -> What {
+        What::State { rule, live: true }
+    }
+
     fn sample(tamper: bool, signatures: Ticks) -> Sample {
         Sample {
             queue: Some(0),
@@ -1689,6 +1907,8 @@ mod tests {
             },
             mail: None,
             mail_failed: MailFailed::default(),
+            pools: Vec::new(),
+            filesystems: Vec::new(),
         }
     }
 
@@ -1700,6 +1920,8 @@ mod tests {
             defender: Reading::Absent,
             mail,
             mail_failed: MailFailed::default(),
+            pools: Vec::new(),
+            filesystems: Vec::new(),
         };
         let none = Defender::Absent;
         assert_eq!(
@@ -1713,7 +1935,10 @@ mod tests {
         assert!(state(&with(Some(contract::Mail::Ok)), none, 0).is_empty());
         assert!(state(&with(None), none, 0).is_empty());
         let ended = |mail| recovered(&with(mail), &state(&with(mail), none, 0), true);
-        let both = [StateRule::MailCheckFailed, StateRule::MailSendFailed];
+        let both = [
+            live(StateRule::MailCheckFailed),
+            live(StateRule::MailSendFailed),
+        ];
         assert!(
             both.iter()
                 .all(|r| ended(Some(contract::Mail::Ok)).contains(r))
@@ -1728,8 +1953,8 @@ mod tests {
         // A passing check proves the login, never a send.
         let check_ok = Some(contract::Mail::CheckOk);
         assert!(state(&with(check_ok), none, 0).is_empty());
-        assert!(ended(check_ok).contains(&StateRule::MailCheckFailed));
-        assert!(!ended(check_ok).contains(&StateRule::MailSendFailed));
+        assert!(ended(check_ok).contains(&live(StateRule::MailCheckFailed)));
+        assert!(!ended(check_ok).contains(&live(StateRule::MailSendFailed)));
         assert_eq!(StateRule::MailCheckFailed.severity(), Severity::Critical);
         assert_eq!(StateRule::MailSendFailed.severity(), Severity::Critical);
     }
@@ -1742,6 +1967,8 @@ mod tests {
             defender: Reading::Absent,
             mail,
             mail_failed: MailFailed { check, send },
+            pools: Vec::new(),
+            filesystems: Vec::new(),
         };
         let none = Defender::Absent;
         assert_eq!(
@@ -1766,8 +1993,8 @@ mod tests {
         let s = with(None, true, true);
         let found = state(&s, none, 0);
         let ended = recovered(&s, &found, true);
-        assert!(!ended.contains(&StateRule::MailCheckReported));
-        assert!(!ended.contains(&StateRule::MailSendReported));
+        assert!(!ended.contains(&live(StateRule::MailCheckReported)));
+        assert!(!ended.contains(&live(StateRule::MailSendReported)));
         assert!(!StateRule::MailCheckReported.recovers());
         assert_eq!(StateRule::MailSendReported.severity(), Severity::Critical);
     }
@@ -1806,6 +2033,8 @@ mod tests {
             defender: Reading::Absent,
             mail: None,
             mail_failed: MailFailed::default(),
+            pools: Vec::new(),
+            filesystems: Vec::new(),
         };
         assert_eq!(
             state(&absent, d, now),

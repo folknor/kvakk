@@ -38,8 +38,8 @@ receiver: missing heartbeats, which alert.
 
 ## What the receiver does
 
-- **Ingest and authentication.** `POST /v1/events` and
-  `POST /v1/heartbeat` take a JSON envelope (`id`, `host`, `sent`,
+- **Ingest and authentication.** `POST /v1/events`,
+  `POST /v1/heartbeat` and `POST /v1/linux` take a JSON envelope (`id`, `host`, `sent`,
   `sender`) and content in a UTF-8 JSON body of at most 1 MiB. Each
   sender request carries a bearer token bound to one configured host name.
   Claiming a different or unknown host causes a refusal and an alert.
@@ -76,10 +76,15 @@ receiver: missing heartbeats, which alert.
   - Interactive logons (4624 types 2, 10, 11) and session reconnects (4778)
     notify. Built-in Windows identities (by SID) and configured exclusions
     are stored only. Per-host staff logons count in the digest.
+  - Linux (`POST /v1/linux`): ZFS faults from a ZED hook and SMART
+    failures from a smartd hook are critical, other SMART fail types warn,
+    and finished scrubs and resilvers count in the digest.
 - **Heartbeat state rules.** Alert when real-time protection or behaviour
   monitoring is off, Tamper Protection is off on a host that requires it,
   signatures are older than the configured age (3 days by default),
-  active threats are above zero, or the sender's queue is growing.
+  active threats are above zero, or the sender's queue is growing. On a
+  Linux host, when a ZFS pool is not `ONLINE` or a pool or filesystem
+  fills past the `[storage]` thresholds, once per level, until it clears.
 - **Dedup.** One alert per host, event ID and threat within a configured
   window (one hour by default). A storm becomes one alert plus a summary.
   Logons classified for notification are sent individually.
@@ -189,6 +194,10 @@ exclude = ["DOMAIN\\svc-account"]   # logons stored only, on every host
 # [outbox]                       # the phone's replay; optional, defaults shown
 # retain_days = 7                 # 1 to 90
 # cap = 10000                     # messages, 1000 to 50000; bounds its memory
+
+# [storage]                      # Linux fill thresholds; optional, defaults shown
+# warn_percent = 80               # 1 to 100, below critical_percent
+# critical_percent = 90           # 1 to 100
 ```
 
 Watcher config, at `~/.local/share/kvakk/config.toml`:

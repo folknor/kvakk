@@ -37,6 +37,7 @@ src/
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
   site.rs                                            # per-host logon, known process and IPBan rules
+  linux.rs, storage.rs                               # Linux events, pool and filesystem state
   timing.rs                                          # configurable timings and their bounds
   numbers.rs                                         # parsing Windows numeric spellings
   defect.rs                                          # malformed-threat wording

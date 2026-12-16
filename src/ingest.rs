@@ -353,7 +353,7 @@ impl Ingest {
                 mail_open,
             } => {
                 let body = match (endpoint, counts) {
-                    (Endpoint::Events, Some((new, known))) => {
+                    (Endpoint::Events | Endpoint::Linux, Some((new, known))) => {
                         json!({"ok": true, "id": id, "new": new, "known": known})
                     }
                     _ => heartbeat_answer(id, self.problems(), mail_open),
@@ -413,7 +413,7 @@ pub(crate) fn route(method: &Method, path: &str) -> Option<Endpoint> {
         return None;
     }
     let name = path.strip_prefix(API_PREFIX)?;
-    [Endpoint::Events, Endpoint::Heartbeat]
+    [Endpoint::Events, Endpoint::Heartbeat, Endpoint::Linux]
         .into_iter()
         .find(|endpoint| endpoint.name() == name)
 }
@@ -810,6 +810,7 @@ pub(crate) mod tests {
             route(&Method::POST, "/v1/heartbeat"),
             Some(Endpoint::Heartbeat)
         );
+        assert_eq!(route(&Method::POST, "/v1/linux"), Some(Endpoint::Linux));
         assert_eq!(route(&Method::GET, "/v1/events"), None);
         assert_eq!(route(&Method::POST, "/v1/events/"), None);
         assert_eq!(route(&Method::POST, "/v2/events"), None);

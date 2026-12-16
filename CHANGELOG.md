@@ -4,6 +4,19 @@ All notable changes to kvakk are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and kvakk uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `POST /v1/linux` for a Linux reporter's ZED and smartd hooks: ZFS
+  faults and SMART failures alert at critical, other SMART fail types
+  warn, finished scrubs and resilvers and a device back online count in
+  the digest, anything unrecognised is critical.
+- Heartbeat `pools` and `filesystems`: a pool not `ONLINE` alerts, and
+  fill alerts once per level reached (warning, then critical) against the
+  new optional `[storage]` table, until a current heartbeat shows it below
+  the warning level. `version` is stored and not yet read.
+
 ## [1.1.0] - 2026-12-16
 
 Quieter pushes after the first days in production, alert history for the

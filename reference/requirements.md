@@ -251,12 +251,14 @@ decisions already stored: `digest_at`, the digest slot as `HH:MM` UTC
 (point 6, default `"06:00"`); `dedup_window_minutes`, 1 to 1440 (point 5,
 default 60); `silent_after_minutes`, 12 to 1440 (point 4, default 15);
 `signatures_stale_days`, 1 to 365 (point 3, default 3). The phone's
-replay window is the optional `[outbox]` table (`delivery.md`, "Replay").
+replay window is the optional `[outbox]` table (`delivery.md`, "Replay"),
+and the fill thresholds Linux storage is judged against the optional
+`[storage]` table (point 18).
 
 ## Specified extensions, not yet built
 
-Everything in this section is specified and not yet built. Until a part
-is built, the points above and `protocol.md` outside its own "Specified
+Everything in this section is specified and not yet built, except what
+point 18 says is built. Until a part is built, the points above and `protocol.md` outside its own "Specified
 extensions, not yet built" section describe what kvakk does; each part
 becomes binding when it lands, and this marker is then removed from it.
 Where a point below qualifies an earlier one (R1, R2, R3, R4, R5, R6 and
@@ -337,15 +339,18 @@ that report to it.
     (in `[timing]`, 1 to 365, default 14) warns once; its next fresh
     heartbeat ends that with a "back" message.
 
-18. **Linux hosts.** A Linux reporter posts its own event shape (ZFS
-    events through a ZED hook, SMART failures through a `smartd -M exec`
-    hook), not a mapping onto the Windows one, and pool health and
-    filesystem fill ride its heartbeat as state, judged against the
-    receiver's `[storage]` thresholds (`warn_percent` default 80,
-    `critical_percent` default 90, warning below critical). Fill is state
-    rather than an event, so one full disk is one alert that clears. A
-    Linux server is class `server` with `defender = false`; a Linux
-    laptop is a client.
+18. **Linux hosts.** Built, through a host's token: a Linux reporter
+    posts its own event shape (ZFS events through a ZED hook, SMART
+    failures through a `smartd -M exec` hook) to `POST linux`, not a
+    mapping onto the Windows one, and pool health and filesystem fill
+    ride its heartbeat as state, judged against the receiver's
+    `[storage]` thresholds (`warn_percent` default 80, `critical_percent`
+    default 90, each 1 to 100, warning below critical; read at start and
+    applied to heartbeats committed from then on). Fill is state rather
+    than an event, so one full disk is one alert per level reached, and
+    clears (`protocol.md`, "`POST heartbeat`" and "`POST linux`"). A Linux server is configured with `defender =
+    false`. Still specified, not built: a Linux server is class `server`
+    and a Linux laptop a client.
 
 19. **Versions.** A heartbeat may carry the reporter's version and the
     host's Tailscale version. The digest lists hosts whose versions lag
@@ -372,8 +377,8 @@ expected and attributable by its own report of when it ran.
 
 ## Later
 
-- **Laptops** and **Linux storage** are specified above (points 15 to
-  18), not built.
+- **Laptops** are specified above (points 15 to 17), not built. **Linux
+  storage** is built (point 18).
 - Other Linux sources (auditd, sshd, the journal): not specified.
 
 ## Decisions

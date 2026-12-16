@@ -1,8 +1,9 @@
 # The sender contract
 
 The wire contract between kvakk and everything that posts to it: the sender
-on the Windows servers (built and deployed separately from kvakk) and
-kvakk's own watcher on the watcher host. It fixes every decision two independent
+on the Windows servers (built and deployed separately from kvakk), the
+hooks of a Linux reporter ("`POST linux`") and kvakk's own watcher on the
+watcher host. It fixes every decision two independent
 implementations could otherwise make differently: what a client may delete,
 when a sender may move its cursor, what makes a heartbeat count, and how a
 log-cleared event alerts.
@@ -51,7 +52,7 @@ needs 64 of them. The owner issues, replaces and revokes tokens by hand in
 kvakk's config and on the client; kvakk has no endpoint for it.
 
 Each token is bound to exactly one configured host name, and may post
-`events` and `heartbeat` for that host only. No other client posts to
+`events`, `heartbeat` and `linux` for that host only. No other client posts to
 kvakk: a log archiver has no token and no path (see "Log-cleared events").
 
 The ntfy subscriber's read-only token (R1, R6) is the only other kind; it
@@ -174,7 +175,7 @@ sender) does; the watcher keeps no queue and only reads the answer (see
 | Answer | Client action |
 |---|---|
 | 200 with a JSON body `{"ok": true, "id": <this post's id>, ...}` | Stored. Remove the post from the queue |
-| 413 with kvakk's refusal body, on an `events` post of more than one event | Split its events in two, write each half durably as a new post with a new `id`, then remove the original. A crash in between leaves both halves and the original queued; the events they share are repeats kvakk absorbs |
+| 413 with kvakk's refusal body, on an `events` or `linux` post of more than one event | Split its events in two, write each half durably as a new post with a new `id`, then remove the original. A crash in between leaves both halves and the original queued; the events they share are repeats kvakk absorbs |
 | 400 with kvakk's refusal body, or 413 with it on anything else | Move it to a `rejected` folder beside the queue (same ACL), keep it, count it in heartbeats |
 | Anything else: 401, 403, 429, 5xx, a 400 or 413 or 200 without kvakk's body, a timeout, a dropped connection | Not known to be stored. Keep it queued; resend at the next run |
 
@@ -968,6 +969,9 @@ mail rules below.
 | `defender.signatures` | time | `AntivirusSignatureLastUpdated` |
 | `defender.threats` | integer | The number of `Get-MpThreat` results with `IsActive` true; `Get-MpThreat` also returns past, resolved threats |
 | `defender.error` | string | Set when the cmdlets failed, in which case none of the other `defender` fields is present |
+| `pools` | array, optional | Linux reporters: one `{"name", "guid", "health", "used"}` per ZFS pool, strings non-empty: `health` as `zpool` reports it, `used` an integer 0 to 100 (percent of capacity); see "Linux storage" |
+| `filesystems` | array, optional | Linux reporters: one `{"mount", "used"}` per watched filesystem, `mount` non-empty, `used` as above |
+| `version` | object, optional | `reporter`: `{"name": <string>, "version": <string>}`; `tailscale`: string, the host's Tailscale version. Stored with the post; kvakk reads nothing from it yet (its use is under "Specified extensions, not yet built") |
 
 **Fresh.** A heartbeat is fresh when its content conforms, it is the first
 copy stored under its `id`, and its `sent` is within two minutes of its
@@ -1045,13 +1049,39 @@ rightly: it was built by a running sender within those two minutes.
   condition gone (for a growing queue, its second, which has a baseline)
   clears the old alert. A rule the config stops checking (Tamper
   Protection no longer required) is never reported cleared.
+- **Linux storage.** Pool health and filesystem fill are state rules
+  like the rest, one per resource: a pool's by its `guid`, a
+  filesystem's by its `mount` (each longer than 1,024 UTF-8 bytes, or
+  starting with `sha256:`, is replaced by its hash as an event threat
+  is). A pool whose `health` is anything but `ONLINE` alerts. Fill, of a
+  pool or a filesystem, is judged against the receiver's `[storage]`
+  thresholds (`warn_percent` default 80, `critical_percent` default 90,
+  each 1 to 100, warning below critical) and has two levels: reaching
+  warning (`used` at or above `warn_percent`) alerts at warning, reaching
+  critical alerts at critical, even while the warning alert's window is
+  open. Each level pages once per episode: a current reading back at
+  warning while the resource's critical alert is uncleared is held at
+  critical, counted in its window and never pages; R5's reminders after
+  a window that lapsed still apply, as for every rule. A current
+  heartbeat whose conforming array lists the resource below
+  `warn_percent` clears it, each alerted level reported cleared; one
+  showing the pool `ONLINE` clears its health. A resource the array
+  leaves out, or an absent array, ends nothing; a fresh heartbeat
+  without one simply shows none in current state. An array of more than
+  100 entries, one with a repeated `guid`, `name` or `mount`, or an entry
+  that does not conform, is a content alert and the array is judged as
+  absent (and, as for any content alert, the heartbeat is not fresh). A
+  ZED event ("`POST linux`") and the pool's state can both alert for one
+  fault: one says it happened, the other that it is still so.
 - **Severity.** Real-time protection or behaviour monitoring off, Tamper
   Protection off where required, active threats, `defender` absent where
-  expected, `defender.error` and either `mail` failure, current or in
+  expected, a pool not `ONLINE`, fill at the critical level,
+  `defender.error` and either `mail` failure, current or in
   `mail_failed` (the watcher's mail is the only path that reports the
   receiver itself failing, and a short failure may have hidden an outage), alert at
   critical; stale or future
-  signatures, `rejected` above 0 and a growing queue at warning. Among
+  signatures, `rejected` above 0, a growing queue and fill at the
+  warning level at warning. Linux events are under "`POST linux`". Among
   events, Defender 1121 (an ASR block), a SQL Server stop (see
   "Sysmon and services"), a firewall change and a 5007 that weakens nothing
   (see "Security settings") are warnings and a logon or session reconnect
@@ -1188,6 +1218,51 @@ later bounces cannot be seen at all.
 Windows senders ignore
 `health`, `problems` and `mail_open`.
 
+## `POST linux`
+
+A Linux reporter's hooks post here: ZFS events through a ZED hook and
+SMART failures through a `smartd -M exec` hook. One or more events, at
+most 500, in an `events` array, with the envelope above; the post is
+judged like `POST events` (a malformed entry is a content alert and the
+rest is used) and answered the same way, `{"ok": true, "id": "...",
+"new": 3, "known": 1}`. Hooks are clients under "The answers" (queue,
+split, `rejected`). Each event has `source` (string) and `time` (when
+the hook ran, or the source's own time where it gives one), plus its
+source's fields. An optional string field that is empty reads as
+absent; one that is not a string, or a required one missing, makes the
+event not conform.
+
+| `source` | Fields | Duplicate when equal | R5 threat |
+|---|---|---|---|
+| `zed` | `class` (`ZEVENT_CLASS`, required), `eid` (integer, required), `pool`, `pool_guid`, `vdev_path` and `vdev_state` (strings, where ZED gives them) | `pool_guid` (or its absence), `eid`, `time` | `class` and `vdev_path`, or `class` and `pool` without one |
+| `smartd` | `device`, `failtype` (`SMARTD_FAILTYPE`) and `message`, all required strings | `device`, `failtype`, `message`, `time` | `device` and `failtype` |
+| anything else | none read | the whole entry, members in any order, numbers as kvakk's JSON parser reads them | the source |
+
+Duplicates are remembered for good, rebuilt from the store, as for
+Windows events, and kept apart from them. An unrecognised class or fail
+type is keyed by itself alone, without a target.
+
+**Severity.**
+
+- ZED: `resource.fs.zfs.statechange` to any `vdev_state` but `ONLINE`
+  (`FAULTED`, `DEGRADED`, `REMOVED`, `UNAVAIL`, `OFFLINE` and the rest,
+  or none given, which the alert says is unknown) and any
+  `ereport.fs.zfs.*` are critical. `sysevent.fs.zfs.scrub_finish`,
+  `sysevent.fs.zfs.resilver_finish` and a statechange to `ONLINE` (a
+  device back after `zpool online` or a replace) are counted in the
+  digest. Every other class is critical as unrecognised, so the hook
+  sends only these.
+- smartd: `Health` (the SMART health status says the device is failing)
+  and `FailedHealthCheck` (the health command itself failed, so the
+  device cannot be checked) are critical; `EmailTest` is counted; its
+  other documented fail types (`Usage`, `SelfTest`, `ErrorCount`,
+  `FailedReadSmartData`, `FailedReadSmartErrorLog`,
+  `FailedReadSmartSelfTestLog`, `FailedOpenDevice`,
+  `CurrentPendingSector`, `OfflineUncorrectableSector`, `Temperature`)
+  are warnings. Any other fail type is critical as unrecognised.
+- A source kvakk does not recognise is critical; its alert shows only
+  the source and the event's time, as for an unrecognised Windows event.
+
 ## Log-cleared events
 
 A log-cleared event is a Security 1102 or a System 104 from provider
@@ -1307,10 +1382,6 @@ forget = []                                      # stable IDs
 windows = "client"
 linux = "client"
 
-[storage]
-warn_percent = 80
-critical_percent = 90
-
 [[host]]
 name = "nas"
 class = "server"            # the default
@@ -1325,52 +1396,14 @@ error.
 
 ### Heartbeat additions
 
-Optional fields; a fresh heartbeat without one withdraws what an earlier
-one reported:
-
-| Field | Type | Meaning |
-|---|---|---|
-| `version` | object, optional | `reporter`: `{"name": <string>, "version": <string>}`; `tailscale`: string, the host's Tailscale version |
-| `pools` | array, optional | Linux: `{"name", "guid", "health", "used"}` per ZFS pool: `health` as `zpool` reports it, `used` an integer 0 to 100 |
-| `filesystems` | array, optional | Linux: `{"mount", "used"}` per watched filesystem, `used` as above |
-
-Versions are compared as dotted decimals, missing trailing components
+The heartbeat's `version` ("`POST heartbeat`") is stored and not yet
+read. A fresh heartbeat without it withdraws what an earlier one
+reported. Versions are compared as dotted decimals, missing trailing components
 read as 0, each component at most 2^32 - 1; anything else is not
 compared. The digest lists, as of its slot, hosts whose latest fresh
 heartbeat reports a reporter version below the newest of that reporter
 name, or a Tailscale version below the newest, among watched hosts that
 are neither silent nor long absent. `sender` stays never interpreted.
-
-Pool state is keyed by `guid`, filesystem state by `mount`. A pool whose
-`health` is anything but `ONLINE` is critical. Fill is one rule per
-resource with levels: entering warning (at or above `warn_percent`) or
-critical (at or above `critical_percent`) alerts at that level, stepping
-down alerts nothing, and the rule clears below `warn_percent`. An array
-with a repeated `guid`, `name` or `mount`, or an entry that does not
-conform, is a content alert and the array is judged as absent. A resource
-missing from a conforming array ends nothing; only a current heartbeat
-showing it fine clears it, as for every state rule.
-
-### `POST linux`
-
-One or more Linux events, at most 500, in an `events` array, with the
-envelope above. Each event has `source` and `time` (when the hook ran,
-or the source's own time where it gives one), plus its source's fields:
-
-| `source` | Fields | Duplicate when equal | R5 threat |
-|---|---|---|---|
-| `zed` | `class` (`ZEVENT_CLASS`), `pool`, `pool_guid`, `eid` (integer), `vdev_path` and `vdev_state` where ZED gives them | `pool_guid`, `eid`, `time` | `class` and `vdev_path`, or `pool` without one |
-| `smartd` | `device`, `failtype` (`SMARTD_FAILTYPE`), `message` | `device`, `failtype`, `message`, `time` | `device` and `failtype` |
-
-Duplicates are remembered for good, rebuilt from the store, as for
-Windows events. Severity: a ZED `statechange` to `FAULTED`, `DEGRADED`,
-`REMOVED` or `UNAVAIL` and any `ereport.fs.zfs.*` are critical; scrub and
-resilver finishes are counted; smartd `FailedHealthCheck` is critical,
-`EmailTest` counted, its other documented fail types warnings. A source
-or class kvakk does not recognise is critical. A ZED event and the
-heartbeat's pool state can both alert for one fault: one says it
-happened, the other that it is still so. Hooks are clients under "The
-answers" (queue, split, `rejected`).
 
 ### Silence by class
 

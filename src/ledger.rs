@@ -65,6 +65,7 @@ use crate::{
     publish::{self, Outbox, Replayed},
     record::{Dedup, Detail, Digest, Frame, Key, Outcome, Post, Principal, Record, Verdict, What},
     rules::{self, Kind, StateFinding},
+    storage::Storage,
     time::Ticks,
     timing::Timing,
 };
@@ -201,6 +202,8 @@ type BodyKey = (String, Endpoint, [u8; 32]);
 pub(crate) struct Index {
     /// Signatures older than this alert (R3), as configured.
     signatures_stale: Ticks,
+    /// The fill thresholds (`[storage]`), as configured.
+    storage: Storage,
     /// Every stored post's answer, by its exact body. An identical body is
     /// a retry whatever its envelope: looked up before the body's envelope
     /// is judged, so a retry gets the answer stored with the original even
@@ -269,16 +272,18 @@ enum Decision {
 #[cfg(test)]
 impl Default for Index {
     fn default() -> Self {
-        Self::new(crate::timing::DEFAULT)
+        Self::new(crate::timing::DEFAULT, crate::storage::DEFAULT)
     }
 }
 
 impl Index {
     /// An empty index deciding under `timing`, which replay needs from the
-    /// first frame: the digest's history is bucketed by its slot.
-    pub(crate) fn new(timing: Timing) -> Self {
+    /// first frame: the digest's history is bucketed by its slot. Fill is
+    /// judged against `storage` from here on.
+    pub(crate) fn new(timing: Timing, storage: Storage) -> Self {
         Self {
             signatures_stale: timing.signatures_stale,
+            storage,
             bodies: HashMap::new(),
             ids: HashSet::new(),
             events: HashMap::new(),
@@ -398,8 +403,8 @@ impl Index {
                             queue: *queue,
                             findings: findings
                                 .iter()
-                                .copied()
                                 .filter(|f| !f.rule().historical())
+                                .cloned()
                                 .collect(),
                         };
                         self.current.insert(p.host.clone(), c);
@@ -479,9 +484,8 @@ impl Index {
                         Some(sample),
                     ) => {
                         let has_queue_baseline = self.current_at(&host, arrival).is_some();
-                        let states = rules::recovered(sample, findings, has_queue_baseline)
-                            .into_iter()
-                            .map(|rule| What::State { rule, live: true });
+                        let states =
+                            rules::recovered(sample, findings, has_queue_baseline).into_iter();
                         // A channel read in a complete pass that finished
                         // after its latest reported failure.
                         let channels = a.read.iter().filter_map(|(channel, at)| {
@@ -537,7 +541,27 @@ impl Index {
         // current state exactly as `apply` will take it.
         let current =
             fresh && sample.queue.is_some() && self.becomes_current(host, a.sent, arrival);
-        let mut findings = rules::state(sample, defender, arrival, self.signatures_stale);
+        let mut findings = rules::state(
+            sample,
+            defender,
+            arrival,
+            (self.signatures_stale, self.storage),
+        );
+        // Fill pages once per level per episode: a current reading at
+        // warning while the resource's critical episode is open stays
+        // critical, so stepping down pages nothing. Decided here, where the
+        // episodes are, and stored, so replay never decides it again.
+        if current {
+            for f in &mut findings {
+                if let Some(up) = f.raised()
+                    && self
+                        .windows
+                        .episode_open(&Key::new(Principal::Host(host.to_owned()), up.what(true)))
+                {
+                    *f = up;
+                }
+            }
+        }
         if let (true, Some(to)) = (current, sample.queue)
             && let Some(c) = self.current_at(host, arrival)
             && to > c.queue
@@ -1922,6 +1946,170 @@ mod tests {
         // The relapse after the clearing pages at once.
         assert_eq!(gaps(&f[0]), 1);
         assert_eq!(gaps(&f[5]), 1);
+    }
+
+    /// The alert lines a frame shows that mention `about`.
+    fn lines(f: &Frame, about: &str) -> Vec<String> {
+        crate::text::alerts(f)
+            .iter()
+            .map(crate::text::Alert::line)
+            .filter(|l| l.contains(about))
+            .collect()
+    }
+
+    #[test]
+    fn fill_pages_once_per_level_and_clears_below_warning() {
+        let (mut w, d) = writer("ledger-fill");
+        let beat = |id: &str, used: u8| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"filesystems":[{{"mount":"/srv","used":{used}}}]}}"#,
+                now_text(0)
+            )
+        };
+        for (id, used) in [
+            ("f1", 85),
+            ("f2", 93),
+            ("f3", 85),
+            ("f4", 93),
+            ("f5", 70),
+            ("f6", 85),
+        ] {
+            send(&mut w, Endpoint::Heartbeat, &beat(id, used));
+        }
+        drop(w);
+        let f = frames(&d);
+        let shown: Vec<Vec<String>> = f.iter().map(|x| lines(x, "/srv")).collect();
+        assert_eq!(
+            shown,
+            vec![
+                vec!["warning: filesystem /srv is 85% full, past the warning level".to_owned()],
+                vec!["critical: filesystem /srv is 93% full, critical level reached".to_owned()],
+                // Stepping down pages nothing; the episode stays critical.
+                vec![],
+                vec![],
+                vec![
+                    "info: cleared in current state: filesystem /srv is past the warning fill level".to_owned(),
+                    "info: cleared in current state: filesystem /srv reached the critical fill level (2 more observations in this window)".to_owned(),
+                ],
+                vec!["warning: filesystem /srv is 85% full, past the warning level".to_owned()],
+            ]
+        );
+        let raised = |x: &Frame| match &x.record {
+            Record::Post(Post {
+                outcome:
+                    Outcome::Accepted {
+                        detail: Detail::Heartbeat { findings, .. },
+                        ..
+                    },
+                ..
+            }) => findings.iter().any(|f| {
+                *f == StateFinding::FilesystemFill {
+                    mount: "/srv".to_owned(),
+                    level: crate::storage::Level::Critical,
+                    used: 85,
+                }
+            }),
+            _ => false,
+        };
+        assert!(raised(&f[2]));
+    }
+
+    #[test]
+    fn a_pool_missing_from_the_array_ends_nothing_and_online_clears_it() {
+        let (mut w, d) = writer("ledger-pool");
+        let beat = |id: &str, pools: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"pools":[{pools}]}}"#,
+                now_text(0)
+            )
+        };
+        let pool = |name: &str, health: &str| {
+            format!(r#"{{"name":"{name}","guid":"77","health":"{health}","used":10}}"#)
+        };
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &beat("p1", &pool("tank", "DEGRADED")),
+        );
+        send(&mut w, Endpoint::Heartbeat, &beat("p2", ""));
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &beat("p3", &pool("vault", "ONLINE")),
+        );
+        drop(w);
+        let f = frames(&d);
+        assert_eq!(
+            lines(&f[0], "pool"),
+            vec!["critical: pool tank is DEGRADED".to_owned()]
+        );
+        assert!(f[1].dedup.cleared.is_empty());
+        // The clearing names the pool as the heartbeat that cleared it does.
+        assert_eq!(
+            lines(&f[2], "pool"),
+            vec!["info: cleared in current state: pool vault is not ONLINE".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_malformed_storage_array_is_content_and_never_current() {
+        let (mut w, d) = writer("ledger-storage-malformed");
+        let body = format!(
+            r#"{{"id":"m","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"filesystems":[{{"mount":"/","used":95}},{{"mount":"/","used":1}}]}}"#,
+            now_text(0)
+        );
+        send(&mut w, Endpoint::Heartbeat, &body);
+        drop(w);
+        let f = frames(&d);
+        assert!(!lines(&f[0], "filesystems is not an array").is_empty());
+        assert!(lines(&f[0], "% full").is_empty());
+        let Record::Post(Post {
+            outcome:
+                Outcome::Accepted {
+                    detail: Detail::Heartbeat { fresh, .. },
+                    ..
+                },
+            ..
+        }) = &f[0].record
+        else {
+            panic!("a heartbeat post");
+        };
+        assert!(!fresh);
+    }
+
+    #[test]
+    fn linux_events_get_the_events_answer_and_repeat_as_windows_events_do() {
+        let (mut w, d) = writer("ledger-linux");
+        let body = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","events":[
+                {{"source":"zed","time":"2026-12-14T11:59:00Z","class":"ereport.fs.zfs.checksum","eid":9,"pool":"tank","pool_guid":"77","vdev_path":"/dev/sdb"}},
+                {{"source":"zed","time":"2026-12-14T11:59:01Z","class":"sysevent.fs.zfs.scrub_finish","eid":10,"pool":"tank","pool_guid":"77"}},
+                {{"source":"smartd","time":"2026-12-14T11:59:02Z","device":"/dev/sdb","failtype":"Health","message":"FAILED SMART self-check"}}]}}"#,
+                now_text(0)
+            )
+        };
+        assert_eq!(
+            send(&mut w, Endpoint::Linux, &body("l1")),
+            stored("l1", Some((3, 0)))
+        );
+        // The same events under a new id are repeats.
+        assert_eq!(
+            send(&mut w, Endpoint::Linux, &body("l2")),
+            stored("l2", Some((0, 3)))
+        );
+        drop(w);
+        let f = frames(&d);
+        let all: Vec<String> = crate::text::alerts(&f[0])
+            .iter()
+            .map(crate::text::Alert::line)
+            .collect();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].contains("ZFS fault"), "{all:?}");
+        assert!(all[0].contains("vdev /dev/sdb"), "{all:?}");
+        assert!(all[1].contains("SMART failure"), "{all:?}");
+        assert!(all[1].contains("FAILED SMART self-check"), "{all:?}");
+        assert!(crate::text::alerts(&f[1]).is_empty());
     }
 
     #[test]

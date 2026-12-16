@@ -35,6 +35,7 @@ use crate::{
     publish::{RawOutbox, Retention},
     settings::SVCHOST,
     site::{HostSite, SiteRules},
+    storage::{RawStorage, Storage},
     sysmon::KnownProcess,
     timing::{RawTiming, Timing},
 };
@@ -53,6 +54,8 @@ struct RawConfig {
     timing: RawTiming,
     #[serde(default)]
     outbox: RawOutbox,
+    #[serde(default)]
+    storage: RawStorage,
 }
 
 /// Accounts, exact `DOMAIN\name`, whose interactive logons are stored only
@@ -240,9 +243,15 @@ pub(crate) struct Config {
     rules: SiteRules,
     timing: Timing,
     retention: Retention,
+    storage: Storage,
 }
 
 impl Config {
+    /// The fill thresholds Linux storage is judged against.
+    pub(crate) const fn storage(&self) -> Storage {
+        self.storage
+    }
+
     /// How long and how many publications stay for replay.
     pub(crate) const fn retention(&self) -> Retention {
         self.retention
@@ -302,12 +311,17 @@ impl Config {
         let ntfy = Token::parse(raw.ntfy.token).map_err(|e| format!("ntfy: token {e}"))?;
         let timing = raw.timing.validate().map_err(|e| format!("timing: {e}"))?;
         let retention = raw.outbox.validate().map_err(|e| format!("outbox: {e}"))?;
+        let storage = raw
+            .storage
+            .validate()
+            .map_err(|e| format!("storage: {e}"))?;
         let config = Self {
             hosts,
             ntfy,
             rules: SiteRules::new(logins, sites),
             timing,
             retention,
+            storage,
         };
         config.check_unique()?;
         Ok(config)

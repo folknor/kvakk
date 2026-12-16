@@ -8,7 +8,8 @@
 //! contract promises one alert per distinct body), carries a [`Key`]
 //! ([`crate::rules::occurrences`]): for an event R5's (host, event ID,
 //! threat), refined by kind, channel and provider; for a heartbeat state
-//! rule (host, rule, whether the heartbeat became current); for content
+//! rule (host, rule, whether the heartbeat became current), and for one
+//! held per pool or filesystem its resource too; for content
 //! breaking the contract (host, path, problem); for a path refusal, the
 //! principal; and for a host refusal, the token's configured host, endpoint
 //! and digest of the ASCII-lowercased claimed host name (or the missing-name
@@ -226,8 +227,11 @@ impl Default for Windows {
 /// read a named channel, which a heartbeat's `read` evidence shows to be
 /// over ([`crate::ledger`]).
 fn episodic(key: &Key) -> bool {
-    matches!(key.what(), What::State { rule, live: true } if rule.recovers())
-        || key.what().unreadable_channel().is_some()
+    matches!(
+        key.what(),
+        What::State { rule, live: true } | What::Resource { rule, live: true, .. }
+            if rule.recovers()
+    ) || key.what().unreadable_channel().is_some()
 }
 
 /// A frame's arrival and checked edits: each key it touches, with the

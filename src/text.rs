@@ -30,6 +30,7 @@ use crate::{
         Occurrence, RECONNECT, Severity, StateFinding, StateRule,
     },
     settings::{self, FirewallOperation},
+    storage::{self, Level},
     time::{self, TICKS_PER_DAY as DAY, TICKS_PER_MINUTE as MINUTE, Ticks, split_tick_duration},
 };
 
@@ -201,7 +202,7 @@ fn render(
         }
         Fact::Silence(s) => silence_text(s, arrival),
         Fact::Window(window) => window_text(window),
-        Fact::Cleared(clearing) => cleared_text(clearing),
+        Fact::Cleared(clearing) => cleared_text(clearing, post),
     }
 }
 
@@ -257,19 +258,54 @@ const fn headline(rule: StateRule) -> &'static str {
         // Reported without a claim of recovery: `mail` says how it stands.
         StateRule::MailCheckReported => "the watcher reported a failed mail login check",
         StateRule::MailSendReported => "the watcher reported a failed mail send",
+        StateRule::PoolUnhealthy => "is not ONLINE",
+        StateRule::PoolFillWarning | StateRule::FilesystemFillWarning => {
+            "is past the warning fill level"
+        }
+        StateRule::PoolFillCritical | StateRule::FilesystemFillCritical => {
+            "reached the critical fill level"
+        }
     }
 }
 
+/// A pool or filesystem as a line names it.
+fn resource_text(rule: StateRule, resource: &str) -> String {
+    match rule {
+        StateRule::FilesystemFillWarning | StateRule::FilesystemFillCritical => {
+            format!("filesystem {}", plain(resource))
+        }
+        _ => format!("pool {}", named(resource)),
+    }
+}
+
+/// A fill reading and the level its episode reached.
+fn fill_text(what: &str, level: Level, used: u8) -> String {
+    let reached = match level {
+        Level::Warning => "past the warning level",
+        Level::Critical => "critical level reached",
+    };
+    format!("{what} is {used}% full, {reached}")
+}
+
 /// A state finding; `arrival` is the heartbeat's, for the signatures' age.
-fn finding_text(f: StateFinding, arrival: Ticks) -> String {
+fn finding_text(f: &StateFinding, arrival: Ticks) -> String {
     let headline = headline(f.rule());
     match f {
+        StateFinding::PoolUnhealthy { name, health, .. } => {
+            format!("pool {} is {}", named(name), named(health))
+        }
+        StateFinding::PoolFill {
+            name, level, used, ..
+        } => fill_text(&format!("pool {}", named(name)), *level, *used),
+        StateFinding::FilesystemFill { mount, level, used } => {
+            fill_text(&format!("filesystem {}", plain(mount)), *level, *used)
+        }
         StateFinding::Threats(n) => format!("{n} {headline}"),
         StateFinding::Rejected(n) => format!("{headline}: {n}"),
         StateFinding::SignaturesStale(t) => {
             // Stale means older than arrival; abs_diff keeps a stored
             // extreme from overflowing the subtraction.
-            let age = arrival.abs_diff(t);
+            let age = arrival.abs_diff(*t);
             let day = DAY.unsigned_abs();
             // The configured age can be a single day.
             let days = counted(age / day, "day", "days");
@@ -312,6 +348,18 @@ fn key_text(subject: &Principal, what: &What) -> String {
                 format!("{rule} (in heartbeats that were not current state)")
             }
         }
+        What::Resource {
+            rule,
+            resource,
+            live,
+        } => {
+            let text = format!("{} {}", resource_text(*rule, resource), headline(*rule));
+            if *live {
+                text
+            } else {
+                format!("{text} (in heartbeats that were not current state)")
+            }
+        }
         What::Content { endpoint, problem } => {
             format!("{}: {}", endpoint.path(), problem.text())
         }
@@ -334,12 +382,26 @@ fn window_text(w: &Window) -> String {
 
 /// A clearing. The count covers the window still open at the clearing
 /// only, never the whole episode: earlier windows had their own summaries.
-fn cleared_text(c: &Clearing) -> String {
+fn cleared_text(c: &Clearing, post: Option<&Post>) -> String {
     // A channel the sender could not read, shown read again in a pass
     // after its latest failure (crate::ledger).
-    let what = match c.key.what().unreadable_channel() {
-        Some(channel) => format!("readable again: {}", shown(channel)),
-        None => format!(
+    let what = match (c.key.what().unreadable_channel(), c.key.what()) {
+        (Some(channel), _) => format!("readable again: {}", shown(channel)),
+        // A pool is keyed by its guid; the heartbeat that cleared it names
+        // it as it is called now.
+        (None, What::Resource { rule, resource, .. })
+            if !matches!(
+                rule,
+                StateRule::FilesystemFillWarning | StateRule::FilesystemFillCritical
+            ) && let Some(name) = post.and_then(|p| storage::pool_name(&p.body, resource)) =>
+        {
+            format!(
+                "cleared in current state: pool {} {}",
+                named(&name),
+                headline(*rule)
+            )
+        }
+        _ => format!(
             "cleared in current state: {}",
             key_text(c.key.subject(), c.key.what())
         ),
@@ -382,6 +444,12 @@ const fn label(kind: Kind) -> &'static str {
         Kind::AuditPolicyChanged => "audit policy changes",
         Kind::FirewallChanged => "firewall changes",
         Kind::DefenderChangeUnreadable => "Defender changes kvakk could not read",
+        Kind::ZfsFault => "ZFS faults",
+        Kind::ZfsRoutine => "routine ZFS events (scrubs and resilvers finished, devices online)",
+        Kind::SmartFailing => "SMART failures",
+        Kind::SmartWarning => "SMART warnings",
+        Kind::SmartTest => "smartd test messages",
+        Kind::LinuxUnrecognised => "unrecognised Linux events",
     }
 }
 
@@ -417,6 +485,12 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::AuditPolicyChanged => "audit policy change",
         Kind::FirewallChanged => "firewall change",
         Kind::DefenderChangeUnreadable => "Defender change kvakk could not read",
+        Kind::ZfsFault => "ZFS fault",
+        Kind::ZfsRoutine => "routine ZFS event",
+        Kind::SmartFailing => "SMART failure",
+        Kind::SmartWarning => "SMART warning",
+        Kind::SmartTest => "smartd test message",
+        Kind::LinuxUnrecognised => "unrecognised Linux event",
     }
 }
 
@@ -485,7 +559,14 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
         | Kind::StaffLogon
-        | Kind::KnownProcess => &[],
+        | Kind::KnownProcess
+        // Linux events show their own top-level fields (`linux_details`).
+        | Kind::ZfsFault
+        | Kind::ZfsRoutine
+        | Kind::SmartFailing
+        | Kind::SmartWarning
+        | Kind::SmartTest
+        | Kind::LinuxUnrecognised => &[],
     }
 }
 
@@ -499,6 +580,20 @@ fn event_headline(
     // The channel and event number of a recognised event are in the store;
     // its description says what happened.
     let mut text = match kind {
+        Kind::ZfsFault
+        | Kind::ZfsRoutine
+        | Kind::SmartFailing
+        | Kind::SmartWarning
+        | Kind::SmartTest => format!("{} {}", label_one(kind), shown(provider)),
+        Kind::LinuxUnrecognised if provider.is_empty() => {
+            format!("{} from source {}", label_one(kind), shown(channel))
+        }
+        Kind::LinuxUnrecognised => format!(
+            "{} {} from {}",
+            label_one(kind),
+            shown(provider),
+            shown(channel)
+        ),
         Kind::Unrecognised => format!(
             "unrecognised event {} {number} from {}",
             shown(channel),
@@ -510,7 +605,7 @@ fn event_headline(
         // Classification gives an unrecognised event no threat; should a
         // record carry one anyway, it is sender text with no reviewed
         // schema, and is not shown.
-        (Kind::Unrecognised, _) | (_, None) => {}
+        (Kind::Unrecognised | Kind::LinuxUnrecognised, _) | (_, None) => {}
         // A 5007's threat is the setting and its new value, in lower case.
         (Kind::DefenderWeakened | Kind::DefenderChanged, Some(t)) => {
             let (removed, rest) = t
@@ -580,6 +675,10 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
     }
     if kind == Kind::Unrecognised {
         append_unrecognised_details(&mut text, event, fields);
+    }
+    if is_linux(kind) {
+        linux_details(&mut text, kind, &facts.channel, event);
+        return text;
     }
     // These events can reject repeated fields when building the threat.
     // Report a repetition explicitly instead of presenting its first
@@ -774,6 +873,60 @@ fn append_unrecognised_details(text: &mut String, event: &Value, fields: Fields<
     ));
 }
 
+const fn is_linux(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::ZfsFault
+            | Kind::ZfsRoutine
+            | Kind::SmartFailing
+            | Kind::SmartWarning
+            | Kind::SmartTest
+            | Kind::LinuxUnrecognised
+    )
+}
+
+/// A Linux event's own fields, by its source: the pool, vdev and its new
+/// state for ZED (a missing state said as unknown, since a vdev changed
+/// to something the hook did not name), the device and smartd's message
+/// for smartd. A source kvakk does not know has no reviewed schema, so only
+/// its time is shown, as for an unknown Windows event.
+fn linux_details(text: &mut String, kind: Kind, source: &str, event: &Value) {
+    let field = |name: &str| {
+        event
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let mut part = |label: &str, name: &str| {
+        if let Some(v) = field(name) {
+            text.push_str(&format!(", {label}{}", named(v)));
+        }
+    };
+    match source {
+        crate::linux::ZED if kind != Kind::LinuxUnrecognised => {
+            part("pool ", "pool");
+            part("vdev ", "vdev_path");
+            if field("class") == Some("resource.fs.zfs.statechange")
+                && field("vdev_state").is_none()
+            {
+                text.push_str(", new state unknown");
+            } else {
+                part("state ", "vdev_state");
+            }
+        }
+        crate::linux::SMARTD if kind != Kind::LinuxUnrecognised => {
+            part("device ", "device");
+            if let Some(m) = field("message") {
+                text.push_str(&format!(": {}", shown(m)));
+            }
+        }
+        _ => {}
+    }
+    if let Some(t) = field("time") {
+        text.push_str(&format!(", at {}", shown(t)));
+    }
+}
+
 /// A shown field's value. A 4719's changes also appear in words. A long
 /// 5007 side shows the end of its key and the start of its data, cut where
 /// classification cuts it; a side that cuts no one way is shown as is.
@@ -836,7 +989,13 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
         | Kind::StaffLogon
-        | Kind::KnownProcess => label_one(kind),
+        | Kind::KnownProcess
+        | Kind::ZfsFault
+        | Kind::ZfsRoutine
+        | Kind::SmartFailing
+        | Kind::SmartWarning
+        | Kind::SmartTest
+        | Kind::LinuxUnrecognised => label_one(kind),
         Kind::DefenderThreat
         | Kind::ProtectionDisabled
         | Kind::LogCleared
@@ -1102,7 +1261,7 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
             }
         }
         Some(f) => {
-            let parts: Vec<String> = f.iter().map(|x| finding_text(*x, at)).collect();
+            let parts: Vec<String> = f.iter().map(|x| finding_text(x, at)).collect();
             head.push(format!("state: {}.", parts.join("; ")));
         }
     }
@@ -1312,16 +1471,16 @@ mod tests {
             }),
         };
         assert_eq!(
-            cleared_text(&held(2)),
+            cleared_text(&held(2), None),
             "cleared in current state: real-time protection is off (2 more observations in this window)"
         );
         let plain = "cleared in current state: real-time protection is off";
-        assert_eq!(cleared_text(&held(0)), plain);
+        assert_eq!(cleared_text(&held(0), None), plain);
         let lapsed = Clearing {
             key: key.clone(),
             held: None,
         };
-        assert_eq!(cleared_text(&lapsed), plain);
+        assert_eq!(cleared_text(&lapsed, None), plain);
         let channel = Clearing {
             key: Key::new(
                 Principal::Host("qa".to_owned()),
@@ -1334,7 +1493,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            cleared_text(&channel),
+            cleared_text(&channel, None),
             "readable again: \"Application\" (3 more observations in this window)"
         );
     }
@@ -1395,11 +1554,11 @@ mod tests {
     #[test]
     fn stale_signatures_text_survives_extreme_ticks() {
         let f = StateFinding::SignaturesStale(Ticks::MIN);
-        assert!(finding_text(f, Ticks::MAX).starts_with("signatures are more than "));
+        assert!(finding_text(&f, Ticks::MAX).starts_with("signatures are more than "));
         let f = StateFinding::SignaturesStale(0);
-        assert_eq!(finding_text(f, 3 * DAY), "signatures are 3 days old");
+        assert_eq!(finding_text(&f, 3 * DAY), "signatures are 3 days old");
         assert_eq!(
-            finding_text(f, DAY + 1),
+            finding_text(&f, DAY + 1),
             "signatures are more than 1 day old"
         );
     }

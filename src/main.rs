@@ -41,6 +41,7 @@ mod ingest;
 mod journal;
 mod json;
 mod ledger;
+mod linux;
 mod log;
 mod logins;
 mod numbers;
@@ -52,6 +53,7 @@ mod settings;
 mod shutdown;
 mod site;
 mod status;
+mod storage;
 mod subscribe;
 mod sysmon;
 mod text;
@@ -202,10 +204,11 @@ fn receiver_settings() -> Result<(PathBuf, u16), String> {
 fn replay(
     root: &data::Root,
     hosts: &std::collections::HashMap<String, ledger::HostView>,
-    timing: timing::Timing,
+    judging: (timing::Timing, storage::Storage),
     retention: publish::Retention,
 ) -> Result<(journal::Journal, ledger::Index, publish::Replayed), String> {
-    let mut index = ledger::Index::new(timing);
+    let (timing, storage) = judging;
+    let mut index = ledger::Index::new(timing, storage);
     let mut frames = 0u64;
     let name = |key: &str| {
         hosts
@@ -284,7 +287,12 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
         return Ok(());
     }
     let hosts = host_views(config);
-    let (journal, index, retained) = replay(root, &hosts, config.timing(), config.retention())?;
+    let (journal, index, retained) = replay(
+        root,
+        &hosts,
+        (config.timing(), config.storage()),
+        config.retention(),
+    )?;
     if *stop.borrow() {
         return Ok(());
     }

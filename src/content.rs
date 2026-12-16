@@ -15,16 +15,19 @@ use crate::{
     contract,
     rules::{self, Kind, MailFailed, Reading, Sample},
     site::HostRules,
+    storage,
     time::{self, Ticks},
 };
 
 crate::record::stored_codes! {
-/// The two ingest paths, `POST /v1/<endpoint>`.
+/// The ingest paths, `POST /v1/<endpoint>`.
 /// The discriminant is the stored code ([`crate::record`] pins it).
 #[derive(Hash)]
 enum Endpoint: u8, inventory ENDPOINTS {
     Events = 1,
     Heartbeat = 2,
+    /// A Linux reporter's events ([`crate::linux`]).
+    Linux = 3,
 }
 }
 
@@ -33,6 +36,7 @@ impl Endpoint {
         match self {
             Self::Events => "events",
             Self::Heartbeat => "heartbeat",
+            Self::Linux => "linux",
         }
     }
 
@@ -59,11 +63,15 @@ enum Problem: u16, inventory ALL {
     EventLevel = 19,
     EventMessage = 20,
     EventFields = 21,
+    EventSource = 22,
+    EventSourceFields = 23,
     Queue = 30,
     Rejected = 31,
     Defender = 32,
     Mail = 33,
     MailFailed = 34,
+    Pools = 35,
+    Filesystems = 36,
 }
 }
 
@@ -85,12 +93,22 @@ impl Problem {
             Self::EventLevel => "an event's level is missing or not a non-negative integer",
             Self::EventMessage => "an event's message is not a string",
             Self::EventFields => "an event's fields is not an array of [name, value] strings",
+            Self::EventSource => "an event's source is missing or not a string",
+            Self::EventSourceFields => {
+                "an event lacks a field its source requires, or has one of the wrong type"
+            }
             Self::Queue => "queue is missing or not a non-negative integer",
             Self::Rejected => "rejected is missing or not a non-negative integer",
             Self::Defender => "defender is malformed",
             Self::Mail => "mail is not ok, check-ok, check-failed or send-failed",
             Self::MailFailed => {
                 "mail_failed is not an array of check-failed and send-failed, each at most once"
+            }
+            Self::Pools => {
+                "pools is not an array of at most 100 pools, each with its own name and guid, a health and used 0 to 100"
+            }
+            Self::Filesystems => {
+                "filesystems is not an array of at most 100 filesystems, each with its own mount and used 0 to 100"
             }
         }
     }
@@ -134,7 +152,8 @@ pub(crate) struct Accepted {
     pub(crate) sent: Ticks,
     /// Step 7: everything in the content that breaks the contract.
     pub(crate) findings: Vec<Finding>,
-    /// For `events`: each entry in order, its facts if it conforms.
+    /// For `events` and `linux`: each entry in order, its facts if it
+    /// conforms.
     pub(crate) events: Vec<Option<EventFacts>>,
     /// For `heartbeat`: its values, each read on its own.
     pub(crate) sample: Option<Sample>,
@@ -183,7 +202,8 @@ pub(crate) fn prepare(
         read: Vec::new(),
     };
     match endpoint {
-        Endpoint::Events => events(body, &mut accepted, rules),
+        Endpoint::Events => events(body, &mut accepted, |e| facts(e, rules)),
+        Endpoint::Linux => events(body, &mut accepted, crate::linux::facts),
         Endpoint::Heartbeat => {
             accepted.sample = Some(heartbeat(body, &mut accepted.findings));
             accepted.read = body.get("read").and_then(read).unwrap_or_default();
@@ -212,7 +232,11 @@ fn post_level(findings: &mut Vec<Finding>, problem: Problem) {
 
 /// Every entry is read on its own, past [`contract::EVENTS_MAX`] too: the contract has
 /// the rest of a post used as far as it conforms.
-fn events(body: &Map<String, Value>, out: &mut Accepted, rules: &HostRules) {
+fn events(
+    body: &Map<String, Value>,
+    out: &mut Accepted,
+    facts: impl Fn(&Value) -> Result<EventFacts, Problem>,
+) {
     let Some(list) = body.get("events").and_then(Value::as_array) else {
         post_level(&mut out.findings, Problem::Events);
         return;
@@ -224,7 +248,7 @@ fn events(body: &Map<String, Value>, out: &mut Accepted, rules: &HostRules) {
         post_level(&mut out.findings, Problem::TooManyEvents);
     }
     for (i, entry) in list.iter().enumerate() {
-        match facts(entry, rules) {
+        match facts(entry) {
             Ok(id) => out.events.push(Some(id)),
             Err(problem) => {
                 out.events.push(None);
@@ -314,12 +338,35 @@ fn heartbeat(body: &Map<String, Value>, findings: &mut Vec<Finding>) -> Sample {
             MailFailed::default()
         }
     };
+    // A nonconforming array is a finding and is judged as absent.
+    let pools = body
+        .get("pools")
+        .map(|v| {
+            let got = storage::pools(v);
+            if got.is_none() {
+                post_level(findings, Problem::Pools);
+            }
+            got.unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let filesystems = body
+        .get("filesystems")
+        .map(|v| {
+            let got = storage::filesystems(v);
+            if got.is_none() {
+                post_level(findings, Problem::Filesystems);
+            }
+            got.unwrap_or_default()
+        })
+        .unwrap_or_default();
     Sample {
         queue,
         rejected,
         defender,
         mail: mail.flatten(),
         mail_failed,
+        pools,
+        filesystems,
     }
 }
 

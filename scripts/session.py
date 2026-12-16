@@ -445,7 +445,9 @@ def local_cases(k, r):
     s, a, data = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
     k.expect_stored(data)
-    k.expect_messages(1, 5, "rotating_light", contains=[tid, "Exploit:Win32/Session.A"])
+    k.expect_messages(1, 5, "rotating_light", contains=[
+        'Threat Name "Exploit:Win32/Session.A"', r'Path "file:_C:\\inetpub\\x.aspx"',
+        r'Process Name "C:\\w3wp.exe"'], absent=[tid])
 
     r.start("a detection and a firewall change in one post")
     tid = str(2147000000 + _record[0])
@@ -621,13 +623,16 @@ def local_cases(k, r):
         ("reason", "files"), ("ProcessGuid", f"{{{guid}}}"), ("Image", "C:\\a.exe"),
         ("Image", "C:\\b.exe"), ("User", "IIS APPPOOL\\x"), ("count", "500"), ("record", "77"),
         ("first", now(-60)), ("target", "C:\\data\\x.sorry")], level=1)])
-    s, a, _ = k.post("/v1/events", p)
+    s, a, data = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    k.expect_messages(1, 5, "rotating_light", contains=["Image repeated", guid])
+    k.expect_stored(data)
+    k.expect_messages(1, 5, "rotating_light", contains=[
+        "Image repeated", r'User "IIS APPPOOL\\x"', 'record "77"', r'target "C:\\data\\x.sorry"'],
+        absent=[p["id"], guid, "a.exe", "b.exe"])
 
     r.start("1116 with a Threat Name over 1 KiB is hashed; a second folds")
     name = f"Trojan:Win32/Long{_record[0]}." + "x" * 1100
-    digest = hashlib.sha256(name.encode()).hexdigest()
+    key = f"sha256:{hashlib.sha256(name.encode()).hexdigest()}"
 
     def long_one():
         return events_post("qa", [event(DEFENDER, DEFENDER_P, 1116, [("Threat Name", name)], level=3)])
@@ -636,7 +641,9 @@ def local_cases(k, r):
     s, a, data = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
     k.expect_stored(data)
-    k.expect_messages(1, 5, "rotating_light", contains=[f"sha256:{digest}"])
+    r.check(key.encode() in k.store_bytes(), "the store holds the hashed threat key")
+    k.expect_messages(1, 5, "rotating_light",
+                      contains=[f'Threat Name "{name[:40]}', '"...'], absent=[key, name])
     p = long_one()
     s, a, data = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
@@ -646,19 +653,25 @@ def local_cases(k, r):
     r.start("a short Threat Name starting sha256: is hashed too")
     name = f"sha256:short{_record[0]}"
     p = events_post("qa", [event(DEFENDER, DEFENDER_P, 1116, [("Threat Name", name)], level=3)])
-    s, a, _ = k.post("/v1/events", p)
+    s, a, data = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    k.expect_messages(1, 5, "rotating_light",
-                      contains=[f"sha256:{hashlib.sha256(name.encode()).hexdigest()}"])
+    k.expect_stored(data)
+    key = f"sha256:{hashlib.sha256(name.encode()).hexdigest()}"
+    r.check(key.encode() in k.store_bytes(), "the store holds the hashed threat key")
+    k.expect_messages(1, 5, "rotating_light", contains=[f'Threat Name "{name}"'], absent=[key])
 
     r.start("Sysmon 1 with Image twice takes the first")
     n = _record[0]
     p = events_post("qa", [event(SYSMON, SYSMON_P, 1, [
         ("Image", f"C:\\w\\first{n}.exe"), ("Image", f"C:\\w\\second{n}.exe"),
         ("ParentImage", "C:\\Windows\\System32\\inetsrv\\w3wp.exe"), ("User", "IIS APPPOOL\\x")])])
-    s, a, _ = k.post("/v1/events", p)
+    s, a, data = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    k.expect_messages(1, 5, "rotating_light", contains=[f"w3wp.exe > first{n}.exe"], absent=["defect"])
+    k.expect_stored(data)
+    k.expect_messages(1, 5, "rotating_light", contains=[
+        "suspicious process started", rf'Image "C:\\w\\first{n}.exe"',
+        r'ParentImage "C:\\Windows\\System32\\inetsrv\\w3wp.exe"'],
+        absent=[f"second{n}.exe", "defect"])
 
     r.start("Sysmon 1 with a password in CommandLine")
     secret = f"example-secret-{secrets.token_hex(4)}"

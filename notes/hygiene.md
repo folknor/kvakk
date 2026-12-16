@@ -34,7 +34,3 @@ Watcher mail: the opening mail says it "has had no healthy answer from the recei
 ## HYGIENE-178 - R5 summaries say "within" a window that can count earlier arrivals
 
 Timeline: window_text writes "N more within 60 minutes", which reads as N repeats after the opening alert, but after a clock step an R5 window can count arrivals that fall before its start (dedup.rs window membership). "N more in the 60-minute window" names what the count describes. Found sparring the whole-seconds change on 2026-12-15; predates it.
-
-## HYGIENE-190 - Local session still expects internal identifiers and an older Sysmon headline
-
-Live-run harness: `scripts/session.py local` against the receiver fails five notification assertions. The 1116 detection check expects its numeric Threat ID, the sender 3 repeated Image check expects the post ID, and both Threat Name hashing checks expect the hash in the push. The Sysmon 1 repeated Image check expects the old `w3wp.exe > first1022.exe` headline. Check the current wording and assert the owner-facing fields in the push. Keep checks for stored identifiers and for hashing and deduplication at the layers that use them.

@@ -21,6 +21,11 @@
 //! wait, since stderr writes are synchronous. protocol.md "Transport" states
 //! the bound this way. The HTTP listener bounds header reads separately.
 //!
+//! On the tailnet listener step 1 is the peer instead of a token
+//! ([`Ingest::peer`]): a node a `[[host]]` pins is that host from then on,
+//! through the same path, host check, body slots and retry namespace as
+//! its token, so a post resent on the other listener is a retry.
+//!
 //! Every request comes here first. The token is identified before the
 //! path, so the ntfy subscription paths ([`crate::subscribe`]) are served
 //! to the ntfy token only; a host token on them is a path it may not use,
@@ -53,7 +58,7 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
-    header::{CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE},
+    header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -67,9 +72,10 @@ use crate::{
     contract::{API_PREFIX, Health, HeartbeatAnswer, health_problem},
     ledger::{Answer, Command, StoreHealth},
     publish::Outbox,
-    record::{Claim, Principal, Record},
+    record::{Claim, PeerRefusal, Principal, Record},
     site::SiteRules,
     subscribe::{self, Body, full},
+    tailnet,
 };
 
 // Ingress limits stay here beside the rules they bound, not in a shared
@@ -151,7 +157,8 @@ pub(crate) struct Ingest {
     unauthorized: Arc<Unauthorized>,
     writer: mpsc::Sender<Command>,
     bodies: Arc<Semaphore>,
-    /// Lazily made gates. Only configured host principals can reach this
+    /// Lazily made gates, one per host whichever listener it posts on. Only
+    /// configured host principals (by token or pinned node) can reach this
     /// map, so its size is bounded by the host configuration.
     host_bodies: Mutex<HashMap<String, Arc<Semaphore>>>,
     /// Live JSON subscription streams ([`subscribe::JSON_STREAMS`]).
@@ -163,6 +170,27 @@ pub(crate) struct Ingest {
     rules: SiteRules,
     /// A refusal known to have gone unrecorded; until restart.
     lost_refusal: AtomicBool,
+    /// The tailnet listener's lookups, if the config has one.
+    tailnet: Option<Tailnet>,
+}
+
+/// What the tailnet listener's step 1 needs.
+pub(crate) struct Tailnet {
+    /// tailscaled's local API socket.
+    pub(crate) socket: std::path::PathBuf,
+    pub(crate) health: Arc<tailnet::Health>,
+    /// At most one failed-lookup line a minute.
+    pub(crate) failing: crate::log::Throttle,
+}
+
+/// Which listener a request arrived on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Listener {
+    /// The loopback listener behind the TLS proxy: tokens.
+    Public,
+    /// The tailnet listener, with the accepted connection's remote
+    /// address: tailscaled says who it is.
+    Tailnet(std::net::SocketAddr),
 }
 
 /// What [`Ingest`] shares with the rest of kvakk.
@@ -173,11 +201,13 @@ pub(crate) struct Shared {
     pub(crate) outbox: Arc<Outbox>,
     pub(crate) stop: watch::Receiver<bool>,
     pub(crate) rules: SiteRules,
+    pub(crate) tailnet: Option<Tailnet>,
 }
 
 impl Ingest {
     pub(crate) fn new(auth: Auth, shared: Shared) -> Self {
         Self {
+            tailnet: shared.tailnet,
             auth,
             unauthorized: shared.unauthorized,
             writer: shared.writer,
@@ -194,16 +224,23 @@ impl Ingest {
 
     /// Answers one request. `streaming` is set if it becomes a
     /// subscription stream ([`crate::subscribe`]).
-    pub(crate) async fn handle(&self, req: Request<Incoming>, streaming: &AtomicBool) -> Reply {
+    pub(crate) async fn handle(
+        &self,
+        req: Request<Incoming>,
+        streaming: &AtomicBool,
+        listener: Listener,
+    ) -> Reply {
         let deadline = Instant::now() + REQUEST_BUDGET;
-        let Some(who) = self.auth.identify(req.headers()) else {
-            self.unauthorized.note();
-            let mut res = status(StatusCode::UNAUTHORIZED);
-            res.headers_mut().insert(
-                WWW_AUTHENTICATE,
-                hyper::header::HeaderValue::from_static("Bearer"),
-            );
-            return Ok(res);
+        let who = match listener {
+            Listener::Public => self.token(&req),
+            Listener::Tailnet(peer) => {
+                let authorization = req.headers().contains_key(AUTHORIZATION);
+                self.peer(peer, authorization, deadline).await
+            }
+        };
+        let who = match who {
+            Ok(who) => who,
+            Err(res) => return Ok(res),
         };
         if let Some(r) = subscribe::route(req.method(), req.uri().path()) {
             if who == Principal::Ntfy {
@@ -304,6 +341,71 @@ impl Ingest {
         )
     }
 
+    /// Step 1 on the public listener: the principal whose token the
+    /// request carries, else 401, counted, not alerted.
+    fn token(&self, req: &Request<Incoming>) -> Result<Principal, Response<Body>> {
+        self.auth.identify(req.headers()).ok_or_else(|| {
+            self.unauthorized.note();
+            let mut res = status(StatusCode::UNAUTHORIZED);
+            res.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                hyper::header::HeaderValue::from_static("Bearer"),
+            );
+            res
+        })
+    }
+
+    /// Step 1 on the tailnet listener: who tailscaled says `peer` is. A
+    /// pinned node is its host; anything else is refused (403, stored and
+    /// alerted, keyed by stable ID, or by address where there is no node),
+    /// and a lookup with no usable answer is 503 with nothing stored. The
+    /// lookup comes first even for a request carrying `Authorization`, so
+    /// that refusal is keyed by the node too.
+    async fn peer(
+        &self,
+        peer: std::net::SocketAddr,
+        authorization: bool,
+        deadline: Instant,
+    ) -> Result<Principal, Response<Body>> {
+        // Only a server that bound a tailnet listener calls this, and it
+        // binds one only from a [tailnet] table.
+        let Some(t) = &self.tailnet else {
+            return Err(status(StatusCode::SERVICE_UNAVAILABLE));
+        };
+        let lookup = tailnet::whois(&t.socket, peer).await;
+        t.health.looked_up(&lookup);
+        let (peer, why, name) = match lookup {
+            tailnet::Lookup::Failed(why) => {
+                if let Some(held) = t.failing.admit() {
+                    let count = held + 1;
+                    crate::log::warning!(
+                        "ingress",
+                        "{count} tailnet peer lookups failed (latest: {why}); answered 503"
+                    );
+                }
+                return Err(status(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            tailnet::Lookup::NotNode => (
+                Principal::Address(tailnet::canonical(peer.ip())),
+                PeerRefusal::NotNode,
+                None,
+            ),
+            tailnet::Lookup::Node { stable_id, name } => {
+                if authorization {
+                    (Principal::Node(stable_id), PeerRefusal::Authorization, name)
+                } else {
+                    match self.auth.node(&stable_id) {
+                        Some(host) => return Ok(host),
+                        None => (Principal::Node(stable_id), PeerRefusal::Unpinned, name),
+                    }
+                }
+            }
+        };
+        self.record(Record::PeerRefused { peer, why, name }, deadline)
+            .await;
+        Err(status(StatusCode::FORBIDDEN))
+    }
+
     async fn refuse_path(&self, who: Principal, path: &str, deadline: Instant) -> Response<Body> {
         self.record(Record::PathRefused(who, Some(path.to_owned())), deadline)
             .await;
@@ -386,6 +488,9 @@ impl Ingest {
             p.push(health_problem::REFUSAL);
         }
         p.extend(self.outbox.problems());
+        if let Some(t) = &self.tailnet {
+            p.extend(t.health.problems());
+        }
         p
     }
 }
@@ -573,6 +678,7 @@ pub(crate) mod tests {
                 outbox: Arc::new(Outbox::default()),
                 stop,
                 rules: SiteRules::default(),
+                tailnet: None,
             },
         );
         (Arc::new(ingest), rx, stop_tx)
@@ -599,12 +705,20 @@ pub(crate) mod tests {
     /// and the paused-clock instant they were complete; the client never
     /// closes its write half, so a short body stalls rather than ends.
     fn request(ingest: &Arc<Ingest>, raw: Vec<u8>) -> tokio::task::JoinHandle<(String, Instant)> {
+        request_on(ingest, raw, Listener::Public)
+    }
+
+    fn request_on(
+        ingest: &Arc<Ingest>,
+        raw: Vec<u8>,
+        listener: Listener,
+    ) -> tokio::task::JoinHandle<(String, Instant)> {
         let (mut client, server): (DuplexStream, DuplexStream) = tokio::io::duplex(1 << 16);
         let ingest = Arc::clone(ingest);
         drop(tokio::spawn(async move {
             let service = hyper::service::service_fn(move |req| {
                 let ingest = Arc::clone(&ingest);
-                async move { ingest.handle(req, &AtomicBool::new(false)).await }
+                async move { ingest.handle(req, &AtomicBool::new(false), listener).await }
             });
             drop(
                 http1::Builder::new()
@@ -801,6 +915,218 @@ pub(crate) mod tests {
         assert_eq!(status_of(&response), "403");
         assert_eq!(at - start, ADMIT);
         assert!(ingest.lost_refusal.load(Ordering::Relaxed));
+    }
+
+    /// A fake tailscaled at `socket` answering every lookup with `status`
+    /// and `body`, and the requests it saw.
+    fn tailscaled(
+        socket: &std::path::Path,
+        status: &'static str,
+        body: String,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let listener = tokio::net::UnixListener::bind(socket).expect("bind socket");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        drop(tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                log.lock()
+                    .expect("log")
+                    .push(String::from_utf8_lossy(&request).into_owned());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(response.as_bytes()).await);
+            }
+        }));
+        seen
+    }
+
+    const PINNED: &str = "nPinned1CNTRL";
+
+    /// An ingest with a tailnet listener whose socket is `dir/ts.sock`:
+    /// host `h0` has a token, `h1` is pinned to [`PINNED`] with none.
+    fn tailnet_fixture(
+        name: &str,
+    ) -> (
+        Arc<Ingest>,
+        mpsc::Receiver<Command>,
+        std::path::PathBuf,
+        Arc<tailnet::Health>,
+    ) {
+        let dir = crate::journal::tests::dir(name);
+        let socket = dir.join("ts.sock");
+        let text = format!(
+            "[tailnet]\nlisten = \"100.64.0.1:8443\"\nsocket = \"{}\"\n\
+             [[host]]\nname = \"h0\"\ntoken = \"{}\"\n\
+             [[host]]\nname = \"h1\"\nnode = \"{PINNED}\"\n\
+             [ntfy]\ntoken = \"{}\"\n",
+            socket.display(),
+            token(0),
+            ntfy_token()
+        );
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).expect("write config");
+        let Ok(crate::config::Mode::Receiver(config)) = crate::config::Mode::load(&path) else {
+            panic!("not a receiver config");
+        };
+        let (writer, rx) = mpsc::channel(4);
+        let (_stop_tx, stop) = watch::channel(false);
+        let health = Arc::new(tailnet::Health::new());
+        health.bound(true);
+        let ingest = Ingest::new(
+            Auth::new(&config),
+            Shared {
+                unauthorized: Arc::new(Unauthorized::default()),
+                writer,
+                health: Arc::new(StoreHealth::default()),
+                outbox: Arc::new(Outbox::default()),
+                stop,
+                rules: SiteRules::default(),
+                tailnet: Some(Tailnet {
+                    socket: socket.clone(),
+                    health: Arc::clone(&health),
+                    failing: crate::log::Throttle::new(Duration::from_secs(60)),
+                }),
+            },
+        );
+        (Arc::new(ingest), rx, socket, health)
+    }
+
+    fn whois_answer(id: &str) -> String {
+        format!(
+            r#"{{"Node":{{"StableID":"{id}","Name":"box.tail-net.ts.net.","Addresses":["100.64.0.7/32"]}},"UserProfile":{{}}}}"#
+        )
+    }
+
+    /// A heartbeat for `host` with no Authorization, or with one.
+    fn tailnet_post(host: &str, authorization: bool) -> Vec<u8> {
+        let body = format!(r#"{{"host":"{host}"}}"#);
+        let auth = if authorization {
+            "Authorization: Bearer x\r\n"
+        } else {
+            ""
+        };
+        format!(
+            "POST /v1/heartbeat HTTP/1.1\r\nHost: kvakk\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn peer() -> Listener {
+        Listener::Tailnet("100.64.0.7:41641".parse().expect("addr"))
+    }
+
+    /// A pinned node posts as its host, with no token, and its lookup asked
+    /// tailscaled about the connection's own address.
+    #[tokio::test]
+    async fn a_pinned_node_posts_as_its_host() {
+        let (ingest, mut rx, socket, _health) = tailnet_fixture("ingest-tailnet-pinned");
+        let seen = tailscaled(&socket, "200 OK", whois_answer(PINNED));
+        let task = request_on(&ingest, tailnet_post("H1", false), peer());
+        let Command::Post {
+            host,
+            reply,
+            permit,
+            ..
+        } = next(&mut rx).await
+        else {
+            panic!("post expected");
+        };
+        assert_eq!(host, "h1");
+        drop(permit);
+        drop(reply.send(Answer::Stored {
+            id: "a".to_owned(),
+            counts: None,
+            mail_open: Vec::new(),
+        }));
+        let (response, _) = task.await.expect("task");
+        assert_eq!(status_of(&response), "200");
+        let seen = seen.lock().expect("seen");
+        assert!(
+            seen[0].starts_with("GET /localapi/v0/whois?addr=100.64.0.7%3A41641 "),
+            "{seen:?}"
+        );
+    }
+
+    /// The pinned node's post naming another host is refused at step 4,
+    /// as a token's is.
+    #[tokio::test]
+    async fn a_pinned_node_claiming_another_host_is_refused() {
+        let (ingest, mut rx, socket, _health) = tailnet_fixture("ingest-tailnet-claim");
+        drop(tailscaled(&socket, "200 OK", whois_answer(PINNED)));
+        let task = request_on(&ingest, tailnet_post("h0", false), peer());
+        let Command::Refusal { record, done } = next(&mut rx).await else {
+            panic!("refusal expected");
+        };
+        assert!(matches!(record, Record::HostRefused { ref host, .. } if host == "h1"));
+        done.send(()).ok();
+        let (response, _) = task.await.expect("task");
+        assert_eq!(status_of(&response), "403");
+    }
+
+    /// Refusals at step 1: an unpinned node and a request carrying
+    /// Authorization by stable ID, a peer that is no node by address.
+    #[tokio::test]
+    async fn refused_peers_are_stored_by_node_or_address() {
+        let cases = [
+            ("200 OK", "nOther1CNTRL", false, PeerRefusal::Unpinned),
+            ("200 OK", PINNED, true, PeerRefusal::Authorization),
+            ("404 Not Found", PINNED, false, PeerRefusal::NotNode),
+        ];
+        for (i, (status, id, authorization, expected)) in cases.into_iter().enumerate() {
+            let (ingest, mut rx, socket, health) =
+                tailnet_fixture(&format!("ingest-tailnet-refused-{i}"));
+            drop(tailscaled(&socket, status, whois_answer(id)));
+            let task = request_on(&ingest, tailnet_post("h1", authorization), peer());
+            let Command::Refusal { record, done } = next(&mut rx).await else {
+                panic!("refusal expected");
+            };
+            let Record::PeerRefused { peer, why, .. } = record else {
+                panic!("peer refusal expected");
+            };
+            assert_eq!(why, expected);
+            let expected_peer = if expected == PeerRefusal::NotNode {
+                Principal::Address("100.64.0.7".parse().expect("ip"))
+            } else {
+                Principal::Node(id.to_owned())
+            };
+            assert_eq!(peer, expected_peer);
+            done.send(()).ok();
+            let (response, _) = task.await.expect("task");
+            assert_eq!(status_of(&response), "403");
+            // A definitive answer, not-found included, keeps health.
+            assert!(health.problems().is_empty());
+        }
+    }
+
+    /// No tailscaled, or one refusing kvakk: 503, nothing stored, and
+    /// health says peers cannot be identified until a lookup answers.
+    #[tokio::test]
+    async fn a_failed_lookup_answers_503_and_degrades_health() {
+        let (ingest, rx, socket, health) = tailnet_fixture("ingest-tailnet-down");
+        let (response, _) = request_on(&ingest, tailnet_post("h1", false), peer())
+            .await
+            .expect("task");
+        assert_eq!(status_of(&response), "503");
+        assert!(rx.is_empty());
+        assert!(ingest.problems().contains(&health_problem::TAILNET_LOOKUP));
+        drop(tailscaled(&socket, "403 Forbidden", String::new()));
+        let (response, _) = request_on(&ingest, tailnet_post("h1", false), peer())
+            .await
+            .expect("task");
+        assert_eq!(status_of(&response), "503");
+        assert!(rx.is_empty());
+        assert_eq!(health.problems(), vec![health_problem::TAILNET_LOOKUP]);
     }
 
     #[test]

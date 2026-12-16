@@ -124,6 +124,8 @@ pub(crate) mod health_problem {
     pub(crate) const REFUSAL: &str = "a refused request went unrecorded, and its alert with it";
     pub(crate) const COLLISION: &str =
         "two ntfy messages got the same id; one may not have reached the phone";
+    pub(crate) const TAILNET_UNBOUND: &str = "kvakk's tailnet listener is not bound";
+    pub(crate) const TAILNET_LOOKUP: &str = "kvakk cannot identify tailnet peers";
 }
 
 /// Channel and provider spellings used as event identities. Wire fixtures

@@ -36,6 +36,19 @@ All notable changes to kvakk are recorded here. The format follows
   the newest gets a "versions behind the fleet" line. Routine: it never
   pages or breaks "all quiet". Heartbeats stored before are read again
   from the store. New record tag 18.
+- The tailnet listener: with the new optional `[tailnet]` table (`listen`,
+  `socket`), kvakk also listens on the host's tailnet address, plain HTTP,
+  for host posts only, and asks the host's own `tailscaled` who each peer
+  is over its local API socket. A `[[host]]` with `node = "<stable ID>"`
+  is that node there, with no token; `token` becomes optional when `node`
+  is given, and a host with both keeps the public endpoint as a fallback,
+  retries shared across the two. A node no host pins, a peer that is no
+  node, and a request carrying `Authorization` are refused and alert,
+  grouped by stable ID or address; a failed lookup answers 503 and puts
+  "kvakk cannot identify tailnet peers" in health, and an unbound listener
+  "kvakk's tailnet listener is not bound". New record tag 19, key tag 7
+  and principal tags 3 to 5. Enrollment of unpinned nodes and classes
+  from tailnet tags are not built yet.
 
 ### Changed
 

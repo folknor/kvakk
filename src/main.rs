@@ -57,6 +57,7 @@ mod status;
 mod storage;
 mod subscribe;
 mod sysmon;
+mod tailnet;
 mod text;
 mod time;
 mod timing;
@@ -70,6 +71,9 @@ const WRITER_QUEUE: usize = 64;
 
 /// How often an idle store thread checks the dead-man's deadlines.
 const TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// At most one failed tailnet lookup line per this interval.
+const TAILNET_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The daemon's fatal error goes to its log; `kvakk deploy` and usage are
 /// command-line output, read by a person or by an install hook.
@@ -269,6 +273,36 @@ fn spawn_store(
         .map_err(|e| format!("cannot start the store thread: {e}"))
 }
 
+/// Has the writer store the watched hosts and waits for it.
+async fn start_watch(tx: &tokio::sync::mpsc::Sender<ledger::Command>) -> Result<(), String> {
+    let (done, started) = tokio::sync::oneshot::channel();
+    tx.send(ledger::Command::Start { done })
+        .await
+        .map_err(|_| "the store thread is gone".to_owned())?;
+    started
+        .await
+        .map_err(|_| "the store thread is gone".to_owned())?
+}
+
+/// The tailnet listener's two halves, sharing one health, if the config
+/// has a `[tailnet]` table: what ingest's step 1 asks, and what the server
+/// binds.
+fn tailnet_parts(config: &config::Config) -> Option<(ingest::Tailnet, server::TailnetListener)> {
+    let t = config.tailnet()?;
+    let health = Arc::new(tailnet::Health::new());
+    Some((
+        ingest::Tailnet {
+            socket: t.socket.clone(),
+            health: Arc::clone(&health),
+            failing: log::Throttle::new(TAILNET_LOG_EVERY),
+        },
+        server::TailnetListener {
+            listen: t.listen,
+            health,
+        },
+    ))
+}
+
 /// Starts the receiver and serves until told to stop.
 fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
     let (flag, port) = receiver_settings()?;
@@ -321,17 +355,12 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
         // The watched hosts are stored only once kvakk is sure to serve, and
         // before it does, so no post is decided against the old set. Once
         // Start is queued, wait for the writer even if shutdown is requested.
-        let (done, started) = tokio::sync::oneshot::channel();
-        tx.send(ledger::Command::Start { done })
-            .await
-            .map_err(|_| "the store thread is gone".to_owned())?;
-        started
-            .await
-            .map_err(|_| "the store thread is gone".to_owned())??;
+        start_watch(&tx).await?;
         if *stop.borrow() {
             return Ok(true);
         }
         tokio::spawn(publish::log(Arc::clone(&outbox)));
+        let (tailnet, tailnet_listener) = tailnet_parts(config).unzip();
         let ingest = Arc::new(ingest::Ingest::new(
             auth::Auth::new(config),
             ingest::Shared {
@@ -341,10 +370,19 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
                 outbox,
                 stop: stop.clone(),
                 rules: config.rules().clone(),
+                tailnet,
             },
         ));
         tokio::spawn(tick(tx.clone()));
-        server::serve(listeners, config.hosts().len(), ingest, &unauthorized, stop).await
+        server::serve(
+            listeners,
+            config.hosts().len(),
+            ingest,
+            &unauthorized,
+            stop,
+            tailnet_listener,
+        )
+        .await
     });
     let gone = spawned.then_some(gone);
     let stopped = stop_writer(runtime, &tx, gone);

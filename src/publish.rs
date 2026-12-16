@@ -484,6 +484,8 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
         let key = match &a.subject {
             Principal::Host(h) => format!("host {h}"),
             Principal::Ntfy => "ntfy".to_owned(),
+            Principal::Node(id) => format!("node {id}"),
+            Principal::Address(ip) => format!("peer {ip}"),
         };
         // A logon is a message of its own (the owner's ruling: every logon
         // notifies), under a subject no group or digest can take, so its id

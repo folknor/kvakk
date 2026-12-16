@@ -32,31 +32,36 @@ Rules for the IDs:
 - IDs are stable: a slice keeps its ID if the order changes, and a new
   slice gets the next unused number. A dropped slice's ID is not reused.
 
-### TE-3: classes in config
-
-The host-name grammar (DNS labels, 1 to 63) has landed. The rest is a
-chain and is not built on its own: each config field lands with its first
-consumer, since an accepted field that changes nothing is a config that
-lies. `class` on `[[host]]` landed with TE-4; `node`, optional tokens,
-`[tailnet] owner`, `forget`, `classes`, `owner_classes` and the class
-resolver land with TE-5, which feeds the resolved class into the same
-watch record and filter. For the resolver, test a node with only unmapped
-tags that matches the owner (no owner class: owner-by-OS needs an
-untagged node) and a pinned server carrying both a server and a client
-tag (still alerts).
-
-### TE-5: tailnet listener and WhoIs
-
-A second listener on the tailnet address, a client for tailscaled's local
-API over its Unix socket, identity alongside tokens in authentication,
-and the `host` field checked against it. The only slice with new I/O.
-
 ### TE-6: enrollment and class changes
 
-Known hosts persisted in the journal (new record tags), the one-time
-new-host alert, alerts on class drops, watching by last class. Comes
-after TE-5 because "new host" only means something once identity no
-longer comes from config.
+TE-5 landed the listener, the WhoIs client, `[tailnet] listen` and
+`socket`, `node` and optional tokens, for pinned nodes only: every
+unpinned node is refused as unpinned, and a pin's binding lives in the
+config as a token's does. This slice takes the rest of the config chain
+too, since each field lands with its first consumer and none of these has
+one before enrollment: `[tailnet] owner`, `forget`, `[tailnet.classes]`,
+`[tailnet.owner_classes]` and the class resolver. `[tailnet.classes]`
+does have one consumer with pins alone (the pinned-node tag alert); it
+was deferred anyway, with that alert, because it needs the same class
+observation path as the drop alert below.
+
+Known hosts persisted in the journal (new record tags), pin bindings
+stored from the first one seen (earlier pin history is unknowable), the
+one-time new-host alert, alerts on class drops, watching by last class,
+and the AGENTS.md "unknown host" invariant rewritten.
+
+Class at each post is one stored observation from WhoIs, shared by the
+drop alert and the pinned-node tag alert, and must settle: where the
+observation commits when the body is an exact retry (the ledger answers
+retries early), what an append failure does to the reply, whether a
+request refused for path, body or host still records it, and how
+concurrent lookups reaching the writer out of order are ordered. The
+pin alert predicate is "any mapped tag maps to another class than the
+pin", independent of effective-class transitions: a server pin carrying
+both a server and a client tag alerts though its class stays server.
+Resolver tests: a node with only unmapped tags that matches the owner
+gets no owner class (owner-by-OS needs an untagged node); the pinned
+server with both tags still alerts.
 
 ### TE-7: Windows sender into the repo
 

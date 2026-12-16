@@ -41,9 +41,14 @@ Points cited as R1 and so on are the numbered receiver requirements in
 
 ## Authentication
 
-Every request carries
+Every request to the public URL carries
 
     Authorization: Bearer <token>
+
+(A pinned node on the tailnet listener carries none: see "The tailnet
+listener". Wherever this contract speaks of the token's host, a post
+there has its pinned host instead, with the same path refusals, host
+check, body admission and retry identity.)
 
 A token is an opaque string of at least 32 random bytes, written as
 hex (at least 64 digits) or unpadded base64url (at least 43 characters).
@@ -66,8 +71,11 @@ takes it from its own config. kvakk compares the envelope's `host` with the toke
 configured name, case-insensitively for ASCII letters (`SERVER-01` and
 `server-01` are the same host). Windows computer names and event metadata
 such as `System/Computer` play no part in that comparison. kvakk reports
-the configured spelling. Identity from the tailnet instead of a token is
-specified under "Specified extensions, not yet built", not built.
+the configured spelling. A host may instead, or as well, be a tailnet node
+pinned in the config, identified by the receiver host's own `tailscaled`
+on the tailnet listener and carrying no token there ("The tailnet
+listener", under "Specified extensions, not yet built", which says what of
+it is built).
 
 ## Times
 
@@ -1201,9 +1209,13 @@ failing at its job: it cannot store posts (a record failed its check
 before the append, reported until restart, or an append was rolled back
 for lack of space, reported until an append succeeds), the last daily
 digest due was too large to store (until a later digest is stored), a
-refusal of steps 2 or 4 is known to have gone unrecorded, and its alert
+refusal of steps 1 (on the tailnet listener), 2 or 4 is known to have
+gone unrecorded, and its alert
 with it (it could not be queued for the store, or the store failed to
-commit it; until restart), or
+commit it; until restart), its configured tailnet listener is not bound
+("kvakk's tailnet listener is not bound"), its latest tailnet peer lookup
+failed ("kvakk cannot identify tailnet peers"; both under "The tailnet
+listener"), or
 it is not getting alerts to its subscribers (no subscription held for over
 15 minutes, a stream that stalled or fell behind, or two messages retained
 together with the same id; see `delivery.md`). A queued refusal the store has not
@@ -1411,6 +1423,15 @@ under `/v1/`. What the receiver does with it is `requirements.md` points
 
 ### The tailnet listener
 
+Built for pinned nodes: the listener, the lookup, step 1 and its
+refusals, health, and step 4 and retries for a node a `[[host]]` pins
+with `node`. Until enrollment (**Binding**, below) is built, every node
+no pin names is refused as unpinned, and a pin's binding is the
+config's, as a token's is: changing a pin's `node` hands the host, its
+liveness and its history to the new node, and retiring the old machine
+also means revoking any token it holds. **Class at each post** and the
+`forget` refusal are not built.
+
 Beside the public URL, kvakk listens on the receiver host's tailnet
 address at `http://<tailnet address>:<port>/v1/` (`[tailnet] listen`),
 plain HTTP: WireGuard encrypts and authenticates the path. It serves
@@ -1428,12 +1449,19 @@ A request there is handled as under "The answers", with step 1 replaced:
    socket`, default `/var/run/tailscale/tailscaled.sock`) within a
    bounded share of the request deadline. The answer must name a node
    whose own tailnet address is that remote address: a subnet-routed or
-   forwarded peer is not a node. A request carrying `Authorization` is
+   forwarded peer is not a node. An IPv4-mapped IPv6 address is compared
+   as its IPv4 address, and only a single-address prefix (`/32`,
+   `/128`) among the node's own addresses counts. The lookup is made
+   for every request, a request carrying `Authorization` included, and
+   is never cached. A request carrying `Authorization` is
    refused: tokens belong to the HTTPS endpoint. A node WhoIs does not
    know, a request with `Authorization`, a node with no qualifying class
    (`requirements.md` point 15), and a node listed in `[tailnet] forget`
    get 403 and alert, grouped under R5 by stable node ID, or by remote
-   address where there is none. A lookup that times out, is refused by
+   address where there is none: a peer tailscaled knows no node at (404),
+   and one whose named node does not own its address, which is grouped by
+   address though WhoIs named a node, since that node is not who
+   connected. A lookup that times out (5 seconds), is refused by
    the socket, answers something unusable or finds no daemon gets 503,
    is not stored (the client keeps the post queued, as for any 5xx), and
    puts "kvakk cannot identify tailnet peers" in health until a lookup
@@ -1496,10 +1524,18 @@ token = "..."               # optional when node is given
 defender = false
 ```
 
-Built: `class` on `[[host]]` (`server`, the default, or `client`) and
-`[timing]` `absent_after_days`, 1 to 365, default 14. Not built: the
-`[tailnet]` tables and `node`. A `[[host]]` needs a token, a `node`, or
-both. Forgetting a pinned node is a config error.
+Built: `class` on `[[host]]` (`server`, the default, or `client`),
+`[timing]` `absent_after_days`, 1 to 365, default 14, `[tailnet]`
+`listen` and `socket`, `node` and the optional token. Not built, and
+refused by the config check until they are: `[tailnet]` `owner` and
+`forget`, `[tailnet.classes]` and `[tailnet.owner_classes]`. A `[[host]]`
+needs a token, a `node`, or both; a `node` is 1 to 64 ASCII letters,
+digits, hyphens or underscores, needs the `[tailnet]` table, and pins one
+host only. `listen` is the host's own tailnet address and a nonzero port,
+never a wildcard, loopback or multicast address; `socket` is an absolute path.
+The listener has a connection pool of its own, so tailnet peers cannot
+take the public listener's connections. Forgetting a pinned node is a
+config error.
 
 ### Heartbeat additions
 

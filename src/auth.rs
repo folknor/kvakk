@@ -6,6 +6,7 @@
 //! beyond which principal it was. Token text is never kept here or logged.
 
 use std::{
+    collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -19,6 +20,9 @@ use crate::{config::Config, log, record::Principal};
 pub(crate) struct Auth {
     principals: Vec<([u8; 32], Principal)>,
     ntfy: [u8; 32],
+    /// Pinned tailnet nodes: stable ID to host key. Until enrollment is
+    /// built, a pin's binding is the config's, as a token's is.
+    nodes: HashMap<String, String>,
 }
 
 impl Auth {
@@ -26,16 +30,38 @@ impl Auth {
         let mut principals: Vec<_> = config
             .hosts()
             .iter()
-            .map(|h| {
-                (
-                    hash(h.token().as_bytes()),
-                    Principal::Host(h.key().as_str().to_owned()),
-                )
+            .filter_map(|h| {
+                h.token().map(|token| {
+                    (
+                        hash(token.as_bytes()),
+                        Principal::Host(h.key().as_str().to_owned()),
+                    )
+                })
             })
             .collect();
         let ntfy = hash(config.ntfy().as_bytes());
         principals.push((ntfy, Principal::Ntfy));
-        Self { principals, ntfy }
+        let nodes = config
+            .hosts()
+            .iter()
+            .filter_map(|h| {
+                h.node()
+                    .map(|node| (node.to_owned(), h.key().as_str().to_owned()))
+            })
+            .collect();
+        Self {
+            principals,
+            ntfy,
+            nodes,
+        }
+    }
+
+    /// The host a tailnet node is pinned to, by its stable ID (compared
+    /// exactly: Tailscale's IDs are case-sensitive).
+    pub(crate) fn node(&self, stable_id: &str) -> Option<Principal> {
+        self.nodes
+            .get(stable_id)
+            .map(|host| Principal::Host(host.clone()))
     }
 
     /// The principal whose token the request carries, if any: any token as

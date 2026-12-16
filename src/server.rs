@@ -10,6 +10,12 @@
 //! only to the ntfy token. HTTP/1.1 only, served with hyper directly: the owner
 //! ruled out a web framework.
 //!
+//! With a `[tailnet]` table kvakk also listens on the host's tailnet address,
+//! plain HTTP, where ingest asks tailscaled who each connection's peer is
+//! ([`crate::tailnet`]). That listener has a connection pool of its own, is
+//! bound on its own schedule (retried until the address exists, reported in
+//! health meanwhile), and drains under the same deadline as the public ones.
+//!
 //! Shutdown stops accepting, lets open connections finish their requests
 //! (hyper's graceful shutdown also refuses further requests on a kept-alive
 //! connection), and gives them the drain ([`Timing`]) before the process exits anyway.
@@ -47,9 +53,10 @@ use tokio::{
 
 use crate::{
     auth::Unauthorized,
-    ingest::{Dropped, Ingest},
+    ingest::{Dropped, Ingest, Listener},
     log, shutdown,
     subscribe::Body,
+    tailnet,
 };
 
 /// How long open connections get to finish after shutdown begins: the
@@ -148,6 +155,7 @@ pub(crate) async fn serve(
     ingest: Arc<Ingest>,
     unauthorized: &Unauthorized,
     stop: watch::Receiver<bool>,
+    tailnet: Option<TailnetListener>,
 ) -> Result<bool, String> {
     serve_with(
         listeners,
@@ -156,9 +164,24 @@ pub(crate) async fn serve(
         unauthorized,
         stop,
         Timing::PRODUCTION,
+        tailnet,
     )
     .await
 }
+
+/// The tailnet listener to serve beside the public ones: its address, and
+/// the health it reports whether it is bound in.
+pub(crate) struct TailnetListener {
+    pub(crate) listen: SocketAddr,
+    pub(crate) health: Arc<tailnet::Health>,
+}
+
+/// How often an unbound tailnet listener tries to bind again.
+const BIND_RETRY: Duration = Duration::from_secs(10);
+
+/// Open tailnet connections at once: a pool of its own, so tailnet peers
+/// can never take the connections the public listener needs.
+const TAILNET_CONNECTIONS: usize = 64;
 
 /// [`serve`] with the listener's deadlines given.
 async fn serve_with(
@@ -168,6 +191,7 @@ async fn serve_with(
     unauthorized: &Unauthorized,
     stop: watch::Receiver<bool>,
     timing: Timing,
+    tailnet: Option<TailnetListener>,
 ) -> Result<bool, String> {
     let addresses = addresses(&listeners)?;
     let [a, b] = addresses;
@@ -179,7 +203,27 @@ async fn serve_with(
     let first_report = tokio::time::Instant::now() + LOG_EVERY;
     let mut drop_report = tokio::time::interval_at(first_report, LOG_EVERY);
     drop_report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let serving = accept_and_drain(listeners, ingest, stop, &failing, &drops, timing);
+    let tailnet_failing = log::Throttle::new(LOG_EVERY);
+    let serving = async {
+        let public = accept_and_drain(
+            listeners,
+            Arc::clone(&ingest),
+            stop.clone(),
+            &failing,
+            &drops,
+            timing,
+        );
+        let tailnet = async {
+            match tailnet {
+                Some(t) => {
+                    serve_tailnet(t, ingest, stop.clone(), &tailnet_failing, &drops, timing).await
+                }
+                None => true,
+            }
+        };
+        let (public, tailnet) = tokio::join!(public, tailnet);
+        public && tailnet
+    };
     tokio::pin!(serving);
     let clean = loop {
         tokio::select! {
@@ -235,7 +279,7 @@ async fn accept_and_drain(
         };
         prefer_a = !prefer_a;
         match accepted {
-            Some((which, stream)) => {
+            Some((which, (stream, _))) => {
                 tokio::spawn(connection(
                     stream,
                     permit,
@@ -243,6 +287,7 @@ async fn accept_and_drain(
                     stop.clone(),
                     Arc::clone(drops),
                     timing.header_read,
+                    Listener::Public,
                 ));
                 if which == 0 {
                     accept_a = Box::pin(accept(&a, failing[0].0, &failing[0].1));
@@ -264,12 +309,99 @@ async fn accept_and_drain(
         .is_ok()
 }
 
+/// Binds the tailnet listener, retrying every [`BIND_RETRY`] while it
+/// cannot (the tailnet address is absent until tailscaled brings it up),
+/// then serves it from its own connection pool until `stop`, and drains
+/// that pool. Health reports it unbound until it binds; the public
+/// listeners serve meanwhile. Gives whether the drain was clean.
+async fn serve_tailnet(
+    t: TailnetListener,
+    ingest: Arc<Ingest>,
+    mut stop: watch::Receiver<bool>,
+    failing: &log::Throttle,
+    drops: &Arc<DropCounts>,
+    timing: Timing,
+) -> bool {
+    let binding = log::Throttle::new(LOG_EVERY);
+    let listener = loop {
+        match TcpListener::bind(t.listen).await {
+            Ok(listener) => break listener,
+            Err(error) => {
+                t.health.bound(false);
+                if let Some(held) = binding.admit() {
+                    let count = held + 1;
+                    let why = if error.kind() == io::ErrorKind::AddrNotAvailable {
+                        "the address is not up yet"
+                    } else {
+                        "it cannot be bound"
+                    };
+                    log::warning!(
+                        "ingress",
+                        "tailnet listener {} not bound after {count} tries, {why}; retrying every {}s (latest error: {error})",
+                        t.listen,
+                        BIND_RETRY.as_secs()
+                    );
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            () = shutdown::stopped(&mut stop) => return true,
+            () = tokio::time::sleep(BIND_RETRY) => {}
+        }
+    };
+    t.health.bound(true);
+    log::info!("kvakk", "tailnet listener on {}", t.listen);
+    let connections = Arc::new(Semaphore::new(TAILNET_CONNECTIONS));
+    loop {
+        let permit = tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => break,
+            p = Arc::clone(&connections).acquire_owned() => p,
+        };
+        let Ok(permit) = permit else { break };
+        let accepted = tokio::select! {
+            biased;
+            () = shutdown::stopped(&mut stop) => None,
+            accepted = accept(&listener, t.listen, failing) => Some(accepted),
+        };
+        let Some((stream, peer)) = accepted else {
+            break;
+        };
+        tokio::spawn(connection(
+            stream,
+            permit,
+            Arc::clone(&ingest),
+            stop.clone(),
+            Arc::clone(drops),
+            timing.header_read,
+            Listener::Tailnet(peer),
+        ));
+    }
+    drop(listener);
+    if let Some(count) = failing.flush(true) {
+        log::warning!(
+            "ingress",
+            "accept on {} failed {count} more times",
+            t.listen
+        );
+    }
+    let all = u32::try_from(TAILNET_CONNECTIONS).unwrap_or(u32::MAX);
+    tokio::time::timeout(timing.drain, connections.acquire_many(all))
+        .await
+        .is_ok()
+}
+
 /// Retries one listener on its own timer, so an error on one address family
 /// does not stop accepting from the other.
-async fn accept(listener: &TcpListener, addr: SocketAddr, throttle: &log::Throttle) -> TcpStream {
+async fn accept(
+    listener: &TcpListener,
+    addr: SocketAddr,
+    throttle: &log::Throttle,
+) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => return stream,
+            Ok(accepted) => return accepted,
             Err(error) => {
                 if let Some(held) = throttle.admit() {
                     let count = held + 1;
@@ -299,6 +431,7 @@ async fn connection(
     mut stop: watch::Receiver<bool>,
     drops: Arc<DropCounts>,
     header_read: Duration,
+    listener: Listener,
 ) {
     let streaming = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&streaming);
@@ -318,7 +451,7 @@ async fn connection(
         // permit back and closes when the stream ends.
         async move {
             let mut response = ingest
-                .handle(req, &flag)
+                .handle(req, &flag, listener)
                 .await
                 .inspect_err(|error| drops.service(error))?;
             let is_stream = flag.load(Ordering::Relaxed);
@@ -576,7 +709,7 @@ mod tests {
         };
         let serving = tokio::spawn(async move {
             let unauthorized = Unauthorized::default();
-            serve_with(listeners, 1, ingest, &unauthorized, stop, timing).await
+            serve_with(listeners, 1, ingest, &unauthorized, stop, timing, None).await
         });
         (address, serving)
     }
@@ -609,6 +742,37 @@ mod tests {
             Ok(Some(command)) => command,
             _ => panic!("the post never reached the writer"),
         }
+    }
+
+    /// A tailnet address the host does not have leaves the listener
+    /// unbound in health while the public listeners serve, and a stop ends
+    /// its retries cleanly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_absent_tailnet_address_is_unbound_and_retried() {
+        let (ingest, _rx, stop) = fixture("server-tailnet-unbound", 4);
+        let health = Arc::new(tailnet::Health::new());
+        let t = TailnetListener {
+            // TEST-NET-1: never one of this host's addresses.
+            listen: "192.0.2.1:8443".parse().expect("addr"),
+            health: Arc::clone(&health),
+        };
+        let drops = Arc::new(DropCounts::default());
+        let failing = log::Throttle::new(LOG_EVERY);
+        let timing = Timing {
+            drain: Duration::from_secs(1),
+            header_read: HEADER_READ,
+        };
+        let serving = serve_tailnet(t, ingest, stop.subscribe(), &failing, &drops, timing);
+        tokio::pin!(serving);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut serving).await;
+        assert!(early.is_err(), "it gave up instead of retrying");
+        assert_eq!(
+            health.problems(),
+            vec![crate::contract::health_problem::TAILNET_UNBOUND]
+        );
+        stop.send_replace(true);
+        let clean = tokio::time::timeout(Duration::from_secs(5), serving).await;
+        assert!(matches!(clean, Ok(true)), "the stop did not end it cleanly");
     }
 
     /// Stop closes the listeners at once; a request in flight is still

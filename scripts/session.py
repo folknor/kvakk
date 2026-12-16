@@ -547,7 +547,7 @@ def local_cases(k, r):
     p = heartbeat("lab-02")
     s, a, _ = k.post("/v1/heartbeat", p, bearer=k.tokens["qa"])
     k.expect_answer(s, a, 403)
-    k.expect_messages(1, 5, "rotating_light", contains=['its token posted for host "lab-02"'])
+    k.expect_messages(1, 5, "rotating_light", contains=['it posted for host "lab-02"'])
 
     r.start("the ntfy token on a path outside its subscription")
     s, _ = k.api.request("GET", "/v1/heartbeat", bearer=k.ntfy)

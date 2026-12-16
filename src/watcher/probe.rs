@@ -354,6 +354,8 @@ fn problems(problems: &Value, tuning: Tuning) -> (String, String) {
                 health_problem::COLLISION => {
                     "two notification messages shared an id; one may be missing"
                 }
+                health_problem::TAILNET_UNBOUND => "the tailnet listener is not bound",
+                health_problem::TAILNET_LOOKUP => "tailnet peers cannot be identified",
                 _ => {
                     detail.push("an unrecognized receiver health problem");
                     mail.push("an unrecognized health problem");

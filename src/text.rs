@@ -22,8 +22,8 @@ use crate::{
     defect::DefectReason,
     digest, logins, numbers,
     record::{
-        Clearing, Digest, Frame, HostDigest, Key, Outcome, Page, Post, Principal, Record, Silence,
-        What, Window,
+        Clearing, Digest, Frame, HostDigest, Key, Outcome, Page, PeerRefusal, Post, Principal,
+        Record, Silence, What, Window,
     },
     rules::{
         self, Class, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Disposition, Fact, Fields,
@@ -193,6 +193,13 @@ fn render(
             let target = claimed.map(|c| format!("host {}", shown(&c.shown)));
             host_refusal_text(endpoint, target.as_deref())
         }
+        Fact::PeerRefused { why, name } => {
+            let reason = peer_refusal_text(why);
+            name.map_or_else(
+                || reason.to_owned(),
+                |name| format!("{reason}, tailnet name {}", shown(name)),
+            )
+        }
         Fact::Envelope(problems) => format!("{path}: {}", envelope_refusal(problems)),
         Fact::Reused => format!("{path}: id {id} reused for a different body"),
         // The post's id and route stay in the store: the owner reads what
@@ -256,7 +263,23 @@ pub(crate) fn envelope_refusal(problems: &[Problem]) -> String {
 fn path_refusal_text(who: &Principal) -> &'static str {
     match who {
         Principal::Ntfy => "the ntfy token was used on a path it may not use",
-        Principal::Host(_) => "its token was used on a path it may not use",
+        // A host's token, or its pinned node on the tailnet listener.
+        Principal::Host(_) => "it requested a path it may not use",
+        // Never stored: a path refusal's principal is authenticated.
+        Principal::Node(_) | Principal::Address(_) => "a path it may not use",
+    }
+}
+
+/// A refused tailnet peer, as the alert and its summary say it.
+fn peer_refusal_text(why: PeerRefusal) -> &'static str {
+    match why {
+        PeerRefusal::NotNode => {
+            "refused on the tailnet listener: not a tailnet node (unknown to tailscaled, or a routed or forwarded address)"
+        }
+        PeerRefusal::Unpinned => "refused on the tailnet listener: a node no configured host pins",
+        PeerRefusal::Authorization => {
+            "refused on the tailnet listener: it sent Authorization, which belongs to the HTTPS endpoint"
+        }
     }
 }
 
@@ -265,8 +288,8 @@ fn path_refusal_text(who: &Principal) -> &'static str {
 fn host_refusal_text(endpoint: Endpoint, target: Option<&str>) -> String {
     let path = endpoint.path();
     match target {
-        Some(host) => format!("{path}: its token posted for {host}"),
-        None => format!("{path}: its token posted without a host name"),
+        Some(host) => format!("{path}: it posted for {host}"),
+        None => format!("{path}: it posted without a host name"),
     }
 }
 
@@ -407,6 +430,7 @@ fn key_text(subject: &Principal, what: &What) -> String {
         What::HostRefused { endpoint, claim } => {
             host_refusal_text(*endpoint, claim.as_ref().map(|_| "another host"))
         }
+        What::PeerRefused => "refused on the tailnet listener".to_owned(),
     }
 }
 
@@ -1253,6 +1277,9 @@ pub(crate) fn who(subject: &Principal, name: &impl Fn(&str) -> String) -> String
     match subject {
         Principal::Host(h) => name(h),
         Principal::Ntfy => "ntfy".to_owned(),
+        // A stable ID is checked to be plain ASCII when read.
+        Principal::Node(id) => format!("tailnet node {id}"),
+        Principal::Address(ip) => format!("tailnet peer {ip}"),
     }
 }
 
@@ -1605,15 +1632,40 @@ mod tests {
         };
         assert_eq!(
             render(o, 0, None, &mut None),
-            "/v1/heartbeat: its token posted for host \"web\""
+            "/v1/heartbeat: it posted for host \"web\""
         );
         let Some(key) = &o.key else {
             panic!("expected a host refusal key");
         };
         assert_eq!(
             key_text(key.subject(), key.what()),
-            "/v1/heartbeat: its token posted for another host"
+            "/v1/heartbeat: it posted for another host"
         );
+    }
+
+    /// A refused peer is keyed and titled by its stable ID, its tailnet
+    /// name escaped in the text.
+    #[test]
+    fn peer_refusal_names_the_node() {
+        let node = Principal::Node("nAb1CNTRL".to_owned());
+        let f = frame(Record::PeerRefused {
+            peer: node.clone(),
+            why: PeerRefusal::Unpinned,
+            name: Some("box\".ts.net".to_owned()),
+        });
+        let occurrences = rules::occurrences(&f);
+        let [o] = occurrences.as_slice() else {
+            panic!("expected one peer refusal");
+        };
+        assert_eq!(o.severity, Severity::Critical);
+        assert_eq!(o.key, Some(Key::new(node.clone(), What::PeerRefused)));
+        let text = render(o, 0, None, &mut None);
+        assert!(
+            text.starts_with("refused on the tailnet listener: a node no configured host pins"),
+            "{text}"
+        );
+        assert!(text.ends_with(r#""box\".ts.net""#), "{text}");
+        assert_eq!(who(&node, &|h| h.to_owned()), "tailnet node nAb1CNTRL");
     }
 
     #[test]

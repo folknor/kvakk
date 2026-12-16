@@ -429,6 +429,7 @@ impl Index {
             }
             Record::PathRefused(..)
             | Record::HostRefused { .. }
+            | Record::PeerRefused { .. }
             | Record::Summaries(_)
             | Record::GapPages(_)
             | Record::Digest(_) => return,

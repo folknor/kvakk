@@ -1,7 +1,8 @@
 //! The receiver's configuration: `config.toml` at the receiver's root, a
 //! deploy `config_files` entry (deploy runs kvakk in `current/`, the
 //! receiver's root; [`crate::data::Root`]). It names the configured hosts,
-//! each with its token, and the token of the ntfy subscriber (the owner's
+//! each with its token, its pinned tailnet node or both, the tailnet
+//! listener if there is one, and the token of the ntfy subscriber (the owner's
 //! phone, which reads alerts and the digest with it; `reference/delivery.md`).
 //! A log archiver has no token and posts nothing to kvakk. Every log-cleared
 //! event alerts, a log archiver's clears included (`reference/requirements.md`,
@@ -57,6 +58,15 @@ struct RawConfig {
     outbox: RawOutbox,
     #[serde(default)]
     storage: RawStorage,
+    tailnet: Option<RawTailnet>,
+}
+
+/// The tailnet listener (`reference/protocol.md`, "The tailnet listener").
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTailnet {
+    listen: String,
+    socket: Option<String>,
 }
 
 /// Accounts, exact `DOMAIN\name`, whose interactive logons are stored only
@@ -73,7 +83,11 @@ struct RawLogins {
 #[serde(deny_unknown_fields)]
 struct RawHost {
     name: String,
-    token: String,
+    /// Optional when `node` is given: a host needs one or both.
+    token: Option<String>,
+    /// The stable ID of the tailnet node this host is, if it posts over
+    /// the tailnet listener.
+    node: Option<String>,
     #[serde(default = "defender_default")]
     defender: bool,
     /// The host's role (`reference/requirements.md`, point 15): `server`
@@ -204,7 +218,8 @@ pub(crate) struct Host {
     name: String,
     /// The normalized identity shared by authentication and host views.
     key: HostKey,
-    token: Token,
+    token: Option<Token>,
+    node: Option<String>,
     defender: Defender,
     class: Class,
 }
@@ -241,8 +256,14 @@ impl Host {
         &self.key
     }
 
-    pub(crate) const fn token(&self) -> &Token {
-        &self.token
+    /// Its bearer token, if it may post to the public endpoint.
+    pub(crate) const fn token(&self) -> Option<&Token> {
+        self.token.as_ref()
+    }
+
+    /// The stable ID of the tailnet node pinned to it, if any.
+    pub(crate) fn node(&self) -> Option<&str> {
+        self.node.as_deref()
     }
 
     pub(crate) const fn defender(&self) -> Defender {
@@ -264,9 +285,51 @@ pub(crate) struct Config {
     timing: Timing,
     retention: Retention,
     storage: Storage,
+    tailnet: Option<Tailnet>,
+}
+
+/// The validated `[tailnet]` table: where the tailnet listener binds and
+/// where tailscaled's local API socket is.
+#[derive(Debug, Clone)]
+pub(crate) struct Tailnet {
+    pub(crate) listen: std::net::SocketAddr,
+    pub(crate) socket: std::path::PathBuf,
+}
+
+/// tailscaled's local API socket where Linux packages put it.
+const SOCKET_DEFAULT: &str = "/var/run/tailscale/tailscaled.sock";
+
+impl RawTailnet {
+    fn validate(self) -> Result<Tailnet, String> {
+        let listen: std::net::SocketAddr = self
+            .listen
+            .parse()
+            .map_err(|_| "listen must be an IP address and port".to_owned())?;
+        let ip = crate::tailnet::canonical(listen.ip());
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || listen.port() == 0 {
+            return Err(
+                "listen must be the host's own tailnet address, not a wildcard, loopback or multicast one, with a port"
+                    .to_owned(),
+            );
+        }
+        let socket = std::path::PathBuf::from(self.socket.as_deref().unwrap_or(SOCKET_DEFAULT));
+        if !socket.is_absolute() {
+            return Err("socket must be an absolute path".to_owned());
+        }
+        Ok(Tailnet {
+            listen: std::net::SocketAddr::new(ip, listen.port()),
+            socket,
+        })
+    }
 }
 
 impl Config {
+    /// The tailnet listener's settings, if the config has a `[tailnet]`
+    /// table.
+    pub(crate) const fn tailnet(&self) -> Option<&Tailnet> {
+        self.tailnet.as_ref()
+    }
+
     /// The fill thresholds Linux storage is judged against.
     pub(crate) const fn storage(&self) -> Storage {
         self.storage
@@ -302,9 +365,36 @@ impl Config {
         let mut hosts = Vec::with_capacity(raw.host.len());
         let mut staff = Vec::new();
         let mut sites = HashMap::new();
+        let tailnet = raw
+            .tailnet
+            .map(RawTailnet::validate)
+            .transpose()
+            .map_err(|e| format!("tailnet: {e}"))?;
         for (i, h) in raw.host.into_iter().enumerate() {
             check_host_name(&h.name).map_err(|e| format!("host {}: name {e}", i + 1))?;
-            let token = Token::parse(h.token).map_err(|e| format!("host {}: token {e}", i + 1))?;
+            let token = h
+                .token
+                .map(Token::parse)
+                .transpose()
+                .map_err(|e| format!("host {}: token {e}", i + 1))?;
+            if let Some(node) = &h.node {
+                if !crate::tailnet::is_stable_id(node) {
+                    return Err(format!(
+                        "host {}: node must be a stable node ID: 1 to {} ASCII letters, digits, hyphens or underscores",
+                        i + 1,
+                        crate::tailnet::STABLE_ID_MAX
+                    ));
+                }
+                if tailnet.is_none() {
+                    return Err(format!(
+                        "host {}: node set without a [tailnet] table",
+                        i + 1
+                    ));
+                }
+            }
+            if token.is_none() && h.node.is_none() {
+                return Err(format!("host {}: needs a token, a node or both", i + 1));
+            }
             let defender = match (h.defender, h.tamper) {
                 (true, tamper) => Defender::Present {
                     tamper: tamper.unwrap_or(true),
@@ -323,6 +413,7 @@ impl Config {
                 name: h.name,
                 key,
                 token,
+                node: h.node,
                 defender,
                 class: match h.class {
                     RawClass::Server => Class::Server,
@@ -346,6 +437,7 @@ impl Config {
             timing,
             retention,
             storage,
+            tailnet,
         };
         config.check_unique()?;
         Ok(config)
@@ -362,8 +454,20 @@ impl Config {
                 return Err(format!("host {}: name configured twice", i + 1));
             }
         }
+        let mut nodes = HashSet::new();
+        for (i, host) in self.hosts.iter().enumerate() {
+            if let Some(node) = host.node()
+                && !nodes.insert(node)
+            {
+                return Err(format!("host {}: node pinned to two hosts", i + 1));
+            }
+        }
         let mut tokens = HashSet::new();
-        let all = self.hosts.iter().map(|h| &h.token).chain([&self.ntfy]);
+        let all = self
+            .hosts
+            .iter()
+            .filter_map(|h| h.token.as_ref())
+            .chain([&self.ntfy]);
         for t in all {
             if !tokens.insert(t.0.as_str()) {
                 return Err("the same token is configured for two principals".to_owned());
@@ -667,6 +771,71 @@ mod tests {
         );
         assert!(one("class = \"laptop\"").is_err());
         assert!(one("class = \"Client\"").is_err());
+    }
+
+    #[test]
+    fn a_node_pins_a_host_and_makes_its_token_optional() {
+        const TAILNET: &str = "[tailnet]\nlisten = \"100.64.0.1:8443\"\n";
+        let with = |tailnet: &str, hosts: &str| {
+            Config::parse(&format!("{tailnet}{hosts}[ntfy]\ntoken = \"{T3}\"\n"))
+        };
+        let c = with(
+            TAILNET,
+            &format!(
+                "[[host]]\nname = \"nas\"\nnode = \"nAb1CNTRL\"\n\
+                 [[host]]\nname = \"qa\"\ntoken = \"{T1}\"\nnode = \"nCd2CNTRL\"\n"
+            ),
+        )
+        .expect("valid");
+        assert_eq!(c.hosts()[0].node(), Some("nAb1CNTRL"));
+        assert!(c.hosts()[0].token().is_none());
+        assert!(c.hosts()[1].token().is_some());
+        let t = c.tailnet().expect("tailnet");
+        assert_eq!(t.listen, "100.64.0.1:8443".parse().expect("addr"));
+        assert_eq!(t.socket, std::path::Path::new(SOCKET_DEFAULT));
+        let e = with(TAILNET, "[[host]]\nname = \"nas\"\n").expect_err("neither");
+        assert_eq!(e, "host 1: needs a token, a node or both");
+        let e = with("", "[[host]]\nname = \"nas\"\nnode = \"n1\"\n").expect_err("no table");
+        assert_eq!(e, "host 1: node set without a [tailnet] table");
+        let e = with(TAILNET, "[[host]]\nname = \"nas\"\nnode = \"n 1\"\n").expect_err("id");
+        assert!(
+            e.starts_with("host 1: node must be a stable node ID"),
+            "{e}"
+        );
+        let e = with(
+            TAILNET,
+            "[[host]]\nname = \"a\"\nnode = \"n1\"\n[[host]]\nname = \"b\"\nnode = \"n1\"\n",
+        )
+        .expect_err("twice");
+        assert_eq!(e, "host 2: node pinned to two hosts");
+        for bad in [
+            "0.0.0.0:8443",
+            "127.0.0.1:8443",
+            "[::]:8443",
+            "100.64.0.1:0",
+            "x",
+        ] {
+            let e = with(
+                &format!("[tailnet]\nlisten = \"{bad}\"\n"),
+                &format!("[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n"),
+            )
+            .expect_err(bad);
+            assert!(e.starts_with("tailnet: listen must be"), "{e}");
+        }
+        let e = with(
+            "[tailnet]\nlisten = \"100.64.0.1:8443\"\nsocket = \"ts.sock\"\n",
+            &format!("[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n"),
+        )
+        .expect_err("relative");
+        assert_eq!(e, "tailnet: socket must be an absolute path");
+        // The rest of the spec's [tailnet] keys have no consumer yet.
+        assert!(
+            with(
+                "[tailnet]\nlisten = \"100.64.0.1:8443\"\nowner = \"x\"\n",
+                &format!("[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n"),
+            )
+            .is_err()
+        );
     }
 
     #[test]

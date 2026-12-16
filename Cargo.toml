@@ -33,7 +33,7 @@ bifrost-smtp = "=0.1.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
 # The watcher deploy command uses libc's effective-uid call, not procfs parsing.
 libc = "0.2"

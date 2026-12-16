@@ -184,6 +184,14 @@ name = "watcher-01"
 token = "<another token>"
 defender = false
 
+# A host on the tailnet: posts to the tailnet listener with no token,
+# identified by its node's stable ID. A token as well keeps the public
+# endpoint as its fallback. Needs the [tailnet] table.
+# [[host]]
+# name = "nas"
+# node = "<the node's stable ID>"
+# defender = false
+
 [ntfy]
 token = "<the phone's read-only token>"
 
@@ -205,6 +213,10 @@ exclude = ["DOMAIN\\svc-account"]   # logons stored only, on every host
 # [storage]                      # Linux fill thresholds; optional, defaults shown
 # warn_percent = 80               # 1 to 100, below critical_percent
 # critical_percent = 90           # 1 to 100
+
+# [tailnet]                      # the tailnet listener; optional
+# listen = "100.64.0.1:8443"      # this host's own tailnet address and a port
+# socket = "/var/run/tailscale/tailscaled.sock"   # the default
 ```
 
 Watcher config, at `~/.local/share/kvakk/config.toml`:
@@ -254,6 +266,12 @@ PORT=8080 kvakk
 - Listens on `127.0.0.1` and `::1` at `$PORT` (required). A reverse proxy
   terminates TLS and forwards every path, so every path kvakk serves is
   public: the `/v1/` sender API and the `/alerts/` ntfy subscription.
+- With `[tailnet]`, also listens on the host's tailnet address, plain HTTP,
+  for host posts only, binding it once the address is up (health reports
+  it unbound meanwhile). It asks the host's own `tailscaled` who each peer
+  is over its local API socket, so kvakk's user needs read access to that
+  socket and must not be a Tailscale operator. A node no `[[host]]` pins
+  is refused and alerts.
 - Runtime data lives in `./data` under the working directory.
 - Stops cleanly on SIGTERM or when `~/.restart-requested` appears.
 - `kvakk --status` prints what only kvakk can tell: the config on disk and

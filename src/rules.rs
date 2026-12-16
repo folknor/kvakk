@@ -32,8 +32,8 @@ use crate::{
     dedup,
     defect::DefectReason,
     record::{
-        Claim, Clearing, Detail, Frame, Key, Outcome, Page, Post, Principal, Record, Silence,
-        Verdict, What, Window,
+        Claim, Clearing, Detail, Frame, Key, Outcome, Page, PeerRefusal, Post, Principal, Record,
+        Silence, Verdict, What, Window,
     },
     settings::{self, Change, FirewallOperation},
     site::HostRules,
@@ -959,6 +959,11 @@ pub(crate) enum Fact<'a> {
         endpoint: Endpoint,
         claimed: Option<&'a Claim>,
     },
+    /// A tailnet peer refused at step 1.
+    PeerRefused {
+        why: PeerRefusal,
+        name: Option<&'a str>,
+    },
     /// The envelope broke the contract; the post has no accepted id.
     Envelope(&'a [Problem]),
     /// The post's id was reused for a different body.
@@ -1071,6 +1076,14 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
                 claimed: claimed.as_ref(),
             };
             vec![critical(who.clone(), fact, Some(Key::new(who, what)))]
+        }
+        Record::PeerRefused { peer, why, name } => {
+            let fact = Fact::PeerRefused {
+                why: *why,
+                name: name.as_deref(),
+            };
+            let key = Key::new(peer.clone(), What::PeerRefused);
+            vec![critical(peer.clone(), fact, Some(key))]
         }
         Record::Post(p) => post_occurrences(p),
         // A digest is published on its own terms (crate::text), not as an
@@ -1216,7 +1229,9 @@ fn key_severity(what: &What) -> Severity {
     match what {
         What::Event { kind, .. } => kind.severity(),
         What::State { rule, .. } | What::Resource { rule, .. } => rule.severity(),
-        What::Content { .. } | What::PathRefused | What::HostRefused { .. } => Severity::Critical,
+        What::Content { .. } | What::PathRefused | What::HostRefused { .. } | What::PeerRefused => {
+            Severity::Critical
+        }
     }
 }
 

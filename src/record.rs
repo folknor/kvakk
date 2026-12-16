@@ -196,6 +196,9 @@ pub(crate) enum What {
         endpoint: Endpoint,
         claim: Option<[u8; 32]>,
     },
+    /// A tailnet peer refused at step 1, whatever the reason: one bucket
+    /// per stable ID or address. Only a peer subject carries it.
+    PeerRefused,
 }
 
 /// The sender event that reports a channel it could not read
@@ -264,6 +267,20 @@ pub(crate) struct Claim {
     pub(crate) digest: [u8; 32],
 }
 
+stored_codes! {
+/// Why a tailnet peer was refused at step 1 of the tailnet listener.
+enum PeerRefusal: u8, inventory PEER_REFUSALS, cfg(test) {
+    /// tailscaled knows no node at the peer's address, or names one whose
+    /// own addresses do not include it (a subnet-routed or forwarded peer).
+    NotNode = 1,
+    /// A node no `[[host]]` pins.
+    Unpinned = 2,
+    /// The request carried `Authorization`: tokens belong to the HTTPS
+    /// endpoint.
+    Authorization = 3,
+}
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Record {
     Post(Post),
@@ -276,6 +293,16 @@ pub(crate) enum Record {
         /// What the body's `host` held, if a string. Format 3 and earlier
         /// stored no digest; theirs reads as the digest of the kept prefix.
         claimed: Option<Claim>,
+    },
+    /// Step 1 on the tailnet listener: a peer refused, by its stable node
+    /// ID ([`Principal::Node`]) or, where it is no node, its address
+    /// ([`Principal::Address`]).
+    PeerRefused {
+        peer: Principal,
+        why: PeerRefusal,
+        /// The node's tailnet name as WhoIs gave it, cut to
+        /// [`PEER_NAME_MAX`] bytes; tailnet data, escaped when shown.
+        name: Option<String>,
     },
     /// The hosts the dead-man watches from here on, every configured key,
     /// sorted, each with its class. Written once per change, as kvakk
@@ -303,6 +330,7 @@ impl Record {
             Self::Post(_) => "post",
             Self::PathRefused(..) => "path refusal",
             Self::HostRefused { .. } => "host refusal",
+            Self::PeerRefused { .. } => "peer refusal",
             Self::Watch(_) => "watch",
             Self::Silence(_) => "silence",
             Self::Summaries(_) => "summaries",
@@ -448,13 +476,30 @@ pub(crate) struct Evidence {
     pub(crate) other: u32,
 }
 
-/// Who a known token belongs to.
+/// Who a request came from: a known token's owner or a pinned node's host,
+/// which authentication gives, or a refused tailnet peer, which only a
+/// [`Record::PeerRefused`] and its R5 key name.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) enum Principal {
     /// The host's key: its configured name, lowercased.
     Host(String),
     Ntfy,
+    /// A refused tailnet node, by its stable ID.
+    Node(String),
+    /// A refused tailnet peer that is no node, by its canonical address.
+    Address(std::net::IpAddr),
 }
+
+impl Principal {
+    /// Whether this names a refused tailnet peer rather than an
+    /// authenticated principal.
+    pub(crate) const fn is_peer(&self) -> bool {
+        matches!(self, Self::Node(_) | Self::Address(_))
+    }
+}
+
+/// How much of a refused node's tailnet name a refusal keeps, in bytes.
+pub(crate) const PEER_NAME_MAX: usize = 64;
 
 /// A stored post: everything past step 4.
 #[derive(Debug, PartialEq, Eq)]
@@ -651,6 +696,9 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// reporter lag (name, own, newest) and its Tailscale lag (own,
     /// newest), each optional.
     DigestVersions = 18,
+    /// A tailnet peer refused at step 1: its principal, the reason's code
+    /// and its optional tailnet name.
+    PeerRefused = 19,
 }
 }
 
@@ -705,6 +753,7 @@ enum KeyTag: u8, inventory KEY_TAGS {
     Path = 4,
     Host = 5,
     Resource = 6,
+    Peer = 7,
 }
 }
 
@@ -734,6 +783,12 @@ stored_codes! {
 enum PrincipalTag: u8, inventory PRINCIPAL_TAGS {
     Host = 1,
     Ntfy = 2,
+    /// A stable node ID, as a string.
+    Node = 3,
+    /// An IPv4 address: four bytes.
+    Ipv4 = 4,
+    /// An IPv6 address: sixteen bytes.
+    Ipv6 = 5,
 }
 }
 
@@ -777,6 +832,12 @@ impl Frame {
                     }
                     None => e.u8(0),
                 }
+            }
+            Record::PeerRefused { peer, why, name } => {
+                e.u8(RecordTag::PeerRefused.code());
+                e.principal(peer);
+                e.u8(why.code());
+                e.opt_str(name.as_deref());
             }
             Record::Summaries(windows) => {
                 e.u8(RecordTag::Summaries.code());
@@ -914,19 +975,13 @@ impl Frame {
     }
 }
 
-fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
-    let tag = RecordTag::from_code(d.u8()?)?;
+/// A refusal's payload under `tag`. A path refusal names an authenticated
+/// principal; a peer refusal only a peer, a known reason, and a name
+/// within [`PEER_NAME_MAX`].
+fn decode_refusal(d: &mut Dec<'_>, tag: RecordTag) -> Option<Record> {
     Some(match tag {
-        RecordTag::Post => Record::Post(decode_post(d)?),
-        RecordTag::ClientPost => {
-            let mut p = decode_post(d)?;
-            let ended = d.quiet(&p.host)?;
-            let opened = d.quiet(&p.host)?;
-            p.client = Some(Quiet { ended, opened });
-            Record::Post(p)
-        }
-        RecordTag::PathRefused => Record::PathRefused(d.principal()?, None),
-        RecordTag::PathRefusedWithPath => Record::PathRefused(d.principal()?, Some(d.str()?)),
+        RecordTag::PathRefused => Record::PathRefused(d.authenticated()?, None),
+        RecordTag::PathRefusedWithPath => Record::PathRefused(d.authenticated()?, Some(d.str()?)),
         RecordTag::HostRefused => Record::HostRefused {
             host: d.str()?,
             endpoint: Endpoint::from_code(d.u8()?)?,
@@ -939,6 +994,40 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
                 _ => return None,
             },
         },
+        RecordTag::PeerRefused => {
+            let peer = d.principal().filter(Principal::is_peer)?;
+            let why = PeerRefusal::from_code(d.u8()?)?;
+            let name = d.opt_str()?;
+            if name.as_ref().is_some_and(|n| n.len() > PEER_NAME_MAX) {
+                return None;
+            }
+            // As ingest makes them: no node by its address and without a
+            // name, a node by its stable ID.
+            let address = matches!(peer, Principal::Address(_));
+            if address != (why == PeerRefusal::NotNode) || (address && name.is_some()) {
+                return None;
+            }
+            Record::PeerRefused { peer, why, name }
+        }
+        _ => return None,
+    })
+}
+
+fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
+    let tag = RecordTag::from_code(d.u8()?)?;
+    Some(match tag {
+        RecordTag::Post => Record::Post(decode_post(d)?),
+        RecordTag::ClientPost => {
+            let mut p = decode_post(d)?;
+            let ended = d.quiet(&p.host)?;
+            let opened = d.quiet(&p.host)?;
+            p.client = Some(Quiet { ended, opened });
+            Record::Post(p)
+        }
+        RecordTag::PathRefused
+        | RecordTag::PathRefusedWithPath
+        | RecordTag::HostRefused
+        | RecordTag::PeerRefused => decode_refusal(d, tag)?,
         RecordTag::Watch => {
             let n = d.u32()?;
             Record::Watch(
@@ -1371,6 +1460,18 @@ impl Enc {
                 self.str(h);
             }
             Principal::Ntfy => self.u8(PrincipalTag::Ntfy.code()),
+            Principal::Node(id) => {
+                self.u8(PrincipalTag::Node.code());
+                self.str(id);
+            }
+            Principal::Address(std::net::IpAddr::V4(a)) => {
+                self.u8(PrincipalTag::Ipv4.code());
+                self.bytes(&a.octets());
+            }
+            Principal::Address(std::net::IpAddr::V6(a)) => {
+                self.u8(PrincipalTag::Ipv6.code());
+                self.bytes(&a.octets());
+            }
         }
     }
     fn key(&mut self, k: &Key) {
@@ -1426,6 +1527,7 @@ impl Enc {
                     None => self.u8(0),
                 }
             }
+            What::PeerRefused => self.u8(KeyTag::Peer.code()),
         }
     }
     fn window(&mut self, w: &Window) {
@@ -1652,7 +1754,24 @@ impl<'a> Dec<'a> {
         match PrincipalTag::from_code(self.u8()?)? {
             PrincipalTag::Host => Some(Principal::Host(self.str()?)),
             PrincipalTag::Ntfy => Some(Principal::Ntfy),
+            PrincipalTag::Node => Some(Principal::Node(
+                self.str().filter(|id| crate::tailnet::is_stable_id(id))?,
+            )),
+            PrincipalTag::Ipv4 => {
+                let octets: [u8; 4] = self.take(4)?.try_into().ok()?;
+                Some(Principal::Address(std::net::Ipv4Addr::from(octets).into()))
+            }
+            PrincipalTag::Ipv6 => {
+                let octets: [u8; 16] = self.take(16)?.try_into().ok()?;
+                let ip = std::net::IpAddr::from(std::net::Ipv6Addr::from(octets));
+                // Addresses are stored canonical: a mapped IPv4 is IPv4.
+                (crate::tailnet::canonical(ip) == ip).then_some(Principal::Address(ip))
+            }
         }
+    }
+    /// An authenticated principal: never a refused peer.
+    fn authenticated(&mut self) -> Option<Principal> {
+        self.principal().filter(|p| !p.is_peer())
     }
     fn key(&mut self) -> Option<Key> {
         let subject = self.principal()?;
@@ -1690,7 +1809,13 @@ impl<'a> Dec<'a> {
                     _ => return None,
                 },
             },
+            KeyTag::Peer => What::PeerRefused,
         };
+        // A peer subject carries only a peer refusal, and a peer refusal
+        // only a peer subject.
+        if subject.is_peer() != (what == What::PeerRefused) {
+            return None;
+        }
         Some(Key::new(subject, what))
     }
     /// A post's quiet keys: each a live warning state key of `host`, none
@@ -2011,6 +2136,18 @@ mod tests {
             .map(|what| Key::new(host.clone(), what))
             .collect();
         keys.push(Key::new(Principal::Ntfy, What::PathRefused));
+        keys.push(Key::new(
+            Principal::Node("nAbC123CNTRL".to_owned()),
+            What::PeerRefused,
+        ));
+        keys.push(Key::new(
+            Principal::Address(std::net::Ipv4Addr::new(100, 64, 0, 7).into()),
+            What::PeerRefused,
+        ));
+        keys.push(Key::new(
+            Principal::Address("fd7a::7".parse().expect("ip")),
+            What::PeerRefused,
+        ));
         keys
     }
 
@@ -2031,6 +2168,7 @@ mod tests {
             Record::PathRefused(_, None) => 2,
             Record::PathRefused(_, Some(_)) => 10,
             Record::HostRefused { .. } => 3,
+            Record::PeerRefused { .. } => 19,
             Record::Watch(hosts) if hosts.iter().any(|(_, c)| *c == Class::Client) => 14,
             Record::Watch(_) => 4,
             Record::Silence(s) if s.class == Class::Client => 15,
@@ -2155,6 +2293,16 @@ mod tests {
             }),
         });
         round_trip(Record::PathRefused(Principal::Ntfy, None));
+        round_trip(Record::PeerRefused {
+            peer: Principal::Node("nAbC123CNTRL".to_owned()),
+            why: PeerRefusal::Unpinned,
+            name: Some("laptop.tail-net.ts.net".to_owned()),
+        });
+        round_trip(Record::PeerRefused {
+            peer: Principal::Address("fd7a::7".parse().expect("ip")),
+            why: PeerRefusal::NotNode,
+            name: None,
+        });
         round_trip(Record::PathRefused(
             Principal::Ntfy,
             Some("/other%20topic".to_owned()),
@@ -2215,6 +2363,70 @@ mod tests {
         // Format 10 with the lists appended does not decode.
         bytes.extend_from_slice(&[0; 8]);
         assert_eq!(Frame::decode(&bytes), None);
+    }
+
+    /// A refused peer is never an authenticated principal, and a peer
+    /// refusal names only a peer, in a record or in a key.
+    #[test]
+    fn peers_and_principals_never_mix() {
+        let decodes = |record, keys: Vec<Key>| {
+            let f = Frame {
+                seq: 1,
+                arrival: 0,
+                record,
+                dedup: Dedup {
+                    marks: keys
+                        .into_iter()
+                        .map(|key| Mark {
+                            key,
+                            opened: None,
+                            counted: 1,
+                        })
+                        .collect(),
+                    ..Dedup::default()
+                },
+            };
+            Frame::decode(&f.encode(usize::MAX).expect("encodes")).is_some()
+        };
+        let node = Principal::Node("n1".to_owned());
+        let host = Principal::Host("qa".to_owned());
+        let peer = |peer| Record::PeerRefused {
+            peer,
+            why: PeerRefusal::Unpinned,
+            name: None,
+        };
+        assert!(decodes(peer(node.clone()), Vec::new()));
+        assert!(!decodes(peer(host.clone()), Vec::new()));
+        assert!(!decodes(
+            Record::PathRefused(node.clone(), None),
+            Vec::new()
+        ));
+        let ok = Key::new(node.clone(), What::PeerRefused);
+        assert!(decodes(Record::Identity([1; 16]), vec![ok]));
+        let wrong = Key::new(node, What::PathRefused);
+        assert!(!decodes(Record::Identity([1; 16]), vec![wrong]));
+        let wrong = Key::new(host, What::PeerRefused);
+        assert!(!decodes(Record::Identity([1; 16]), vec![wrong]));
+        let long = Record::PeerRefused {
+            peer: Principal::Node("n1".to_owned()),
+            why: PeerRefusal::Unpinned,
+            name: Some("x".repeat(PEER_NAME_MAX + 1)),
+        };
+        assert!(!decodes(long, Vec::new()));
+        // A node is never refused as no node, nor an address as a node.
+        let address = Principal::Address("100.64.0.7".parse().expect("ip"));
+        let paired = |peer, why| Record::PeerRefused {
+            peer,
+            why,
+            name: None,
+        };
+        assert!(decodes(
+            paired(address.clone(), PeerRefusal::NotNode),
+            Vec::new()
+        ));
+        assert!(!decodes(paired(address, PeerRefusal::Unpinned), Vec::new()));
+        let node = Principal::Node("n1".to_owned());
+        assert!(!decodes(paired(node, PeerRefusal::NotNode), Vec::new()));
     }
 
     #[test]
@@ -2579,9 +2791,10 @@ mod tests {
                 RecordTag::ClientPost.code(),
                 RecordTag::DigestClasses.code(),
                 RecordTag::DigestVersions.code(),
+                RecordTag::PeerRefused.code(),
             ],
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
             ]
         );
     }
@@ -2733,8 +2946,9 @@ mod tests {
                 KeyTag::Path.code(),
                 KeyTag::Host.code(),
                 KeyTag::Resource.code(),
+                KeyTag::Peer.code(),
             ],
-            [1, 2, 3, 4, 5, 6]
+            [1, 2, 3, 4, 5, 6, 7]
         );
         assert_eq!(
             [OutcomeTag::Refused.code(), OutcomeTag::Accepted.code()],
@@ -2753,8 +2967,22 @@ mod tests {
             [1, 2, 3]
         );
         assert_eq!(
-            [PrincipalTag::Host.code(), PrincipalTag::Ntfy.code()],
-            [1, 2]
+            [
+                PrincipalTag::Host.code(),
+                PrincipalTag::Ntfy.code(),
+                PrincipalTag::Node.code(),
+                PrincipalTag::Ipv4.code(),
+                PrincipalTag::Ipv6.code(),
+            ],
+            [1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            [
+                PeerRefusal::NotNode.code(),
+                PeerRefusal::Unpinned.code(),
+                PeerRefusal::Authorization.code(),
+            ],
+            [1, 2, 3]
         );
     }
 
@@ -2777,6 +3005,7 @@ mod tests {
         check(DETAIL_TAGS, DetailTag::code, DetailTag::from_code);
         check(VERDICT_TAGS, VerdictTag::code, VerdictTag::from_code);
         check(PRINCIPAL_TAGS, PrincipalTag::code, PrincipalTag::from_code);
+        check(PEER_REFUSALS, PeerRefusal::code, PeerRefusal::from_code);
     }
 
     #[test]
@@ -3012,13 +3241,19 @@ mod tests {
                 let at = match key.subject() {
                     Principal::Host(host) => 5 + host.len(),
                     Principal::Ntfy => 1,
+                    Principal::Node(id) => 5 + id.len(),
+                    Principal::Address(std::net::IpAddr::V4(_)) => 5,
+                    Principal::Address(std::net::IpAddr::V6(_)) => 17,
                 };
                 bytes[at]
             })
             .collect();
-        assert_eq!(key_tags.as_slice(), &[1, 2, 3, 4, 5, 5, 6, 4]);
+        assert_eq!(key_tags.as_slice(), &[1, 2, 3, 4, 5, 5, 6, 4, 7, 7, 7]);
         let principal_tags: Vec<u8> = keys.iter().map(|key| key_bytes(key)[0]).collect();
-        assert_eq!(principal_tags.as_slice(), &[1, 1, 1, 1, 1, 1, 1, 2]);
+        assert_eq!(
+            principal_tags.as_slice(),
+            &[1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5]
+        );
     }
 
     #[test]

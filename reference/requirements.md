@@ -100,7 +100,7 @@ Requirements, not design; how it's built is this project's business.
    only other API reachable from outside is the ntfy subscription the
    owner's phone reads alerts through (point 6), behind its own token,
    which can read and nothing else. (Tailnet identity, point 14, is
-   specified, not built.)
+   built for nodes the config pins to a host.)
 2. **Alert at once** on the events the senders send. Severity at least
    two levels: critical (1006, 1015, 1116-1119, protection disabled, log
    cleared, point 12's process and file events, a service change the
@@ -276,7 +276,7 @@ and the fill thresholds Linux storage is judged against the optional
 ## Specified extensions, not yet built
 
 Everything in this section is specified and not yet built, except what
-points 15, 17, 18 and 19 say is built. Until a part is built, the points above and `protocol.md` outside its own "Specified
+points 14, 15, 17, 18 and 19 say is built. Until a part is built, the points above and `protocol.md` outside its own "Specified
 extensions, not yet built" section describe what kvakk does; each part
 becomes binding when it lands, and this marker is then removed from it.
 Where a point below qualifies an earlier one (R1, R2, R3, R4, R5, R6 and
@@ -305,7 +305,11 @@ that report to it.
     access policy grants reporters the receiver's tailnet port and the
     receiver nothing outward, so R10 and "the receiver holds no
     credential that opens any server" still hold. `protocol.md`
-    "Specified extensions, not yet built" is the wire contract.
+    "Specified extensions, not yet built" is the wire contract. Built for
+    pinned nodes: the listener, the lookup and a `[[host]]` pinning a node
+    by `node`, with or without a token. Until enrollment (point 16) is
+    built, a pin's binding lives in the config as a token's does, not in
+    the store, and a node no pin names is refused.
 
 15. **Classes.** Every host has a class, `server` or `client`; the class
     is the host's role, whatever it runs and posts. A server is judged as

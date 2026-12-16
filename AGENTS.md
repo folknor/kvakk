@@ -35,6 +35,7 @@ src/
   log.rs                                             # the daemon's one stderr owner
   contract.rs                                        # API constants and response types
   auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
+  tailnet.rs                                         # WhoIs of tailnet peers over tailscaled's socket
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
   site.rs                                            # per-host logon, known process and IPBan rules
@@ -72,6 +73,9 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
 
 - Listens on both 127.0.0.1 and ::1 at `$PORT` (required); Caddy terminates
   TLS and forwards every path, so every path kvakk serves is public.
+  With a `[tailnet]` table it also listens, plain HTTP, on the host's
+  tailnet address for host posts only, and reads tailscaled's local API
+  socket, so kvakk's user needs read access to it.
 - Shuts down cleanly when `~/.restart-requested` appears or on SIGTERM.
 - Runtime data lives in `./data` (a `local_dirs` entry), never elsewhere in
   `current/`. `data/kvakk.lock` is held by the one running instance and is
@@ -86,8 +90,10 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
   its own sender token for posting to the receiver and its SMTP login.
 - Tokens are issued, replaced and revoked by the owner by hand, in the
   config. kvakk has no machinery for it.
-- Every post is authenticated, and a token is bound to one host name. A post
-  for another host is rejected and itself alerts. An unknown host is an
+- Every post is authenticated, by a token on the public listener or by
+  tailscaled's WhoIs of a pinned node on the tailnet listener, and each is
+  bound to one host name. A post for another host is rejected and itself
+  alerts. An unknown host is an
   alert, never a new host.
 - Every accepted post is stored append-only before anything acts on it.
 - The only other API reachable from outside is the ntfy subscription the

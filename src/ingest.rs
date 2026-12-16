@@ -26,6 +26,18 @@
 //! to the ntfy token only; a host token on them is a path it may not use,
 //! like the ntfy token on the ingest paths: 403, and it alerts.
 //!
+//! The ntfy token on any path outside [`crate::subscribe`] alerts on
+//! purpose, not as a side effect. For kvakk's single `alerts`
+//! subscription the official Android app requests only `/alerts/auth`
+//! (its credential check), `/alerts/json` (polling and streaming) and
+//! `/alerts/ws` (WebSocket streaming); it makes no `/v1/` health,
+//! account or config probes, so this refusal does not fire in normal
+//! use. What does reach it is the read-only token used for something
+//! else: a publish from the app, a second topic on this origin joined
+//! into one stream (`/alerts,other/ws`), or an attachment or icon URL on
+//! this origin, which kvakk's messages never carry. Each of those is
+//! worth a page.
+//!
 //! Nothing here logs a header or a body.
 
 use std::{

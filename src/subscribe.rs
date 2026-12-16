@@ -89,6 +89,9 @@ pub(crate) enum Route {
 
 /// A subscription path. The method is part of the path, as on the ingest
 /// paths: anything but `GET` is a path the ntfy token may not use.
+/// These three are every request the official Android app makes for the
+/// single `alerts` subscription; it probes no `/v1/` path, so nothing
+/// else needs serving to keep its use of the token from alerting.
 pub(crate) fn route(method: &Method, path: &str) -> Option<Route> {
     if method != Method::GET {
         return None;

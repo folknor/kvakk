@@ -10,7 +10,8 @@ library only, so it runs on any host that has python3.
       never touches the real one), posts every hand-post case, and checks the
       answer, the store's bytes, the messages the ntfy feed gained and the
       journal (kvakk's stderr, captured in the scratch root). Then the
-      slow-connection cases, a restart with replay, and shutdown. Exits 1 on
+      slow-connection cases, a restart with replay, and shutdown. The tailnet
+      case uses Linux unshare and ip in a private network namespace. Exits 1 on
       any failed check. The scratch root is left for inspection.
 
   scripts/session.py remote --url https://kvakk.example.org --host server-01 \
@@ -32,14 +33,17 @@ import argparse
 import datetime
 import hashlib
 import http.client
+import http.server
 import json
 import os
 import secrets
 import signal
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -204,11 +208,11 @@ class Local:
     EXCLUDED = "svc-import"
     STAFF = "user"
 
-    def __init__(self, binary, report):
+    def __init__(self, binary, report, tailnet=False):
         self.report = report
         self.binary = os.path.abspath(binary)
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        self.root = os.path.join(ROOT, ".test-scratch", f"session-{stamp}")
+        self.root = os.path.join(ROOT, ".test-scratch", f"session-{stamp}" + ("-tailnet" if tailnet else ""))
         os.makedirs(os.path.join(self.root, "data"))
         self.tokens = {h: token() for h in self.HOSTS}
         self.ntfy = token()
@@ -219,9 +223,9 @@ class Local:
         self.store = os.path.join(self.root, "data", "store")
         self.proc = None
         self.seen = []
-        self.write_config()
+        self.write_config(tailnet)
 
-    def write_config(self):
+    def write_config(self, tailnet):
         lines = []
         for name, (defender, tamper) in self.HOSTS.items():
             lines += ["[[host]]", f'name = "{name}"', f'token = "{self.tokens[name]}"']
@@ -234,6 +238,12 @@ class Local:
             lines.append("")
         lines += ["[ntfy]", f'token = "{self.ntfy}"', ""]
         lines += ["[logins]", f'exclude = ["LAB\\\\{self.EXCLUDED}"]', ""]
+        lines += ["[timing]", "gap_grace_minutes = 1", ""]
+        if tailnet:
+            whois = os.path.join(self.root, "whois.sock")
+            lines += ["[tailnet]", f'listen = "{TAILNET_IP}:{self.port}"',
+                      f"socket = {json.dumps(whois)}", 'owner = "test@example.invalid"',
+                      "[tailnet.classes]", '"tag:session" = "server"', ""]
         with open(os.path.join(self.root, "config.toml"), "w") as f:
             f.write("\n".join(lines))
 
@@ -402,6 +412,15 @@ def run_local(args):
         print(f"\n{len(report.failures)} FAILED:")
         for f in report.failures:
             print(f"  {f}")
+        return 1
+    sys.stdout.flush()
+    case = subprocess.run(
+        ["unshare", "-Urn", "sh", "-c",
+         'ip link set lo up && ip addr add "$1/32" dev lo && shift && exec "$@"',
+         "session-tailnet", TAILNET_IP, sys.executable, __file__, "local-tailnet", "--bin", k.binary],
+        check=False,
+    )
+    if case.returncode:
         return 1
     print("\nall checks passed")
     return 0
@@ -772,6 +791,8 @@ def local_cases(k, r):
     linux_reporter_cases(k, r)
     windows_reporter_cases(k, r)
 
+    collection_gap_cases(k, r)
+
     r.start("slow connections: idle headers and a stalled body")
     slow_cases(k, r)
 
@@ -789,6 +810,97 @@ def local_cases(k, r):
     r.check("refused 2 requests without a known token" in tail,
             "the two held back are logged at shutdown")
     r.check("not held" in k.status(), "--status reports the lock free")
+
+
+def collection_gap_cases(k, r):
+    def report_gap(channel, error):
+        gap = event(SENDER, SENDER, 2, [("channel", channel), ("error", error)], level=1)
+        gap["record"] = 0
+        post = events_post("qa", [gap])
+        status, answer, data = k.post("/v1/events", post)
+        k.expect_answer(status, answer, 200, post, 1, 0)
+        k.expect_stored(data)
+        k.expect_messages(0)
+
+    r.start("collection gap resolved during grace")
+    report_gap("Security", "brief read failure")
+    beat = heartbeat("qa", read={"Security": now()})
+    status, answer, data = k.post("/v1/heartbeat", beat)
+    k.expect_answer(status, answer, 200, beat)
+    k.expect_stored(data)
+    k.expect_messages(0)
+
+    r.start("collection gap pages after grace")
+    report_gap("System", "persistent read failure")
+    r.check(k.wait_journal("committed 1 collection gap pages", 90),
+            "the receiver commits a page by the deadline plus timer margin")
+    k.expect_messages(1, 5, "rotating_light",
+                      contains=["collection gap", "System", "not read again within",
+                                "persistent read failure"],
+                      absent=["brief read failure"])
+
+    r.start("collection gap recovery after a page")
+    beat = heartbeat("qa", read={"System": now()})
+    status, answer, data = k.post("/v1/heartbeat", beat)
+    k.expect_answer(status, answer, 200, beat)
+    k.expect_stored(data)
+    k.expect_messages(1, 3, "white_check_mark", contains=["System", "readable again"])
+
+
+TAILNET_IP = "100.64.0.1"
+
+
+class SessionWhoIs(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path)
+        peer = urllib.parse.parse_qs(path.query).get("addr", [""])[0]
+        if path.path != "/localapi/v0/whois" or peer.rpartition(":")[0] != TAILNET_IP:
+            self.send_error(404)
+            return
+        body = dumps({"Node": {"StableID": "session-node", "Name": "tail-lab.example.invalid.",
+                               "Addresses": [f"{TAILNET_IP}/32"], "Tags": ["tag:session"]}})
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+def run_local_tailnet(args):
+    r = Report()
+    r.start("tailnet listener authenticates and enrolls a synthetic peer")
+    k = Local(args.bin, r, tailnet=True)
+    with socketserver.UnixStreamServer(os.path.join(k.root, "whois.sock"), SessionWhoIs) as whois:
+        worker = threading.Thread(target=whois.serve_forever)
+        worker.start()
+        try:
+            k.start()
+            if not k.wait_journal("tailnet listener on", 10):
+                raise Failed(f"tailnet listener did not bind; see {k.log_path}")
+            api = Endpoint(f"http://{TAILNET_IP}:{k.port}")
+            beat = heartbeat("tail-lab", defender=False)
+            data = dumps(beat)
+            status, answer = api.request("POST", "/v1/heartbeat", body=data)
+            k.expect_answer(status, json.loads(answer), 200, beat)
+            k.expect_stored(data)
+            k.expect_messages(1, contains=["tail-lab", "new host on the tailnet", "session-node"])
+            status, answer = api.request("POST", "/v1/heartbeat", body=data)
+            k.expect_answer(status, json.loads(answer), 200, beat)
+            k.expect_stored(data)
+            k.expect_messages(0)
+        except (Failed, OSError, ValueError) as e:
+            r.check(False, str(e))
+        finally:
+            try:
+                if k.proc is not None and k.proc.poll() is None:
+                    r.check(k.stop() == 0, "clean receiver exit")
+            finally:
+                whois.shutdown()
+                worker.join()
+    print(f"tailnet scratch root kept: {k.root}")
+    return int(bool(r.failures))
 
 
 REPORTER = os.path.join(ROOT, "reporters", "linux", "kvakk_linux.py")
@@ -1120,6 +1232,15 @@ def run_remote(args):
     if report.failures:
         print(f"\n{len(report.failures)} FAILED")
         return 1
+    sys.stdout.flush()
+    case = subprocess.run(
+        ["unshare", "-Urn", "sh", "-c",
+         'ip link set lo up && ip addr add "$1/32" dev lo && shift && exec "$@"',
+         "session-tailnet", TAILNET_IP, sys.executable, __file__, "local-tailnet", "--bin", k.binary],
+        check=False,
+    )
+    if case.returncode:
+        return 1
     print("\nall checks passed")
     return 0
 
@@ -1144,6 +1265,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     lo = sub.add_parser("local")
     lo.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "kvakk"))
+    tailnet = sub.add_parser("local-tailnet")
+    tailnet.add_argument("--bin", required=True)
     re_ = sub.add_parser("remote")
     re_.add_argument("--url", required=True)
     re_.add_argument("--host", required=True)
@@ -1158,7 +1281,8 @@ def main():
     be.add_argument("--every", type=int, default=0)
     be.add_argument("--no-defender", action="store_true")
     args = ap.parse_args()
-    return {"local": run_local, "remote": run_remote, "beat": run_beat}[args.cmd](args)
+    return {"local": run_local, "local-tailnet": run_local_tailnet,
+            "remote": run_remote, "beat": run_beat}[args.cmd](args)
 
 
 if __name__ == "__main__":

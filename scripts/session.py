@@ -16,8 +16,8 @@ library only, so it runs on any host that has python3.
   scripts/session.py remote --url https://kvakk.example.org --host server-01 \
       --token-file F [--ntfy-token-file F] [--alerting]
       Stage 2. A heartbeat over HTTPS, then a table of probes: no token gets
-      401 from kvakk, a host token on a forbidden path 403 (these alert, so
-      only with --alerting), the ntfy token on its own paths 200.
+      401 from kvakk, the ntfy token on its own paths 200, and either token
+      on a forbidden path 403 (these alert, so only with --alerting).
 
   scripts/session.py beat --url URL --host server-01 --token-file F [--every 300]
       [--no-defender]
@@ -547,6 +547,12 @@ def local_cases(k, r):
     k.expect_answer(s, a, 403)
     k.expect_messages(1, 5, "rotating_light", contains=['its token posted for host "lab-02"'])
 
+    r.start("the ntfy token on a path outside its subscription")
+    s, _ = k.api.request("GET", "/v1/heartbeat", bearer=k.ntfy)
+    k.expect_answer(s, None, 403)
+    k.expect_messages(1, 5, "rotating_light",
+                      contains=["the ntfy token was used on a path it may not use"])
+
     r.start("an unknown token")
     before = k.journal().count("requests without a known token")
     s, a, _ = k.post("/v1/heartbeat", heartbeat("qa"), bearer=token())
@@ -900,6 +906,8 @@ def run_remote(args):
     ntfy = read_token(args.ntfy_token_file) if args.ntfy_token_file else None
     if ntfy:
         probes += [("GET", "/alerts/auth", "ntfy", 200), ("GET", "/alerts/json?poll=1", "ntfy", 200)]
+        if args.alerting:
+            probes.append(("GET", "/v1/heartbeat", "ntfy", 403))
     report.start("probes")
     for method, path, who, want in probes:
         bearer = {"host": host_token, "ntfy": ntfy}.get(who) if who else None
@@ -908,7 +916,7 @@ def run_remote(args):
     if not ntfy:
         print("  skipped: the ntfy token's paths (no --ntfy-token-file)")
     if not args.alerting:
-        print("  skipped: host-token 403 probes, which alert (no --alerting)")
+        print("  skipped: forbidden-path 403 probes, which alert (no --alerting)")
     if report.failures:
         print(f"\n{len(report.failures)} FAILED")
         return 1

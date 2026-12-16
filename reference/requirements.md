@@ -67,7 +67,9 @@ Triggers:
 - **Every 5 minutes**: heartbeat carrying state from
   `Get-MpComputerStatus`: real-time protection, behaviour monitoring,
   Tamper Protection, antivirus signature age, count of active threats
-  (`Get-MpThreat`), plus the sender's own version and queue length.
+  (`Get-MpThreat`), plus the sender's queue length. Its version rides
+  the envelope's `sender` text; a heartbeat field for it is specified
+  under point 19, not built.
 
 Behaviour:
 
@@ -97,7 +99,8 @@ Requirements, not design; how it's built is this project's business.
    name, and a post for another host is rejected and itself alerts. The
    only other API reachable from outside is the ntfy subscription the
    owner's phone reads alerts through (point 6), behind its own token,
-   which can read and nothing else.
+   which can read and nothing else. (Tailnet identity, point 14, is
+   specified, not built.)
 2. **Alert at once** on the events the senders send. Severity at least
    two levels: critical (1006, 1015, 1116-1119, protection disabled, log
    cleared, point 12's process and file events, a service change the
@@ -130,7 +133,8 @@ Requirements, not design; how it's built is this project's business.
    watching. When it reports kvakk's own start, that comparison also uses
    the detection time, including on replay. Every server with a sender,
    and the watcher, is a configured host. An unknown host posting is an
-   alert, not a new host.
+   alert, not a new host. (Client silence and enrollment over the
+   tailnet, points 16 and 17, are specified, not built.)
 5. **Dedup and rate limiting**: one alert per (host, event ID, threat)
    within a window (configured, an hour by default), with a count; a
    storm (e.g. a scanner tripping ASR hundreds of times) becomes one alert
@@ -249,6 +253,110 @@ default 60); `silent_after_minutes`, 12 to 1440 (point 4, default 15);
 `signatures_stale_days`, 1 to 365 (point 3, default 3). The phone's
 replay window is the optional `[outbox]` table (`delivery.md`, "Replay").
 
+## Specified extensions, not yet built
+
+Everything in this section is specified and not yet built. Until a part
+is built, the points above and `protocol.md` outside its own "Specified
+extensions, not yet built" section describe what kvakk does; each part
+becomes binding when it lands, and this marker is then removed from it.
+Where a point below qualifies an earlier one (R1, R2, R3, R4, R5, R6 and
+R11 above, and in `protocol.md` "Transport", "Authentication", "The
+envelope", "The answers" and "Retries"), the earlier text keeps holding
+for hosts the qualification does not reach. The wire paths stay under
+`/v1/`: nothing here changes what an existing client sends or receives.
+
+kvakk then accepts reporters on a Tailscale tailnet, knows who they are
+from the tailnet itself rather than from a token, and judges each host by
+its class. Putting reporters on machines (install scripts, update
+channels, which machine runs which version) is the operator's tooling,
+not kvakk's. The receiver only receives: it never serves anything another
+machine executes, so a compromised receiver is no way onto the machines
+that report to it.
+
+14. **Tailnet identity.** kvakk listens on the receiver host's tailnet
+    address beside the public listener and asks the host's own
+    `tailscaled` who each peer is (WhoIs over its local API socket), on
+    every request, uncached: no embedded Tailscale node. A host is
+    identified by its node's stable ID, bound once to a kvakk host name
+    and kept in the store, never by its name alone. Tokens become
+    optional: a host with a token keeps the public endpoint as a fallback
+    for when its Tailscale is broken. kvakk's user needs only read access
+    to the socket and must not be a Tailscale operator, and the tailnet's
+    access policy grants reporters the receiver's tailnet port and the
+    receiver nothing outward, so R10 and "the receiver holds no
+    credential that opens any server" still hold. `protocol.md`
+    "Specified extensions, not yet built" is the wire contract.
+
+15. **Classes.** Every host has a class, `server` or `client`; the class
+    is the host's role, whatever it runs and posts. A server is judged as
+    every host is today. A client is a machine that is often off: no
+    dead-man (R4) and a quieter rule set (point 17). The class comes from,
+    in order:
+    1. a pin: a `[[host]]` entry's `class` (default `server`, so every
+       configuration written before keeps its meaning) fixes it whatever
+       the tags say; a pinned node carrying a tag that maps to another
+       class alerts;
+    2. tags: `[tailnet.classes]` maps tailnet tags, named by the
+       operator, to classes; a node with several mapped tags takes the
+       highest (`server` over `client`);
+    3. the owner's untagged devices: a tagged node has no owner in
+       Tailscale, so an untagged node owned by `[tailnet] owner` takes
+       the class `[tailnet.owner_classes]` gives its OS.
+
+    A node with no qualifying class is refused and alerts. A host's
+    Defender expectation (R3) is its pin's; for an unpinned host it is
+    fixed at enrollment from the OS WhoIs reports (Windows: Defender
+    present and Tamper Protection required; any other OS: no Defender),
+    survives later OS changes until a pin overrides it, and is never
+    lowered by a reporter leaving a field out.
+
+16. **Enrollment and class changes.** A new node with a class is
+    enrolled by its first accepted post and alerts once ("new host" and
+    its class); from then on it is accepted with no config edit. A
+    known host whose effective class drops (server to client, or to
+    none) alerts once per drop and keeps its higher class, for events and
+    silence alike, until the owner pins it lower or forgets it; a node
+    with no class at all is refused, the drop's alert opening that
+    refusal's R5 bucket. A rise takes effect at once and is named in the
+    digest. A host is never silenced by losing a tag. `[tailnet] forget`
+    lists stable IDs the owner has retired: such a node is refused and
+    unwatched while listed, and its name stays reserved to it, so another
+    node takes that name only by an explicit pin. A pinned host cannot be
+    forgotten; unpinning it is the config edit.
+
+17. **Client rules.** On a client, what the rules decide for an event
+    or a heartbeat is filtered once, at commit: critical stays critical
+    and alerts as on a server; warning and notice become counted in the
+    digest (logons, reconnects, firewall rule churn, 5007s that weaken
+    nothing, ASR blocks, a SQL Server stop, stale signatures, `rejected`,
+    a growing queue, storage warnings), each warning state rule counted
+    once per opening; counted and stored-only decisions are unchanged.
+    Content, envelope, identity, enrollment and kvakk's own health stay
+    outside the filter. Silence: the digest gives each client's last
+    fresh heartbeat, and a client without one for `absent_after_days`
+    (in `[timing]`, 1 to 365, default 14) warns once; its next fresh
+    heartbeat ends that with a "back" message.
+
+18. **Linux hosts.** A Linux reporter posts its own event shape (ZFS
+    events through a ZED hook, SMART failures through a `smartd -M exec`
+    hook), not a mapping onto the Windows one, and pool health and
+    filesystem fill ride its heartbeat as state, judged against the
+    receiver's `[storage]` thresholds (`warn_percent` default 80,
+    `critical_percent` default 90, warning below critical). Fill is state
+    rather than an event, so one full disk is one alert that clears. A
+    Linux server is class `server` with `defender = false`; a Linux
+    laptop is a client.
+
+19. **Versions.** A heartbeat may carry the reporter's version and the
+    host's Tailscale version. The digest lists hosts whose versions lag
+    the newest current in the fleet; a lag never pages and never denies
+    "all quiet".
+
+The watcher (point 9) needs no change: it stays a pinned server
+(`[[host]]` with its token and `defender = false`) posting to the public
+URL, and new receiver health problems reach it through the answer it
+already reads.
+
 ## Log archivers and clearing
 
 A log archiver should **copy without clearing**: export incrementally by
@@ -264,11 +372,9 @@ expected and attributable by its own report of when it ran.
 
 ## Later
 
-- **Laptops**: often offline, so a missing heartbeat is normal; they'd
-  need "alert on events, report silence only in the digest". Not in the
-  first version.
-- Linux hosts (the receiver and watcher hosts among them): different
-  sources (auditd, sshd, journal); not in the first version.
+- **Laptops** and **Linux storage** are specified above (points 15 to
+  18), not built.
+- Other Linux sources (auditd, sshd, the journal): not specified.
 
 ## Decisions
 

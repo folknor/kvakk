@@ -299,6 +299,11 @@ digest, and the next slot's digest counts the refused one as missed. The
 clear lists are capped, but nothing caps the number of hosts, so only a
 very large configuration could reach this.
 
+Specified, not built (`requirements.md` points 16, 17 and 19): the
+digest will name class rises, count a client's warnings and notices
+instead of alerting them, mark a long-absent client, which never reads
+"all quiet", and list hosts whose versions lag the fleet.
+
 Seeing the digest arrive is the owner's proof that the whole chain works;
 kvakk's health cannot vouch for the phone.
 

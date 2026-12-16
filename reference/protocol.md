@@ -63,7 +63,8 @@ its own config. kvakk compares the envelope's `host` with the token's
 configured name, case-insensitively for ASCII letters (`SERVER-01` and
 `server-01` are the same host). Windows computer names and event metadata
 such as `System/Computer` play no part in that comparison. kvakk reports
-the configured spelling.
+the configured spelling. Identity from the tailnet instead of a token is
+specified under "Specified extensions, not yet built", not built.
 
 ## Times
 
@@ -1215,3 +1216,169 @@ kvakk does not try to.
 Every post is safe to resend, by its `id` (see "The answers"). A queued
 post is resent byte for byte as first written, never rebuilt, so its `id`
 and `sent` stay as they were. The queue is resent in order, oldest first.
+
+## Specified extensions, not yet built
+
+Everything in this section is specified and not yet built; until a part
+is built, the sections above are the contract, and each part becomes
+binding when it lands, this marker then removed from it. The paths stay
+under `/v1/`. What the receiver does with it is `requirements.md` points
+14 to 19.
+
+### The tailnet listener
+
+Beside the public URL, kvakk listens on the receiver host's tailnet
+address at `http://<tailnet address>:<port>/v1/` (`[tailnet] listen`),
+plain HTTP: WireGuard encrypts and authenticates the path. It serves
+`POST events`, `POST heartbeat` and `POST linux` for hosts, and nothing
+else: no ntfy path, no second readable surface. The other rules of
+"Transport" (body size, client and kvakk bounds) hold as they stand.
+While the address is absent kvakk retries the bind every 10 seconds and
+reports the listener unbound in its health; the public listener is
+unaffected.
+
+A request there is handled as under "The answers", with step 1 replaced:
+
+1. **Peer.** The peer is the accepted TCP connection's remote address,
+   never a header. kvakk asks `tailscaled` (WhoIs over `[tailnet]
+   socket`, default `/var/run/tailscale/tailscaled.sock`) within a
+   bounded share of the request deadline. The answer must name a node
+   whose own tailnet address is that remote address: a subnet-routed or
+   forwarded peer is not a node. A request carrying `Authorization` is
+   refused: tokens belong to the HTTPS endpoint. A node WhoIs does not
+   know, a request with `Authorization`, a node with no qualifying class
+   (`requirements.md` point 15), and a node listed in `[tailnet] forget`
+   get 403 and alert, grouped under R5 by stable node ID, or by remote
+   address where there is none. A lookup that times out, is refused by
+   the socket, answers something unusable or finds no daemon gets 503,
+   is not stored (the client keeps the post queued, as for any 5xx), and
+   puts "kvakk cannot identify tailnet peers" in health until a lookup
+   answers again (a definitive not-found counts). Health reports lookups
+   that failed, not readiness between requests.
+
+Step 4 then compares `host` with the node's bound kvakk name instead of
+a token's. Authentication precedes the retry lookup on both listeners,
+and retries share one (host, path, `id`) namespace across them, so a
+post whose 200 was lost on one and is resent on the other is a retry.
+
+**Binding.** A node is known by its stable ID (`Node.StableID`). An
+unpinned node is enrolled under the first label of its `Node.Name`,
+lowercased, by its first post that is authenticated, has a valid
+envelope, names that name in `host` and is stored (malformed content
+still enrolls; a refused post does not). The enrollment, its "new host"
+alert and the start of its watch are one stored decision, made in store
+order, so concurrent first posts and replays make one. A name already
+bound, configured or reserved by a forgotten node is refused with an
+alert naming the node's stable ID. A `[[host]]` pin binds a node only
+through `node = "<stable ID>"`; a node whose name matches a pin without
+`node` is refused and alerted the same way, so a name never attaches a
+node. Two pins with one `node` are a config error. A pin added for an
+enrolled node takes its binding over; a pin with a different name renames
+the host as a config rename does today, and the node's earlier names stay
+accepted in `host` for that node, so its queued posts still drain. A
+node renamed in the tailnet keeps its kvakk name. Episodes, retries and
+history continue only across one stable ID.
+
+Host names become DNS labels: 1 to 63 ASCII letters, digits and hyphens,
+not starting or ending with a hyphen, compared case-insensitively for
+ASCII as today; the public route takes the same grammar.
+
+**Class at each post.** The node's class is worked out from its pin,
+tags and owner on every post (`requirements.md` point 15). A pinned
+node with a tag mapped to another class alerts whatever else it carries.
+The effective class is the highest held since enrollment until the owner
+pins lower or forgets it: a drop alerts once; a rise is named in the next
+digest.
+
+### Config
+
+```toml
+[tailnet]
+listen = "100.64.0.1:8443"
+socket = "/var/run/tailscale/tailscaled.sock"   # the default
+owner = "user@example.com"
+forget = []                                      # stable IDs
+
+[tailnet.classes]
+"tag:kvakk-server" = "server"
+"tag:kvakk-client" = "client"
+
+[tailnet.owner_classes]
+windows = "client"
+linux = "client"
+
+[storage]
+warn_percent = 80
+critical_percent = 90
+
+[[host]]
+name = "nas"
+class = "server"            # the default
+node = "nXXXXXXXXXXXX"      # optional: binds a tailnet node
+token = "..."               # optional when node is given
+defender = false
+```
+
+`[timing]` gains `absent_after_days`, 1 to 365, default 14. A `[[host]]`
+needs a token, a `node`, or both. Forgetting a pinned node is a config
+error.
+
+### Heartbeat additions
+
+Optional fields; a fresh heartbeat without one withdraws what an earlier
+one reported:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | object, optional | `reporter`: `{"name": <string>, "version": <string>}`; `tailscale`: string, the host's Tailscale version |
+| `pools` | array, optional | Linux: `{"name", "guid", "health", "used"}` per ZFS pool: `health` as `zpool` reports it, `used` an integer 0 to 100 |
+| `filesystems` | array, optional | Linux: `{"mount", "used"}` per watched filesystem, `used` as above |
+
+Versions are compared as dotted decimals, missing trailing components
+read as 0, each component at most 2^32 - 1; anything else is not
+compared. The digest lists, as of its slot, hosts whose latest fresh
+heartbeat reports a reporter version below the newest of that reporter
+name, or a Tailscale version below the newest, among watched hosts that
+are neither silent nor long absent. `sender` stays never interpreted.
+
+Pool state is keyed by `guid`, filesystem state by `mount`. A pool whose
+`health` is anything but `ONLINE` is critical. Fill is one rule per
+resource with levels: entering warning (at or above `warn_percent`) or
+critical (at or above `critical_percent`) alerts at that level, stepping
+down alerts nothing, and the rule clears below `warn_percent`. An array
+with a repeated `guid`, `name` or `mount`, or an entry that does not
+conform, is a content alert and the array is judged as absent. A resource
+missing from a conforming array ends nothing; only a current heartbeat
+showing it fine clears it, as for every state rule.
+
+### `POST linux`
+
+One or more Linux events, at most 500, in an `events` array, with the
+envelope above. Each event has `source` and `time` (when the hook ran,
+or the source's own time where it gives one), plus its source's fields:
+
+| `source` | Fields | Duplicate when equal | R5 threat |
+|---|---|---|---|
+| `zed` | `class` (`ZEVENT_CLASS`), `pool`, `pool_guid`, `eid` (integer), `vdev_path` and `vdev_state` where ZED gives them | `pool_guid`, `eid`, `time` | `class` and `vdev_path`, or `pool` without one |
+| `smartd` | `device`, `failtype` (`SMARTD_FAILTYPE`), `message` | `device`, `failtype`, `message`, `time` | `device` and `failtype` |
+
+Duplicates are remembered for good, rebuilt from the store, as for
+Windows events. Severity: a ZED `statechange` to `FAULTED`, `DEGRADED`,
+`REMOVED` or `UNAVAIL` and any `ereport.fs.zfs.*` are critical; scrub and
+resilver finishes are counted; smartd `FailedHealthCheck` is critical,
+`EmailTest` counted, its other documented fail types warnings. A source
+or class kvakk does not recognise is critical. A ZED event and the
+heartbeat's pool state can both alert for one fault: one says it
+happened, the other that it is still so. Hooks are clients under "The
+answers" (queue, split, `rejected`).
+
+### Silence by class
+
+A server's dead-man is R4's. A client's is a long absence: no fresh
+heartbeat for `absent_after_days` from its last fresh one or its start of
+watching, stored as silence is, warns once, and its next fresh heartbeat
+ends it with a "back" message. A pin promoting a client to server starts
+the server deadline from the last fresh heartbeat; an open absence
+becomes that silence, alerted at critical, with one "back" for the whole
+episode. A downgrade keeps an open silence open as an absence whatever
+its age. The heartbeat that enrolls a host also sets its liveness.

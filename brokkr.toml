@@ -8,6 +8,13 @@ debug = true
 default = "kvakk"
 debug = true
 
+# Rustdoc is the one compiler pass clippy and the tests never run, so a broken
+# intra-doc link in a doc comment rots unseen, and kvakk's comments link each
+# other by name. kvakk is a binary whose doc comments are written for its own
+# developers, so private items are documented and links to them resolve.
+[rustdoc]
+document_private_items = true
+
 [[textlint]]
 name = "event source names"
 paths = ["src/**/*.rs"]
@@ -35,3 +42,128 @@ multiline = true
 # Match wrapped calls while keeping the scan inside the drop expression.
 pattern = '\bdrop\s*\([^;]*?\bcommit\s*\('
 message = "Handle the store commit result; do not discard it with drop()."
+
+# The document-folder rules from AGENTS.md, enforced rather than trusted.
+#
+# notes/ carries no truth guarantee, so nothing durable may cite it: not a
+# document, not a script, not a code comment, which outlives the note it
+# would point at. AGENTS.md is left out because pointing agents at the open
+# findings is its job.
+[[textlint]]
+name = "durable files never cite notes"
+pattern = '\bnotes/'
+paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "README.md", "CHANGELOG.md", "Cargo.toml"]
+must_scan = ["src/main.rs", "reference/protocol.md", "README.md"]
+message = "notes/ is transient; a durable file carries its own context"
+
+# Source line numbers drift the moment the file is edited. Cite the file and
+# the symbol instead. Covers notes/ too: AGENTS.md asks it of all three
+# document folders.
+[[textlint]]
+name = "documents cite no line numbers"
+pattern = '\b[\w/.-]+\.(?:rs|py|toml|md):\d+|#L\d+\b'
+paths = ["reference/**", "docs/**", "notes/**", "README.md", "CHANGELOG.md", "AGENTS.md", "src/**/*.rs"]
+must_scan = ["reference/protocol.md", "src/main.rs"]
+message = "source line numbers drift; cite the file and the symbol instead"
+
+# The work-slice labels that notes/ plans use to track their own progress
+# mean nothing once the plan is gone, so they stay in notes/. A code comment,
+# a reference document or a commit's diff that needs one says what the work
+# is instead. A new plan's label prefix joins this alternation.
+[[textlint]]
+name = "work-slice labels stay in notes"
+pattern = '\bTE-\d+\b'
+paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "*.md", "*.toml"]
+exclude = ["brokkr.toml"]
+must_scan = ["src/main.rs", "reference/protocol.md", "AGENTS.md"]
+message = "a plan's work-slice label means nothing outside notes/; say what the work is"
+
+# Durable files name no machine-local path; the repository is public and its
+# deployment facts live elsewhere.
+[[textlint]]
+name = "no machine-local paths"
+pattern = '/home/|/Users/'
+paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "*.md", "*.toml"]
+exclude = ["brokkr.toml"]
+must_scan = ["src/main.rs", "reference/protocol.md", "README.md"]
+message = "durable files use portable paths; deployment facts live in the owner's operations project"
+
+# Runtime data lives in ./data, never elsewhere (AGENTS.md). No code, test
+# code included, reaches for the system temp directory.
+[[textlint]]
+name = "no system temp directory"
+pattern = '\btemp_dir\s*\(|\btempfile\b|\bTempDir\b'
+paths = ["src/**/*.rs"]
+region = "code"
+require_live_paths = true
+must_scan = ["src/data.rs"]
+message = "kvakk's files live under its data directory; never the system temp directory"
+
+[[textlint]]
+name = "no system temp literal"
+pattern = '"/tmp(?:/|")'
+paths = ["src/**/*.rs"]
+region = "string"
+require_live_paths = true
+must_scan = ["src/data.rs"]
+message = "kvakk's files live under its data directory; never the system temp directory"
+
+# src/log.rs is the daemon's one stderr owner, and Cargo.toml denies the
+# print lints crate-wide. Clippy cannot see a writeln! to a stderr handle, so
+# this catches the handle itself. `.stderr` on a child process's output is
+# not the daemon's stream.
+[[textlint]]
+name = "stderr has one owner"
+pattern = '\bstderr\b'
+paths = ["src/**/*.rs"]
+exclude = ["src/log.rs"]
+except = ['\.stderr\b']
+region = "code"
+require_live_paths = true
+must_scan = ["src/main.rs", "src/server.rs"]
+message = "the daemon's stderr belongs to src/log.rs; use its error!, warning! or info! macros"
+
+# The command-line modes write stdout through println!, which the print
+# lint allows where they write it; nothing takes the raw handle.
+[[textlint]]
+name = "no stdout handle"
+pattern = '\bstdout\b'
+except = ['\.stdout\b']
+paths = ["src/**/*.rs"]
+region = "code"
+require_live_paths = true
+must_scan = ["src/status.rs", "src/deploy.rs"]
+message = "the daemon has no stdout; a command-line mode prints its interface with println! under an allow"
+
+# The print-lint escapes are the reviewed command-line writers and the log
+# owner. Adding a file to this exclude list is the review of a new one.
+[[textlint]]
+name = "print lint escapes have owners"
+pattern = '\bclippy::print_std(?:out|err)\b'
+paths = ["src/**/*.rs"]
+exclude = ["src/log.rs", "src/main.rs", "src/status.rs", "src/deploy.rs"]
+region = "code"
+require_live_paths = true
+must_scan = ["src/server.rs", "src/ledger.rs"]
+message = "only src/log.rs and the command-line modes may allow a print lint; log through crate::log"
+
+# The wall clock is read in one place, which converts it to kvakk's time
+# units; the same reason as the conversion rule above.
+[[textlint]]
+name = "wall clock through time"
+pattern = '\bSystemTime::now\b'
+paths = ["src/**/*.rs"]
+exclude = ["src/time.rs"]
+region = "code"
+require_live_paths = true
+must_scan = ["src/ledger.rs", "src/watcher.rs"]
+message = "read the wall clock through crate::time"
+
+# Every path and section that a durable file cites in reference/, docs/, src/
+# or scripts/ still exists. The script's docstring says what it reads.
+[[script_check]]
+name = "doc-links"
+command = "python3 -B scripts/check_doc_links.py"
+expect = "document conventions ok"
+match = "last-line"
+stage = "pre-clippy"

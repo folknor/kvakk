@@ -16,9 +16,9 @@
 //! rather than quietly resetting the clock. A deadline exactly reached is
 //! not yet passed: a heartbeat arriving on it is on time.
 //!
-//! Which hosts are watched is itself stored ([`Record::Watch`]
-//! (crate::record::Record::Watch)), written as one frame when the
-//! configured set changes, as kvakk starts serving. A host added starts a
+//! Which hosts are watched is itself stored
+//! ([`Record::Watch`](crate::record::Record::Watch)), written as one frame
+//! when the configured set changes, as kvakk starts serving. A host added starts a
 //! new watch: its baseline is that frame's arrival, and nothing from an
 //! earlier time it was configured carries over. A host removed is dropped,
 //! and a silence it had ends without a "back".

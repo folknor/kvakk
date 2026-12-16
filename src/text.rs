@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::{
     content::{Endpoint, EventFacts, Problem},
     defect::DefectReason,
-    digest, logins,
+    digest, logins, numbers,
     record::{
         Clearing, Digest, Frame, HostDigest, Key, Outcome, Post, Principal, Record, Silence, What,
         Window,
@@ -50,6 +50,37 @@ pub(crate) fn shown(s: &str) -> String {
         format!("{cut:?}")
     }
 }
+
+/// A sender-controlled value as a push shows it in running text: no quotes
+/// and backslashes as written, so a registry path reads as Windows writes
+/// it, but every control and line-separating character escaped, so it
+/// stays on its line, and cut to [`PLAIN`] characters, the end kept (a
+/// registry path's last component names it).
+pub(crate) fn plain(s: &str) -> String {
+    let escaped: String = s
+        .chars()
+        .flat_map(|c| {
+            let escape = c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}');
+            let out: Vec<char> = if escape {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            out
+        })
+        .collect();
+    let count = escaped.chars().count();
+    if count > PLAIN {
+        let tail: String = escaped.chars().skip(count - PLAIN).collect();
+        format!("...{tail}")
+    } else {
+        escaped
+    }
+}
+
+/// Display policy: how long a value [`plain`] shows may be, in characters.
+/// A push is one short line; the stored event keeps everything.
+pub(crate) const PLAIN: usize = 80;
 
 const fn severity_word(severity: Severity) -> &'static str {
     match severity {
@@ -130,9 +161,11 @@ fn render(
         }
         Fact::Envelope(problems) => format!("{path}: {}", envelope_refusal(problems)),
         Fact::Reused => format!("{path}: id {id} reused for a different body"),
-        Fact::Content(problem) => content_text(&path, id, o.event, problem),
-        Fact::Back => format!("{path} {id}: back, fresh heartbeats arrive again"),
-        Fact::State(f) => format!("{path} {id}: {}", finding_text(f, arrival)),
+        // The post's id and route stay in the store: the owner reads what
+        // happened, and finds the post by host and time (kvakk#8).
+        Fact::Content(problem) => content_text(&path, o.event, problem),
+        Fact::Back => "back, fresh heartbeats arrive again".to_owned(),
+        Fact::State(f) => finding_text(f, arrival),
         Fact::Event(facts) => {
             let list = listed.get_or_insert_with(|| {
                 post.map(|p| rules::event_list(&p.body)).unwrap_or_default()
@@ -141,7 +174,7 @@ fn render(
                 .event
                 .and_then(|i| usize::try_from(i).ok())
                 .and_then(|i| list.get(i));
-            format!("{path} {id}: {}", event_text(facts, event))
+            event_text(facts, event)
         }
         Fact::Silence(s) => silence_text(s, arrival),
         Fact::Window(window) => window_text(window),
@@ -173,10 +206,10 @@ fn host_refusal_text(endpoint: Endpoint, target: Option<&str>) -> String {
     }
 }
 
-fn content_text(path: &str, id: &str, event: Option<u32>, problem: Problem) -> String {
+fn content_text(path: &str, event: Option<u32>, problem: Problem) -> String {
     match event {
-        Some(i) => format!("{path} {id}: event {i}: {}", problem.text()),
-        None => format!("{path} {id}: {}", problem.text()),
+        Some(i) => format!("{path}: event {i}: {}", problem.text()),
+        None => format!("{path}: {}", problem.text()),
     }
 }
 
@@ -305,7 +338,8 @@ const fn label(kind: Kind) -> &'static str {
         Kind::SqlServerStopped => "SQL Server stops",
         Kind::SqlStopCheckFailed => "SQL Server stop checks failed",
         Kind::IpBanBlockRule => "IPBan block-rule changes",
-        Kind::DefenderBookkeeping => "Defender bookkeeping updates",
+        Kind::DefenderBookkeeping => "routine Defender changes",
+        Kind::DefenderPlatformUpdate => "Defender platform updates",
         Kind::IpBanRuleChanged => "IPBan rule changes",
         Kind::IpBanRewrite => "IPBan rule rewrites seen before",
         Kind::WindowsSessionRule => "Windows Firewall service rule additions and deletions",
@@ -338,7 +372,8 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::SqlServerStopped => "SQL Server stop",
         Kind::SqlStopCheckFailed => "SQL Server stop check failed",
         Kind::IpBanBlockRule => "IPBan block-rule change",
-        Kind::DefenderBookkeeping => "Defender bookkeeping update",
+        Kind::DefenderBookkeeping => "routine Defender change",
+        Kind::DefenderPlatformUpdate => "Defender platform update",
         Kind::IpBanRuleChanged => "IPBan rule change",
         Kind::IpBanRewrite => "IPBan rule rewrite seen before",
         Kind::WindowsSessionRule => "Windows Firewall service rule addition or deletion",
@@ -413,6 +448,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::LogonExcluded
         | Kind::IpBanBlockRule
         | Kind::DefenderBookkeeping
+        | Kind::DefenderPlatformUpdate
         | Kind::IpBanRewrite
         | Kind::WindowsSessionRule
         | Kind::StaffLogon
@@ -427,44 +463,58 @@ fn event_headline(
     number: u64,
     threat: Option<&str>,
 ) -> String {
+    // The channel and event number of a recognised event are in the store;
+    // its description says what happened.
     let mut text = match kind {
         Kind::Unrecognised => format!(
             "unrecognised event {} {number} from {}",
             shown(channel),
             shown(provider)
         ),
-        _ => format!(
-            "{} ({} {number})",
-            description(kind, channel, provider, number),
-            shown(channel)
-        ),
+        _ => description(kind, channel, provider, number).to_owned(),
     };
-    // Classification gives an unrecognised event no threat; should a record
-    // carry one anyway, it is sender text with no reviewed schema, and is
-    // not shown.
-    if let Some(t) = threat.filter(|_| kind != Kind::Unrecognised) {
-        text.push_str(&format!(", threat {}", shown_threat(kind, t)));
+    match (kind, threat) {
+        // Classification gives an unrecognised event no threat; should a
+        // record carry one anyway, it is sender text with no reviewed
+        // schema, and is not shown.
+        (Kind::Unrecognised, _) | (_, None) => {}
+        // A 5007's threat is the setting and its new value, in lower case.
+        (Kind::DefenderWeakened | Kind::DefenderChanged, Some(t)) => {
+            let (removed, rest) = t
+                .strip_prefix("removed ")
+                .map_or((false, t), |rest| (true, rest));
+            let (scope, short) = settings::short_key(rest);
+            let gone = if removed { " removed" } else { "" };
+            text.push_str(&format!(": {scope}{}{gone}", plain(short)));
+        }
+        (Kind::DefenderThreat, Some(t)) => text.push_str(&format!(", threat {}", shown(t))),
+        // What the R5 bucket is about (a channel, a rule, an image): a
+        // summary has nothing else to tell its buckets apart.
+        (_, Some(t)) => text.push_str(&format!(", {}", shown(t))),
     }
     text
 }
 
 fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
     let kind = facts.kind;
-    let mut text = event_headline(
-        kind,
-        &facts.channel,
-        &facts.provider,
-        facts.id,
-        facts.threat.as_deref(),
-    );
+    let pairs: Vec<_> = event
+        .map(|e| rules::event_fields(e).collect())
+        .unwrap_or_default();
+    let fields = Fields(&pairs);
+    if event.is_some()
+        && let Some(text) = defender_change_text(kind, fields)
+    {
+        return text;
+    }
+    // An alert shows the event's own fields, so its R5 threat, which is
+    // built from them, would only repeat them in a coded form.
+    let mut text = event_headline(kind, &facts.channel, &facts.provider, facts.id, None);
     // Only validated events get stored facts, so a missing body entry here
     // indicates an inconsistency in the stored record.
     let Some(event) = event else {
         text.push_str(", stored event details unavailable");
         return text;
     };
-    let pairs: Vec<_> = rules::event_fields(event).collect();
-    let fields = Fields(&pairs);
     if matches!(kind, Kind::Logon | Kind::LogonUnexpected) {
         text.push_str(&logon_text(event, facts.id, fields));
     }
@@ -524,6 +574,84 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
         }
     }
     text
+}
+
+/// A Defender 5007 judged weakened or changed, as one line (kvakk#8): what
+/// kind of change, the setting below Defender's root (or its policy root),
+/// its new value and what it was. The raw sides stay in the store. `None`
+/// for any other kind, or for sides that do not read one way, which then
+/// show raw like an unreadable change.
+fn defender_change_text(kind: Kind, fields: Fields<'_>) -> Option<String> {
+    use settings::Side;
+    let weakened = match kind {
+        Kind::DefenderWeakened => true,
+        Kind::DefenderChanged => false,
+        _ => return None,
+    };
+    let old_raw = fields.one("Old Value").ok()?;
+    let new_raw = fields.one("New Value").ok()?;
+    let old = settings::side(old_raw)?;
+    let new = settings::side(new_raw)?;
+    let value = |d: &str| match numbers::registry_number(d) {
+        Some(n) => n.to_string(),
+        None if d.is_empty() => "empty".to_owned(),
+        None => plain(d),
+    };
+    let setting = |k: &str| {
+        let (scope, short) = settings::short_key(k);
+        format!("{scope}{}", plain(short))
+    };
+    let was = |key: &str| match old {
+        Side::Pair(k, d) if k.eq_ignore_ascii_case(key) => format!("was {}", value(d)),
+        // Defender names a built-in default `Default\<name>`.
+        Side::Pair(..) => "was the default".to_owned(),
+        Side::Empty => "new".to_owned(),
+    };
+    let act = if weakened {
+        "; check who changed it"
+    } else {
+        ""
+    };
+    Some(match new {
+        Side::Empty => {
+            let Side::Pair(key, data) = old else {
+                return None;
+            };
+            let what = if weakened {
+                "Defender protective setting removed"
+            } else {
+                "Defender setting removed"
+            };
+            format!("{what}: {} (was {}){act}", setting(key), value(data))
+        }
+        Side::Pair(key, data) if settings::names_exclusion(new_raw) => {
+            let what = if weakened {
+                "Defender exclusion added"
+            } else {
+                "Defender exclusion changed"
+            };
+            // An entry's data is a placeholder; a managed list's is the list.
+            let list = if numbers::registry_number(data).is_none() && !data.is_empty() {
+                format!(" = {}", plain(data))
+            } else {
+                String::new()
+            };
+            format!("{what}: {}{list}{act}", setting(key))
+        }
+        Side::Pair(key, data) => {
+            let what = if weakened {
+                "Defender protection weakened"
+            } else {
+                "Defender setting changed"
+            };
+            format!(
+                "{what}: {} = {} ({}){act}",
+                setting(key),
+                value(data),
+                was(key)
+            )
+        }
+    })
 }
 
 /// Show the properties hashed by `FirewallOperation::threat`, including
@@ -587,14 +715,6 @@ fn shown_field(kind: Kind, name: &str, value: &str) -> String {
     }
 }
 
-/// Keep the end of a long 5007 threat visible in alerts and R5 summaries.
-fn shown_threat(kind: Kind, threat: &str) -> String {
-    match kind {
-        Kind::DefenderWeakened | Kind::DefenderChanged => shown_tail(threat),
-        _ => shown(threat),
-    }
-}
-
 fn shown_tail(value: &str) -> String {
     match value.char_indices().rev().nth(SHOWN) {
         // The index follows a char, so `get` always succeeds.
@@ -618,6 +738,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::Unrecognised
         | Kind::IpBanBlockRule
         | Kind::DefenderBookkeeping
+        | Kind::DefenderPlatformUpdate
         | Kind::IpBanRewrite
         | Kind::WindowsSessionRule
         | Kind::StaffLogon
@@ -881,12 +1002,20 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
             head.push(format!("state: {}.", parts.join("; ")));
         }
     }
-    if !h.events.is_empty() {
-        let parts: Vec<String> = h
-            .events
-            .iter()
-            .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
-            .collect();
+    // A platform update is named by its version rather than counted; the
+    // routine changes around it stay one count.
+    let named = !h.updates.is_empty();
+    if named {
+        let versions: Vec<String> = h.updates.iter().map(String::as_str).map(plain).collect();
+        head.push(format!("Defender updated to {}.", versions.join(", ")));
+    }
+    let parts: Vec<String> = h
+        .events
+        .iter()
+        .filter(|(k, _)| !(named && *k == Kind::DefenderPlatformUpdate))
+        .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
+        .collect();
+    if !parts.is_empty() {
         head.push(format!("received {}.", parts.join(", ")));
     }
     let mut lines = vec![head.join(" ")];
@@ -980,7 +1109,7 @@ mod tests {
         };
         assert_eq!(
             render(o, 0, Some(p), &mut None),
-            "/v1/events p1: event 0: an event is not an object"
+            "/v1/events: event 0: an event is not an object"
         );
         let Some(key) = &o.key else {
             panic!("expected a content key");
@@ -1150,10 +1279,7 @@ mod tests {
         };
         assert_eq!(
             event_text(&facts, None),
-            format!(
-                "action against malware failed ({} 1118), stored event details unavailable",
-                shown(DEFENDER_CHANNEL)
-            )
+            "action against malware failed, stored event details unavailable"
         );
     }
 
@@ -1195,7 +1321,10 @@ mod tests {
         );
         assert_eq!(kind, Kind::DefenderWeakened);
         assert!(shown_field(kind, "New Value", &value).ends_with(r#"\\terminal" = "0x0""#));
-        assert!(threat.is_some_and(|t| shown_threat(kind, &t).ends_with(r#"\\terminal = 0""#)));
+        // A summary keeps the end of the setting, as Windows writes it.
+        let what = event_headline(kind, DEFENDER_CHANNEL, "", 5007, threat.as_deref());
+        assert!(what.ends_with("\\terminal = 0"), "{what}");
+        assert!(what.starts_with("Defender protective setting weakened"));
 
         let value = format!("{key} = literal =");
         assert!(shown_field(kind, "New Value", &value).ends_with(r#" = literal" = """#));
@@ -1205,6 +1334,77 @@ mod tests {
             shown_field(Kind::DefenderChangeUnreadable, "New Value", &ambiguous),
             shown(&ambiguous)
         );
+    }
+
+    /// A 5007's alert text as classification and rendering give it.
+    fn change_text(old: &str, new: &str) -> String {
+        let fields = [("Old Value", old), ("New Value", new)];
+        let (kind, threat) = rules::classify(
+            DEFENDER_CHANNEL,
+            DEFENDER_PROVIDER,
+            5007,
+            &fields,
+            &HostRules::default(),
+        );
+        let facts = EventFacts {
+            identity: [0; 32],
+            kind,
+            threat,
+            channel: DEFENDER_CHANNEL.to_owned(),
+            provider: DEFENDER_PROVIDER.to_owned(),
+            id: 5007,
+        };
+        let event = serde_json::json!({ "fields": [["Old Value", old], ["New Value", new]] });
+        event_text(&facts, Some(&event))
+    }
+
+    #[test]
+    fn a_defender_change_is_one_plain_line() {
+        let wd = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender";
+        let rt = format!("{wd}\\Real-Time Protection\\DisableRealtimeMonitoring");
+        assert_eq!(
+            change_text(&format!("{rt} = 0x0"), &format!("{rt} = 0x1")),
+            "Defender protection weakened: Real-Time Protection\\DisableRealtimeMonitoring = 1 (was 0); check who changed it"
+        );
+        let scan = format!("{wd}\\Scan\\AvgCPULoadFactor");
+        assert_eq!(
+            change_text("", &format!("{scan} = 0x32")),
+            "Defender setting changed: Scan\\AvgCPULoadFactor = 50 (new)"
+        );
+        assert_eq!(
+            change_text(
+                "Default\\Scan\\AvgCPULoadFactor = 0x32",
+                &format!("{scan} = 0x14")
+            ),
+            "Defender setting changed: Scan\\AvgCPULoadFactor = 20 (was the default)"
+        );
+        let policy =
+            "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\work";
+        assert_eq!(
+            change_text("", &format!("{policy} = 0x0")),
+            "Defender exclusion added: policy Exclusions\\Paths\\C:\\work; check who changed it"
+        );
+        assert_eq!(
+            change_text(&format!("{rt} = 0x0"), ""),
+            "Defender protective setting removed: Real-Time Protection\\DisableRealtimeMonitoring (was 0); check who changed it"
+        );
+        // No route, post id, channel, doubled backslash or quote.
+        let text = change_text("", &format!("{scan} = 0x32"));
+        for noise in ["/v1/", "Operational", "\\\\", "\"", "threat"] {
+            assert!(!text.contains(noise), "{text}");
+        }
+        // A control character in a sender value stays on its line.
+        let odd = change_text("", &format!("{scan} = a\nb"));
+        assert!(odd.contains("a\\nb") && !odd.contains('\n'), "{odd}");
+    }
+
+    #[test]
+    fn plain_keeps_the_end_of_a_long_value() {
+        let long = format!("{}\\Leaf", "x".repeat(200));
+        let p = plain(&long);
+        assert!(p.starts_with("...") && p.ends_with("\\Leaf"), "{p}");
+        assert_eq!(p.chars().count(), PLAIN + 3);
+        assert_eq!(plain("C:\\a"), "C:\\a");
     }
 
     #[test]
@@ -1390,10 +1590,28 @@ mod tests {
             clears: Vec::new(),
             more_clears: 0,
             staff: Vec::new(),
+            updates: Vec::new(),
         };
         let name = |k: &str| k.to_ascii_uppercase();
         let lines = host_lines(&h, 0, &name);
         assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        // A platform update reads as its version, the routine changes
+        // around it as one count.
+        let updated = HostDigest {
+            events: vec![
+                (Kind::DefenderBookkeeping, 20),
+                (Kind::DefenderPlatformUpdate, 1),
+            ],
+            updates: vec!["4.18.3.4-0".to_owned()],
+            ..h.clone()
+        };
+        let lines = host_lines(&updated, 0, &name);
+        assert!(
+            lines[0]
+                .contains("Defender updated to 4.18.3.4-0. received 20 routine Defender changes."),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("platform update"), "{lines:?}");
         let staffed = HostDigest {
             events: vec![(Kind::StaffLogon, 4)],
             staff: vec![

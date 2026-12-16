@@ -207,9 +207,9 @@ Requirements, not design; how it's built is this project's business.
     exclusion (path, process or extension) or weakens a setting, and also
     when it cannot be read (an old or new value missing, repeated or
     invalid, or both empty), since an unreadable change could hide either;
-    a warning for any other change. The alert shows the old and new
-    values, long ones abbreviated so the setting they name stays visible
-    (`protocol.md`, "Security settings"); Defender 5013 (Tamper Protection
+    a warning for any other change. The alert is one line naming the
+    setting, its new value and what it was, the raw values staying in the
+    store (`protocol.md`, "Security settings"); Defender 5013 (Tamper Protection
     blocked a change) and Security 4719 (audit policy changed) are
     critical; Windows Firewall profile setting changes and rules added,
     changed or deleted (2003 to 2006, and the numbers newer Windows builds
@@ -219,10 +219,13 @@ Requirements, not design; how it's built is this project's business.
     executable exactly, on a host whose config gives that executable's
     path), the Windows Firewall service (svchost as one exact service SID)
     adding and deleting rules, which it does for Windows' own per-app and
-    per-session rules (a change still warns), and Defender rewriting its
-    own bookkeeping values (its configuration hash, toast flag, component
-    progress, service state, downloaded configuration tag and last cloud
-    failure time; the list is `protocol.md`'s, "Security settings").
+    per-session rules (a change still warns), Defender writing its own
+    housekeeping values (its configuration hash, toast flag, diagnostics,
+    feature controls, cloud-pushed configuration, install and data
+    folders, service state and last cloud failure time; the list is
+    `protocol.md`'s, "Security settings"), and Defender updating its own
+    platform, which the digest names by version, so an update that writes
+    some 20 values never pages.
     IPBan's other rules (its allow-list and its static deny list) warn on
     a property hash not stored before for that rule and are stored only,
     neither alerted nor summarised, on one already stored, a return to an

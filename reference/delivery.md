@@ -80,7 +80,17 @@ fixed by those counts and the stored decisions alone, never by how long
 the text is, so a later kvakk that words an alert differently publishes it
 under the same id.
 
-Each value an alert shows is cut to 200 characters. An alert, or a digest
+A message's title is the host's name and its worst severity (`db:
+critical`), or for a logon `db: logon`. Each alert is one line saying what
+happened in plain words; the post's route and id, the event's channel and
+number, and its R5 threat stay in the store, where the post is found by
+host and time (an event's own fields still show, and an unrecognised
+event names its channel and number). A line starts with its severity
+(`critical: `) only in a message that mixes severities. A post that is
+refused or breaks the contract still names its route (`/v1/events: ...`).
+
+Each value an alert shows is cut to 200 characters, except where
+`protocol.md` says otherwise (a 5007's setting, at 80). An alert, or a digest
 line, longer than 16 KiB of UTF-8 as rendered (a firewall rule change
 lists every property, for instance) is cut at a character boundary to fit
 and ends in ` [alert cut at 16 KiB]`. The cut changes only the text: the
@@ -216,7 +226,9 @@ all at priority 3 with `calendar`:
   counts instead; a host with no current state never does. A host whose
   staff logged on (`protocol.md`, "Logons") gets a line listing each staff
   account by its config entry, in byte order, with its logons and its
-  session reconnects counted apart. Each log clear in that window listed with `SubjectUserName`,
+  session reconnects counted apart. A host whose Defender installed a new
+  platform reads "Defender updated to" and each version once, instead of
+  a count of platform updates (`protocol.md`, "Security settings"). Each log clear in that window listed with `SubjectUserName`,
   `Channel` and `BackupPath` where the event has them (each cut to 200
   characters, as alerts show them), at most 200 per host and 1,000 across
   all hosts, with a count of the rest. The 1,000 are allocated to hosts

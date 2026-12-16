@@ -130,10 +130,10 @@ enum Kind: u8, inventory KINDS {
     /// them on every ban, so they are counted, never alerted. IPBan's
     /// allow-list rules and any other process stay [`Kind::FirewallChanged`].
     IpBanBlockRule = 21,
-    /// A Defender 5007 rewriting one of its own bookkeeping values
-    /// (`CoreService\WdConfigHash`, `UX Configuration\ToastOrSsoTrigger`),
-    /// the same key on both sides (owner's rulings, 2026-12-15): counted,
-    /// never alerted.
+    /// A Defender 5007 changing, creating or removing one of its own
+    /// housekeeping values ([`crate::settings`], owner's rulings,
+    /// 2026-12-15, widened by kvakk#8): counted, never alerted. Records
+    /// stored before the widening keep their narrower decision.
     DefenderBookkeeping = 22,
     /// A firewall rule event by IPBan itself on another of its rules (an
     /// allow-list), with a well-formed `RuleId`, whose property hash this
@@ -164,6 +164,10 @@ enum Kind: u8, inventory KINDS {
     /// ([`crate::sysmon::KnownProcess`]): counted, never alerted; anything
     /// else stays [`Kind::ProcessStart`].
     KnownProcess = 27,
+    /// A Defender 5007 setting `InstallLocation` to a new platform folder:
+    /// Defender updating itself (kvakk#8). Counted, never alerted; its
+    /// stored threat is the folder's name, which the digest shows.
+    DefenderPlatformUpdate = 28,
 }
 }
 
@@ -185,6 +189,7 @@ impl Kind {
             Self::LogonExcluded | Self::IpBanRewrite => Disposition::Store,
             Self::IpBanBlockRule
             | Self::DefenderBookkeeping
+            | Self::DefenderPlatformUpdate
             | Self::WindowsSessionRule
             | Self::StaffLogon
             | Self::KnownProcess => Disposition::Count,
@@ -328,6 +333,7 @@ fn classify_fields(
             Change::Changed(t) => (Kind::DefenderChanged, Some(t)),
             Change::Unreadable(t) => (Kind::DefenderChangeUnreadable, Some(t)),
             Change::Bookkeeping(t) => (Kind::DefenderBookkeeping, Some(t)),
+            Change::PlatformUpdate(v) => (Kind::DefenderPlatformUpdate, Some(v)),
         };
     }
     if (channel, provider) == (FIREWALL_CHANNEL, FIREWALL_PROVIDER)
@@ -1195,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_hash_keyed_on_both_sides_is_bookkeeping() {
+    fn only_defenders_own_housekeeping_values_are_bookkeeping() {
         let logins = HostRules::default();
         const HASH: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\WdConfigHash";
         let change = |old: &str, new: &str| {
@@ -1213,9 +1219,10 @@ mod tests {
         assert_eq!(change(&old, &new), Kind::DefenderBookkeeping);
         let lower = new.to_ascii_lowercase();
         assert_eq!(change(&old, &lower), Kind::DefenderBookkeeping);
-        // A creation, a removal or a change from another key keeps its judgment.
-        assert_eq!(change("", &new), Kind::DefenderChanged);
-        assert_eq!(change(&old, ""), Kind::DefenderChanged);
+        // Defender creates and removes them as well (kvakk#8).
+        assert_eq!(change("", &new), Kind::DefenderBookkeeping);
+        assert_eq!(change(&old, ""), Kind::DefenderBookkeeping);
+        // A change from another key keeps its judgment.
         let other = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\Other = 0x1";
         assert_eq!(change(other, &new), Kind::DefenderChanged);
         // The toast flag is bookkeeping too; a move between two listed keys
@@ -1230,6 +1237,27 @@ mod tests {
         assert_eq!(change(&toast("0x1"), &new), Kind::DefenderChanged);
         let quiet = |v| format!("{ux}\\Notification_Suppress = {v}");
         assert_eq!(change(&quiet("0x0"), &quiet("0x1")), Kind::DefenderChanged);
+        // A platform update is its own counted kind, its threat the version.
+        let install = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\InstallLocation";
+        let new = format!(
+            "{install} = C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.3.4-0\\"
+        );
+        let (kind, threat) = classify(
+            DEFENDER_CHANNEL,
+            DEFENDER_PROVIDER,
+            5007,
+            &[("Old Value", ""), ("New Value", new.as_str())],
+            &logins,
+        );
+        assert_eq!(kind, Kind::DefenderPlatformUpdate);
+        assert_eq!(threat.as_deref(), Some("4.18.3.4-0"));
+        assert_eq!(kind.disposition(), Disposition::Count);
+        // A weakening still alerts.
+        let rt = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection\\DisableRealtimeMonitoring";
+        assert_eq!(
+            change(&format!("{rt} = 0x0"), &format!("{rt} = 0x1")),
+            Kind::DefenderWeakened
+        );
     }
 
     #[test]

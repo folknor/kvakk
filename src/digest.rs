@@ -18,7 +18,7 @@
 //! ([`crate::auth::Unauthorized`]); a digest reports it over the interval
 //! this process actually counted, stated in the digest.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
     record::{Clear, Detail, Frame, HostDigest, Outcome, Record, StaffRow, Verdict},
@@ -120,7 +120,14 @@ struct Window {
     clears: Vec<Clear>,
     /// Per staff account (the stored config entry): logons, reconnects.
     staff: BTreeMap<String, (u64, u64)>,
+    /// Defender platform versions installed, at most [`UPDATES_MAX`].
+    updates: BTreeSet<String>,
 }
+
+/// How many Defender platform versions a digest names per host. A host
+/// updates a few times a month; the count of updates stays exact beyond
+/// this in the digest's counts.
+pub(crate) const UPDATES_MAX: usize = 8;
 
 impl Window {
     fn count(&mut self, kind: Kind) {
@@ -220,6 +227,12 @@ impl Recent {
                                 && let Some(account) = &e.threat
                             {
                                 window.staff(account, e.id == rules::RECONNECT);
+                            }
+                            if e.kind == Kind::DefenderPlatformUpdate
+                                && let Some(version) = &e.threat
+                                && window.updates.len() < UPDATES_MAX
+                            {
+                                window.updates.insert(version.chars().take(KEPT).collect());
                             }
                             if e.kind == Kind::LogCleared {
                                 window.keep_clear(at, || {
@@ -340,6 +353,11 @@ impl Recent {
             clears,
             more_clears: n(more),
             staff,
+            updates: window
+                .into_iter()
+                .flat_map(|w| &w.updates)
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -480,6 +498,16 @@ mod tests {
                 id: 1,
             })
         };
+        let update = |n: u8, version: &str| {
+            Verdict::New(EventFacts {
+                identity: [n; 32],
+                kind: Kind::DefenderPlatformUpdate,
+                threat: Some(version.to_owned()),
+                channel: "c".to_owned(),
+                provider: "p".to_owned(),
+                id: 5007,
+            })
+        };
         let mut r = Recent::default();
         r.apply(&Frame {
             seq: 0,
@@ -503,6 +531,9 @@ mod tests {
                         fact(2, Kind::IpBanBlockRule),
                         fact(3, Kind::DefenderBookkeeping),
                         fact(4, Kind::LogonExcluded),
+                        update(5, "4.18.3.4-0"),
+                        update(6, "4.18.3.4-0"),
+                        update(7, "4.18.1.2-0"),
                     ]),
                 },
                 body: b"{}".to_vec(),
@@ -512,8 +543,14 @@ mod tests {
         let report = r.host("qa", AT, false, None, CLEARS_MAX);
         assert_eq!(
             report.events,
-            vec![(Kind::IpBanBlockRule, 2), (Kind::DefenderBookkeeping, 1)]
+            vec![
+                (Kind::IpBanBlockRule, 2),
+                (Kind::DefenderBookkeeping, 1),
+                (Kind::DefenderPlatformUpdate, 3)
+            ]
         );
+        // Each version once, in byte order.
+        assert_eq!(report.updates, vec!["4.18.1.2-0", "4.18.3.4-0"]);
     }
 
     #[test]
@@ -722,6 +759,7 @@ mod tests {
                         clears,
                         more_clears: 0,
                         staff: Vec::new(),
+                        updates: Vec::new(),
                     }],
                 }),
                 dedup: Dedup::default(),

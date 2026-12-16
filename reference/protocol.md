@@ -624,13 +624,31 @@ runs alike, with its fields as for any event:
 
 Sysmon registry events are not part of this.
 
-Shown values are cut to 200 characters as everywhere in alerts, with two
-exceptions for 5007, whose meaning sits at the end of a long registry key:
-a side longer than that is shown as the last 200 characters of its key,
-` = `, and the first 200 of its data (a side that cuts no one way, below,
-is shown as is); and a stored 5007 threat longer than that, in an alert
-or an R5 summary, is shown by its last 200 characters. A threat replaced
-by its SHA-256 under "The threat" above is shown in full. However many
+A 5007 judged a weakening or another change is shown as one line, the
+raw sides staying in the store: what happened (`Defender protection
+weakened`, `Defender protective setting removed`, `Defender exclusion
+added` or `changed`, `Defender setting changed` or `removed`), the
+setting's key below `HKLM\SOFTWARE\Microsoft\Windows Defender\` (or below
+its policy root, then said as `policy`; any other key whole), its new
+data (a registry number in decimal, a managed exclusion list as written,
+an exclusion entry's placeholder data left out) and what it was (`was
+<data>`, `was the default` for a `Default\` side, `new` for an empty
+one). A weakening ends `; check who changed it`. Values are written as
+Windows writes them, backslashes single and without quotes, control and
+line-separating characters escaped, each cut to its last 80 characters
+behind `...`. If the sides cannot be read one way, both are shown raw, as
+for an unreadable one. For example: `Defender protection weakened:
+Real-Time Protection\DisableRealtimeMonitoring = 1 (was 0); check who
+changed it`.
+
+Other shown values are cut to 200 characters as everywhere in alerts,
+except that an unreadable 5007's side longer than that is shown as the
+last 200 characters of its key, ` = `, and the first 200 of its data (a
+side that cuts no one way, below, is shown as is). In an R5 summary, a
+5007 threat is shown as the setting below Defender's root (or `policy`
+and the setting below its policy root) and its new value, in lower case
+as stored, by its last 80 characters. A threat replaced by its SHA-256 under
+"The threat" above is shown in full. However many
 values an alert shows, the alert as a whole is bounded as `delivery.md`
 states (16 KiB); its R5 threat is decided from the whole event all the same.
 
@@ -638,9 +656,10 @@ kvakk decides:
 
 | Event | Severity | R5 threat | Shown |
 |---|---|---|---|
-| 5007, weakening (below) | critical | the setting (below) | `Old Value`, `New Value` |
+| 5007, weakening (below) | critical | the setting (below) | one line: the setting, its new value and what it was (below) |
 | 5007, Defender bookkeeping (below) | counted, not alerted | none (no R5 key) | nothing |
-| 5007, other | warning | the setting | `Old Value`, `New Value` |
+| 5007, a Defender platform update (below) | counted, not alerted | none (no R5 key); the stored threat is the version | nothing; the digest names the version |
+| 5007, other | warning | the setting | one line, as for a weakening |
 | 5007, unreadable | critical | `defect: 5007 <field> missing`, `repeated` or `invalid`, or `defect: 5007 both values empty` | `Old Value`, `New Value` |
 | 5013 | critical | `value ` and the compact JSON array of `Value` and `Changed Type`, `null` for a missing `Changed Type` (`value ["x = 1",null]`), so no `Value` can impersonate another pair; `defect: Changed Type repeated` for a repeated one | `Value`, `Changed Type` |
 | 4719 | critical | `SubcategoryGuid` lowercased without braces, a space, then the `AuditPolicyChanges` tokens trimmed, sorted, deduplicated and joined by `,`; `defect: SubcategoryGuid invalid` if it is not one GUID, with or without braces, or is all zeros | `SubjectUserName`, `SubjectDomainName`, `SubcategoryGuid`, `AuditPolicyChanges` (its `%%8448` to `%%8451` also in words) |
@@ -686,27 +705,46 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   another service SID, or the SID spelled otherwise is an ordinary rule
   event and warns. (The first ruling covered only `Usermode Font Driver
   Host` by any service SID; events stored under it keep that decision.)
-- **Defender bookkeeping**: a 5007 whose `Old Value` and `New Value` both
-  name the same one of these values under `HKLM\SOFTWARE\Microsoft\Windows
-  Defender\` (chosen from captured events): `CoreService\WdConfigHash` (the hash of its configuration), `UX
+- **Defender bookkeeping**: a 5007 about one of Defender's own
+  housekeeping values below `HKLM\SOFTWARE\Microsoft\Windows Defender\`
+  (chosen from captured events; a platform update alone wrote about 20):
+  `CoreService\WdConfigHash` (the hash of its configuration), `UX
   Configuration\ToastOrSsoTrigger` (its flag for showing the user a toast,
-  written around a detection that alerts on its own),
-  `Diagnostics\InitializingComponentProgress` and
-  `Diagnostics\CleanupComponentProgress` (component start and cleanup),
+  written around a detection that alerts on its own), `InstallLocation`
+  and `ProductAppDataPath` (its platform and data folders),
   `ServiceStartStates` and `IsServiceRunning` (its service's state),
-  `Features\EcsConfigs\ETag\Tag` (the tag of configuration it downloads)
-  and `SpyNet\LastMAPSFailureTimeString` (its last cloud lookup failure).
-  Keys compare ASCII case-insensitively, as all 5007 keys do, and both
-  sides must be ordinary values, never a protective control or an
-  exclusion. Defender writes `Default\<name>` (the bare value name) for a
-  side where it uses its built-in default; for `ServiceStartStates` and
-  `IsServiceRunning`, which were seen flipping that way, a full key on one
-  side and `Default\<name>` on the other is the same value. Two `Default\`
-  sides, or `Default\` for another value, are not. A creation, a removal,
-  a change between two different values (even two listed ones), an
-  unreadable side, and every other value under the same keys (a `UX
-  Configuration` value suppressing notifications, another `Diagnostics`
-  value, `ProductAppDataPath`) are judged as below.
+  `SpyNet\LastMAPSFailureTimeString` (its last cloud lookup failure), and
+  every value below `Diagnostics\` (component progress, the platform
+  candidate it falls back to), `Features\Controls\` (feature controls it
+  adds and removes as it starts) and `Features\EcsConfigs\` (configuration
+  Microsoft pushes from the cloud, its tag included). A value whose name
+  starts with `MpDisable` (any ASCII case) is never bookkeeping, even
+  below a listed subtree: on a host without Tamper Protection a local
+  admin can write one, so it is judged as below and warns, also when
+  Microsoft flips one from the cloud. Every side that is
+  not empty must name the same listed value, and at least one by its full
+  key: Defender writes `Default\<path below its root>` for a side where
+  it uses its built-in default, so `Default\Diagnostics\X` on one side
+  and the full `...\Windows Defender\Diagnostics\X` on the other are the
+  same value, while two `Default\` sides, or a `Default\` side alone, are
+  not. A creation or a removal (one side empty) counts: Defender sets and
+  resets these as it works. Keys compare ASCII case-insensitively, as all
+  5007 keys do, and every side must be an ordinary value, never a
+  protective control or an exclusion (`Features\TamperProtection` is a
+  control, not below a listed subtree). A change between two different
+  values (even two listed ones), an unreadable side, a value under the
+  policy root, and every other value (a `UX Configuration` value
+  suppressing notifications, `Features\` outside the two subtrees) are
+  judged as below. The threat is the full key in lower case with the new
+  data, or `removed <key>`, as for any 5007; it makes no R5 key. Events
+  stored before this list was widened keep their decision.
+- **A Defender platform update**: such a 5007 whose `New Value` sets
+  `InstallLocation` to a folder named like a version (digits and dots
+  with an optional dash suffix, at most 32 characters) inside a folder
+  named `Platform`, for example `...\Platform\4.18.1.2-0\`. Its own kind,
+  its threat the folder's name; the digest names each version installed
+  in its window once ("Defender updated to 4.18.1.2-0"), up to 8 per
+  host, instead of counting the kind.
 
 **IPBan's other rules, stored only when seen before** (IPBan rewrites
 its allow-list `IPBan_GlobalWhitelist_0` unchanged every few minutes, and
@@ -945,8 +983,9 @@ rightly: it was built by a running sender within those two minutes.
   a notice (see "Logons"); an excluded logon and an IPBan rule event whose
   hash was stored before are stored only, and a staff logon or reconnect
   (see "Logons"), a known process (see "Sysmon and services"), an IPBan
-  block rule event, a Windows Firewall service rule event and a Defender
-  bookkeeping update are counted, not alerted (see "Security settings");
+  block rule event, a Windows Firewall service rule event, a Defender
+  bookkeeping update and a Defender platform update are counted, not
+  alerted (see "Security settings");
   every other event is critical.
 
 **Order on the wire.** On its periodic run the sender sends the fresh

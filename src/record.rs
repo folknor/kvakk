@@ -240,6 +240,11 @@ pub(crate) struct HostDigest {
     /// staff account, in byte order of the account. Bounded by the config's
     /// per-host staff limit, so every account is listed.
     pub(crate) staff: Vec<StaffRow>,
+    /// Defender platform versions installed in the window (kvakk#8), each
+    /// once, in byte order, at most [`crate::digest::UPDATES_MAX`]. A digest
+    /// with none anywhere is stored under [`RecordTag::Digest`], byte for
+    /// byte as before; one with any under [`RecordTag::DigestUpdates`].
+    pub(crate) updates: Vec<String>,
 }
 
 /// One staff account's activity in a digest window.
@@ -439,6 +444,10 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     Summaries = 6,
     Identity = 7,
     Digest = 8,
+    /// A digest whose hosts also list Defender platform updates: the
+    /// [`RecordTag::Digest`] layout with each host's updates after its
+    /// staff rows.
+    DigestUpdates = 9,
 }
 }
 
@@ -529,8 +538,14 @@ impl Frame {
                 e.bytes(bytes);
             }
             Record::Digest(dg) => {
-                e.u8(RecordTag::Digest.code());
-                e.digest(dg);
+                let updates = dg.hosts.iter().any(|h| !h.updates.is_empty());
+                let tag = if updates {
+                    RecordTag::DigestUpdates
+                } else {
+                    RecordTag::Digest
+                };
+                e.u8(tag.code());
+                e.digest(dg, updates);
             }
             Record::Watch(hosts) => {
                 e.u8(RecordTag::Watch.code());
@@ -648,7 +663,8 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
             Record::Summaries((0..n).map(|_| d.window()).collect::<Option<_>>()?)
         }
         RecordTag::Identity => Record::Identity(d.take(16)?.try_into().ok()?),
-        RecordTag::Digest => Record::Digest(d.digest()?),
+        RecordTag::Digest => Record::Digest(d.digest(false)?),
+        RecordTag::DigestUpdates => Record::Digest(d.digest(true)?),
         RecordTag::Silence => Record::Silence(Silence {
             host: d.str()?,
             since: d.i64()?,
@@ -1018,7 +1034,7 @@ impl Enc {
         self.u32(w.count);
         self.opt_i64(w.next);
     }
-    fn digest(&mut self, d: &Digest) {
+    fn digest(&mut self, d: &Digest, updates: bool) {
         self.i64(d.slot);
         self.u32(d.skipped);
         self.u64(d.unauthorized);
@@ -1057,6 +1073,12 @@ impl Enc {
                 self.str(&s.account);
                 self.u32(s.logons);
                 self.u32(s.reconnects);
+            }
+            if updates {
+                self.len(h.updates.len());
+                for u in &h.updates {
+                    self.str(u);
+                }
             }
         }
     }
@@ -1160,13 +1182,20 @@ impl<'a> Dec<'a> {
             next: self.opt_i64()?,
         })
     }
-    fn digest(&mut self) -> Option<Digest> {
+    /// A digest; `updates` for [`RecordTag::DigestUpdates`], which must list
+    /// at least one update, so every digest has one encoding.
+    fn digest(&mut self, updates: bool) -> Option<Digest> {
         let slot = self.i64()?;
         let skipped = self.u32()?;
         let unauthorized = self.u64()?;
         let unauthorized_since = self.i64()?;
         let n = self.u32()?;
-        let hosts = (0..n).map(|_| self.host_digest()).collect::<Option<_>>()?;
+        let hosts: Vec<HostDigest> = (0..n)
+            .map(|_| self.host_digest(updates))
+            .collect::<Option<_>>()?;
+        if updates && hosts.iter().all(|h| h.updates.is_empty()) {
+            return None;
+        }
         Some(Digest {
             slot,
             skipped,
@@ -1175,7 +1204,7 @@ impl<'a> Dec<'a> {
             hosts,
         })
     }
-    fn host_digest(&mut self) -> Option<HostDigest> {
+    fn host_digest(&mut self, updates: bool) -> Option<HostDigest> {
         let host = self.str()?;
         let last_fresh = self.opt_i64()?;
         let silent = self.flag()?;
@@ -1214,6 +1243,12 @@ impl<'a> Dec<'a> {
                 })
             })
             .collect::<Option<_>>()?;
+        let updates = if updates {
+            let n = self.u32()?;
+            (0..n).map(|_| self.str()).collect::<Option<_>>()?
+        } else {
+            Vec::new()
+        };
         Some(HostDigest {
             host,
             last_fresh,
@@ -1223,6 +1258,7 @@ impl<'a> Dec<'a> {
             clears,
             more_clears,
             staff,
+            updates,
         })
     }
 }
@@ -1307,6 +1343,7 @@ mod tests {
             Record::Silence(_) => 5,
             Record::Summaries(_) => 6,
             Record::Identity(_) => 7,
+            Record::Digest(d) if d.hosts.iter().any(|h| !h.updates.is_empty()) => 9,
             Record::Digest(_) => 8,
         }
     }
@@ -1374,6 +1411,7 @@ mod tests {
             Kind::WindowsSessionRule,
             Kind::StaffLogon,
             Kind::KnownProcess,
+            Kind::DefenderPlatformUpdate,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -1403,7 +1441,7 @@ mod tests {
         }));
         round_trip(Record::PathRefused(Principal::Host("qa".to_owned())));
         round_trip(Record::Identity([4; 16]));
-        round_trip(Record::Digest(Digest {
+        let digest = Digest {
             slot: 21,
             skipped: 2,
             unauthorized: 9,
@@ -1427,6 +1465,7 @@ mod tests {
                     }],
                     more_clears: 1,
                     staff: Vec::new(),
+                    updates: Vec::new(),
                 },
                 HostDigest {
                     host: "srv002".to_owned(),
@@ -1441,9 +1480,39 @@ mod tests {
                         logons: 2,
                         reconnects: 5,
                     }],
+                    updates: Vec::new(),
                 },
             ],
-        }));
+        };
+        round_trip(Record::Digest(digest.clone()));
+        // With a platform update on one host: the other layout.
+        let mut updated = digest.clone();
+        updated.hosts[1].updates = vec!["4.18.1.2-0".to_owned()];
+        round_trip(Record::Digest(updated));
+        // That layout listing no update does not decode: one encoding only.
+        let frame = |record| Frame {
+            seq: 1,
+            arrival: 1,
+            record,
+            dedup: Dedup::default(),
+        };
+        let lone = Digest {
+            hosts: vec![digest.hosts[0].clone()],
+            ..digest
+        };
+        let mut bytes = frame(Record::Digest(lone))
+            .encode(usize::MAX)
+            .expect("encodes");
+        assert_eq!(bytes[17], RecordTag::Digest.code());
+        bytes[17] = RecordTag::DigestUpdates.code();
+        // The one host gains an empty update list, just before the empty
+        // dedup lists.
+        let dedup_bytes = 8;
+        let at = bytes.len() - dedup_bytes;
+        let mut padded = bytes[..at].to_vec();
+        padded.extend_from_slice(&0u32.to_le_bytes());
+        padded.extend_from_slice(&bytes[at..]);
+        assert_eq!(Frame::decode(&padded), None);
         round_trip(Record::HostRefused {
             host: "qa".to_owned(),
             endpoint: Endpoint::Heartbeat,
@@ -1552,8 +1621,9 @@ mod tests {
                 RecordTag::Summaries.code(),
                 RecordTag::Identity.code(),
                 RecordTag::Digest.code(),
+                RecordTag::DigestUpdates.code(),
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
     }
 
@@ -1695,12 +1765,13 @@ mod tests {
             Kind::WindowsSessionRule,
             Kind::StaffLogon,
             Kind::KnownProcess,
+            Kind::DefenderPlatformUpdate,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27
+                24, 25, 26, 27, 28
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);

@@ -392,7 +392,7 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
                 format!("logon {key} {at}"),
                 0,
                 text::logon_title(&who),
-                capped(a.line()),
+                capped(a.text.clone()),
                 Presentation::Alert(a.severity),
             ));
             continue;
@@ -411,7 +411,13 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
                 .map(|a| a.severity)
                 .min()
                 .unwrap_or(Severity::Info);
-            let lines: Vec<String> = chunk.iter().map(|a| capped(a.line())).collect();
+            // The title and the ntfy priority already say the severity; a
+            // line repeats it only where the message mixes severities.
+            let mixed = chunk.iter().any(|a| a.severity != worst);
+            let lines: Vec<String> = chunk
+                .iter()
+                .map(|a| capped(if mixed { a.line() } else { a.text.clone() }))
+                .collect();
             out.push(draft(
                 key.clone(),
                 i,
@@ -1154,6 +1160,21 @@ mod tests {
             serde_json::from_str(&publication.line()).expect("ntfy message");
         assert_eq!(line["priority"], 5);
         assert_eq!(line["tags"], json!(["rotating_light"]));
+
+        // One severity: the title and priority say it, the lines do not.
+        let uniform = Frame {
+            record: Record::Summaries(vec![window(What::PathRefused)]),
+            ..frame
+        };
+        let publications = render(&uniform, &[0; 16], &str::to_owned);
+        let [publication] = publications.as_slice() else {
+            panic!("expected one publication");
+        };
+        assert_eq!(publication.title, "qa: critical");
+        assert!(
+            !publication.message.contains("critical: "),
+            "{publication:?}"
+        );
     }
 
     #[test]

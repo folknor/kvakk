@@ -38,86 +38,134 @@ pub(crate) enum Change {
     Changed(String),
     /// `Old Value` or `New Value` kvakk cannot read.
     Unreadable(String),
-    /// Defender rewriting one of its own bookkeeping values ([`BOOKKEEPING`]),
-    /// the same key on both sides: counted, never alerted.
+    /// Defender rewriting one of its own housekeeping values
+    /// ([`HOUSEKEEPING`]): counted, never alerted.
     Bookkeeping(String),
+    /// Defender installing a new platform: its `InstallLocation` set to a
+    /// `Platform\<version>` folder. The string is that folder's name.
+    /// Counted, never alerted; the digest names the version.
+    PlatformUpdate(String),
 }
 
-/// Values Defender rewrites as its own bookkeeping (owner's rulings,
-/// 2026-12-15, from the hosts' captured events): the hash of its
-/// configuration, the flag for showing the user a toast, its component
-/// start and cleanup progress, its service start states and running flag,
-/// the tag of its downloaded configuration, and its last cloud failure
-/// time. Only a change of one of these values, the same value on both
-/// sides, is bookkeeping: a creation, a removal, or a change from another
-/// value (even another listed one) is not evidence that only that value
-/// moved. Other values under the same keys still warn.
+/// Where Defender keeps its own state. Housekeeping lives only here, never
+/// under `Policies` or any other root.
+const DEFENDER_ROOT: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\";
+
+/// Values Defender writes as its own housekeeping, relative to
+/// [`DEFENDER_ROOT`] (owner's rulings, 2026-12-15, from the hosts' captured
+/// events, widened by kvakk#8 after a platform update paged the owner about
+/// 20 times): the hash of its configuration, the flag for showing the user a
+/// toast, its install and data folders, its service start states and
+/// running flag, and its last cloud failure time. An entry ending in `\`
+/// covers every value below it: its diagnostics (component progress, the
+/// platform candidate it falls back to), the feature controls it adds and
+/// removes as it starts, and the configuration Microsoft pushes from the
+/// cloud.
 ///
-/// Each entry says whether a side may also name the value as `Default\`
-/// and its last component, which Defender writes when it uses the built-in
-/// default (no registry value). Only the two values seen flipping that way
-/// take it, and only against the full key on the other side: two `Default\`
-/// sides were never seen, so they prove nothing.
-const BOOKKEEPING: [(&str, bool); 8] = [
-    (
-        "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\WdConfigHash",
-        false,
-    ),
-    (
-        "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\UX Configuration\\ToastOrSsoTrigger",
-        false,
-    ),
-    (
-        "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Diagnostics\\InitializingComponentProgress",
-        false,
-    ),
-    (
-        "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Diagnostics\\CleanupComponentProgress",
-        false,
-    ),
-    (
-        "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\ServiceStartStates",
-        true,
-    ),
-    (
-        "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\IsServiceRunning",
-        true,
-    ),
-    (
-        "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Features\\EcsConfigs\\ETag\\Tag",
-        false,
-    ),
-    (
-        "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\SpyNet\\LastMAPSFailureTimeString",
-        false,
-    ),
+/// Settings an attacker would change (exclusions, protective controls,
+/// Tamper Protection) are not here, and a value under a listed key that
+/// classifies as a control or an exclusion is never housekeeping. Nor is
+/// any value whose name starts with [`DISABLE_PREFIX`], even under a listed
+/// subtree: on a host without Tamper Protection a local admin can write
+/// one, and an occasional warning when Microsoft flips one from the cloud
+/// is the price (owner's ruling, 2026-12-16).
+const HOUSEKEEPING: [&str; 10] = [
+    "CoreService\\WdConfigHash",
+    "UX Configuration\\ToastOrSsoTrigger",
+    "InstallLocation",
+    "ProductAppDataPath",
+    "IsServiceRunning",
+    "ServiceStartStates",
+    "SpyNet\\LastMAPSFailureTimeString",
+    "Diagnostics\\",
+    "Features\\Controls\\",
+    "Features\\EcsConfigs\\",
 ];
 
-/// Whether a change is Defender rewriting one of [`BOOKKEEPING`]'s values:
-/// both sides keyed, both ordinary values (never a protective control or
-/// an exclusion, should a name ever collide), and both naming the same
-/// listed value: its full key on both sides, or, where allowed, its full
-/// key on one side and `Default\<name>` on the other. Judged after the
-/// parse, so it never changes which reading wins.
-fn bookkeeping(old: &Side<'_>, old_class: Class, key: &str, class: Class) -> bool {
-    let Side::Pair(old_key, _) = old else {
-        return false;
+/// The value a side's key names relative to [`DEFENDER_ROOT`], and whether
+/// it was written in full: the full key, or `Default\<relative>`, which
+/// Defender writes when a value falls back to its built-in default.
+fn relative(key: &str) -> Option<(&str, bool)> {
+    let strip = |prefix: &str| {
+        key.get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .and_then(|_| key.get(prefix.len()..))
+            .filter(|rest| !rest.is_empty())
     };
-    if old_class != Class::Other || class != Class::Other {
-        return false;
+    strip(DEFENDER_ROOT)
+        .map(|r| (r, true))
+        .or_else(|| strip("Default\\").map(|r| (r, false)))
+}
+
+/// The start of a value name that switches part of Defender off, which is
+/// never [`HOUSEKEEPING`] wherever it sits.
+const DISABLE_PREFIX: &str = "MpDisable";
+
+/// Whether a relative value name is one of [`HOUSEKEEPING`]'s.
+fn housekeeping_value(rel: &str) -> bool {
+    let leaf = rel.rsplit('\\').next().unwrap_or(rel);
+    let disables = leaf
+        .get(..DISABLE_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(DISABLE_PREFIX));
+    !disables
+        && HOUSEKEEPING.iter().any(|&entry| {
+            if entry.ends_with('\\') {
+                rel.len() > entry.len()
+                    && rel
+                        .get(..entry.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(entry))
+            } else {
+                rel.eq_ignore_ascii_case(entry)
+            }
+        })
+}
+
+/// The housekeeping value a 5007 is about, relative to [`DEFENDER_ROOT`],
+/// if it is one: every keyed side an ordinary value (never a protective
+/// control or an exclusion), naming the same listed value, at least one
+/// side by its full key (two `Default\` sides prove nothing about where
+/// the value lives). A creation or a removal (one side empty) qualifies:
+/// Defender sets and resets these as it works. Judged after the parse, so
+/// it never changes which reading wins.
+fn housekeeping<'a>(old: (&Side<'a>, Class), new: (&Side<'a>, Class)) -> Option<&'a str> {
+    let mut named: Option<&'a str> = None;
+    let mut full = false;
+    for (side, class) in [old, new] {
+        let &Side::Pair(key, _) = side else { continue };
+        if class != Class::Other {
+            return None;
+        }
+        let (rel, is_full) = relative(key)?;
+        if !housekeeping_value(rel) {
+            return None;
+        }
+        if named.is_some_and(|n| !n.eq_ignore_ascii_case(rel)) {
+            return None;
+        }
+        // Prefer the full side's spelling.
+        if is_full || named.is_none() {
+            named = Some(rel);
+        }
+        full |= is_full;
     }
-    BOOKKEEPING.iter().any(|&(full, alias)| {
-        let is_full = |k: &str| k.eq_ignore_ascii_case(full);
-        let is_default = |k: &str| {
-            alias
-                && full.rsplit('\\').next().is_some_and(|name| {
-                    k.strip_prefix("Default\\")
-                        .is_some_and(|rest| rest.eq_ignore_ascii_case(name))
-                })
-        };
-        (is_full(old_key) && (is_full(key) || is_default(key)))
-            || (is_default(old_key) && is_full(key))
-    })
+    named.filter(|_| full)
+}
+
+/// The platform version in an `InstallLocation`'s data: the name of the
+/// folder after a `Platform` folder, such as `4.18.1.2-0`, digits and dots
+/// with an optional dash suffix, at most 32 characters. Anything else is
+/// not read as a version.
+fn platform_version(data: &str) -> Option<&str> {
+    let mut parts = data.trim_end_matches('\\').rsplit('\\');
+    let version = parts.next()?;
+    let parent = parts.next()?;
+    let ok = parent.eq_ignore_ascii_case("Platform")
+        && version.len() <= 32
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+    ok.then_some(version)
 }
 
 /// Keep the settings-specific defect wording while sharing field lookup.
@@ -351,6 +399,34 @@ fn classified_side(s: &str) -> Option<(Side<'_>, Class)> {
     previous
 }
 
+/// Whether a 5007 side names an exclusion (an entry or a managed list).
+pub(crate) fn names_exclusion(s: &str) -> bool {
+    matches!(
+        classified_side(s),
+        Some((_, Class::ExclusionEntry | Class::ExclusionList(_)))
+    )
+}
+
+/// The policy root, whose values a push names as policy.
+const POLICY_ROOT: &str = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\";
+
+/// A 5007 key as a push names it: below Defender's own root, or below its
+/// policy root with `policy ` before it; any other key whole. The prefix
+/// is compared ASCII case-insensitively.
+pub(crate) fn short_key(key: &str) -> (&'static str, &str) {
+    for (root, scope) in [(DEFENDER_ROOT, ""), (POLICY_ROOT, "policy ")] {
+        if let Some(rest) = key
+            .get(..root.len())
+            .filter(|p| p.eq_ignore_ascii_case(root))
+            .and_then(|_| key.get(root.len()..))
+            .filter(|rest| !rest.is_empty())
+        {
+            return (scope, rest);
+        }
+    }
+    ("", key)
+}
+
 /// Defender 5007.
 pub(crate) fn defender_change(fields: Fields<'_>) -> Change {
     let read = |name: &'static str| -> Result<(Side<'_>, Class), String> {
@@ -362,15 +438,35 @@ pub(crate) fn defender_change(fields: Fields<'_>) -> Change {
         (Err(e), _) | (_, Err(e)) => return Change::Unreadable(e),
         (Ok(o), Ok(n)) => (o, n),
     };
+    // Two empty sides name nothing, so they are never housekeeping.
+    if let Some(rel) = housekeeping((&old.0, old.1), (&new.0, new.1)) {
+        return routine(rel, &new.0);
+    }
     match (old, new) {
         ((Side::Empty, _), (Side::Empty, _)) => {
             Change::Unreadable(Defect::Both5007ValuesEmpty.to_string())
         }
         ((Side::Pair(key, data), class), (Side::Empty, _)) => removed(key, data, class),
-        ((old, old_class), (Side::Pair(key, data), class)) => {
-            changed(&old, old_class, key, data, class)
-        }
+        ((old, _), (Side::Pair(key, data), class)) => changed(&old, key, data, class),
     }
+}
+
+/// A housekeeping change, `rel` the value relative to [`DEFENDER_ROOT`].
+/// Its threat is the full key in lower case and the new data, or
+/// `removed <key>`, like any 5007's, so the store reads the same either
+/// way. An `InstallLocation` set to a platform folder is a platform update.
+fn routine(rel: &str, new: &Side<'_>) -> Change {
+    let key = format!("{DEFENDER_ROOT}{rel}").to_ascii_lowercase();
+    let Side::Pair(_, data) = new else {
+        return Change::Bookkeeping(format!("removed {key}"));
+    };
+    if rel.eq_ignore_ascii_case("InstallLocation")
+        && let Some(version) = platform_version(data)
+    {
+        return Change::PlatformUpdate(version.to_owned());
+    }
+    let data = numbers::registry_number(data).map_or_else(|| (*data).to_owned(), |n| n.to_string());
+    Change::Bookkeeping(format!("{key} = {data}"))
 }
 
 /// A value removed. A protective setting removed from a state that was not
@@ -387,7 +483,7 @@ fn removed(key: &str, data: &str, class: Class) -> Change {
     }
 }
 
-fn changed(old: &Side<'_>, old_class: Class, key: &str, data: &str, class: Class) -> Change {
+fn changed(old: &Side<'_>, key: &str, data: &str, class: Class) -> Change {
     let normalized = match class {
         Class::ExclusionList(_) => None,
         _ => numbers::registry_number(data).map(|n| n.to_string()),
@@ -403,9 +499,6 @@ fn changed(old: &Side<'_>, old_class: Class, key: &str, data: &str, class: Class
         Side::Pair(k, d) if k.eq_ignore_ascii_case(key) => Some(*d),
         _ => None,
     };
-    if bookkeeping(old, old_class, key, class) {
-        return Change::Bookkeeping(threat);
-    }
     let weak = match class {
         // A rewrite of the same entry is assumed to leave its coverage as
         // it was: the entry is the key, the data carries no scope.
@@ -674,6 +767,21 @@ mod tests {
     }
 
     #[test]
+    fn a_value_that_disables_is_never_bookkeeping() {
+        const WD: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender";
+        let is = |old: &str, new: &str| matches!(judge(old, new), Change::Bookkeeping(_));
+        // Even in a listed subtree, in any case.
+        for name in [
+            "Features\\EcsConfigs\\MpDisableEngineControlledResolveVid",
+            "Features\\EcsConfigs\\mpdisableSomething",
+        ] {
+            let k = format!("{WD}\\{name}");
+            assert!(!is(&format!("{k} = 0x0"), &format!("{k} = 0x1")), "{name}");
+            assert!(!is("", &format!("{k} = 0x1")), "{name}");
+        }
+    }
+
+    #[test]
     fn defender_bookkeeping_as_the_hosts_write_it() {
         const WD: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender";
         let is = |old: &str, new: &str| matches!(judge(old, new), Change::Bookkeeping(_));
@@ -696,7 +804,8 @@ mod tests {
                 "{name}"
             );
         }
-        // The two values seen flipping to and from their built-in default.
+        // A value flipping to and from its built-in default, which Defender
+        // names `Default\` and the value's path below its root.
         let running = format!("{WD}\\IsServiceRunning");
         assert!(is(
             "Default\\IsServiceRunning = 0x0",
@@ -711,33 +820,65 @@ mod tests {
             "Default\\ServiceStartStates = 0x0",
             &format!("{states} = 0x3")
         ));
-        // Two Default sides, or an alias for a value never seen flipping,
-        // are not evidence.
+        let candidate = format!("{WD}\\Diagnostics\\LastKnownGoodPlatformCandidate");
+        let folder = "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.1.2-0";
+        assert!(is(
+            "Default\\Diagnostics\\LastKnownGoodPlatformCandidate = ",
+            &format!("{candidate} = {folder}")
+        ));
+        assert!(is(
+            &format!("{candidate} = {folder}"),
+            "Default\\Diagnostics\\LastKnownGoodPlatformCandidate = "
+        ));
+        assert!(is(
+            "Default\\ProductAppDataPath = C:\\x",
+            &format!("{WD}\\ProductAppDataPath = C:\\y")
+        ));
+        // Whole subtrees: diagnostics, feature controls, cloud configuration.
+        for name in [
+            "Diagnostics\\Other",
+            "Features\\Controls\\123",
+            "Features\\EcsConfigs\\SomeCloudValue",
+        ] {
+            let k = format!("{WD}\\{name}");
+            assert!(is(&format!("{k} = 0x0"), &format!("{k} = 0x1")), "{name}");
+            // Added and removed, as Defender does at start.
+            assert!(is("", &format!("{k} = 0x1")), "{name}");
+            assert!(is(&format!("{k} = 0x1"), ""), "{name}");
+        }
+        // Creations and removals of listed values.
+        assert!(is("", &format!("{running} = 0x1")));
+        assert!(is(&format!("{running} = 0x1"), ""));
+        // Two Default sides, or a Default side naming another path, are not
+        // evidence.
         assert!(!is(
             "Default\\IsServiceRunning = 0x0",
             "Default\\IsServiceRunning = 0x1"
         ));
+        assert!(!is("", "Default\\IsServiceRunning = 0x1"));
         let tag = format!("{WD}\\Features\\EcsConfigs\\ETag\\Tag");
         assert!(!is("Default\\Tag = 0x0", &format!("{tag} = 0x1")));
-        // Unlisted: a sibling, the same leaf elsewhere, ProductAppDataPath.
-        let sibling = format!("{WD}\\Diagnostics\\Other");
-        assert!(!is(
-            &format!("{sibling} = 0x0"),
-            &format!("{sibling} = 0x1")
-        ));
+        // Unlisted: the same leaf elsewhere, a subtree root itself, the
+        // policy root, a parent of a listed subtree.
         let elsewhere = format!("{WD}\\Other\\IsServiceRunning");
         assert!(!is(
             &format!("{elsewhere} = 0x0"),
             &format!("{elsewhere} = 0x1")
         ));
-        assert!(!is(
-            "Default\\ProductAppDataPath = C:\\x",
-            &format!("{WD}\\ProductAppDataPath = C:\\y")
-        ));
-        // Between two listed values, a creation, a removal: judged as before.
+        assert!(!is("", &format!("{WD}\\Diagnostics\\ = 0x1")));
+        let policy = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Features\\Controls\\1";
+        assert!(!is("", &format!("{policy} = 0x1")));
+        assert!(!is("", &format!("{WD}\\Features\\Other = 0x1")));
+        // Between two listed values: judged as before.
         assert!(!is(&format!("{running} = 0x0"), &format!("{states} = 0x0")));
-        assert!(!is("", &format!("{running} = 0x1")));
-        assert!(!is(&format!("{running} = 0x1"), ""));
+        // Tamper Protection sits under Features but is a control.
+        assert!(matches!(
+            judge(
+                &format!("{WD}\\Features\\TamperProtection = 0x5"),
+                &format!("{WD}\\Features\\TamperProtection = 0x0")
+            ),
+            Change::Weakened(_)
+        ));
         // A protective control under Default\ is still judged.
         assert!(matches!(
             judge(
@@ -751,6 +892,51 @@ mod tests {
             judge("", &format!("{WD}\\Exclusions\\Paths\\C:\\x\\Tag = 0x0")),
             Change::Weakened(_)
         ));
+    }
+
+    #[test]
+    fn a_platform_install_location_is_a_platform_update() {
+        let key = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\InstallLocation";
+        let at = |v: &str| {
+            format!("{key} = C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\{v}\\")
+        };
+        assert_eq!(
+            judge(&at("4.18.1.2-0"), &at("4.18.3.4-0")),
+            Change::PlatformUpdate("4.18.3.4-0".to_owned())
+        );
+        assert_eq!(
+            judge("", &at("4.18.3.4-0")),
+            Change::PlatformUpdate("4.18.3.4-0".to_owned())
+        );
+        // Not a version folder: housekeeping, never a version.
+        assert!(matches!(
+            judge(
+                "",
+                &format!("{key} = C:\\Program Files\\Windows Defender\\")
+            ),
+            Change::Bookkeeping(_)
+        ));
+        assert!(matches!(judge("", &at("latest")), Change::Bookkeeping(_)));
+        assert!(matches!(
+            judge(&at("4.18.1.2-0"), ""),
+            Change::Bookkeeping(_)
+        ));
+        assert_eq!(platform_version("x\\Platform\\4.18.1"), Some("4.18.1"));
+        assert_eq!(platform_version("4.18.1"), None);
+        assert_eq!(platform_version("x\\Other\\4.18.1"), None);
+    }
+
+    #[test]
+    fn short_keys_drop_the_known_roots() {
+        assert_eq!(
+            short_key("HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Scan\\X"),
+            ("", "Scan\\X")
+        );
+        assert_eq!(
+            short_key("hklm\\software\\policies\\microsoft\\windows defender\\X"),
+            ("policy ", "X")
+        );
+        assert_eq!(short_key("N/A\\Scan\\X"), ("", "N/A\\Scan\\X"));
     }
 
     #[test]

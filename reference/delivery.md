@@ -262,7 +262,8 @@ all at priority 3 with `calendar`:
   that is not silent, has a current state with nothing wrong and no such
   events of an alerting kind reads "all quiet": counted kinds are routine
   and still show their counts after it, while any alerting kind's event,
-  a notice-level logon or one R5 held back included, breaks it. A host
+  a notice-level logon or one R5 held back included, breaks it (on a
+  client, what the client filter counted does not; below). A host
   with no current state never reads it. A host whose
   staff logged on (`protocol.md`, "Logons") gets a line listing each staff
   account by its config entry, in byte order, with its logons and its
@@ -319,10 +320,19 @@ digest, and the next slot's digest counts the refused one as missed. The
 clear lists are capped, but nothing caps the number of hosts, so only a
 very large configuration could reach this.
 
-Specified, not built (`requirements.md` points 16, 17 and 19): the
-digest will name class rises, count a client's warnings and notices
-instead of alerting them, mark a long-absent client, which never reads
-"all quiet", and list hosts whose versions lag the fleet.
+A client (`requirements.md` point 17) reads `client.` after its name.
+Its events of alerting kinds that the client filter counted are listed
+apart, per kind ("counted on a client"), and the warning state rules its
+current heartbeats opened, per rule and once per opening ("warnings
+opened on a client"); neither breaks "all quiet", which a client reads
+by the same rule as a server. A client long absent reads `ABSENT.`
+instead of `SILENT.` and never reads "all quiet". Each host keeps both
+counts for its window across a class change. A digest that names a
+client or holds such a count is stored in a layout of its own; every
+other digest keeps its earlier layout byte for byte.
+
+Specified, not built (`requirements.md` points 16 and 19): the digest
+will name class rises and list hosts whose versions lag the fleet.
 
 Seeing the digest arrive is the owner's proof that the whole chain works;
 kvakk's health cannot vouch for the phone.

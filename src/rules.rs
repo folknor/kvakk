@@ -205,6 +205,28 @@ enum Kind: u8, inventory KINDS {
 }
 }
 
+crate::record::stored_codes! {
+/// A host's role (`reference/requirements.md`, point 15): a server is judged
+/// as every host always was; a client is a machine that is often off, with a
+/// long absence instead of the dead-man and warnings and notices counted
+/// instead of alerted ([`quieted`]). Codes are stored; never renumber one.
+enum Class: u8, inventory CLASSES {
+    Server = 1,
+    Client = 2,
+}
+}
+
+/// The client filter (`reference/requirements.md`, point 17): whether an
+/// event or state finding the rules decided at `severity` is counted in the
+/// digest instead of alerted on a host of `class`. Critical stays critical
+/// on every host. A stored client post means exactly this, so it is never
+/// changed: a kind or rule keeps its severity for good, a new meaning takes
+/// a new code. Content, envelope, identity, liveness and kvakk's own health
+/// never pass through it.
+pub(crate) const fn quieted(class: Class, severity: Severity) -> bool {
+    matches!(class, Class::Client) && matches!(severity, Severity::Warning | Severity::Notice)
+}
+
 /// What becomes of a new event of a kind: the one decision both the alert
 /// path and the digest read, so neither can disagree with the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -677,7 +699,7 @@ impl StateRule {
         )
     }
 
-    const fn severity(self) -> Severity {
+    pub(crate) const fn severity(self) -> Severity {
         match self {
             Self::SignaturesStale
             | Self::SignaturesFuture
@@ -1056,11 +1078,16 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
         Record::Watch(_) | Record::Summaries(_) | Record::Identity(_) | Record::Digest(_) => {
             Vec::new()
         }
-        Record::Silence(s) => vec![critical(
-            Principal::Host(s.host.clone()),
-            Fact::Silence(s),
-            None,
-        )],
+        // A client's long absence warns (requirements, point 17); a
+        // server's silence, or an absence escalated by a promotion, is
+        // critical.
+        Record::Silence(s) => vec![Occurrence {
+            severity: match s.class {
+                Class::Server => Severity::Critical,
+                Class::Client => Severity::Warning,
+            },
+            ..critical(Principal::Host(s.host.clone()), Fact::Silence(s), None)
+        }],
         // A page alerts under the channel's own key, so it opens the
         // window and episode an unheld report would have.
         Record::GapPages(pages) => pages
@@ -1077,6 +1104,7 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
 }
 
 fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
+    let class = p.class();
     let mut out = Vec::new();
     let mut put = |severity, event, fact, what: Option<What>, alone| {
         out.push(Occurrence {
@@ -1134,6 +1162,11 @@ fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
             }
             for f in findings {
                 let rule = f.rule();
+                // A client's warnings are counted, never alerted: no
+                // occurrence, so no key, window, episode or clearing.
+                if quieted(class, rule.severity()) {
+                    continue;
+                }
                 // A report of the past is one bucket whatever its
                 // heartbeat's standing: a retry that became current
                 // must not page again.
@@ -1149,6 +1182,10 @@ fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
                 let Disposition::Alert(severity) = e.kind.disposition() else {
                     continue;
                 };
+                // Counted on a client, in the digest's own count.
+                if quieted(class, severity) {
+                    continue;
+                }
                 // The body cap keeps a post far below u32::MAX events, so
                 // the fallback is unreachable; it would only misnumber.
                 let at = u32::try_from(i).unwrap_or(u32::MAX);
@@ -1880,6 +1917,26 @@ mod tests {
                 Some("SQL Server (SQLEXPRESS)".to_owned())
             )
         );
+    }
+
+    #[test]
+    fn class_codes_are_pinned_and_only_a_client_quiets_warnings_and_notices() {
+        assert_eq!(CLASSES.iter().map(|c| c.code()).collect::<Vec<_>>(), [1, 2]);
+        for c in CLASSES {
+            assert_eq!(Class::from_code(c.code()), Some(*c));
+        }
+        for severity in [
+            Severity::Critical,
+            Severity::Warning,
+            Severity::Notice,
+            Severity::Info,
+        ] {
+            assert!(!quieted(Class::Server, severity));
+            assert_eq!(
+                quieted(Class::Client, severity),
+                matches!(severity, Severity::Warning | Severity::Notice)
+            );
+        }
     }
 
     #[test]

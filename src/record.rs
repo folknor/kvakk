@@ -15,7 +15,7 @@
 
 use crate::{
     content::{Endpoint, EventFacts, Finding, Problem},
-    rules::{AlertKind, Kind, StateFinding, StateRule},
+    rules::{AlertKind, Class, Kind, StateFinding, StateRule},
     storage::Level,
     time::Ticks,
 };
@@ -276,8 +276,9 @@ pub(crate) enum Record {
         claimed: Option<Claim>,
     },
     /// The hosts the dead-man watches from here on, every configured key,
-    /// sorted. Written once per change, as kvakk starts serving.
-    Watch(Vec<String>),
+    /// sorted, each with its class. Written once per change, as kvakk
+    /// starts serving. A watch stored before classes reads as all servers.
+    Watch(Vec<(String, Class)>),
     /// A watched host went silent (R4).
     Silence(Silence),
     /// R5 windows whose deadline passed with repeats counted.
@@ -332,6 +333,15 @@ pub(crate) struct Digest {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct HostDigest {
     pub(crate) host: String,
+    /// The class the host was judged by when the digest was decided.
+    pub(crate) class: Class,
+    /// Events of alerting kinds the client filter counted instead
+    /// ([`crate::rules::quieted`]), per kind, in code order. Routine: they
+    /// never break all quiet.
+    pub(crate) quieted: Vec<(Kind, u32)>,
+    /// Warning state rules a client's current heartbeat opened, counted
+    /// once per opening, per rule, in code order.
+    pub(crate) openings: Vec<(StateRule, u32)>,
     /// The last fresh heartbeat's arrival.
     pub(crate) last_fresh: Option<Ticks>,
     pub(crate) silent: bool,
@@ -403,6 +413,11 @@ pub(crate) struct Clear {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct Silence {
     pub(crate) host: String,
+    /// The class it was judged by: a server's silence (R4, critical), or a
+    /// client's long absence (a warning). A server silence of a host whose
+    /// absence was open is the promotion's escalation. Silences stored
+    /// before classes are a server's.
+    pub(crate) class: Class,
     /// The exact baseline, not the deadline: a deadline past the tick
     /// range would saturate and lose it.
     pub(crate) since: Ticks,
@@ -446,6 +461,32 @@ pub(crate) struct Post {
     pub(crate) digest: [u8; 32],
     pub(crate) outcome: Outcome,
     pub(crate) body: Vec<u8>,
+    /// Some for a post from a host the committed watch held as a client:
+    /// its warnings and notices are counted, not alerted
+    /// ([`crate::rules::quieted`]). None for a server, and for every post
+    /// stored before classes.
+    pub(crate) client: Option<Quiet>,
+}
+
+impl Post {
+    /// The class the post was judged by.
+    pub(crate) const fn class(&self) -> Class {
+        if self.client.is_some() {
+            Class::Client
+        } else {
+            Class::Server
+        }
+    }
+}
+
+/// A client heartbeat's quiet episodes: the warning state rules (their live
+/// keys) whose condition it showed gone, then those it opened, each counted
+/// once in the digest. Decided at commit; only a fresh heartbeat that became
+/// current holds any.
+#[derive(Debug, PartialEq, Eq, Clone, Default)]
+pub(crate) struct Quiet {
+    pub(crate) ended: Vec<What>,
+    pub(crate) opened: Vec<What>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -586,7 +627,56 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     DigestGaps = 12,
     /// Gap pages with an optional opening-report error after each page.
     GapPagesWithErrors = 13,
+    /// A watch holding at least one client: the [`RecordTag::Watch`]
+    /// layout with each key's class code after it. A watch of servers only
+    /// keeps the old tag, byte for byte.
+    WatchClasses = 14,
+    /// A client's long absence: the [`RecordTag::Silence`] layout.
+    Absence = 15,
+    /// A post from a client: the [`RecordTag::Post`] layout followed by its
+    /// quiet keys, those ended then those opened.
+    ClientPost = 16,
+    /// A digest naming a client or counting what the client filter counted:
+    /// the [`RecordTag::DigestGaps`] layout, each host followed by its class
+    /// code, its quieted kinds and its warning openings.
+    DigestClasses = 17,
 }
+}
+
+/// Which optional sections a stored digest's hosts carry, by its tag.
+#[derive(Clone, Copy, Default)]
+struct DigestLayout {
+    updates: bool,
+    gaps: bool,
+    classes: bool,
+}
+
+impl DigestLayout {
+    /// The one layout `hosts` is stored under.
+    fn needed_for(self, hosts: &[HostDigest]) -> Self {
+        let classes = hosts
+            .iter()
+            .any(|h| h.class == Class::Client || !h.quieted.is_empty() || !h.openings.is_empty());
+        let gaps = classes || hosts.iter().any(|h| !h.gaps.is_empty() || h.more_gaps > 0);
+        let updates = gaps || hosts.iter().any(|h| !h.updates.is_empty());
+        Self {
+            updates,
+            gaps,
+            classes,
+        }
+    }
+
+    const fn tag(self) -> RecordTag {
+        if self.classes {
+            RecordTag::DigestClasses
+        } else if self.gaps {
+            RecordTag::DigestGaps
+        } else if self.updates {
+            RecordTag::DigestUpdates
+        } else {
+            RecordTag::Digest
+        }
+    }
 }
 
 stored_codes! {
@@ -640,10 +730,18 @@ impl Frame {
         e.u64(self.seq);
         e.bytes(&self.arrival.to_le_bytes());
         match &self.record {
-            Record::Post(p) => {
-                e.u8(RecordTag::Post.code());
-                encode_post(&mut e, p);
-            }
+            Record::Post(p) => match &p.client {
+                None => {
+                    e.u8(RecordTag::Post.code());
+                    encode_post(&mut e, p);
+                }
+                Some(q) => {
+                    e.u8(RecordTag::ClientPost.code());
+                    encode_post(&mut e, p);
+                    e.quiet(&p.host, &q.ended);
+                    e.quiet(&p.host, &q.opened);
+                }
+            },
             Record::PathRefused(who, path) => e.path_refusal(who, path.as_deref()),
             Record::HostRefused {
                 host,
@@ -674,20 +772,9 @@ impl Frame {
                 e.bytes(bytes);
             }
             Record::Digest(dg) => {
-                let gaps = dg
-                    .hosts
-                    .iter()
-                    .any(|h| !h.gaps.is_empty() || h.more_gaps > 0);
-                let updates = gaps || dg.hosts.iter().any(|h| !h.updates.is_empty());
-                let tag = if gaps {
-                    RecordTag::DigestGaps
-                } else if updates {
-                    RecordTag::DigestUpdates
-                } else {
-                    RecordTag::Digest
-                };
-                e.u8(tag.code());
-                e.digest(dg, updates, gaps);
+                let layout = DigestLayout::default().needed_for(&dg.hosts);
+                e.u8(layout.tag().code());
+                e.digest(dg, layout);
             }
             Record::GapPages(pages) => {
                 let errors = pages.iter().any(|p| p.error.is_some());
@@ -705,15 +792,13 @@ impl Frame {
                     }
                 }
             }
-            Record::Watch(hosts) => {
-                e.u8(RecordTag::Watch.code());
-                e.len(hosts.len());
-                for h in hosts {
-                    e.str(h);
-                }
-            }
+            Record::Watch(hosts) => e.watch(hosts),
             Record::Silence(s) => {
-                e.u8(RecordTag::Silence.code());
+                let tag = match s.class {
+                    Class::Server => RecordTag::Silence,
+                    Class::Client => RecordTag::Absence,
+                };
+                e.u8(tag.code());
                 e.str(&s.host);
                 e.i64(s.since);
                 e.u8(u8::from(s.heard));
@@ -815,6 +900,13 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
     let tag = RecordTag::from_code(d.u8()?)?;
     Some(match tag {
         RecordTag::Post => Record::Post(decode_post(d)?),
+        RecordTag::ClientPost => {
+            let mut p = decode_post(d)?;
+            let ended = d.quiet(&p.host)?;
+            let opened = d.quiet(&p.host)?;
+            p.client = Some(Quiet { ended, opened });
+            Record::Post(p)
+        }
         RecordTag::PathRefused => Record::PathRefused(d.principal()?, None),
         RecordTag::PathRefusedWithPath => Record::PathRefused(d.principal()?, Some(d.str()?)),
         RecordTag::HostRefused => Record::HostRefused {
@@ -831,16 +923,43 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         },
         RecordTag::Watch => {
             let n = d.u32()?;
-            Record::Watch((0..n).map(|_| d.str()).collect::<Option<_>>()?)
+            Record::Watch(
+                (0..n)
+                    .map(|_| Some((d.str()?, Class::Server)))
+                    .collect::<Option<_>>()?,
+            )
+        }
+        RecordTag::WatchClasses => {
+            let n = d.u32()?;
+            let hosts: Vec<(String, Class)> = (0..n)
+                .map(|_| Some((d.str()?, Class::from_code(d.u8()?)?)))
+                .collect::<Option<_>>()?;
+            // A watch of servers only is stored under the old tag.
+            if hosts.iter().all(|(_, c)| *c == Class::Server) {
+                return None;
+            }
+            Record::Watch(hosts)
         }
         RecordTag::Summaries => {
             let n = d.u32()?;
             Record::Summaries((0..n).map(|_| d.window()).collect::<Option<_>>()?)
         }
         RecordTag::Identity => Record::Identity(d.take(16)?.try_into().ok()?),
-        RecordTag::Digest => Record::Digest(d.digest(false, false)?),
-        RecordTag::DigestUpdates => Record::Digest(d.digest(true, false)?),
-        RecordTag::DigestGaps => Record::Digest(d.digest(true, true)?),
+        RecordTag::Digest => Record::Digest(d.digest(DigestLayout::default())?),
+        RecordTag::DigestUpdates => Record::Digest(d.digest(DigestLayout {
+            updates: true,
+            ..DigestLayout::default()
+        })?),
+        RecordTag::DigestGaps => Record::Digest(d.digest(DigestLayout {
+            updates: true,
+            gaps: true,
+            classes: false,
+        })?),
+        RecordTag::DigestClasses => Record::Digest(d.digest(DigestLayout {
+            updates: true,
+            gaps: true,
+            classes: true,
+        })?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
             let pages: Vec<Page> = (0..n)
@@ -851,7 +970,12 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
             }
             Record::GapPages(pages)
         }
-        RecordTag::Silence => Record::Silence(Silence {
+        RecordTag::Silence | RecordTag::Absence => Record::Silence(Silence {
+            class: if tag == RecordTag::Absence {
+                Class::Client
+            } else {
+                Class::Server
+            },
             host: d.str()?,
             since: d.i64()?,
             heard: d.flag()?,
@@ -1064,6 +1188,7 @@ fn decode_post(d: &mut Dec<'_>) -> Option<Post> {
         digest,
         outcome,
         body,
+        client: None,
     })
 }
 
@@ -1326,7 +1451,12 @@ impl Enc {
         self.i64(p.since);
         self.u32(p.count);
     }
-    fn digest(&mut self, d: &Digest, updates: bool, gaps: bool) {
+    fn digest(&mut self, d: &Digest, layout: DigestLayout) {
+        let DigestLayout {
+            updates,
+            gaps,
+            classes,
+        } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
         self.u64(d.unauthorized);
@@ -1381,6 +1511,43 @@ impl Enc {
                 }
                 self.u32(h.more_gaps);
             }
+            if classes {
+                self.u8(h.class.code());
+                self.len(h.quieted.len());
+                for (kind, n) in &h.quieted {
+                    self.u8(kind.code());
+                    self.u32(*n);
+                }
+                self.len(h.openings.len());
+                for (rule, n) in &h.openings {
+                    self.u8(rule.code());
+                    self.u32(*n);
+                }
+            }
+        }
+    }
+    /// A watch, its tag first: the old one unless it holds a client.
+    fn watch(&mut self, hosts: &[(String, Class)]) {
+        let classes = hosts.iter().any(|(_, c)| *c == Class::Client);
+        let tag = if classes {
+            RecordTag::WatchClasses
+        } else {
+            RecordTag::Watch
+        };
+        self.u8(tag.code());
+        self.len(hosts.len());
+        for (h, class) in hosts {
+            self.str(h);
+            if classes {
+                self.u8(class.code());
+            }
+        }
+    }
+    /// A post's host's quiet keys, each as a whole stored key.
+    fn quiet(&mut self, host: &str, whats: &[What]) {
+        self.len(whats.len());
+        for w in whats {
+            self.key(&Key::new(Principal::Host(host.to_owned()), w.clone()));
         }
     }
 }
@@ -1481,6 +1648,30 @@ impl<'a> Dec<'a> {
         };
         Some(Key::new(subject, what))
     }
+    /// A post's quiet keys: each a live warning state key of `host`, none
+    /// twice, as [`Enc::quiet`] wrote them.
+    fn quiet(&mut self, host: &str) -> Option<Vec<What>> {
+        let n = self.u32()?;
+        let mut out: Vec<What> = Vec::new();
+        for _ in 0..n {
+            let key = self.key()?;
+            if *key.subject() != Principal::Host(host.to_owned()) {
+                return None;
+            }
+            let what = key.what().clone();
+            let warning_live = match &what {
+                What::State { rule, live } | What::Resource { rule, live, .. } => {
+                    *live && rule.severity() == crate::rules::Severity::Warning
+                }
+                _ => false,
+            };
+            if !warning_live || out.contains(&what) {
+                return None;
+            }
+            out.push(what);
+        }
+        Some(out)
+    }
     fn window(&mut self) -> Option<Window> {
         Some(Window {
             key: self.key()?,
@@ -1503,20 +1694,26 @@ impl<'a> Dec<'a> {
     /// A digest; `updates` for [`RecordTag::DigestUpdates`], which must list
     /// at least one update, and `gaps` for [`RecordTag::DigestGaps`], which
     /// must list at least one gap, so every digest has one encoding.
-    fn digest(&mut self, updates: bool, gaps: bool) -> Option<Digest> {
+    /// [`RecordTag::DigestClasses`] carries both sections whether or not
+    /// either has rows, and must hold a client or a client count.
+    fn digest(&mut self, layout: DigestLayout) -> Option<Digest> {
         let slot = self.i64()?;
         let skipped = self.u32()?;
         let unauthorized = self.u64()?;
         let unauthorized_since = self.i64()?;
         let n = self.u32()?;
         let hosts: Vec<HostDigest> = (0..n)
-            .map(|_| self.host_digest(updates, gaps))
+            .map(|_| self.host_digest(layout))
             .collect::<Option<_>>()?;
-        if gaps {
+        if layout.classes {
+            if !layout.needed_for(&hosts).classes {
+                return None;
+            }
+        } else if layout.gaps {
             if hosts.iter().all(|h| h.gaps.is_empty() && h.more_gaps == 0) {
                 return None;
             }
-        } else if updates && hosts.iter().all(|h| h.updates.is_empty()) {
+        } else if layout.updates && hosts.iter().all(|h| h.updates.is_empty()) {
             return None;
         }
         Some(Digest {
@@ -1527,7 +1724,12 @@ impl<'a> Dec<'a> {
             hosts,
         })
     }
-    fn host_digest(&mut self, updates: bool, gaps: bool) -> Option<HostDigest> {
+    fn host_digest(&mut self, layout: DigestLayout) -> Option<HostDigest> {
+        let DigestLayout {
+            updates,
+            gaps,
+            classes,
+        } = layout;
         let host = self.str()?;
         let last_fresh = self.opt_i64()?;
         let silent = self.flag()?;
@@ -1587,7 +1789,24 @@ impl<'a> Dec<'a> {
         } else {
             (Vec::new(), 0)
         };
+        let (class, quieted, openings) = if classes {
+            let class = Class::from_code(self.u8()?)?;
+            let n = self.u32()?;
+            let quieted = (0..n)
+                .map(|_| Some((Kind::from_code(self.u8()?)?, self.u32()?)))
+                .collect::<Option<_>>()?;
+            let n = self.u32()?;
+            let openings = (0..n)
+                .map(|_| Some((StateRule::from_code(self.u8()?)?, self.u32()?)))
+                .collect::<Option<_>>()?;
+            (class, quieted, openings)
+        } else {
+            (Class::Server, Vec::new(), Vec::new())
+        };
         Some(HostDigest {
+            class,
+            quieted,
+            openings,
             gaps,
             more_gaps,
             host,
@@ -1735,14 +1954,24 @@ mod tests {
 
     fn record_tag(record: &Record) -> u8 {
         match record {
+            Record::Post(p) if p.client.is_some() => 16,
             Record::Post(_) => 1,
             Record::PathRefused(_, None) => 2,
             Record::PathRefused(_, Some(_)) => 10,
             Record::HostRefused { .. } => 3,
+            Record::Watch(hosts) if hosts.iter().any(|(_, c)| *c == Class::Client) => 14,
             Record::Watch(_) => 4,
+            Record::Silence(s) if s.class == Class::Client => 15,
             Record::Silence(_) => 5,
             Record::Summaries(_) => 6,
             Record::Identity(_) => 7,
+            Record::Digest(d)
+                if d.hosts.iter().any(|h| {
+                    h.class == Class::Client || !h.quieted.is_empty() || !h.openings.is_empty()
+                }) =>
+            {
+                17
+            }
             Record::Digest(d)
                 if d.hosts
                     .iter()
@@ -1863,6 +2092,9 @@ mod tests {
     fn collection_gap_records_round_trip_and_format_10_still_decodes() {
         let host = |name: &str, gaps: Vec<GapRow>, more_gaps: u32| HostDigest {
             host: name.to_owned(),
+            class: Class::Server,
+            quieted: Vec::new(),
+            openings: Vec::new(),
             last_fresh: None,
             silent: false,
             state: None,
@@ -1919,9 +2151,9 @@ mod tests {
                 .map(|k| window(k, Some(77)))
                 .collect(),
         ));
-        round_trip(Record::Watch(vec!["qa".to_owned(), "srv002".to_owned()]));
         round_trip(Record::Silence(Silence {
             host: "qa".to_owned(),
+            class: Class::Server,
             since: 11,
             heard: true,
             started: -4,
@@ -1941,6 +2173,9 @@ mod tests {
             hosts: vec![
                 HostDigest {
                     host: "qa".to_owned(),
+                    class: Class::Server,
+                    quieted: Vec::new(),
+                    openings: Vec::new(),
                     last_fresh: Some(3),
                     silent: true,
                     state: Some(vec![
@@ -1965,6 +2200,9 @@ mod tests {
                 },
                 HostDigest {
                     host: "srv002".to_owned(),
+                    class: Class::Server,
+                    quieted: Vec::new(),
+                    openings: Vec::new(),
                     last_fresh: None,
                     silent: false,
                     state: None,
@@ -2054,6 +2292,7 @@ mod tests {
                 ]),
             },
             body: b"{}".to_vec(),
+            client: None,
         }));
         round_trip(Record::Post(Post {
             host: "qa".to_owned(),
@@ -2061,6 +2300,7 @@ mod tests {
             digest: [0; 32],
             outcome: Outcome::Refused(vec![Problem::Id, Problem::Sender]),
             body: Vec::new(),
+            client: None,
         }));
         round_trip(Record::Post(Post {
             host: "qa".to_owned(),
@@ -2100,6 +2340,88 @@ mod tests {
                 },
             },
             body: b"{}".to_vec(),
+            client: None,
+        }));
+    }
+
+    #[test]
+    fn class_records_round_trip() {
+        round_trip(Record::Watch(vec![
+            ("qa".to_owned(), Class::Server),
+            ("srv002".to_owned(), Class::Server),
+        ]));
+        round_trip(Record::Watch(vec![
+            ("lap".to_owned(), Class::Client),
+            ("qa".to_owned(), Class::Server),
+        ]));
+        for class in [Class::Server, Class::Client] {
+            round_trip(Record::Silence(Silence {
+                host: "qa".to_owned(),
+                class,
+                since: 11,
+                heard: false,
+                started: 2,
+                evidence: Evidence::default(),
+            }));
+        }
+        let host = |class, quieted, openings| HostDigest {
+            host: "qa".to_owned(),
+            class,
+            quieted,
+            openings,
+            last_fresh: None,
+            silent: true,
+            state: None,
+            events: Vec::new(),
+            clears: Vec::new(),
+            more_clears: 0,
+            staff: Vec::new(),
+            updates: Vec::new(),
+            gaps: Vec::new(),
+            more_gaps: 0,
+        };
+        // A client, or client counts on a host now a server: the class
+        // layout, with empty updates and gaps.
+        for h in [
+            host(Class::Client, Vec::new(), Vec::new()),
+            host(
+                Class::Server,
+                vec![(Kind::AsrBlock, 2)],
+                vec![(StateRule::SignaturesStale, 1)],
+            ),
+        ] {
+            round_trip(Record::Digest(Digest {
+                slot: 1,
+                skipped: 0,
+                unauthorized: 0,
+                unauthorized_since: 0,
+                hosts: vec![h],
+            }));
+        }
+        // A client's post: its quiet keys after the post, ended then opened.
+        round_trip(Record::Post(Post {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Heartbeat,
+            digest: [0; 32],
+            outcome: Outcome::Refused(vec![Problem::Id]),
+            body: Vec::new(),
+            client: Some(Quiet {
+                ended: vec![What::State {
+                    rule: StateRule::SignaturesStale,
+                    live: true,
+                }],
+                opened: vec![
+                    What::State {
+                        rule: StateRule::Rejected,
+                        live: true,
+                    },
+                    What::Resource {
+                        rule: StateRule::PoolFillWarning,
+                        resource: "g".to_owned(),
+                        live: true,
+                    },
+                ],
+            }),
         }));
     }
 
@@ -2123,6 +2445,7 @@ mod tests {
                 })]),
             },
             body: b"{}".to_vec(),
+            client: None,
         }));
     }
 
@@ -2144,9 +2467,67 @@ mod tests {
                 RecordTag::GapPages.code(),
                 RecordTag::DigestGaps.code(),
                 RecordTag::GapPagesWithErrors.code(),
+                RecordTag::WatchClasses.code(),
+                RecordTag::Absence.code(),
+                RecordTag::ClientPost.code(),
+                RecordTag::DigestClasses.code(),
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
+    }
+
+    #[test]
+    fn class_layouts_have_one_encoding_and_quiet_keys_are_checked() {
+        let frame = |record| Frame {
+            seq: 1,
+            arrival: 1,
+            record,
+            dedup: Dedup::default(),
+        };
+        // A classed watch of servers only does not decode.
+        let mut bytes = frame(Record::Watch(vec![("qa".to_owned(), Class::Server)]))
+            .encode(usize::MAX)
+            .expect("encodes");
+        assert_eq!(bytes[17], RecordTag::Watch.code());
+        bytes[17] = RecordTag::WatchClasses.code();
+        let at = bytes.len() - 16;
+        let mut classed = bytes[..at].to_vec();
+        classed.push(Class::Server.code());
+        classed.extend_from_slice(&bytes[at..]);
+        assert_eq!(Frame::decode(&classed), None);
+        // A quiet key that is no live warning does not decode.
+        let post = |what: What| {
+            frame(Record::Post(Post {
+                host: "qa".to_owned(),
+                endpoint: Endpoint::Heartbeat,
+                digest: [0; 32],
+                outcome: Outcome::Refused(vec![Problem::Id]),
+                body: Vec::new(),
+                client: Some(Quiet {
+                    ended: Vec::new(),
+                    opened: vec![what],
+                }),
+            }))
+            .encode(usize::MAX)
+            .expect("encodes")
+        };
+        let live = What::State {
+            rule: StateRule::Rejected,
+            live: true,
+        };
+        assert!(Frame::decode(&post(live)).is_some());
+        for bad in [
+            What::State {
+                rule: StateRule::Rejected,
+                live: false,
+            },
+            What::State {
+                rule: StateRule::RealtimeOff,
+                live: true,
+            },
+        ] {
+            assert_eq!(Frame::decode(&post(bad)), None);
+        }
     }
 
     #[test]
@@ -2358,6 +2739,7 @@ mod tests {
                 digest: [0; 32],
                 outcome: Outcome::Refused(problems.to_vec()),
                 body: Vec::new(),
+                client: None,
             }),
             dedup: Dedup::default(),
         };
@@ -2470,6 +2852,7 @@ mod tests {
             arrival: 2,
             record: Record::Silence(Silence {
                 host: "qa".to_owned(),
+                class: Class::Server,
                 since: 1,
                 heard: true,
                 started: 0,

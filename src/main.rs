@@ -425,6 +425,7 @@ fn host_views(config: &config::Config) -> std::collections::HashMap<String, ledg
             let view = ledger::HostView {
                 name: host.name().to_owned(),
                 defender: host.defender(),
+                class: host.class(),
             };
             (host.key().as_str().to_owned(), view)
         })

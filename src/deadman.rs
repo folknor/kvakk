@@ -23,6 +23,16 @@
 //! earlier time it was configured carries over. A host removed is dropped,
 //! and a silence it had ends without a "back".
 //!
+//! Each watched host has the class the watch stored for it
+//! (`reference/protocol.md`, "Silence by class"). A server's dead-man is the
+//! above. A client's is a long absence: no fresh heartbeat for
+//! [`crate::timing::Timing::absent_after`] from the same baseline, stored as
+//! a silence is, at warning, and ended by "back" the same way. A promotion
+//! keeps the baseline, so a server deadline runs from the last fresh
+//! heartbeat or the watch start, and an absence open when it lands becomes
+//! a silence at once, alerted at critical, still with one "back". A
+//! downgrade keeps an open silence open, as an absence, whatever its age.
+//!
 //! kvakk's own downtime is not forgiven: the deadline runs from the last
 //! fresh heartbeat whatever kvakk was doing, since any restart grace would
 //! be renewed by every restart and a crash loop would hide a dead host for
@@ -38,10 +48,11 @@
 //! since how long the host has really been quiet is unknown. Either way the next
 //! fresh heartbeat resets the baseline to the clock as it then reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{
     record::{Evidence, Silence},
+    rules::Class,
     time::Ticks,
 };
 
@@ -52,20 +63,27 @@ pub(crate) const SILENT_AFTER: Ticks = crate::timing::DEFAULT.silent_after;
 /// One host's liveness, as the store has it.
 #[derive(Debug, Clone, Copy)]
 struct Host {
+    /// Its class in the latest committed watch.
+    class: Class,
     /// The last fresh heartbeat's arrival, or when the watch began.
     baseline: Ticks,
     heard: bool,
-    silent: bool,
+    /// The open silence, if any, at the level it now reads: a server's
+    /// silence, or a client's long absence. A downgrade turns an open
+    /// silence into an absence whatever its age; a promotion of a host
+    /// with an absence open escalates it to a silence ([`Deadman::due_with`]).
+    silent: Option<Class>,
     /// Non-fresh heartbeats since the baseline.
     evidence: Evidence,
 }
 
 impl Host {
-    fn new(at: Ticks) -> Self {
+    fn new(at: Ticks, class: Class) -> Self {
         Self {
+            class,
             baseline: at,
             heard: false,
-            silent: false,
+            silent: None,
             evidence: Evidence::default(),
         }
     }
@@ -83,66 +101,85 @@ pub(crate) struct Beat {
 /// commit makes.
 pub(crate) struct Deadman {
     hosts: BTreeMap<String, Host>,
-    /// How long a watched host may go without a fresh heartbeat (R4),
+    /// How long a watched server may go without a fresh heartbeat (R4),
     /// as configured. A stored silence carries its exact baseline, so a
     /// changed threshold changes only future decisions, never how a
     /// committed silence reads.
     silent_after: Ticks,
+    /// How long a watched client may, before its long absence warns.
+    absent_after: Ticks,
 }
 
 impl Default for Deadman {
     fn default() -> Self {
-        Self::new(crate::timing::DEFAULT.silent_after)
+        Self::new(
+            crate::timing::DEFAULT.silent_after,
+            crate::timing::DEFAULT.absent_after,
+        )
     }
 }
 
 impl Deadman {
-    pub(crate) const fn new(silent_after: Ticks) -> Self {
+    pub(crate) const fn new(silent_after: Ticks, absent_after: Ticks) -> Self {
         Self {
             hosts: BTreeMap::new(),
             silent_after,
+            absent_after,
         }
     }
 
-    /// Folds in a stored watch, preserving the baseline of retained hosts.
-    pub(crate) fn watch(&mut self, hosts: &[String], at: Ticks) {
+    /// Folds in a stored watch, preserving the baseline and open silence
+    /// of retained hosts under their new class. A silence open on a host
+    /// now a client reads as an absence from here on.
+    pub(crate) fn watch(&mut self, hosts: &[(String, Class)], at: Ticks) {
         let mut previous = std::mem::take(&mut self.hosts);
-        for key in hosts {
-            self.hosts
-                .entry(key.clone())
-                .or_insert_with(|| previous.remove(key).unwrap_or_else(|| Host::new(at)));
+        for (key, class) in hosts {
+            let mut h = previous
+                .remove(key)
+                .unwrap_or_else(|| Host::new(at, *class));
+            h.class = *class;
+            if *class == Class::Client && h.silent.is_some() {
+                h.silent = Some(Class::Client);
+            }
+            self.hosts.entry(key.clone()).or_insert(h);
         }
     }
 
-    /// Whether the sorted configured keys differ from the watched set.
-    /// Config requires at least one host, so an empty map needs a first watch.
-    pub(crate) fn changed(&self, hosts: &[String]) -> bool {
-        self.hosts.keys().ne(hosts)
+    /// Whether the sorted configured keys and classes differ from the
+    /// watched set. Config requires at least one host, so an empty map
+    /// needs a first watch. A client whose open silence is at a server's
+    /// level (a promotion's escalation stored before its watch could be)
+    /// needs the watch stored again, so the episode reads as an absence.
+    pub(crate) fn changed(&self, hosts: &[(String, Class)]) -> bool {
+        self.hosts
+            .iter()
+            .map(|(k, h)| (k, h.class))
+            .ne(hosts.iter().map(|(k, c)| (k, *c)))
+            || self
+                .hosts
+                .values()
+                .any(|h| h.class == Class::Client && h.silent == Some(Class::Server))
     }
 
     /// Current hosts a replacement watch would remove and whether each is
     /// silent. The writer calls this after settling due deadlines.
-    pub(crate) fn removed_hosts(&self, replacement: &[String]) -> Vec<(String, bool)> {
+    pub(crate) fn removed_hosts(&self, replacement: &[(String, Class)]) -> Vec<(String, bool)> {
         self.hosts
             .iter()
             .filter_map(|(key, host)| {
-                let key = key.as_str();
-                if replacement
-                    .iter()
-                    .any(|candidate| candidate.as_str() == key)
-                {
+                if replacement.iter().any(|(candidate, _)| candidate == key) {
                     None
                 } else {
-                    Some((key.to_owned(), host.silent))
+                    Some((key.clone(), host.silent.is_some()))
                 }
             })
             .collect()
     }
 
-    /// Folds in a stored silence.
-    pub(crate) fn silence(&mut self, host: &str) {
+    /// Folds in a stored silence, at the class it was judged by.
+    pub(crate) fn silence(&mut self, host: &str, class: Class) {
         if let Some(h) = self.hosts.get_mut(host) {
-            h.silent = true;
+            h.silent = Some(class);
         }
     }
 
@@ -156,7 +193,7 @@ impl Deadman {
         if beat.fresh {
             *h = Host {
                 heard: true,
-                ..Host::new(at)
+                ..Host::new(at, h.class)
             };
             return;
         }
@@ -169,26 +206,62 @@ impl Deadman {
         }
     }
 
-    /// Whether `host` has a silence open, so a fresh heartbeat from it is
-    /// "back".
+    /// Whether `host` has a silence or absence open, so a fresh heartbeat
+    /// from it is "back".
     pub(crate) fn silent(&self, host: &str) -> bool {
-        self.hosts.get(host).is_some_and(|h| h.silent)
+        self.hosts.get(host).is_some_and(|h| h.silent.is_some())
+    }
+
+    /// `host`'s class in the committed watch; none if unwatched.
+    pub(crate) fn class(&self, host: &str) -> Option<Class> {
+        self.hosts.get(host).map(|h| h.class)
+    }
+
+    /// Every silence due at `at`, in host order, each host judged by its
+    /// watched class ([`Self::due_with`]).
+    #[cfg(test)]
+    pub(crate) fn due(&self, at: Ticks, started: Ticks) -> Vec<Silence> {
+        self.due_with(at, started, None)
     }
 
     /// Every silence due at `at`, in host order. `started` is this
-    /// process's start, stored with each.
-    pub(crate) fn due(&self, at: Ticks, started: Ticks) -> Vec<Silence> {
-        let span = self.silent_after.unsigned_abs();
+    /// process's start, stored with each. `classes`, when given, judges
+    /// the hosts it names by that class instead of the watch's: startup
+    /// settles retained hosts by the class the new config gives them.
+    ///
+    /// A server is due once its baseline is more than the silence
+    /// threshold away from `at`, a client once more than the absence
+    /// threshold. A server with an absence open is due at once: the
+    /// promotion escalates it to a silence, critical, and the episode
+    /// still ends with one "back".
+    pub(crate) fn due_with(
+        &self,
+        at: Ticks,
+        started: Ticks,
+        classes: Option<&HashMap<String, Class>>,
+    ) -> Vec<Silence> {
         self.hosts
             .iter()
             .filter_map(|(key, h)| {
-                // Equality is still on time in either clock direction;
-                // abs_diff handles both directions even at the tick limits.
-                if h.silent || at.abs_diff(h.baseline) <= span {
-                    return None;
-                }
-                Some(Silence {
+                let class = classes.and_then(|c| c.get(key).copied()).unwrap_or(h.class);
+                let due = match (h.silent, class) {
+                    (Some(Class::Client), Class::Server) => true,
+                    (Some(_), _) => false,
+                    (None, _) => {
+                        let span = match class {
+                            Class::Server => self.silent_after,
+                            Class::Client => self.absent_after,
+                        }
+                        .unsigned_abs();
+                        // Equality is still on time in either clock
+                        // direction; abs_diff handles both directions even
+                        // at the tick limits.
+                        at.abs_diff(h.baseline) > span
+                    }
+                };
+                due.then(|| Silence {
                     host: key.clone(),
+                    class,
                     since: h.baseline,
                     heard: h.heard,
                     started,
@@ -214,8 +287,84 @@ mod tests {
         }
     }
 
-    fn keys(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| (*s).to_owned()).collect()
+    fn keys(v: &[&str]) -> Vec<(String, Class)> {
+        v.iter().map(|s| ((*s).to_owned(), Class::Server)).collect()
+    }
+
+    const DAY: Ticks = crate::time::TICKS_PER_DAY;
+
+    fn client(key: &str) -> Vec<(String, Class)> {
+        vec![(key.to_owned(), Class::Client)]
+    }
+
+    #[test]
+    fn a_client_is_absent_after_its_own_threshold_and_warns_by_class() {
+        let mut d = Deadman::new(15 * M, 2 * DAY);
+        d.watch(&client("lap"), 0);
+        assert!(d.due(2 * DAY, 0).is_empty());
+        let s = d.due(2 * DAY + 1, 0);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].class, Class::Client);
+        d.silence("lap", Class::Client);
+        assert!(d.silent("lap"));
+        assert!(d.due(10 * DAY, 0).is_empty());
+        // The next fresh heartbeat ends it and keeps the class.
+        d.heartbeat("lap", 10 * DAY, &beat(true, 10 * DAY, false));
+        assert!(!d.silent("lap"));
+        assert_eq!(d.class("lap"), Some(Class::Client));
+        assert!(d.due(10 * DAY + 20 * M, 0).is_empty());
+    }
+
+    #[test]
+    fn a_promotion_runs_from_the_last_fresh_heartbeat_and_escalates_an_open_absence() {
+        let mut d = Deadman::new(15 * M, DAY);
+        d.watch(&client("lap"), 0);
+        d.heartbeat("lap", M, &beat(true, M, false));
+        // Promoted an hour later, never absent: due on the server deadline
+        // from the last fresh heartbeat.
+        assert!(d.changed(&keys(&["lap"])));
+        d.watch(&keys(&["lap"]), TICKS_PER_HOUR);
+        let s = d.due(TICKS_PER_HOUR, 0);
+        assert_eq!(
+            (s[0].class, s[0].since, s[0].heard),
+            (Class::Server, M, true)
+        );
+
+        // An absence open, then promoted: a critical silence at once.
+        let mut d = Deadman::new(15 * M, DAY);
+        d.watch(&client("lap"), 0);
+        d.silence("lap", Class::Client);
+        let promoted: HashMap<String, Class> = [("lap".to_owned(), Class::Server)].into();
+        let s = d.due_with(2 * DAY, 0, Some(&promoted));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].class, Class::Server);
+        d.silence("lap", Class::Server);
+        assert!(d.due_with(3 * DAY, 0, Some(&promoted)).is_empty());
+        // The watch then fails to store and the config is reverted: the
+        // same watch is stored again, so the episode reads as an absence and
+        // a later promotion escalates again.
+        assert!(d.changed(&client("lap")));
+        d.watch(&client("lap"), 3 * DAY);
+        assert!(!d.changed(&client("lap")));
+        d.watch(&keys(&["lap"]), 4 * DAY);
+        assert_eq!(d.due(4 * DAY, 0)[0].class, Class::Server);
+    }
+
+    #[test]
+    fn a_downgrade_keeps_an_open_silence_open_as_an_absence() {
+        let mut d = Deadman::new(15 * M, DAY);
+        d.watch(&keys(&["srv"]), 0);
+        d.silence("srv", Class::Server);
+        d.watch(&client("srv"), 30 * DAY);
+        assert!(d.silent("srv"));
+        assert!(d.due(50 * DAY, 0).is_empty());
+        // Retained hosts settle by an override class before the watch:
+        // a server overdue by minutes is not silent as a client.
+        let mut d = Deadman::new(15 * M, DAY);
+        d.watch(&keys(&["srv"]), 0);
+        let demoted: HashMap<String, Class> = [("srv".to_owned(), Class::Client)].into();
+        assert!(d.due_with(20 * M, 0, Some(&demoted)).is_empty());
+        assert_eq!(d.due(20 * M, 0).len(), 1);
     }
 
     #[test]
@@ -233,7 +382,7 @@ mod tests {
 
     #[test]
     fn the_threshold_is_configured() {
-        let mut d = Deadman::new(20 * M);
+        let mut d = Deadman::new(20 * M, DAY);
         d.watch(&keys(&["qa"]), 0);
         assert!(d.due(20 * M, 0).is_empty());
         assert_eq!(d.due(20 * M + 1, 0).len(), 1);
@@ -298,7 +447,7 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].host, "qa");
         assert!(due[0].heard);
-        d.silence("qa");
+        d.silence("qa", Class::Server);
         d.watch(&keys(&["srv002"]), 86 * M);
         d.watch(&keys(&["qa", "srv002"]), 87 * M);
         assert!(!d.silent("qa"));
@@ -328,7 +477,7 @@ mod tests {
         let s = d.due(84 * M, 0);
         assert_eq!(s.len(), 1);
         // The next fresh heartbeat resets the baseline to the clock.
-        d.silence("qa");
+        d.silence("qa", Class::Server);
         d.heartbeat("qa", 85 * M, &beat(true, 85 * M, false));
         assert!(d.due(100 * M, 0).is_empty());
         assert_eq!(d.due(100 * M + 1, 0).len(), 1);

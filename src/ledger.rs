@@ -63,11 +63,12 @@ use crate::{
     digest::{Look, Recent},
     journal::{AppendError, Journal},
     publish::{self, Outbox, Replayed},
+    record::Quiet,
     record::{
         Dedup, Detail, Digest, Frame, Key, Outcome, Post, Principal, Record, Verdict, What,
         unreadable_report,
     },
-    rules::{self, Kind, StateFinding},
+    rules::{self, Class, Kind, StateFinding},
     storage::Storage,
     time::Ticks,
     timing::Timing,
@@ -249,6 +250,14 @@ pub(crate) struct Index {
     identity: Option<[u8; 16]>,
     /// What the daily digest counts.
     recent: Recent,
+    /// Each client's open quiet episodes: the live keys of the warning
+    /// state rules its current heartbeats opened and none has yet shown
+    /// over, so each is counted once per opening (`reference/requirements.md`,
+    /// point 17). Built only from the stored `opened` and `ended` of client
+    /// posts, and dropped for a host a committed watch does not hold as a
+    /// client, so a count is once per opening within one continuous client
+    /// period.
+    quiet: HashMap<String, Vec<What>>,
 }
 
 /// What "queue growing" compares, and the state a digest shows.
@@ -263,6 +272,9 @@ struct Current {
 pub(crate) struct HostView {
     pub(crate) name: String,
     pub(crate) defender: Defender,
+    /// Its pinned class. Posts are judged by the class the committed watch
+    /// holds, which startup stores from this.
+    pub(crate) class: Class,
 }
 
 /// A post, decided: a retry's earlier answer, or a record to commit with
@@ -270,7 +282,7 @@ pub(crate) struct HostView {
 /// inputs.
 enum Decision {
     Retry(Answer),
-    Commit(Post, Vec<Key>, Box<Gaps>),
+    Commit(Box<Post>, Vec<Key>, Box<Gaps>),
 }
 
 /// What a post brings to the collection-gap holds ([`crate::dedup`]):
@@ -304,10 +316,11 @@ impl Index {
             ipban: HashMap::new(),
             unreadable: HashMap::new(),
             current: HashMap::new(),
-            deadman: Deadman::new(timing.silent_after),
+            deadman: Deadman::new(timing.silent_after, timing.absent_after),
             windows: Windows::new(timing.dedup_window, timing.gap_grace),
             identity: None,
             recent: Recent::new(timing.digest_at),
+            quiet: HashMap::new(),
         }
     }
 
@@ -323,7 +336,63 @@ impl Index {
     /// nothing. The writer runs it before appending, replay before folding,
     /// so the one check decides both. Only the dedup decisions can fail it.
     fn check(&self, frame: &Frame) -> Result<Delta, ReplayError> {
+        self.check_class(frame)
+            .map_err(|reason| ReplayError::for_frame(frame, None, reason))?;
         self.windows.transition(frame)
+    }
+
+    /// A post is judged by the class the committed watch holds for its
+    /// host, and a client post's quiet episodes move only as the index
+    /// allows: none but on a fresh heartbeat that became current, an ending
+    /// only of an open episode, an opening only of a warning finding the
+    /// post holds and not already open.
+    fn check_class(&self, frame: &Frame) -> Result<(), &'static str> {
+        let Record::Post(p) = &frame.record else {
+            return Ok(());
+        };
+        let class = self.deadman.class(&p.host).unwrap_or(Class::Server);
+        if p.class() != class {
+            return Err("post class differs from the watched class");
+        }
+        let Some(q) = &p.client else {
+            return Ok(());
+        };
+        let findings = match &p.outcome {
+            Outcome::Accepted {
+                detail:
+                    Detail::Heartbeat {
+                        current: true,
+                        findings,
+                        ..
+                    },
+                ..
+            } => findings,
+            _ if q.ended.is_empty() && q.opened.is_empty() => return Ok(()),
+            _ => return Err("quiet episodes moved by a post that is no current heartbeat"),
+        };
+        // Each list as the record decoder accepts it: no key twice.
+        for list in [&q.ended, &q.opened] {
+            if list.iter().enumerate().any(|(i, w)| list[..i].contains(w)) {
+                return Err("quiet episode listed twice");
+            }
+        }
+        let open = self.quiet.get(&p.host);
+        let is_open = |w: &What| open.is_some_and(|o| o.contains(w));
+        if !q.ended.iter().all(is_open) {
+            return Err("quiet episode ended that was not open");
+        }
+        for w in &q.opened {
+            if is_open(w) && !q.ended.contains(w) {
+                return Err("quiet episode opened that was open");
+            }
+            let held = findings
+                .iter()
+                .any(|f| rules::quieted(Class::Client, f.rule().severity()) && f.what(true) == *w);
+            if !held {
+                return Err("quiet episode opened without its finding");
+            }
+        }
+        Ok(())
     }
 
     /// Takes in a frame [`Self::check`] passed, with the delta it returned
@@ -341,11 +410,14 @@ impl Index {
                 // follows normal R5 settlement and expires unless a later
                 // sample proves recovery while it is open. Other live
                 // rules can recover from the first sample alone.
-                self.current.retain(|host, _| hosts.contains(host));
+                self.current
+                    .retain(|host, _| hosts.iter().any(|(k, _)| k == host));
+                self.quiet
+                    .retain(|host, _| hosts.iter().any(|(k, c)| k == host && *c == Class::Client));
                 return;
             }
             Record::Silence(s) => {
-                self.deadman.silence(&s.host);
+                self.deadman.silence(&s.host, s.class);
                 return;
             }
             Record::Identity(id) => {
@@ -363,6 +435,7 @@ impl Index {
         // first-copy and id-reuse decisions. The live path computes this same
         // answer before commit, and `answer` is pure, so the two agree.
         self.bodies.entry(body_key).or_insert_with(|| answer(p));
+        self.fold_quiet(p);
         match &p.outcome {
             Outcome::Refused(_) => {}
             Outcome::Accepted {
@@ -427,6 +500,18 @@ impl Index {
                     Detail::Heartbeat { .. } => {}
                 }
             }
+        }
+    }
+
+    /// Moves a client post's quiet episodes as stored: those it ended,
+    /// then those it opened.
+    fn fold_quiet(&mut self, p: &Post) {
+        if let Some(q) = &p.client
+            && !(q.ended.is_empty() && q.opened.is_empty())
+        {
+            let open = self.quiet.entry(p.host.clone()).or_default();
+            open.retain(|w| !q.ended.contains(w));
+            open.extend(q.opened.iter().cloned());
         }
     }
 
@@ -535,6 +620,8 @@ impl Index {
                 if let Detail::Events(verdicts) = &detail {
                     gaps.held = held_reports(&host, verdicts, &body);
                 }
+                let client = (self.deadman.class(&host) == Some(Class::Client))
+                    .then(|| self.quiet(&host, &detail, a.sample.as_ref(), arrival));
                 let id = a.id;
                 let post = Post {
                     host,
@@ -547,18 +634,69 @@ impl Index {
                         detail,
                     },
                     body,
+                    client,
                 };
-                return Decision::Commit(post, closing, Box::new(gaps));
+                return Decision::Commit(Box::new(post), closing, Box::new(gaps));
             }
         };
+        let client = (self.deadman.class(&host) == Some(Class::Client)).then(Quiet::default);
         let post = Post {
             host,
             endpoint,
             digest,
             outcome,
             body,
+            client,
         };
-        Decision::Commit(post, Vec::new(), Box::default())
+        Decision::Commit(Box::new(post), Vec::new(), Box::default())
+    }
+
+    /// A client post's quiet episodes: for a heartbeat that became current,
+    /// the open ones its sample shows over (the same positive evidence that
+    /// ends an alerted rule's episode, [`rules::recovered`]), then each
+    /// warning finding (after the fill raise, so a reading held critical is
+    /// not one) whose live key is not open after those. Nothing for any
+    /// other post: a non-current heartbeat's warnings are neither alerted
+    /// nor counted.
+    fn quiet(
+        &self,
+        host: &str,
+        detail: &Detail,
+        sample: Option<&rules::Sample>,
+        arrival: Ticks,
+    ) -> Quiet {
+        let (
+            Detail::Heartbeat {
+                current: true,
+                findings,
+                ..
+            },
+            Some(sample),
+        ) = (detail, sample)
+        else {
+            return Quiet::default();
+        };
+        let open = self.quiet.get(host);
+        let has_queue_baseline = self.current_at(host, arrival).is_some();
+        // A repeated pool guid can list one resource twice; each key once.
+        let mut ended: Vec<What> = Vec::new();
+        for w in rules::recovered(sample, findings, has_queue_baseline) {
+            if open.is_some_and(|o| o.contains(&w)) && !ended.contains(&w) {
+                ended.push(w);
+            }
+        }
+        let mut opened: Vec<What> = Vec::new();
+        for f in findings {
+            let what = f.what(true);
+            let still_open = open.is_some_and(|o| o.contains(&what)) && !ended.contains(&what);
+            if rules::quieted(Class::Client, f.rule().severity())
+                && !still_open
+                && !opened.contains(&what)
+            {
+                opened.push(what);
+            }
+        }
+        Quiet { ended, opened }
     }
 
     /// A heartbeat's freshness (only the first copy under an id,
@@ -771,6 +909,11 @@ pub(crate) struct Writer {
     /// kvakk's clock, read for every arrival: [`crate::time::now`], or a
     /// test's own.
     clock: Box<dyn FnMut() -> Ticks + Send>,
+    /// While startup settles the old watch before storing a changed one:
+    /// the configured classes, by which retained hosts are judged (their
+    /// silences and the digest's class), so neither contradicts the watch
+    /// about to be stored. Removed hosts keep their stored class.
+    settling_as: Option<HashMap<String, Class>>,
 }
 
 /// What the writer shares with the rest of kvakk.
@@ -822,6 +965,7 @@ impl Writer {
             oversized_digest_slots: BTreeSet::new(),
             retained,
             clock,
+            settling_as: None,
         }
     }
 
@@ -899,18 +1043,29 @@ impl Writer {
                     .collect(),
             );
         }
-        let mut keys: Vec<String> = self.hosts.keys().cloned().collect();
-        keys.sort();
+        let mut keys: Vec<(String, Class)> = self
+            .hosts
+            .iter()
+            .map(|(k, h)| (k.clone(), h.class))
+            .collect();
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
         if self.index.deadman.changed(&keys) {
             // Settle at the arrival of the replacement, while the old
-            // watch can still record a silence due during downtime.
-            let arrival = self
-                .settle()
-                .ok_or("cannot settle the old watch before storing the new one")?;
+            // watch can still record a silence due during downtime:
+            // retained hosts by their new class, removed ones by their
+            // stored class.
+            self.settling_as = Some(keys.iter().cloned().collect());
+            let settled = self.settle();
+            self.settling_as = None;
+            let arrival =
+                settled.ok_or("cannot settle the old watch before storing the new one")?;
             let previous: HashSet<String> =
                 self.index.recent.watched().map(str::to_owned).collect();
             let previous_count = previous.len();
-            let added_count = keys.iter().filter(|host| !previous.contains(*host)).count();
+            let added_count = keys
+                .iter()
+                .filter(|(host, _)| !previous.contains(host))
+                .count();
             let removed = self.index.deadman.removed_hosts(&keys);
             let removed_count = removed.len();
             let silent_removed = removed
@@ -984,7 +1139,10 @@ impl Writer {
         let mut digested = false;
         loop {
             let arrival = (self.clock)();
-            let due = self.index.deadman.due(arrival, self.started);
+            let due = self
+                .index
+                .deadman
+                .due_with(arrival, self.started, self.settling_as.as_ref());
             if due.is_empty() {
                 // Holds whose grace ended page before anything new is
                 // decided: a late heartbeat then finds the gap paged and
@@ -1083,6 +1241,12 @@ impl Writer {
     fn digest(&self, slot: Ticks, skipped: u32, arrival: Ticks) -> (Digest, u64) {
         let hosts = self.index.recent.hosts(slot, |k| Look {
             name: self.display_name(k).to_owned(),
+            class: self
+                .settling_as
+                .as_ref()
+                .and_then(|c| c.get(k).copied())
+                .or_else(|| self.index.deadman.class(k))
+                .unwrap_or(Class::Server),
             silent: self.index.deadman.silent(k),
             // The state shown is the last heartbeat that became current.
             // After the host's clock steps back, its later fresh heartbeats
@@ -1180,7 +1344,7 @@ impl Writer {
             Decision::Retry(answer) => answer,
             Decision::Commit(post, closing, gaps) => {
                 let answer = answer(&post);
-                match self.commit_with(Record::Post(post), arrival, &closing, &gaps) {
+                match self.commit_with(Record::Post(*post), arrival, &closing, &gaps) {
                     Ok(frame) => {
                         self.publish(&frame);
                         answer
@@ -1719,6 +1883,7 @@ mod tests {
             HostView {
                 name: "QA".to_owned(),
                 defender: Defender::Present { tamper: false },
+                class: Class::Server,
             },
         )]);
         let mut w = at_noon(journal, index, hosts, Replayed::default());
@@ -2086,8 +2251,12 @@ mod tests {
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
         let mut w = timed(&d, timing, &clock);
         assert!(
-            w.commit(Record::Watch(vec!["qa".to_owned()]), noon(), &[])
-                .is_ok()
+            w.commit(
+                Record::Watch(vec![("qa".to_owned(), Class::Server)]),
+                noon(),
+                &[]
+            )
+            .is_ok()
         );
         let channel = crate::contract::channels::DEFENDER_CHANNEL;
         let body = format!(
@@ -2607,8 +2776,12 @@ mod tests {
         );
         let watched = noon() - 20 * TICKS_PER_MINUTE;
         assert!(
-            w.commit(Record::Watch(vec!["qa".to_owned()]), watched, &[])
-                .is_ok()
+            w.commit(
+                Record::Watch(vec![("qa".to_owned(), Class::Server)]),
+                watched,
+                &[]
+            )
+            .is_ok()
         );
         let end = w.journal.end();
         w.journal.refuse_next = Some(libc::EDQUOT);
@@ -2679,6 +2852,7 @@ mod tests {
             HostView {
                 name: "QA".to_owned(),
                 defender: Defender::Absent,
+                class: Class::Server,
             },
         )]);
         (at_noon(journal, index, hosts, Replayed::default()), d)
@@ -2689,8 +2863,12 @@ mod tests {
         let (mut w, d) = server_01_writer("ledger-deadman");
         let watched = noon() - 20 * TICKS_PER_MINUTE;
         assert!(
-            w.commit(Record::Watch(vec!["qa".to_owned()]), watched, &[])
-                .is_ok()
+            w.commit(
+                Record::Watch(vec![("qa".to_owned(), Class::Server)]),
+                watched,
+                &[]
+            )
+            .is_ok()
         );
         send(&mut w, Endpoint::Heartbeat, &hb("b1", &now_text(0), 0));
         send(&mut w, Endpoint::Heartbeat, &hb("b2", &now_text(0), 0));
@@ -2727,8 +2905,12 @@ mod tests {
         let (mut w, _d) = server_01_writer("ledger-deadman-poison");
         let watched = noon() - 20 * TICKS_PER_MINUTE;
         assert!(
-            w.commit(Record::Watch(vec!["qa".to_owned()]), watched, &[])
-                .is_ok()
+            w.commit(
+                Record::Watch(vec![("qa".to_owned(), Class::Server)]),
+                watched,
+                &[]
+            )
+            .is_ok()
         );
         w.health.poisoned.store(true, Ordering::Relaxed);
         assert_eq!(
@@ -2788,6 +2970,7 @@ mod tests {
             HostView {
                 name: "QA".to_owned(),
                 defender: Defender::Absent,
+                class: Class::Server,
             },
         )]);
         let mut w = at_noon(journal, index, hosts, kept.finish());
@@ -2836,6 +3019,142 @@ mod tests {
         assert!(out[2].p.message.contains("(LogonType 3)"), "{:?}", out[2].p);
     }
 
+    /// A writer at `d` for "qa" pinned as `class`, reading `clock`.
+    fn pinned(
+        d: &std::path::Path,
+        class: Class,
+        clock: &Arc<std::sync::atomic::AtomicI64>,
+    ) -> Writer {
+        let mut w = timed(d, crate::timing::DEFAULT, clock);
+        w.hosts = HashMap::from([(
+            "qa".to_owned(),
+            HostView {
+                name: "QA".to_owned(),
+                defender: Defender::Absent,
+                class,
+            },
+        )]);
+        w
+    }
+
+    fn client_hb(id: &str, sent: Ticks, rejected: u32) -> String {
+        format!(
+            r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":{rejected}}}"#,
+            crate::time::rfc3339(sent)
+        )
+    }
+
+    #[test]
+    fn a_client_counts_its_warnings_and_notices_and_alerts_critical() {
+        let d = dir("ledger-client-filter");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pinned(&d, Class::Client, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        let asr = format!(
+            r#"{{"id":"a","host":"qa","sent":"2026-12-10T20:14:05Z","sender":"s","events":[{{"channel":"{}","provider":"{}","id":1121,"record":7,"time":"2026-12-10T20:14:03Z","level":3,"fields":[]}}]}}"#,
+            crate::contract::channels::DEFENDER_CHANNEL,
+            crate::contract::channels::DEFENDER_PROVIDER
+        );
+        assert!(matches!(
+            send(&mut w, Endpoint::Events, &asr),
+            Answer::Stored { .. }
+        ));
+        assert!(matches!(
+            send(&mut w, Endpoint::Events, &ev("c", &[1])),
+            Answer::Stored { .. }
+        ));
+        // rejected 1 twice: one opening; 0 ends it; 1 again opens again.
+        for (i, rejected) in [1, 1, 0, 1].into_iter().enumerate() {
+            let now = noon() + Ticks::try_from(i).expect("i") * TICKS_PER_MINUTE;
+            clock.store(now, Ordering::Relaxed);
+            let body = client_hb(&format!("h{i}"), now, rejected);
+            assert!(matches!(
+                send(&mut w, Endpoint::Heartbeat, &body),
+                Answer::Stored { .. }
+            ));
+        }
+        drop(w);
+        let f = frames(&d);
+        let alerts: Vec<(rules::Severity, String)> = f
+            .iter()
+            .flat_map(crate::text::alerts)
+            .map(|a| (a.severity, a.text))
+            .collect();
+        // Only the critical event alerts: the ASR block and `rejected` are
+        // counted.
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].0, rules::Severity::Critical);
+        let opened: Vec<usize> = f
+            .iter()
+            .filter_map(|fr| match &fr.record {
+                Record::Post(p) => p.client.as_ref().map(|q| q.opened.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opened, vec![0, 0, 1, 0, 0, 1]);
+        // Replay rebuilds the same episodes and the digest's counts.
+        let w = pinned(&d, Class::Client, &clock);
+        assert_eq!(w.index.quiet["qa"].len(), 1);
+        let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
+        let (digest, _) = w.digest(slot, 0, slot);
+        let h = &digest.hosts[0];
+        assert_eq!(h.class, Class::Client);
+        assert_eq!(h.quieted, vec![(Kind::AsrBlock, 1)]);
+        assert_eq!(h.openings, vec![(rules::StateRule::Rejected, 2)]);
+        // `ev` writes a provider kvakk does not know: critical either way.
+        assert_eq!(h.events, vec![(Kind::Unrecognised, 1)]);
+    }
+
+    #[test]
+    fn a_client_goes_absent_and_a_promotion_escalates_with_one_back() {
+        let d = dir("ledger-client-absence");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pinned(&d, Class::Client, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        // Hours of quiet are nothing for a client.
+        clock.store(noon() + 3 * crate::time::TICKS_PER_HOUR, Ordering::Relaxed);
+        assert!(w.settle().is_some());
+        let later = noon() + 15 * TICKS_PER_DAY;
+        clock.store(later, Ordering::Relaxed);
+        assert!(w.settle().is_some());
+        drop(w);
+        // Promoted at the next start: the absence escalates to a silence.
+        let mut w = pinned(&d, Class::Server, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        let body = client_hb("back", later, 0);
+        assert!(matches!(
+            send(&mut w, Endpoint::Heartbeat, &body),
+            Answer::Stored { .. }
+        ));
+        drop(w);
+        let f = frames(&d);
+        let silences: Vec<Class> = f
+            .iter()
+            .filter_map(|fr| match &fr.record {
+                Record::Silence(s) => Some(s.class),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(silences, vec![Class::Client, Class::Server]);
+        let alerts: Vec<rules::Severity> = f
+            .iter()
+            .flat_map(crate::text::alerts)
+            .map(|a| a.severity)
+            .collect();
+        assert_eq!(
+            alerts,
+            vec![
+                rules::Severity::Warning,
+                rules::Severity::Critical,
+                rules::Severity::Info
+            ]
+        );
+        assert!(matches!(
+            &f.last().expect("frame").record,
+            Record::Post(p) if p.client.is_none()
+        ));
+    }
+
     #[test]
     fn startup_settles_the_old_watch_before_storing_its_replacement() {
         let (mut w, d) = server_01_writer("ledger-digest");
@@ -2845,8 +3164,12 @@ mod tests {
         let then = now - 2 * TICKS_PER_DAY;
         assert!(w.commit(Record::Identity([1; 16]), then, &[]).is_ok());
         assert!(
-            w.commit(Record::Watch(vec!["old".to_owned()]), then, &[])
-                .is_ok()
+            w.commit(
+                Record::Watch(vec![("old".to_owned(), Class::Server)]),
+                then,
+                &[]
+            )
+            .is_ok()
         );
         w.start(|| Ok([1; 16])).expect("start");
         w.settle();
@@ -2863,7 +3186,9 @@ mod tests {
         let pubs = publish::render(&f[3], &[0; 16], &|k: &str| k.to_owned());
         assert_eq!(pubs.len(), 2);
         assert!(pubs[0].title.ends_with(": old"), "{}", pubs[0].title);
-        assert!(matches!(&f[4].record, Record::Watch(keys) if keys.len() == 1 && keys[0] == "qa"));
+        assert!(
+            matches!(&f[4].record, Record::Watch(keys) if keys.len() == 1 && keys[0].0 == "qa")
+        );
         let w = reopen(&d);
         let (digest, _) = w.digest(dg.slot, 0, now);
         assert_eq!(digest.hosts.len(), 1);
@@ -2876,8 +3201,12 @@ mod tests {
         let now = w.started;
         assert!(w.commit(Record::Identity([1; 16]), now, &[]).is_ok());
         assert!(
-            w.commit(Record::Watch(vec!["old".to_owned()]), now, &[])
-                .is_ok()
+            w.commit(
+                Record::Watch(vec![("old".to_owned(), Class::Server)]),
+                now,
+                &[]
+            )
+            .is_ok()
         );
         w.health.poisoned.store(true, Ordering::Relaxed);
         assert_eq!(
@@ -2928,7 +3257,10 @@ mod tests {
         // than the digest's fixed fields need. A large set of valid host
         // keys can hit the same append guard at much higher fixture cost.
         let key = "x".repeat(crate::journal::MAX_PAYLOAD as usize - 64);
-        assert!(w.commit(Record::Watch(vec![key]), refused - 1, &[]).is_ok());
+        assert!(
+            w.commit(Record::Watch(vec![(key, Class::Server)]), refused - 1, &[])
+                .is_ok()
+        );
         clock.store(refused, Ordering::Relaxed);
         w.unauthorized.note();
         let end = w.journal.end();
@@ -2998,6 +3330,7 @@ mod tests {
             HostView {
                 name: "QA".to_owned(),
                 defender: Defender::Absent,
+                class: Class::Server,
             },
         )]);
         let read = Arc::clone(&clock);

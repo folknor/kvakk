@@ -19,6 +19,17 @@ All notable changes to kvakk are recorded here. The format follows
 - The reference Linux reporter in `reporters/linux/`: a ZED hook and a
   smartd hook that queue each event durably and send it at once, and a
   5-minute heartbeat with the host's pools and watched filesystems.
+- Client hosts: `class = "client"` on a `[[host]]` (the default stays
+  `server`). A client's critical alerts page as before; its warnings and
+  notices (logons, ASR blocks, firewall changes, stale signatures, a
+  growing queue and the like) are counted in the digest instead, each
+  warning state rule once per opening. A client has no 15-minute
+  dead-man: going without a fresh heartbeat for the new `[timing]
+  absent_after_days` (default 14) warns once, and the next fresh
+  heartbeat says "back". Pinning a client as a server starts the server
+  deadline from its last fresh heartbeat, and an open absence then pages
+  at critical. New record tags 14 to 17; stores written before read as
+  all servers.
 
 ### Changed
 

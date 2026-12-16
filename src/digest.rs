@@ -21,10 +21,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
+    record::What,
     record::{
         Clear, Detail, Frame, GapRow, HostDigest, Outcome, Principal, Record, StaffRow, Verdict,
     },
-    rules::{self, Disposition, Kind, StateFinding},
+    rules::{self, Class, Disposition, Kind, StateFinding, StateRule},
     time::{TICKS_PER_DAY as DAY, Ticks},
 };
 
@@ -60,6 +61,8 @@ pub(crate) struct Look {
     /// Its configured display name, or its stored key if no longer
     /// configured. Orders the hosts and so the clear allocation.
     pub(crate) name: String,
+    /// The class it is judged by now.
+    pub(crate) class: Class,
     pub(crate) silent: bool,
     /// Its current heartbeat's findings, if one is current.
     pub(crate) state: Option<Vec<StateFinding>>,
@@ -119,6 +122,10 @@ struct HostRecent {
 #[derive(Default)]
 struct Window {
     counts: BTreeMap<u8, u64>,
+    /// Events of alerting kinds the client filter counted, by kind code.
+    quieted: BTreeMap<u8, u64>,
+    /// Warning state rules a client's heartbeats opened, by rule code.
+    openings: BTreeMap<u8, u64>,
     clears: Vec<Clear>,
     /// Per staff account (the stored config entry): logons, reconnects.
     staff: BTreeMap<String, (u64, u64)>,
@@ -152,6 +159,37 @@ impl Window {
         let (logons, reconnects) = self.staff.entry(account.to_owned()).or_default();
         let n = if reconnect { reconnects } else { logons };
         *n = n.saturating_add(1);
+    }
+
+    /// Each warning state rule a client heartbeat opened, once.
+    fn openings(&mut self, opened: &[What]) {
+        for w in opened {
+            if let What::State { rule, .. } | What::Resource { rule, .. } = w {
+                let n = self.openings.entry(rule.code()).or_default();
+                *n = n.saturating_add(1);
+            }
+        }
+    }
+
+    /// Holds a heartbeat resolved in time: a brief gap each.
+    fn brief_gaps(&mut self, resolved: &[crate::record::Resolved]) {
+        for r in resolved {
+            let Some(channel) = r.key.what().unreadable_channel() else {
+                continue;
+            };
+            let channel: String = channel.chars().take(KEPT).collect();
+            let room = self.gaps.len() < GAPS_MAX;
+            match self.gaps.get_mut(&channel) {
+                Some((n, longest)) => {
+                    *n = n.saturating_add(1);
+                    *longest = (*longest).max(r.after);
+                }
+                None if room => {
+                    self.gaps.insert(channel, (1, r.after));
+                }
+                None => self.more_gaps = self.more_gaps.saturating_add(1),
+            }
+        }
     }
 
     // Keep the earliest details, with commit order breaking arrival ties.
@@ -197,7 +235,7 @@ impl Recent {
         match &frame.record {
             Record::Watch(hosts) => {
                 let mut previous = std::mem::take(&mut self.hosts);
-                for key in hosts {
+                for (key, _) in hosts {
                     self.hosts
                         .entry(key.clone())
                         .or_insert_with(|| previous.remove(key).unwrap_or_default());
@@ -238,26 +276,19 @@ impl Recent {
                 let Some(h) = self.hosts.get_mut(&p.host) else {
                     return;
                 };
+                let class = p.class();
+                let slot = latest_slot(at, self.at);
+                if let Some(q) = &p.client
+                    && !q.opened.is_empty()
+                {
+                    h.windows.entry(slot).or_default().openings(&q.opened);
+                }
                 // Holds a heartbeat resolved in time: a brief gap each.
                 if !frame.dedup.resolved.is_empty() {
-                    let window = h.windows.entry(latest_slot(at, self.at)).or_default();
-                    for r in &frame.dedup.resolved {
-                        let Some(channel) = r.key.what().unreadable_channel() else {
-                            continue;
-                        };
-                        let channel: String = channel.chars().take(KEPT).collect();
-                        let room = window.gaps.len() < GAPS_MAX;
-                        match window.gaps.get_mut(&channel) {
-                            Some((n, longest)) => {
-                                *n = n.saturating_add(1);
-                                *longest = (*longest).max(r.after);
-                            }
-                            None if room => {
-                                window.gaps.insert(channel, (1, r.after));
-                            }
-                            None => window.more_gaps = window.more_gaps.saturating_add(1),
-                        }
-                    }
+                    h.windows
+                        .entry(slot)
+                        .or_default()
+                        .brief_gaps(&frame.dedup.resolved);
                 }
                 match detail {
                     Detail::Heartbeat { fresh: true, .. } => h.last_fresh = Some(at),
@@ -271,7 +302,13 @@ impl Recent {
                                 continue;
                             }
                             let window = h.windows.entry(start).or_default();
-                            window.count(e.kind);
+                            match e.kind.disposition() {
+                                Disposition::Alert(severity) if rules::quieted(class, severity) => {
+                                    let n = window.quieted.entry(e.kind.code()).or_default();
+                                    *n = n.saturating_add(1);
+                                }
+                                _ => window.count(e.kind),
+                            }
                             if e.kind == Kind::StaffLogon
                                 && let Some(account) = &e.threat
                             {
@@ -346,7 +383,7 @@ impl Recent {
         watched
             .into_iter()
             .map(|(l, k)| {
-                let host = self.host(k, slot, l.silent, l.state, room);
+                let host = self.host(k, slot, &l, room);
                 room -= host.clears.len();
                 host
             })
@@ -355,14 +392,7 @@ impl Recent {
 
     /// One host's part of the digest for a scheduled `slot`. `clear_room`
     /// is the remaining allowance across the digest.
-    fn host(
-        &self,
-        host: &str,
-        slot: Ticks,
-        silent: bool,
-        state: Option<Vec<StateFinding>>,
-        clear_room: usize,
-    ) -> HostDigest {
+    fn host(&self, host: &str, slot: Ticks, look: &Look, clear_room: usize) -> HostDigest {
         let h = self.hosts.get(host);
         let window = h.and_then(|h| h.windows.get(&previous_slot(slot)));
         let counts = window
@@ -395,9 +425,20 @@ impl Recent {
             .collect();
         HostDigest {
             host: host.to_owned(),
+            class: look.class,
+            quieted: window
+                .into_iter()
+                .flat_map(|w| &w.quieted)
+                .filter_map(|(&code, &v)| Some((Kind::from_code(code)?, n(v))))
+                .collect(),
+            openings: window
+                .into_iter()
+                .flat_map(|w| &w.openings)
+                .filter_map(|(&code, &v)| Some((StateRule::from_code(code)?, n(v))))
+                .collect(),
             last_fresh: h.and_then(|h| h.last_fresh),
-            silent,
-            state,
+            silent: look.silent,
+            state: look.state.clone(),
             events: counts,
             clears,
             more_clears: n(more),
@@ -452,6 +493,20 @@ mod tests {
     use crate::time::TICKS_PER_HOUR;
 
     const H: Ticks = TICKS_PER_HOUR;
+
+    /// A server with nothing looked up.
+    fn look() -> Look {
+        Look {
+            name: String::new(),
+            class: Class::Server,
+            silent: false,
+            state: None,
+        }
+    }
+
+    fn servers(v: &[&str]) -> Vec<(String, Class)> {
+        v.iter().map(|s| ((*s).to_owned(), Class::Server)).collect()
+    }
 
     /// The latest slot on the default schedule.
     fn latest_slot(t: Ticks) -> Ticks {
@@ -571,7 +626,7 @@ mod tests {
         r.apply(&Frame {
             seq: 0,
             arrival: 0,
-            record: Record::Watch(vec!["qa".to_owned()]),
+            record: Record::Watch(servers(&["qa"])),
             dedup: Dedup::default(),
         });
         r.apply(&Frame {
@@ -596,10 +651,11 @@ mod tests {
                     ]),
                 },
                 body: b"{}".to_vec(),
+                client: None,
             }),
             dedup: Dedup::default(),
         });
-        let report = r.host("qa", AT, false, None, CLEARS_MAX);
+        let report = r.host("qa", AT, &look(), CLEARS_MAX);
         assert_eq!(
             report.events,
             vec![
@@ -632,7 +688,7 @@ mod tests {
         r.apply(&Frame {
             seq: 0,
             arrival: 0,
-            record: Record::Watch(vec!["srv002".to_owned()]),
+            record: Record::Watch(servers(&["srv002"])),
             dedup: Dedup::default(),
         });
         r.apply(&Frame {
@@ -654,10 +710,11 @@ mod tests {
                     ]),
                 },
                 body: b"{}".to_vec(),
+                client: None,
             }),
             dedup: Dedup::default(),
         });
-        let report = r.host("srv002", AT, false, None, CLEARS_MAX);
+        let report = r.host("srv002", AT, &look(), CLEARS_MAX);
         assert_eq!(report.events, vec![(Kind::StaffLogon, 4)]);
         let row = |account: &str, logons, reconnects| StaffRow {
             account: account.to_owned(),
@@ -691,7 +748,7 @@ mod tests {
             record: Record::Watch(hosts),
             dedup: Dedup::default(),
         };
-        r.apply(&watch(0, 0, vec!["qa".to_owned()]));
+        r.apply(&watch(0, 0, servers(&["qa"])));
         let frame = |seq: u64, arrival: Ticks| Frame {
             seq,
             arrival,
@@ -706,6 +763,7 @@ mod tests {
                     detail: Detail::Events(new.clone()),
                 },
                 body: body.to_vec(),
+                client: None,
             }),
             dedup: Dedup::default(),
         };
@@ -714,11 +772,11 @@ mod tests {
         }
         let starts: Vec<Ticks> = r.hosts["qa"].windows.keys().copied().collect();
         assert_eq!(starts, vec![AT, AT + DAY, AT + 2 * DAY]);
-        let report = r.host("qa", AT + DAY, false, None, CLEARS_MAX);
+        let report = r.host("qa", AT + DAY, &look(), CLEARS_MAX);
         assert_eq!(report.events, vec![(Kind::LogCleared, 1)]);
         assert_eq!(report.clears[0].arrival, 12 * H);
 
-        r.apply(&watch(5, 66 * H, vec!["qa".to_owned(), "new".to_owned()]));
+        r.apply(&watch(5, 66 * H, servers(&["qa", "new"])));
         assert_eq!(r.hosts["qa"].windows.len(), 3);
 
         // The host stops posting. A daily digest drops expired history
@@ -744,10 +802,10 @@ mod tests {
         let at = AT + 5 * DAY;
         r.apply(&frame(8, at));
         assert_eq!(r.hosts["qa"].windows[&at].clears.len(), 1);
-        r.apply(&watch(9, at, vec!["new".to_owned()]));
+        r.apply(&watch(9, at, servers(&["new"])));
         r.apply(&frame(10, at));
         assert!(!r.hosts.contains_key("qa"));
-        r.apply(&watch(11, at, vec!["qa".to_owned(), "new".to_owned()]));
+        r.apply(&watch(11, at, servers(&["qa", "new"])));
         assert!(r.hosts["qa"].windows.is_empty());
     }
 
@@ -775,13 +833,13 @@ mod tests {
             u64::try_from(CLEARS_MAX - 2).expect("test ID")
         );
 
-        let report = r.host("qa", AT + DAY, false, None, 1);
+        let report = r.host("qa", AT + DAY, &look(), 1);
         let total = u32::try_from(CLEARS_MAX + 2).expect("test count");
         assert!(report.events.contains(&(Kind::LogCleared, total)));
         assert!(report.events.contains(&(Kind::Logon, 1)));
         assert_eq!(report.clears.len(), 1);
         assert_eq!(report.more_clears, total - 1);
-        assert!(r.host("qa", AT, false, None, 1).events.is_empty());
+        assert!(r.host("qa", AT, &look(), 1).events.is_empty());
     }
 
     #[test]
@@ -811,6 +869,9 @@ mod tests {
                     unauthorized_since: 0,
                     hosts: vec![HostDigest {
                         host: "qa".to_owned(),
+                        class: Class::Server,
+                        quieted: Vec::new(),
+                        openings: Vec::new(),
                         last_fresh: None,
                         silent: false,
                         state: None,
@@ -867,8 +928,7 @@ mod tests {
         };
         let hosts = r.hosts(AT + DAY, |k| Look {
             name: name(k),
-            silent: false,
-            state: None,
+            ..look()
         });
         let order: Vec<(&str, usize)> = hosts
             .iter()

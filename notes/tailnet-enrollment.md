@@ -37,28 +37,25 @@ Rules for the IDs:
 The host-name grammar (DNS labels, 1 to 63) has landed. The rest is a
 chain and is not built on its own: each config field lands with its first
 consumer, since an accepted field that changes nothing is a config that
-lies. So `class` on `[[host]]` lands with TE-4, and `node`, optional
-tokens, `[tailnet] owner`, `forget`, `classes`, `owner_classes` and the
-class resolver land with TE-5.
-
-For the `class` half (with TE-4): a client leaves R4 only together with
-the client filter and the long-absence warning. `Writer::start` settles
-the old watch under the new config's views, so a removed or renamed
-overdue client cannot be told from a server without a stored class: carry
-class in a new appended Watch record tag (old tag 4 decodes as all-server,
-correct since every such watch was under R4); treat a class-only edit as a
-watch change (`Deadman::changed` compares keys only today); at startup
-settle retained keys by their new class and removed keys by their stored
-class. A promotion runs from the last fresh heartbeat or the watch start.
-For the resolver (with TE-5), test a node with only unmapped tags that
-matches the owner (no owner class: owner-by-OS needs an untagged node) and
-a pinned server carrying both a server and a client tag (still alerts).
+lies. `class` on `[[host]]` landed with TE-4; `node`, optional tokens,
+`[tailnet] owner`, `forget`, `classes`, `owner_classes` and the class
+resolver land with TE-5, which feeds the resolved class into the same
+watch record and filter. For the resolver, test a node with only unmapped
+tags that matches the owner (no owner class: owner-by-OS needs an
+untagged node) and a pinned server carrying both a server and a client
+tag (still alerts).
 
 ### TE-4: client class rules
 
-Which events alert and which go to the digest, "last seen" lines, the
-long-absence warning, version lag in the
-digest.
+The client rules, the long absence and the pinned class have landed.
+Residue: version lag in the digest (requirements point 19, protocol
+"Heartbeat additions"). Before building, settle with the owner or the
+spar what "as of its slot" means for a digest committed late (a stored
+version observation per fresh heartbeat and the fleet comparison stored
+on the digest, rather than a live cache read at commit), and whether
+fresh heartbeats stored before the change seed versions from their
+bodies. Each parsed component is compared on its own; a fresh heartbeat
+with an omitted or invalid component withdraws that component.
 
 ### TE-5: tailnet listener and WhoIs
 

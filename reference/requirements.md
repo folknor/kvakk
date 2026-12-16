@@ -139,15 +139,17 @@ Requirements, not design; how it's built is this project's business.
    watching. When it reports kvakk's own start, that comparison also uses
    the detection time, including on replay. Every server with a sender,
    and the watcher, is a configured host. An unknown host posting is an
-   alert, not a new host. (Client silence and enrollment over the
-   tailnet, points 16 and 17, are specified, not built.)
+   alert, not a new host. A host pinned as a client has a long absence
+   instead (point 17); enrollment over the tailnet (point 16) is
+   specified, not built.
 5. **Dedup and rate limiting**: one alert per (host, event ID, threat)
    within a window (configured, an hour by default), with a count; a
    storm (e.g. a scanner tripping ASR hundreds of times) becomes one alert
    plus a summary. The summary gives the count and stored window length.
    After a clock rollback, a counted repeat can have a timestamp earlier
    than the opening alert. Logons (point 11)
-   are the exception: every one notifies. Events counted without alerting
+   are the exception: every one notifies (on a client each is counted
+   instead, point 17). Events counted without alerting
    never open a window.
 6. **Delivery** to the owner's phone for alerts, and a **daily digest**
    (per host: last fresh heartbeat, current state, and counts of new events
@@ -188,7 +190,8 @@ Requirements, not design; how it's built is this project's business.
     private network.
 
 11. **Logons**: a push notification for every interactive logon outside
-    the exclusions below, on every host whose sender collects them:
+    the exclusions below, on every server whose sender collects them (a
+    client counts them in the digest, point 17):
     Security 4624 with logon type 2, 10 or 11 (console, RDP, cached) only;
     network logons (type 3) and failed logons (4625) are out. kvakk uses a
     single `TargetUserSid` to exclude the built-in Windows identities
@@ -264,7 +267,8 @@ decisions already stored: `digest_at`, the digest slot as `HH:MM` UTC
 default 60); `silent_after_minutes`, 12 to 1440 (point 4, default 15);
 `signatures_stale_days`, 1 to 365 (point 3, default 3);
 `gap_grace_minutes`, 0 to less than the silence threshold (point 2,
-default 10; each hold keeps the deadline it was given). The phone's
+default 10; each hold keeps the deadline it was given);
+`absent_after_days`, 1 to 365 (point 17, default 14). The phone's
 replay window is the optional `[outbox]` table (`delivery.md`, "Replay"),
 and the fill thresholds Linux storage is judged against the optional
 `[storage]` table (point 18).
@@ -272,7 +276,7 @@ and the fill thresholds Linux storage is judged against the optional
 ## Specified extensions, not yet built
 
 Everything in this section is specified and not yet built, except what
-point 18 says is built. Until a part is built, the points above and `protocol.md` outside its own "Specified
+points 15, 17 and 18 say is built. Until a part is built, the points above and `protocol.md` outside its own "Specified
 extensions, not yet built" section describe what kvakk does; each part
 becomes binding when it lands, and this marker is then removed from it.
 Where a point below qualifies an earlier one (R1, R2, R3, R4, R5, R6 and
@@ -311,7 +315,8 @@ that report to it.
     1. a pin: a `[[host]]` entry's `class` (default `server`, so every
        configuration written before keeps its meaning) fixes it whatever
        the tags say; a pinned node carrying a tag that maps to another
-       class alerts;
+       class alerts. Built: the pin, the only source while every host is
+       configured; the tags and owner sources below are not;
     2. tags: `[tailnet.classes]` maps tailnet tags, named by the
        operator, to classes; a node with several mapped tags takes the
        highest (`server` over `client`);
@@ -340,18 +345,29 @@ that report to it.
     node takes that name only by an explicit pin. A pinned host cannot be
     forgotten; unpinning it is the config edit.
 
-17. **Client rules.** On a client, what the rules decide for an event
-    or a heartbeat is filtered once, at commit: critical stays critical
-    and alerts as on a server; warning and notice become counted in the
-    digest (logons, reconnects, firewall rule churn, 5007s that weaken
-    nothing, ASR blocks, a SQL Server stop, stale signatures, `rejected`,
-    a growing queue, storage warnings), each warning state rule counted
-    once per opening; counted and stored-only decisions are unchanged.
-    Content, envelope, identity, enrollment and kvakk's own health stay
-    outside the filter. Silence: the digest gives each client's last
-    fresh heartbeat, and a client without one for `absent_after_days`
-    (in `[timing]`, 1 to 365, default 14) warns once; its next fresh
-    heartbeat ends that with a "back" message.
+17. **Client rules.** Built. On a client, what the rules decide for an
+    event or a heartbeat is filtered once, at commit: critical stays
+    critical and alerts as on a server; warning and notice become counted
+    in the digest (logons, reconnects, firewall rule churn, 5007s that
+    weaken nothing, ASR blocks, a SQL Server stop, stale signatures,
+    `rejected`, a growing queue, storage warnings), each warning state
+    rule counted once per opening; counted and stored-only decisions are
+    unchanged. Content, envelope, identity, enrollment and kvakk's own
+    health stay outside the filter. A post is judged by the class the
+    committed watch holds for its host when it is stored. An opening is
+    the first current heartbeat of a client showing a warning state rule
+    (per pool or filesystem for the storage rules); it ends only when a
+    later current heartbeat shows the condition gone, as an alerted rule's
+    episode does, and a warning seen only in a heartbeat that did not
+    become current is neither alerted nor counted. The count is once per
+    opening within one continuous period as a client: a host that is
+    pinned a server and back starts afresh. A filtered warning opens no R5
+    window or episode, so it is never summarised or reported cleared; an
+    episode opened while the host was a server still clears as before.
+    Silence: the digest gives each client's last fresh heartbeat, and a
+    client without one for `absent_after_days` (in `[timing]`, 1 to 365,
+    default 14) warns once; its next fresh heartbeat ends that with a
+    "back" message.
 
 18. **Linux hosts.** Built, through a host's token: a Linux reporter
     posts its own event shape (ZFS events through a ZED hook, SMART
@@ -365,8 +381,10 @@ that report to it.
     clears (`protocol.md`, "`POST heartbeat`" and "`POST linux`"). A Linux server is configured with `defender =
     false`. The reference reporter, the two hooks and the heartbeat with
     its pools and filesystems, is `reporters/linux/kvakk_linux.py`; its
-    client side is `protocol.md` "Linux reporters". Still specified, not built: a Linux server is class `server`
-    and a Linux laptop a client.
+    client side is `protocol.md` "Linux reporters". A Linux server is class
+    `server` and a Linux laptop is pinned `class = "client"`; a class
+    from tailnet tags or the owner's devices (point 15) is specified, not
+    built.
 
 19. **Versions.** A heartbeat may carry the reporter's version and the
     host's Tailscale version. The digest lists hosts whose versions lag
@@ -393,8 +411,9 @@ expected and attributable by its own report of when it ran.
 
 ## Later
 
-- **Laptops** are specified above (points 15 to 17), not built. **Linux
-  storage** is built (point 18).
+- **Laptops** configured as clients are built (points 15 and 17); their
+  enrollment over the tailnet (point 16) is specified, not built.
+  **Linux storage** is built (point 18).
 - Other Linux sources (auditd, sshd, the journal): not specified.
 
 ## Decisions

@@ -33,6 +33,7 @@ use crate::{
     contract::API_PREFIX,
     logins::LoginRules,
     publish::{RawOutbox, Retention},
+    rules::Class,
     settings::SVCHOST,
     site::{HostSite, SiteRules},
     storage::{RawStorage, Storage},
@@ -75,6 +76,11 @@ struct RawHost {
     token: String,
     #[serde(default = "defender_default")]
     defender: bool,
+    /// The host's role (`reference/requirements.md`, point 15): `server`
+    /// (the default, so every earlier config keeps its meaning) or
+    /// `client`.
+    #[serde(default)]
+    class: RawClass,
     /// Whether Tamper Protection must be on (kvakk#2): false on a host that
     /// cannot have it or has not had it switched on. Only meaningful with
     /// Defender; default true.
@@ -100,6 +106,14 @@ struct RawKnownProcess {
     user: String,
     image: String,
     command_line: String,
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum RawClass {
+    #[default]
+    Server,
+    Client,
 }
 
 const fn defender_default() -> bool {
@@ -192,6 +206,7 @@ pub(crate) struct Host {
     key: HostKey,
     token: Token,
     defender: Defender,
+    class: Class,
 }
 
 /// A host identity folded only across ASCII letters, as the sender contract
@@ -232,6 +247,11 @@ impl Host {
 
     pub(crate) const fn defender(&self) -> Defender {
         self.defender
+    }
+
+    /// Its pinned class.
+    pub(crate) const fn class(&self) -> Class {
+        self.class
     }
 }
 
@@ -304,6 +324,10 @@ impl Config {
                 key,
                 token,
                 defender,
+                class: match h.class {
+                    RawClass::Server => Class::Server,
+                    RawClass::Client => Class::Client,
+                },
             });
         }
         let logins =
@@ -623,6 +647,26 @@ mod tests {
         assert_eq!(c.hosts()[0].defender(), Defender::Present { tamper: false });
         let e = one("defender = false\ntamper = true").expect_err("contradiction");
         assert_eq!(e, "host 1: tamper set without Defender");
+    }
+
+    #[test]
+    fn class_is_pinned_per_host_and_defaults_to_server() {
+        let one = |extra: &str| {
+            Config::parse(&format!(
+                "[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n{extra}\n[ntfy]\ntoken = \"{T3}\"\n"
+            ))
+        };
+        assert_eq!(one("").expect("default").hosts()[0].class(), Class::Server);
+        assert_eq!(
+            one("class = \"server\"").expect("server").hosts()[0].class(),
+            Class::Server
+        );
+        assert_eq!(
+            one("class = \"client\"").expect("client").hosts()[0].class(),
+            Class::Client
+        );
+        assert!(one("class = \"laptop\"").is_err());
+        assert!(one("class = \"Client\"").is_err());
     }
 
     #[test]

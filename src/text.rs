@@ -26,8 +26,8 @@ use crate::{
         What, Window,
     },
     rules::{
-        self, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Disposition, Fact, Fields, Kind,
-        Occurrence, RECONNECT, Severity, StateFinding, StateRule,
+        self, Class, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Disposition, Fact, Fields,
+        Kind, Occurrence, RECONNECT, Severity, StateFinding, StateRule,
     },
     settings::{self, FirewallOperation},
     storage::{self, Level},
@@ -1103,7 +1103,12 @@ fn logon_text(event: &Value, id: u64, fields: Fields<'_>) -> String {
 /// A silence alert's text; `at` is the silence frame's arrival.
 pub(crate) fn silence_text(s: &Silence, at: Ticks) -> String {
     let since = s.since;
-    let elapsed = age_text(at.abs_diff(since));
+    // A client's long absence is measured in days, a server's silence in
+    // minutes.
+    let (word, elapsed) = match s.class {
+        Class::Server => ("silent", age_text(at.abs_diff(since))),
+        Class::Client => ("absent", days_text(at.abs_diff(since))),
+    };
     let mut text = if at < since {
         let what = if s.heard {
             "the host's last fresh heartbeat"
@@ -1111,15 +1116,15 @@ pub(crate) fn silence_text(s: &Silence, at: Ticks) -> String {
             "kvakk began watching the host"
         };
         format!(
-            "silent: at detection, kvakk's clock read {elapsed} before {what}; it was set back, and how long the host has been quiet is unknown"
+            "{word}: at detection, kvakk's clock read {elapsed} before {what}; it was set back, and how long the host has been quiet is unknown"
         )
     } else if s.heard {
         format!(
-            "silent: at detection, the last fresh heartbeat was {elapsed} earlier by kvakk's clock"
+            "{word}: at detection, the last fresh heartbeat was {elapsed} earlier by kvakk's clock"
         )
     } else {
         format!(
-            "silent: no fresh heartbeat since watching began, {elapsed} before detection by kvakk's clock"
+            "{word}: no fresh heartbeat since watching began, {elapsed} before detection by kvakk's clock"
         )
     };
     let e = &s.evidence;
@@ -1176,6 +1181,22 @@ fn age_text(ticks: u64) -> String {
     }
     let whole = minutes_and_seconds(minutes, counted(seconds, "second", "seconds"), seconds);
     if fraction > 0 {
+        format!("over {whole}")
+    } else {
+        whole
+    }
+}
+
+/// A long age (a client's absence) in whole days, said as `over` when a
+/// part of a day is dropped, and as [`age_text`] below a day.
+fn days_text(ticks: u64) -> String {
+    let day = crate::time::TICKS_PER_DAY.unsigned_abs();
+    let days = ticks / day;
+    if days == 0 {
+        return age_text(ticks);
+    }
+    let whole = counted(days, "day", "days");
+    if !ticks.is_multiple_of(day) {
         format!("over {whole}")
     } else {
         whole
@@ -1290,7 +1311,13 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
         && h.events
             .iter()
             .all(|(k, _)| k.disposition() == Disposition::Count);
+    // What the client filter counted (requirements, point 17) never breaks
+    // it either: it is kept apart from `events`.
+    let client = h.class == Class::Client;
     let mut head = vec![format!("{}:", name(&h.host))];
+    if client {
+        head.push("client.".to_owned());
+    }
     if quiet {
         head.push("all quiet.".to_owned());
     }
@@ -1299,7 +1326,7 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
         None => "no fresh heartbeat on record.".to_owned(),
     });
     if h.silent {
-        head.push("SILENT.".to_owned());
+        head.push(if client { "ABSENT." } else { "SILENT." }.to_owned());
     }
     match &h.state {
         None => head.push("no current state.".to_owned()),
@@ -1343,6 +1370,7 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
     if !parts.is_empty() {
         head.push(format!("received {}.", parts.join(", ")));
     }
+    head.extend(client_counts(h));
     let mut lines = vec![head.join(" ")];
     if !h.staff.is_empty() {
         let rows: Vec<String> = h
@@ -1382,6 +1410,52 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
         lines.push(format!("and {more} cleared"));
     }
     lines
+}
+
+/// What the client filter counted in the window, if anything: events of
+/// alerting kinds per kind, then warning state rules per opening. Routine,
+/// like counted kinds.
+fn client_counts(h: &HostDigest) -> Vec<String> {
+    let mut out = Vec::new();
+    if !h.quieted.is_empty() {
+        let parts: Vec<String> = h
+            .quieted
+            .iter()
+            .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
+            .collect();
+        out.push(format!("counted on a client: {}.", parts.join(", ")));
+    }
+    if !h.openings.is_empty() {
+        let parts: Vec<String> = h
+            .openings
+            .iter()
+            .map(|(rule, n)| {
+                format!(
+                    "{} {}",
+                    opening_text(*rule),
+                    counted(u64::from(*n), "time", "times")
+                )
+            })
+            .collect();
+        out.push(format!(
+            "warnings opened on a client: {}.",
+            parts.join(", ")
+        ));
+    }
+    out
+}
+
+/// A warning state rule as a client's digest counts its openings: a
+/// per-resource rule names what kind of resource it was about.
+const fn opening_text(rule: StateRule) -> &'static str {
+    match rule {
+        StateRule::PoolFillWarning => "a pool past the warning fill level",
+        StateRule::FilesystemFillWarning => "a filesystem past the warning fill level",
+        StateRule::PoolUnhealthy => "a pool not ONLINE",
+        StateRule::PoolFillCritical => "a pool at the critical fill level",
+        StateRule::FilesystemFillCritical => "a filesystem at the critical fill level",
+        _ => headline(rule),
+    }
 }
 
 /// Channels read again within the collection-gap grace (kvakk#13), if
@@ -1455,6 +1529,7 @@ mod tests {
                 detail: Detail::Events(vec![Verdict::Malformed]),
             },
             body: Vec::new(),
+            client: None,
         };
         let f = frame(Record::Post(post));
         let occurrences = rules::occurrences(&f);
@@ -1926,8 +2001,28 @@ mod tests {
         assert!(shown(&"x".repeat(500)).ends_with("..."));
     }
 
-    fn keys(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| (*s).to_owned()).collect()
+    fn keys(v: &[&str]) -> Vec<(String, Class)> {
+        v.iter().map(|s| ((*s).to_owned(), Class::Server)).collect()
+    }
+
+    #[test]
+    fn a_long_absence_is_worded_in_days() {
+        let s = Silence {
+            host: "lap".to_owned(),
+            class: Class::Client,
+            since: 0,
+            heard: true,
+            started: 0,
+            evidence: crate::record::Evidence::default(),
+        };
+        assert_eq!(
+            silence_text(&s, 14 * DAY + 1),
+            "absent: at detection, the last fresh heartbeat was over 14 days earlier by kvakk's clock"
+        );
+        assert_eq!(
+            silence_text(&Silence { heard: false, ..s }, 2 * DAY),
+            "absent: no fresh heartbeat since watching began, 2 days before detection by kvakk's clock"
+        );
     }
 
     #[test]
@@ -1956,6 +2051,7 @@ mod tests {
     fn a_baseline_at_the_minimum_tick_renders_exactly() {
         let s = Silence {
             host: "qa".to_owned(),
+            class: Class::Server,
             since: Ticks::MIN,
             heard: true,
             started: Ticks::MIN,
@@ -1972,6 +2068,7 @@ mod tests {
     fn a_clock_set_back_names_the_clock() {
         let s = Silence {
             host: "qa".to_owned(),
+            class: Class::Server,
             since: 100 * M,
             heard: true,
             started: 0,
@@ -1986,6 +2083,7 @@ mod tests {
     fn the_text_names_kvakks_own_start() {
         let s = Silence {
             host: "qa".to_owned(),
+            class: Class::Server,
             since: 0,
             heard: true,
             started: 10 * M,
@@ -2003,6 +2101,7 @@ mod tests {
     fn silence_ages_read_in_whole_seconds() {
         let s = Silence {
             host: "qa".to_owned(),
+            class: Class::Server,
             since: 0,
             heard: false,
             started: ticks_from_seconds(90) + ticks_from_seconds(3) / 10,
@@ -2051,6 +2150,7 @@ mod tests {
         let at = 15 * M + ticks_from_seconds(59);
         let s = Silence {
             host: "qa".to_owned(),
+            class: Class::Server,
             since: 0,
             heard: true,
             started: at - M,
@@ -2085,6 +2185,9 @@ mod tests {
     fn defender_rewrites_and_brief_gaps_stay_quiet() {
         let h = HostDigest {
             host: "qa".to_owned(),
+            class: Class::Server,
+            quieted: Vec::new(),
+            openings: Vec::new(),
             last_fresh: Some(0),
             silent: false,
             state: Some(Vec::new()),
@@ -2153,6 +2256,9 @@ mod tests {
     fn quiet_hosts_say_so() {
         let h = HostDigest {
             host: "qa".to_owned(),
+            class: Class::Server,
+            quieted: Vec::new(),
+            openings: Vec::new(),
             last_fresh: Some(0),
             silent: false,
             state: Some(Vec::new()),
@@ -2167,8 +2273,45 @@ mod tests {
         let name = |k: &str| k.to_ascii_uppercase();
         let lines = host_lines(&h, 0, &name);
         assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        quiet_clients_say_so(&h);
         // A platform update reads as its version, the routine changes
         // around it as one count.
+        quiet_updates_and_staff(&h);
+    }
+
+    /// A client says so; what its filter counted stays quiet, and its long
+    /// absence reads ABSENT and breaks it.
+    fn quiet_clients_say_so(h: &HostDigest) {
+        let name = |k: &str| k.to_ascii_uppercase();
+        let client = HostDigest {
+            class: Class::Client,
+            quieted: vec![(Kind::AsrBlock, 2), (Kind::Logon, 1)],
+            openings: vec![(StateRule::SignaturesStale, 1)],
+            ..h.clone()
+        };
+        let lines = host_lines(&client, 0, &name);
+        assert!(lines[0].starts_with("QA: client. all quiet."), "{lines:?}");
+        assert!(
+            lines[0].contains(
+                "counted on a client: 2 attack surface reduction blocks, 1 interactive logon or session reconnect."
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains("warnings opened on a client: signatures are stale 1 time."),
+            "{lines:?}"
+        );
+        let absent = HostDigest {
+            silent: true,
+            ..client
+        };
+        let lines = host_lines(&absent, 0, &name);
+        assert!(!lines[0].contains("all quiet"), "{lines:?}");
+        assert!(lines[0].contains("ABSENT."), "{lines:?}");
+    }
+
+    fn quiet_updates_and_staff(h: &HostDigest) {
+        let name = |k: &str| k.to_ascii_uppercase();
         let updated = HostDigest {
             events: vec![
                 (Kind::DefenderBookkeeping, 20),
@@ -2228,7 +2371,7 @@ mod tests {
                 backup: None,
             }],
             more_clears: 1,
-            ..h
+            ..h.clone()
         };
         let lines = host_lines(&busy, 0, &name);
         assert!(

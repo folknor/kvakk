@@ -91,6 +91,10 @@ receiver: missing heartbeats, which alert.
 - **Dead-man.** A host alerts after going without a fresh heartbeat for
   the configured threshold (15 minutes by default). The next fresh
   heartbeat sends a "back" message.
+- **Clients.** A host configured as a client (a laptop, often off) pages
+  only on critical alerts; its warnings and notices are counted in the
+  digest. Instead of the dead-man it warns once after a long absence (14
+  days by default), and the next fresh heartbeat says "back".
 - **Daily digest.** At the configured slot (06:00 UTC by default), each
   host's entry shows its last fresh heartbeat, current state and counts of
   new alerting or counted events received in the preceding 24 hours. A
@@ -160,6 +164,7 @@ name = "server-01"          # a DNS label: 1 to 63 ASCII letters, digits, hyphen
 token = "<64+ hex digits or 43+ base64url chars>"
 # defender = true           # default; false for a host without Defender
 # tamper = false            # this host need not have Tamper Protection
+# class = "server"          # default; "client" counts warnings, absence after days
 # staff = ["DOMAIN\\user"]  # logons counted in the digest, never notified
 # ipban = 'C:\Program Files\IPBan\DigitalRuby.IPBan.exe'
 # Enable per-host IPBan handling with the exact path the firewall logs.
@@ -191,6 +196,7 @@ exclude = ["DOMAIN\\svc-account"]   # logons stored only, on every host
 # silent_after_minutes = 15       # 12 to 1440
 # signatures_stale_days = 3       # 1 to 365
 # gap_grace_minutes = 10          # 0 (page at once) to below silent_after_minutes
+# absent_after_days = 14          # 1 to 365; a client's long absence
 
 # [outbox]                       # the phone's replay; optional, defaults shown
 # retain_days = 7                 # 1 to 90

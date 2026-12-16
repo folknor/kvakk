@@ -451,7 +451,9 @@ kvakk sorts each such event, once, when it is stored:
 
 - **A logon** (exactly one `LogonType`, written `2`, `10` or `11`) notifies
   the owner at its own priority below a warning, as a message of its own,
-  every one of them: R5 does not fold logons. The message shows every
+  every one of them: R5 does not fold logons. On a client it is counted
+  in the digest instead (`requirements.md` point 17), as a reconnect is.
+  The message shows every
   `TargetUserName` (the first three if the name repeats, and how many
   more), `TargetDomainName`, `IpAddress`, `WorkstationName`, the logon type
   and the event's own `time`. A logon's or reconnect's values, and a staff
@@ -1066,7 +1068,11 @@ rightly: it was built by a running sender within those two minutes.
   so; a step back by less moves the deadline later by the step, to at
   most almost twice the threshold after the last fresh heartbeat. The
   silence is committed when kvakk next checks deadlines after that, which
-  its periodic check and its writer's queue can delay further.
+  its periodic check and its writer's queue can delay further. A host
+  pinned as a client has a long absence instead, by the same rules with
+  its own threshold ("Silence by class"), and its warnings and notices,
+  events and state alike, are counted rather than alerted
+  (`requirements.md` point 17).
 - **Current state** is the fresh heartbeat with the latest `sent`, the
   later in the store among equals. A current heartbeat whose `sent` lies
   more than two minutes ahead of kvakk's clock at a later arrival (both
@@ -1490,9 +1496,10 @@ token = "..."               # optional when node is given
 defender = false
 ```
 
-`[timing]` gains `absent_after_days`, 1 to 365, default 14. A `[[host]]`
-needs a token, a `node`, or both. Forgetting a pinned node is a config
-error.
+Built: `class` on `[[host]]` (`server`, the default, or `client`) and
+`[timing]` `absent_after_days`, 1 to 365, default 14. Not built: the
+`[tailnet]` tables and `node`. A `[[host]]` needs a token, a `node`, or
+both. Forgetting a pinned node is a config error.
 
 ### Heartbeat additions
 
@@ -1507,6 +1514,7 @@ are neither silent nor long absent. `sender` stays never interpreted.
 
 ### Silence by class
 
+Built for pinned classes; the enrollment sentence at its end is not.
 A server's dead-man is R4's. A client's is a long absence: no fresh
 heartbeat for `absent_after_days` from its last fresh one or its start of
 watching, stored as silence is, warns once, and its next fresh heartbeat
@@ -1515,3 +1523,14 @@ the server deadline from the last fresh heartbeat; an open absence
 becomes that silence, alerted at critical, with one "back" for the whole
 episode. A downgrade keeps an open silence open as an absence whatever
 its age. The heartbeat that enrolls a host also sets its liveness.
+
+A class changes with the watch kvakk stores at startup. Before storing
+it, kvakk settles what fell due while it was down with each retained
+host judged by its new class (a host the change removes by its stored
+one), so a promotion's escalation can be stored and published in that
+settling. If the watch then cannot be stored, the escalation stands: a
+start with the same config stores the watch without a second page, and
+a start with the host back as a client stores the watch again so the
+episode reads as an absence once more. The absence alert reads "absent:"
+with its age in days; the digest marks a client `client.` and an open
+absence `ABSENT.` where a server's silence reads `SILENT.`.

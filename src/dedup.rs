@@ -483,7 +483,7 @@ impl Windows {
                 let Principal::Host(h) = key.subject() else {
                     continue;
                 };
-                if !hosts.contains(h) {
+                if !hosts.iter().any(|(k, _)| k == h) {
                     delta.holds.insert(bytes.clone(), None);
                 }
             }

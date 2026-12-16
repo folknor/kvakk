@@ -1,5 +1,6 @@
 //! The receiver's configurable timings: the daily digest's slot, the R5
-//! dedup window, the R4 silence threshold and the R3 signature age. Each
+//! dedup window, the R4 silence threshold, the R3 signature age, the
+//! collection-gap grace and a client's long-absence threshold. Each
 //! defaults to the value in [`Timing::default`] and is validated when the
 //! config is read ([`crate::config`]), so every value here is in range.
 //!
@@ -47,6 +48,10 @@ pub(crate) struct Timing {
     /// (page at once) to below `silent_after`. Each hold stores its own
     /// deadline, so a change applies to holds opened from then on.
     pub(crate) gap_grace: Ticks,
+    /// How long a client may go without a fresh heartbeat before its long
+    /// absence warns (`reference/requirements.md`, point 17): whole days,
+    /// 1 to 365.
+    pub(crate) absent_after: Ticks,
 }
 
 /// Each timing a config leaves out.
@@ -56,6 +61,7 @@ pub(crate) const DEFAULT: Timing = Timing {
     silent_after: 15 * TICKS_PER_MINUTE,
     signatures_stale: 3 * TICKS_PER_DAY,
     gap_grace: 10 * TICKS_PER_MINUTE,
+    absent_after: 14 * TICKS_PER_DAY,
 };
 
 const _: () = {
@@ -64,6 +70,7 @@ const _: () = {
     assert!(DEFAULT.dedup_window >= TICKS_PER_MINUTE && DEFAULT.dedup_window <= SPAN_MAX);
     // Below the floor, so the default fits under every silence threshold.
     assert!(DEFAULT.gap_grace >= 0 && DEFAULT.gap_grace < SILENT_AFTER_MIN);
+    assert!(DEFAULT.absent_after >= TICKS_PER_DAY && DEFAULT.absent_after <= 365 * TICKS_PER_DAY);
 };
 
 impl Default for Timing {
@@ -81,6 +88,7 @@ pub(crate) struct RawTiming {
     silent_after_minutes: Option<u32>,
     signatures_stale_days: Option<u32>,
     gap_grace_minutes: Option<u32>,
+    absent_after_days: Option<u32>,
 }
 
 impl RawTiming {
@@ -114,6 +122,12 @@ impl RawTiming {
                 return Err("signatures_stale_days must be 1 to 365".to_owned());
             }
             t.signatures_stale = Ticks::from(v) * TICKS_PER_DAY;
+        }
+        if let Some(v) = self.absent_after_days {
+            if !(1..=365).contains(&v) {
+                return Err("absent_after_days must be 1 to 365".to_owned());
+            }
+            t.absent_after = Ticks::from(v) * TICKS_PER_DAY;
         }
         if let Some(v) = self.gap_grace_minutes {
             t.gap_grace = Ticks::from(v) * TICKS_PER_MINUTE;
@@ -194,6 +208,18 @@ mod tests {
         assert!(parse("signatures_stale_days = 0").is_err());
         assert!(parse("signatures_stale_days = 366").is_err());
         assert!(parse("silent_after = 15").is_err());
+        assert_eq!(parse("").expect("default").absent_after, 14 * TICKS_PER_DAY);
+        assert_eq!(
+            parse("absent_after_days = 365").expect("max").absent_after,
+            365 * TICKS_PER_DAY
+        );
+        assert_eq!(
+            parse("absent_after_days = 1").expect("min").absent_after,
+            TICKS_PER_DAY
+        );
+        let e = parse("absent_after_days = 0").expect_err("zero");
+        assert_eq!(e, "absent_after_days must be 1 to 365");
+        assert!(parse("absent_after_days = 366").is_err());
     }
 
     #[test]

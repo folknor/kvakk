@@ -22,8 +22,8 @@ use crate::{
     defect::DefectReason,
     digest, logins, numbers,
     record::{
-        Clearing, Digest, Frame, HostDigest, Key, Outcome, Page, PeerRefusal, Post, Principal,
-        Record, Silence, What, Window,
+        Clearing, Digest, Effect, Enrollment, Frame, HostDigest, Key, Observation, Outcome, Page,
+        PeerRefusal, Post, Principal, Record, Silence, What, Window,
     },
     rules::{
         self, Class, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Disposition, Fact, Fields,
@@ -218,6 +218,8 @@ fn render(
             event_text(facts, event)
         }
         Fact::Silence(s) => silence_text(s, arrival),
+        Fact::Enrolled(e) => enrolled_text(e),
+        Fact::Observed(o) => observed_text(o),
         Fact::GapPage(p) => page_text(p, arrival),
         Fact::Window(window) => window_text(window),
         Fact::Cleared(clearing) => cleared_text(clearing, post),
@@ -270,6 +272,54 @@ fn path_refusal_text(who: &Principal) -> &'static str {
     }
 }
 
+const fn class_name(class: Class) -> &'static str {
+    match class {
+        Class::Server => "server",
+        Class::Client => "client",
+    }
+}
+
+/// A node enrolled by its first accepted post.
+fn enrolled_text(e: &Enrollment) -> String {
+    let what = if e.again {
+        "enrolled again"
+    } else {
+        "new host"
+    };
+    format!(
+        "{what} on the tailnet: node {}, class {}, watched from now on",
+        shown(&e.node),
+        class_name(e.class)
+    )
+}
+
+/// What a stored class observation alerts on.
+fn observed_text(o: &Observation) -> String {
+    match (o.effect, o.pin) {
+        (Effect::Disagree, Some(pin)) => {
+            let other = match pin {
+                Class::Server => Class::Client,
+                Class::Client => Class::Server,
+            };
+            format!(
+                "tailnet node {} carries a tag mapped to {}, but its config pins it {}; it stays {}",
+                shown(&o.node),
+                class_name(other),
+                class_name(pin),
+                class_name(pin)
+            )
+        }
+        (Effect::DropNone, _) => format!(
+            "tailnet node {} lost every class; it is refused, and still watched, until it has one again or is forgotten",
+            shown(&o.node)
+        ),
+        _ => format!(
+            "tailnet node {} dropped to client; still judged as the higher class until pinned lower or forgotten",
+            shown(&o.node)
+        ),
+    }
+}
+
 /// A refused tailnet peer, as the alert and its summary say it.
 fn peer_refusal_text(why: PeerRefusal) -> &'static str {
     match why {
@@ -279,6 +329,25 @@ fn peer_refusal_text(why: PeerRefusal) -> &'static str {
         PeerRefusal::Unpinned => "refused on the tailnet listener: a node no configured host pins",
         PeerRefusal::Authorization => {
             "refused on the tailnet listener: it sent Authorization, which belongs to the HTTPS endpoint"
+        }
+        PeerRefusal::Forgotten => {
+            "refused on the tailnet listener: a node the owner listed in [tailnet] forget"
+        }
+        PeerRefusal::NoClass => {
+            "refused on the tailnet listener: a node with no class from its tags or owner"
+        }
+        PeerRefusal::Unclassed => {
+            "refused on the tailnet listener: a watched host's node that has lost every class"
+        }
+        PeerRefusal::NameTaken => {
+            "refused on the tailnet listener: the name it would take is configured, another node's or reserved"
+        }
+        PeerRefusal::OtherName => "refused on the tailnet listener: it posted for a host it is not",
+        PeerRefusal::Unnamed => {
+            "refused on the tailnet listener: its tailnet name gives no host name to enroll under"
+        }
+        PeerRefusal::Path => {
+            "refused on the tailnet listener: a node not yet enrolled asked for a path it may not use"
         }
     }
 }
@@ -431,6 +500,7 @@ fn key_text(subject: &Principal, what: &What) -> String {
             host_refusal_text(*endpoint, claim.as_ref().map(|_| "another host"))
         }
         What::PeerRefused => "refused on the tailnet listener".to_owned(),
+        What::Unclassed => "no class from its tailnet tags or owner".to_owned(),
     }
 }
 
@@ -451,6 +521,7 @@ fn cleared_text(c: &Clearing, post: Option<&Post>) -> String {
     // after its latest failure (crate::ledger).
     let what = match (c.key.what().unreadable_channel(), c.key.what()) {
         (Some(channel), _) => format!("readable again: {}", shown(channel)),
+        (None, What::Unclassed) => "has a class again from its tailnet tags or owner".to_owned(),
         // A pool is keyed by its guid; the heartbeat that cleared it names
         // it as it is called now.
         (None, What::Resource { rule, resource, .. })
@@ -1398,6 +1469,14 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
         head.push(format!("received {}.", parts.join(", ")));
     }
     head.extend(client_counts(h));
+    // A rise never breaks "all quiet": the host is judged more strictly.
+    if h.rises > 0 {
+        head.push(format!(
+            "class rose ({}), now {}.",
+            counted(u64::from(h.rises), "time", "times"),
+            class_name(h.class)
+        ));
+    }
     let mut lines = vec![head.join(" ")];
     lines.extend(staff_line(h));
     lines.extend(gaps_line(h));
@@ -1577,6 +1656,7 @@ mod tests {
             },
             body: Vec::new(),
             client: None,
+            enrolled: None,
         };
         let f = frame(Record::Post(post));
         let occurrences = rules::occurrences(&f);
@@ -2073,8 +2153,10 @@ mod tests {
         assert!(shown(&"x".repeat(500)).ends_with("..."));
     }
 
-    fn keys(v: &[&str]) -> Vec<(String, Class)> {
-        v.iter().map(|s| ((*s).to_owned(), Class::Server)).collect()
+    fn keys(v: &[&str]) -> Vec<crate::record::Watched> {
+        v.iter()
+            .map(|s| crate::record::Watched::legacy(s, Class::Server))
+            .collect()
     }
 
     #[test]
@@ -2274,6 +2356,7 @@ mod tests {
             gaps: Vec::new(),
             more_gaps: 0,
             lag: crate::lag::Lag::default(),
+            rises: 0,
         };
         let name = |k: &str| k.to_ascii_uppercase();
         // Defender's own firewall rule rewrites go with the update line.
@@ -2343,6 +2426,7 @@ mod tests {
             gaps: Vec::new(),
             more_gaps: 0,
             lag: crate::lag::Lag::default(),
+            rises: 0,
         };
         let name = |k: &str| k.to_ascii_uppercase();
         let lines = host_lines(&h, 0, &name);

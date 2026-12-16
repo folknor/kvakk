@@ -24,7 +24,8 @@ use crate::{
     lag::{self, Versions},
     record::What,
     record::{
-        Clear, Detail, Frame, GapRow, HostDigest, Outcome, Principal, Record, StaffRow, Verdict,
+        Clear, Detail, Effect, Frame, GapRow, HostDigest, Outcome, Principal, Record, StaffRow,
+        Verdict,
     },
     rules::{self, Class, Disposition, Kind, StateFinding, StateRule},
     time::{TICKS_PER_DAY as DAY, Ticks},
@@ -49,8 +50,8 @@ const AT: Ticks = crate::timing::DEFAULT.digest_at;
 const CLEARS_MAX: usize = 200;
 
 /// How many log clears one digest lists across every host. Their fields
-/// are cut at [`KEPT`], but the host summaries also take space and
-/// configuration does not bound the number of hosts.
+/// are cut at [`KEPT`], but the host summaries also take space and nothing
+/// bounds the number of hosts (enrolled nodes join without a config edit).
 const CLEARS_TOTAL: usize = 1_000;
 
 // The clear lists alone always fit one frame. Host summaries also take
@@ -139,6 +140,8 @@ struct Window {
     gaps: BTreeMap<String, (u64, Ticks)>,
     /// Brief gaps on channels beyond those.
     more_gaps: u64,
+    /// Class rises stored in the window.
+    rises: u64,
 }
 
 /// How many channels' brief collection gaps a digest lists per host. A
@@ -238,12 +241,13 @@ impl Recent {
         match &frame.record {
             Record::Watch(hosts) => {
                 let mut previous = std::mem::take(&mut self.hosts);
-                for (key, _) in hosts {
+                for h in hosts {
                     self.hosts
-                        .entry(key.clone())
-                        .or_insert_with(|| previous.remove(key).unwrap_or_default());
+                        .entry(h.key.clone())
+                        .or_insert_with(|| previous.remove(&h.key).unwrap_or_default());
                 }
             }
+            Record::Observed(o) if o.effect == Effect::Rise => self.rise(&o.host, at),
             Record::Digest(d) => {
                 self.last_slot = Some(d.slot);
                 // The digest is already decided. Its committed arrival
@@ -272,70 +276,95 @@ impl Recent {
                     }
                 }
             }
-            Record::Post(p) => {
-                let Outcome::Accepted { detail, .. } = &p.outcome else {
-                    return;
-                };
-                let Some(h) = self.hosts.get_mut(&p.host) else {
-                    return;
-                };
-                let class = p.class();
-                let slot = latest_slot(at, self.at);
-                if let Some(q) = &p.client
-                    && !q.opened.is_empty()
-                {
-                    h.windows.entry(slot).or_default().openings(&q.opened);
-                }
-                // Holds a heartbeat resolved in time: a brief gap each.
-                if !frame.dedup.resolved.is_empty() {
-                    h.windows
-                        .entry(slot)
-                        .or_default()
-                        .brief_gaps(&frame.dedup.resolved);
-                }
-                match detail {
-                    Detail::Heartbeat { fresh: true, .. } => h.last_fresh = Some(at),
-                    Detail::Heartbeat { .. } => {}
-                    Detail::Events(verdicts) => {
-                        let start = latest_slot(at, self.at);
-                        let mut listed = None;
-                        for (i, v) in verdicts.iter().enumerate() {
-                            let Verdict::New(e) = v else { continue };
-                            if e.kind.disposition() == Disposition::Store {
-                                continue;
-                            }
-                            let window = h.windows.entry(start).or_default();
-                            match e.kind.disposition() {
-                                Disposition::Alert(severity) if rules::quieted(class, severity) => {
-                                    let n = window.quieted.entry(e.kind.code()).or_default();
-                                    *n = n.saturating_add(1);
-                                }
-                                _ => window.count(e.kind),
-                            }
-                            if e.kind == Kind::StaffLogon
-                                && let Some(account) = &e.threat
-                            {
-                                window.staff(account, e.id == rules::RECONNECT);
-                            }
-                            if e.kind == Kind::DefenderPlatformUpdate
-                                && let Some(version) = &e.threat
-                                && window.updates.len() < UPDATES_MAX
-                            {
-                                window.updates.insert(version.chars().take(KEPT).collect());
-                            }
-                            if e.kind == Kind::LogCleared {
-                                window.keep_clear(at, || {
-                                    let list =
-                                        listed.get_or_insert_with(|| rules::event_list(&p.body));
-                                    clear(at, e.id, list.get(i))
-                                });
-                            }
+            Record::Post(p) => self.post(frame, p),
+            _ => {}
+        }
+    }
+
+    /// Folds one committed post in.
+    fn post(&mut self, frame: &Frame, p: &crate::record::Post) {
+        let at = frame.arrival;
+        let Outcome::Accepted { detail, .. } = &p.outcome else {
+            return;
+        };
+        // An enrolling post starts its host's history.
+        let h = if p.enrolled.is_some() {
+            self.hosts.entry(p.host.clone()).or_default()
+        } else {
+            let Some(h) = self.hosts.get_mut(&p.host) else {
+                return;
+            };
+            h
+        };
+        let class = p.class();
+        let slot = latest_slot(at, self.at);
+        if let Some(q) = &p.client
+            && !q.opened.is_empty()
+        {
+            h.windows.entry(slot).or_default().openings(&q.opened);
+        }
+        // Holds a heartbeat resolved in time: a brief gap each.
+        if !frame.dedup.resolved.is_empty() {
+            h.windows
+                .entry(slot)
+                .or_default()
+                .brief_gaps(&frame.dedup.resolved);
+        }
+        match detail {
+            Detail::Heartbeat { fresh: true, .. } => h.last_fresh = Some(at),
+            Detail::Heartbeat { .. } => {}
+            Detail::Events(verdicts) => {
+                let start = latest_slot(at, self.at);
+                let mut listed = None;
+                for (i, v) in verdicts.iter().enumerate() {
+                    let Verdict::New(e) = v else { continue };
+                    if e.kind.disposition() == Disposition::Store {
+                        continue;
+                    }
+                    let window = h.windows.entry(start).or_default();
+                    match e.kind.disposition() {
+                        Disposition::Alert(severity) if rules::quieted(class, severity) => {
+                            let n = window.quieted.entry(e.kind.code()).or_default();
+                            *n = n.saturating_add(1);
                         }
+                        _ => window.count(e.kind),
+                    }
+                    if e.kind == Kind::StaffLogon
+                        && let Some(account) = &e.threat
+                    {
+                        window.staff(account, e.id == rules::RECONNECT);
+                    }
+                    if e.kind == Kind::DefenderPlatformUpdate
+                        && let Some(version) = &e.threat
+                        && window.updates.len() < UPDATES_MAX
+                    {
+                        window.updates.insert(version.chars().take(KEPT).collect());
+                    }
+                    if e.kind == Kind::LogCleared {
+                        window.keep_clear(at, || {
+                            let list = listed.get_or_insert_with(|| rules::event_list(&p.body));
+                            clear(at, e.id, list.get(i))
+                        });
                     }
                 }
-                h.prune(at, self.at);
             }
-            _ => {}
+        }
+        h.prune(at, self.at);
+    }
+
+    /// A class rise of `host` stored at `at`, counted in its window.
+    fn rise(&mut self, host: &str, at: Ticks) {
+        if let Some(h) = self.hosts.get_mut(host) {
+            let window = h.windows.entry(latest_slot(at, self.at)).or_default();
+            window.rises = window.rises.saturating_add(1);
+            h.prune(at, self.at);
+        }
+    }
+
+    /// Empties `host`'s history: a watch gave the host to another node.
+    pub(crate) fn forget(&mut self, host: &str) {
+        if let Some(h) = self.hosts.get_mut(host) {
+            *h = HostRecent::default();
         }
     }
 
@@ -471,6 +500,7 @@ impl Recent {
                 .collect(),
             more_gaps: n(window.map_or(0, |w| w.more_gaps)),
             lag: lag::Lag::default(),
+            rises: n(window.map_or(0, |w| w.rises)),
         }
     }
 }
@@ -518,8 +548,10 @@ mod tests {
         }
     }
 
-    fn servers(v: &[&str]) -> Vec<(String, Class)> {
-        v.iter().map(|s| ((*s).to_owned(), Class::Server)).collect()
+    fn servers(v: &[&str]) -> Vec<crate::record::Watched> {
+        v.iter()
+            .map(|s| crate::record::Watched::legacy(s, Class::Server))
+            .collect()
     }
 
     /// The latest slot on the default schedule.
@@ -666,6 +698,7 @@ mod tests {
                 },
                 body: b"{}".to_vec(),
                 client: None,
+                enrolled: None,
             }),
             dedup: Dedup::default(),
         });
@@ -725,6 +758,7 @@ mod tests {
                 },
                 body: b"{}".to_vec(),
                 client: None,
+                enrolled: None,
             }),
             dedup: Dedup::default(),
         });
@@ -778,6 +812,7 @@ mod tests {
                 },
                 body: body.to_vec(),
                 client: None,
+                enrolled: None,
             }),
             dedup: Dedup::default(),
         };
@@ -897,6 +932,7 @@ mod tests {
                         gaps: Vec::new(),
                         more_gaps: 0,
                         lag: lag::Lag::default(),
+                        rises: 0,
                     }],
                 }),
                 dedup: Dedup::default(),

@@ -37,6 +37,7 @@ mod deploy;
 mod digest;
 mod entropy;
 mod history;
+mod identity;
 mod ingest;
 mod journal;
 mod json;
@@ -290,9 +291,18 @@ async fn start_watch(tx: &tokio::sync::mpsc::Sender<ledger::Command>) -> Result<
 fn tailnet_parts(config: &config::Config) -> Option<(ingest::Tailnet, server::TailnetListener)> {
     let t = config.tailnet()?;
     let health = Arc::new(tailnet::Health::new());
+    let pins = config
+        .hosts()
+        .iter()
+        .filter_map(|h| {
+            h.node()
+                .map(|node| (node.to_owned(), (h.key().as_str().to_owned(), h.class())))
+        })
+        .collect();
     Some((
         ingest::Tailnet {
-            socket: t.socket.clone(),
+            config: t.clone(),
+            pins,
             health: Arc::clone(&health),
             failing: log::Throttle::new(TAILNET_LOG_EVERY),
         },
@@ -340,7 +350,9 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
         outbox: Arc::clone(&outbox),
         unauthorized: Arc::clone(&unauthorized),
     };
-    let writer = ledger::Writer::new(journal, index, links, hosts, retained);
+    let forget = config.tailnet().map(|t| t.forget.clone());
+    let writer = ledger::Writer::new(journal, index, links, hosts, retained)
+        .forgetting(forget.unwrap_or_default());
     let (gone_tx, gone) = tokio::sync::oneshot::channel::<()>();
     let mut gone_tx = Some(gone_tx);
     let mut spawned = false;
@@ -465,6 +477,7 @@ fn host_views(config: &config::Config) -> std::collections::HashMap<String, ledg
                 name: host.name().to_owned(),
                 defender: host.defender(),
                 class: host.class(),
+                node: host.node().map(str::to_owned),
             };
             (host.key().as_str().to_owned(), view)
         })

@@ -21,7 +21,10 @@
 //! when the configured set changes, as kvakk starts serving. A host added starts a
 //! new watch: its baseline is that frame's arrival, and nothing from an
 //! earlier time it was configured carries over. A host removed is dropped,
-//! and a silence it had ends without a "back".
+//! and a silence it had ends without a "back". A tailnet node enrolled by
+//! its first accepted post starts its watch at that post's arrival, and
+//! the post, a heartbeat, is its first liveness; a class rise stored for
+//! it takes effect at once, as a promotion does.
 //!
 //! Each watched host has the class the watch stored for it
 //! (`reference/protocol.md`, "Silence by class"). A server's dead-man is the
@@ -51,7 +54,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::{
-    record::{Evidence, Silence},
+    record::{Evidence, Silence, Watched},
     rules::Class,
     time::Ticks,
 };
@@ -131,30 +134,49 @@ impl Deadman {
     /// Folds in a stored watch, preserving the baseline and open silence
     /// of retained hosts under their new class. A silence open on a host
     /// now a client reads as an absence from here on.
-    pub(crate) fn watch(&mut self, hosts: &[(String, Class)], at: Ticks) {
+    pub(crate) fn watch(&mut self, hosts: &[Watched], at: Ticks) {
         let mut previous = std::mem::take(&mut self.hosts);
-        for (key, class) in hosts {
+        for w in hosts {
             let mut h = previous
-                .remove(key)
-                .unwrap_or_else(|| Host::new(at, *class));
-            h.class = *class;
-            if *class == Class::Client && h.silent.is_some() {
+                .remove(&w.key)
+                .unwrap_or_else(|| Host::new(at, w.class));
+            h.class = w.class;
+            if w.class == Class::Client && h.silent.is_some() {
                 h.silent = Some(Class::Client);
             }
-            self.hosts.entry(key.clone()).or_insert(h);
+            self.hosts.entry(w.key.clone()).or_insert(h);
         }
     }
 
-    /// Whether the sorted configured keys and classes differ from the
-    /// watched set. Config requires at least one host, so an empty map
-    /// needs a first watch. A client whose open silence is at a server's
-    /// level (a promotion's escalation stored before its watch could be)
-    /// needs the watch stored again, so the episode reads as an absence.
-    pub(crate) fn changed(&self, hosts: &[(String, Class)]) -> bool {
+    /// Starts watching `host`, enrolled at `at` with `class`.
+    pub(crate) fn enroll(&mut self, host: &str, class: Class, at: Ticks) {
+        self.hosts.insert(host.to_owned(), Host::new(at, class));
+    }
+
+    /// Drops what is known of `host`, so a watch holding it starts it
+    /// afresh.
+    pub(crate) fn forget(&mut self, host: &str) {
+        self.hosts.remove(host);
+    }
+
+    /// A watched host's class rose to `class` at once, keeping its
+    /// baseline: an open absence becomes due as a silence.
+    pub(crate) fn rise(&mut self, host: &str, class: Class) {
+        if let Some(h) = self.hosts.get_mut(host) {
+            h.class = class;
+        }
+    }
+
+    /// Whether the sorted keys and classes differ from the watched set.
+    /// Config requires at least one host, so an empty map needs a first
+    /// watch. A client whose open silence is at a server's level (a
+    /// promotion's escalation stored before its watch could be) needs the
+    /// watch stored again, so the episode reads as an absence.
+    pub(crate) fn changed(&self, hosts: &[Watched]) -> bool {
         self.hosts
             .iter()
             .map(|(k, h)| (k, h.class))
-            .ne(hosts.iter().map(|(k, c)| (k, *c)))
+            .ne(hosts.iter().map(|w| (&w.key, w.class)))
             || self
                 .hosts
                 .values()
@@ -163,11 +185,11 @@ impl Deadman {
 
     /// Current hosts a replacement watch would remove and whether each is
     /// silent. The writer calls this after settling due deadlines.
-    pub(crate) fn removed_hosts(&self, replacement: &[(String, Class)]) -> Vec<(String, bool)> {
+    pub(crate) fn removed_hosts(&self, replacement: &[Watched]) -> Vec<(String, bool)> {
         self.hosts
             .iter()
             .filter_map(|(key, host)| {
-                if replacement.iter().any(|(candidate, _)| candidate == key) {
+                if replacement.iter().any(|w| &w.key == key) {
                     None
                 } else {
                     Some((key.clone(), host.silent.is_some()))
@@ -186,7 +208,8 @@ impl Deadman {
     /// Folds in a stored heartbeat from `host`, arrived at `at`.
     pub(crate) fn heartbeat(&mut self, host: &str, at: Ticks, beat: &Beat) {
         // Startup commits the watch before serving posts. Only that
-        // record can enroll a host or start its deadline.
+        // record, or the enrolling post folded just before this, starts a
+        // host's deadline.
         let Some(h) = self.hosts.get_mut(host) else {
             return;
         };
@@ -287,14 +310,16 @@ mod tests {
         }
     }
 
-    fn keys(v: &[&str]) -> Vec<(String, Class)> {
-        v.iter().map(|s| ((*s).to_owned(), Class::Server)).collect()
+    fn keys(v: &[&str]) -> Vec<Watched> {
+        v.iter()
+            .map(|s| Watched::legacy(s, Class::Server))
+            .collect()
     }
 
     const DAY: Ticks = crate::time::TICKS_PER_DAY;
 
-    fn client(key: &str) -> Vec<(String, Class)> {
-        vec![(key.to_owned(), Class::Client)]
+    fn client(key: &str) -> Vec<Watched> {
+        vec![Watched::legacy(key, Class::Client)]
     }
 
     #[test]

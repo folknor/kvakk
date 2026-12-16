@@ -36,6 +36,7 @@ src/
   contract.rs                                        # API constants and response types
   auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
   tailnet.rs                                         # WhoIs of tailnet peers over tailscaled's socket
+  identity.rs                                        # tailnet node classes, bindings and names
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
   site.rs                                            # per-host logon, known process and IPBan rules
@@ -91,10 +92,12 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
 - Tokens are issued, replaced and revoked by the owner by hand, in the
   config. kvakk has no machinery for it.
 - Every post is authenticated, by a token on the public listener or by
-  tailscaled's WhoIs of a pinned node on the tailnet listener, and each is
-  bound to one host name. A post for another host is rejected and itself
-  alerts. An unknown host is an
-  alert, never a new host.
+  tailscaled's WhoIs of a node on the tailnet listener, and each is bound
+  to one host name. A post for another host is rejected and itself
+  alerts. An unknown host behind a token is an alert, never a new host. A
+  tailnet node becomes a new host only by its stable ID, with a class
+  from the owner's pin, tags or devices, under a name with no past, and
+  that enrollment alerts once; a name never attaches a node.
 - Every accepted post is stored append-only before anything acts on it.
 - The only other API reachable from outside is the ntfy subscription the
   owner's phone reads, behind its own read-only token.
@@ -106,6 +109,13 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
 - Don't use gremlins! Em-dash, en-dash, strange quotes, whatever - they're all verboten.
 - Don't remind the user of the rules. They wrote them, so they know them.
 - The user can exempt you from any rule at any time.
+
+### PowerShell rules
+
+- PowerShell 7 only, never Windows PowerShell 5.1. The servers run the 7.6
+  LTS line, the scheduled task's action is `pwsh.exe` 7, and every script
+  starts with `#Requires -Version 7`. Never write for, test under or fall
+  back to `powershell.exe`.
 
 ### Bash rules
 

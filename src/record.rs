@@ -15,6 +15,7 @@
 //! liveness, dedup and delivery decisions in the same format.
 
 use crate::{
+    config::Defender,
     content::{Endpoint, EventFacts, Finding, Problem},
     lag::{Behind, Lag},
     rules::{AlertKind, Class, Kind, StateFinding, StateRule},
@@ -199,6 +200,10 @@ pub(crate) enum What {
     /// A tailnet peer refused at step 1, whatever the reason: one bucket
     /// per stable ID or address. Only a peer subject carries it.
     PeerRefused,
+    /// A watched host's node that lost every class, by its stable ID: the
+    /// drop's alert opens it, the node's refusals count in it, and a class
+    /// regained ends its episode. Only a node subject carries it.
+    Unclassed,
 }
 
 /// The sender event that reports a channel it could not read
@@ -273,12 +278,111 @@ enum PeerRefusal: u8, inventory PEER_REFUSALS, cfg(test) {
     /// tailscaled knows no node at the peer's address, or names one whose
     /// own addresses do not include it (a subnet-routed or forwarded peer).
     NotNode = 1,
-    /// A node no `[[host]]` pins.
+    /// A node no `[[host]]` pinned, before nodes could enroll; kvakk
+    /// stores it no more.
     Unpinned = 2,
     /// The request carried `Authorization`: tokens belong to the HTTPS
     /// endpoint.
     Authorization = 3,
+    /// A node `[tailnet] forget` lists.
+    Forgotten = 4,
+    /// An unwatched node with no class: no mapped tag, and not an untagged
+    /// device of the owner whose OS has a class.
+    NoClass = 5,
+    /// A watched host's node that has lost every class: refused under the
+    /// key its drop alert opened ([`What::Unclassed`]).
+    Unclassed = 6,
+    /// The name it would enroll under is configured, bound to another
+    /// node, or reserved.
+    NameTaken = 7,
+    /// It posted for another host than the one it is or would be.
+    OtherName = 8,
+    /// WhoIs gave it no name kvakk can enroll it under.
+    Unnamed = 9,
+    /// A node not yet enrolled asked for a path it may not use.
+    Path = 10,
 }
+}
+
+stored_codes! {
+/// What a stored class observation ([`Record::Observed`]) decided.
+enum Effect: u8, inventory EFFECTS, cfg(test) {
+    /// Nothing to tell: the observation only moves the baseline.
+    Nothing = 1,
+    /// An unpinned host's class rose: judged by it from here on, and named
+    /// in the digest.
+    Rise = 2,
+    /// An unpinned host's class dropped to client: it alerts, and the host
+    /// keeps its higher class.
+    Drop = 3,
+    /// An unpinned host lost every class: it alerts under
+    /// [`What::Unclassed`], and the node is refused until it has one again.
+    DropNone = 4,
+    /// A pinned node carries a tag mapped to another class than its pin.
+    Disagree = 5,
+}
+}
+
+/// What one WhoIs answer says of a node's class, without its pin: which
+/// classes its mapped tags give, and the class kvakk resolved from them, or
+/// from the owner's untagged devices (`reference/requirements.md`, point
+/// 15).
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub(crate) struct Seen {
+    pub(crate) server: bool,
+    pub(crate) client: bool,
+    pub(crate) resolved: Option<Class>,
+}
+
+/// A node's class observation, stored when it differs from the last one
+/// stored for that node, with what it decided.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Observation {
+    /// The node's stable ID.
+    pub(crate) node: String,
+    /// The host key it is bound to.
+    pub(crate) host: String,
+    /// Its pinned class, if a `[[host]]` pins it.
+    pub(crate) pin: Option<Class>,
+    pub(crate) seen: Seen,
+    pub(crate) effect: Effect,
+}
+
+/// A node enrolled by the post that carries this: its binding, the class it
+/// is watched at from the post's own arrival, its Defender expectation
+/// fixed from its OS, and its first class observation.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Enrollment {
+    pub(crate) node: String,
+    pub(crate) class: Class,
+    pub(crate) defender: Defender,
+    /// A node enrolled before, forgotten, and listed no longer.
+    pub(crate) again: bool,
+    pub(crate) seen: Seen,
+}
+
+/// One host of a stored watch.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Watched {
+    pub(crate) key: String,
+    pub(crate) class: Class,
+    /// The tailnet node bound to it, if any.
+    pub(crate) node: Option<String>,
+    /// Its Defender expectation; none in a watch stored before nodes.
+    pub(crate) defender: Option<Defender>,
+}
+
+impl Watched {
+    /// A host with no node and no stored expectation, as a watch stored
+    /// before nodes holds it.
+    pub(crate) fn legacy(key: &str, class: Class) -> Self {
+        Self {
+            key: key.to_owned(),
+            class,
+            node: None,
+            defender: None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -304,10 +408,14 @@ pub(crate) enum Record {
         /// [`PEER_NAME_MAX`] bytes; tailnet data, escaped when shown.
         name: Option<String>,
     },
-    /// The hosts the dead-man watches from here on, every configured key,
-    /// sorted, each with its class. Written once per change, as kvakk
-    /// starts serving. A watch stored before classes reads as all servers.
-    Watch(Vec<(String, Class)>),
+    /// The hosts the dead-man watches from here on, sorted by key, each
+    /// with its class, its node and its Defender expectation: every
+    /// configured host and every enrolled one not forgotten. Written once
+    /// per change, as kvakk starts serving. A watch stored before classes
+    /// reads as all servers, one stored before nodes as hosts without.
+    Watch(Vec<Watched>),
+    /// A node's class observation that differs from the last one stored.
+    Observed(Observation),
     /// A watched host went silent (R4).
     Silence(Silence),
     /// R5 windows whose deadline passed with repeats counted.
@@ -332,6 +440,7 @@ impl Record {
             Self::HostRefused { .. } => "host refusal",
             Self::PeerRefused { .. } => "peer refusal",
             Self::Watch(_) => "watch",
+            Self::Observed(_) => "class observation",
             Self::Silence(_) => "silence",
             Self::Summaries(_) => "summaries",
             Self::Identity(_) => "identity",
@@ -403,6 +512,10 @@ pub(crate) struct HostDigest {
     /// when the digest was decided. A digest with any is stored under
     /// [`RecordTag::DigestVersions`].
     pub(crate) lag: Lag,
+    /// Times its class rose in the window (`reference/requirements.md`,
+    /// point 16). A digest with any is stored under
+    /// [`RecordTag::DigestRises`].
+    pub(crate) rises: u32,
 }
 
 /// One channel's brief collection gaps in a digest window.
@@ -517,6 +630,8 @@ pub(crate) struct Post {
     /// ([`crate::rules::quieted`]). None for a server, and for every post
     /// stored before classes.
     pub(crate) client: Option<Quiet>,
+    /// The enrollment this post made, its node's first accepted post.
+    pub(crate) enrolled: Option<Box<Enrollment>>,
 }
 
 impl Post {
@@ -699,6 +814,22 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// A tailnet peer refused at step 1: its principal, the reason's code
     /// and its optional tailnet name.
     PeerRefused = 19,
+    /// A watch whose hosts carry their node and Defender expectation: each
+    /// key, its class code, its optional stable ID and its expectation's
+    /// code. Every watch is stored under it from here on.
+    WatchNodes = 20,
+    /// A class observation: stable ID, host key, pin (0 or a class code),
+    /// tag classes (bit 1 server, bit 2 client), resolved class (0 or a
+    /// code) and the effect's code.
+    Observed = 21,
+    /// A post that enrolls its node: stable ID, class code, Defender code,
+    /// whether again, the observation's tag bits and resolved class, then
+    /// the post as [`RecordTag::Post`] or [`RecordTag::ClientPost`] stores
+    /// it, that tag first.
+    EnrollingPost = 22,
+    /// A digest naming a class rise: the [`RecordTag::DigestVersions`]
+    /// layout, each host followed by its rise count.
+    DigestRises = 23,
 }
 }
 
@@ -709,13 +840,15 @@ struct DigestLayout {
     gaps: bool,
     classes: bool,
     versions: bool,
+    rises: bool,
 }
 
 impl DigestLayout {
     /// The one layout `hosts` is stored under. A decoded digest must have
     /// been stored under exactly this, so every digest has one encoding.
     fn needed_for(hosts: &[HostDigest]) -> Self {
-        let versions = hosts.iter().any(|h| !h.lag.is_empty());
+        let rises = hosts.iter().any(|h| h.rises > 0);
+        let versions = rises || hosts.iter().any(|h| !h.lag.is_empty());
         let classes = versions
             || hosts.iter().any(|h| {
                 h.class == Class::Client || !h.quieted.is_empty() || !h.openings.is_empty()
@@ -727,11 +860,14 @@ impl DigestLayout {
             gaps,
             classes,
             versions,
+            rises,
         }
     }
 
     const fn tag(self) -> RecordTag {
-        if self.versions {
+        if self.rises {
+            RecordTag::DigestRises
+        } else if self.versions {
             RecordTag::DigestVersions
         } else if self.classes {
             RecordTag::DigestClasses
@@ -754,6 +890,7 @@ enum KeyTag: u8, inventory KEY_TAGS {
     Host = 5,
     Resource = 6,
     Peer = 7,
+    Unclassed = 8,
 }
 }
 
@@ -794,6 +931,25 @@ enum PrincipalTag: u8, inventory PRINCIPAL_TAGS {
 
 const NO_EVENT: u32 = u32::MAX;
 
+/// A Defender expectation's stored code: 1 none, 2 present without Tamper
+/// Protection required, 3 present with it. 0 is no expectation stored.
+const fn defender_code(d: Defender) -> u8 {
+    match d {
+        Defender::Absent => 1,
+        Defender::Present { tamper: false } => 2,
+        Defender::Present { tamper: true } => 3,
+    }
+}
+
+const fn defender_from_code(c: u8) -> Option<Defender> {
+    match c {
+        1 => Some(Defender::Absent),
+        2 => Some(Defender::Present { tamper: false }),
+        3 => Some(Defender::Present { tamper: true }),
+        _ => None,
+    }
+}
+
 impl Frame {
     /// Encodes a complete payload if all lengths fit and it stays within
     /// the journal's payload limit.
@@ -803,18 +959,8 @@ impl Frame {
         e.u64(self.seq);
         e.bytes(&self.arrival.to_le_bytes());
         match &self.record {
-            Record::Post(p) => match &p.client {
-                None => {
-                    e.u8(RecordTag::Post.code());
-                    encode_post(&mut e, p);
-                }
-                Some(q) => {
-                    e.u8(RecordTag::ClientPost.code());
-                    encode_post(&mut e, p);
-                    e.quiet(&p.host, &q.ended);
-                    e.quiet(&p.host, &q.opened);
-                }
-            },
+            Record::Post(p) => e.post_record(p),
+            Record::Observed(o) => e.observed(o),
             Record::PathRefused(who, path) => e.path_refusal(who, path.as_deref()),
             Record::HostRefused {
                 host,
@@ -1013,6 +1159,98 @@ fn decode_refusal(d: &mut Dec<'_>, tag: RecordTag) -> Option<Record> {
     })
 }
 
+/// An enrolling post: its enrollment, then the post under its own tag.
+fn decode_enrolling(d: &mut Dec<'_>) -> Option<Post> {
+    let node = d.str().filter(|id| crate::tailnet::is_stable_id(id))?;
+    let class = Class::from_code(d.u8()?)?;
+    let defender = defender_from_code(d.u8()?)?;
+    let again = d.flag()?;
+    let seen = d.seen()?;
+    let mut p = match RecordTag::from_code(d.u8()?)? {
+        RecordTag::Post => decode_post(d)?,
+        RecordTag::ClientPost => {
+            let mut p = decode_post(d)?;
+            let ended = d.quiet(&p.host)?;
+            let opened = d.quiet(&p.host)?;
+            p.client = Some(Quiet { ended, opened });
+            p
+        }
+        _ => return None,
+    };
+    // An enrolling post is accepted and judged by its class.
+    if p.class() != class || !matches!(p.outcome, Outcome::Accepted { .. }) {
+        return None;
+    }
+    p.enrolled = Some(Box::new(Enrollment {
+        node,
+        class,
+        defender,
+        again,
+        seen,
+    }));
+    Some(p)
+}
+
+fn decode_observed(d: &mut Dec<'_>) -> Option<Observation> {
+    let node = d.str().filter(|id| crate::tailnet::is_stable_id(id))?;
+    let host = d.str()?;
+    let pin = match d.u8()? {
+        0 => None,
+        c => Some(Class::from_code(c)?),
+    };
+    Some(Observation {
+        node,
+        host,
+        pin,
+        seen: d.seen()?,
+        effect: Effect::from_code(d.u8()?)?,
+    })
+}
+
+/// A watch under `tag`, each in the one encoding it has: servers only
+/// under [`RecordTag::Watch`], a client under [`RecordTag::WatchClasses`],
+/// a node or an expectation under [`RecordTag::WatchNodes`].
+fn decode_watch(d: &mut Dec<'_>, tag: RecordTag) -> Option<Vec<Watched>> {
+    let n = d.u32()?;
+    let hosts: Vec<Watched> = (0..n)
+        .map(|_| {
+            let key = d.str()?;
+            let class = match tag {
+                RecordTag::Watch => Class::Server,
+                _ => Class::from_code(d.u8()?)?,
+            };
+            if tag != RecordTag::WatchNodes {
+                return Some(Watched::legacy(&key, class));
+            }
+            let node = match d.opt_str()? {
+                Some(id) if crate::tailnet::is_stable_id(&id) => Some(id),
+                Some(_) => return None,
+                None => None,
+            };
+            let defender = match d.u8()? {
+                0 => None,
+                c => Some(defender_from_code(c)?),
+            };
+            Some(Watched {
+                key,
+                class,
+                node,
+                defender,
+            })
+        })
+        .collect::<Option<_>>()?;
+    let nodes = hosts
+        .iter()
+        .any(|h| h.node.is_some() || h.defender.is_some());
+    let clients = hosts.iter().any(|h| h.class == Class::Client);
+    let fits = match tag {
+        RecordTag::WatchNodes => nodes,
+        RecordTag::WatchClasses => clients,
+        _ => true,
+    };
+    fits.then_some(hosts)
+}
+
 fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
     let tag = RecordTag::from_code(d.u8()?)?;
     Some(match tag {
@@ -1028,24 +1266,10 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         | RecordTag::PathRefusedWithPath
         | RecordTag::HostRefused
         | RecordTag::PeerRefused => decode_refusal(d, tag)?,
-        RecordTag::Watch => {
-            let n = d.u32()?;
-            Record::Watch(
-                (0..n)
-                    .map(|_| Some((d.str()?, Class::Server)))
-                    .collect::<Option<_>>()?,
-            )
-        }
-        RecordTag::WatchClasses => {
-            let n = d.u32()?;
-            let hosts: Vec<(String, Class)> = (0..n)
-                .map(|_| Some((d.str()?, Class::from_code(d.u8()?)?)))
-                .collect::<Option<_>>()?;
-            // A watch of servers only is stored under the old tag.
-            if hosts.iter().all(|(_, c)| *c == Class::Server) {
-                return None;
-            }
-            Record::Watch(hosts)
+        RecordTag::EnrollingPost => Record::Post(decode_enrolling(d)?),
+        RecordTag::Observed => Record::Observed(decode_observed(d)?),
+        RecordTag::Watch | RecordTag::WatchClasses | RecordTag::WatchNodes => {
+            Record::Watch(decode_watch(d, tag)?)
         }
         RecordTag::Summaries => {
             let n = d.u32()?;
@@ -1066,13 +1290,21 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
             updates: true,
             gaps: true,
             classes: true,
-            versions: false,
+            ..DigestLayout::default()
         })?),
         RecordTag::DigestVersions => Record::Digest(d.digest(DigestLayout {
             updates: true,
             gaps: true,
             classes: true,
             versions: true,
+            rises: false,
+        })?),
+        RecordTag::DigestRises => Record::Digest(d.digest(DigestLayout {
+            updates: true,
+            gaps: true,
+            classes: true,
+            versions: true,
+            rises: true,
         })?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
@@ -1303,6 +1535,7 @@ fn decode_post(d: &mut Dec<'_>) -> Option<Post> {
         outcome,
         body,
         client: None,
+        enrolled: None,
     })
 }
 
@@ -1528,6 +1761,7 @@ impl Enc {
                 }
             }
             What::PeerRefused => self.u8(KeyTag::Peer.code()),
+            What::Unclassed => self.u8(KeyTag::Unclassed.code()),
         }
     }
     fn window(&mut self, w: &Window) {
@@ -1584,6 +1818,7 @@ impl Enc {
             gaps,
             classes,
             versions,
+            rises,
         } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
@@ -1671,11 +1906,30 @@ impl Enc {
                     None => self.u8(0),
                 }
             }
+            if rises {
+                self.u32(h.rises);
+            }
         }
     }
-    /// A watch, its tag first: the old one unless it holds a client.
-    fn watch(&mut self, hosts: &[(String, Class)]) {
-        let classes = hosts.iter().any(|(_, c)| *c == Class::Client);
+    /// A watch, its tag first: [`RecordTag::WatchNodes`] once any host has
+    /// an expectation (every watch kvakk stores now), else the older tags a
+    /// watch read from a store before nodes keeps.
+    fn watch(&mut self, hosts: &[Watched]) {
+        if hosts
+            .iter()
+            .any(|h| h.defender.is_some() || h.node.is_some())
+        {
+            self.u8(RecordTag::WatchNodes.code());
+            self.len(hosts.len());
+            for h in hosts {
+                self.str(&h.key);
+                self.u8(h.class.code());
+                self.opt_str(h.node.as_deref());
+                self.u8(h.defender.map_or(0, defender_code));
+            }
+            return;
+        }
+        let classes = hosts.iter().any(|h| h.class == Class::Client);
         let tag = if classes {
             RecordTag::WatchClasses
         } else {
@@ -1683,12 +1937,49 @@ impl Enc {
         };
         self.u8(tag.code());
         self.len(hosts.len());
-        for (h, class) in hosts {
-            self.str(h);
+        for h in hosts {
+            self.str(&h.key);
             if classes {
-                self.u8(class.code());
+                self.u8(h.class.code());
             }
         }
+    }
+    /// A post, its tag first: an enrolling post's enrollment, then the
+    /// post as a server's or a client's.
+    fn post_record(&mut self, p: &Post) {
+        if let Some(en) = &p.enrolled {
+            self.u8(RecordTag::EnrollingPost.code());
+            self.str(&en.node);
+            self.u8(en.class.code());
+            self.u8(defender_code(en.defender));
+            self.u8(u8::from(en.again));
+            self.seen(en.seen);
+        }
+        match &p.client {
+            None => {
+                self.u8(RecordTag::Post.code());
+                encode_post(self, p);
+            }
+            Some(q) => {
+                self.u8(RecordTag::ClientPost.code());
+                encode_post(self, p);
+                self.quiet(&p.host, &q.ended);
+                self.quiet(&p.host, &q.opened);
+            }
+        }
+    }
+    fn observed(&mut self, o: &Observation) {
+        self.u8(RecordTag::Observed.code());
+        self.str(&o.node);
+        self.str(&o.host);
+        self.u8(o.pin.map_or(0, Class::code));
+        self.seen(o.seen);
+        self.u8(o.effect.code());
+    }
+    /// A class observation's tag bits and resolved class.
+    fn seen(&mut self, s: Seen) {
+        self.u8(u8::from(s.server) | (u8::from(s.client) << 1));
+        self.u8(s.resolved.map_or(0, Class::code));
     }
     /// A post's host's quiet keys, each as a whole stored key.
     fn quiet(&mut self, host: &str, whats: &[What]) {
@@ -1810,13 +2101,33 @@ impl<'a> Dec<'a> {
                 },
             },
             KeyTag::Peer => What::PeerRefused,
+            KeyTag::Unclassed => What::Unclassed,
         };
-        // A peer subject carries only a peer refusal, and a peer refusal
-        // only a peer subject.
-        if subject.is_peer() != (what == What::PeerRefused) {
+        // A peer subject carries only a peer refusal or a lost class, and
+        // those only a peer subject; a lost class only a node's.
+        let peer_what = matches!(what, What::PeerRefused | What::Unclassed);
+        if subject.is_peer() != peer_what
+            || (what == What::Unclassed && !matches!(subject, Principal::Node(_)))
+        {
             return None;
         }
         Some(Key::new(subject, what))
+    }
+    /// A class observation's tag bits and resolved class.
+    fn seen(&mut self) -> Option<Seen> {
+        let bits = self.u8()?;
+        if bits > 3 {
+            return None;
+        }
+        let resolved = match self.u8()? {
+            0 => None,
+            c => Some(Class::from_code(c)?),
+        };
+        Some(Seen {
+            server: bits & 1 != 0,
+            client: bits & 2 != 0,
+            resolved,
+        })
     }
     /// A post's quiet keys: each a live warning state key of `host`, none
     /// twice, as [`Enc::quiet`] wrote them.
@@ -1879,6 +2190,9 @@ impl<'a> Dec<'a> {
                 // The last section of each host.
                 if layout.versions {
                     h.lag = self.lag()?;
+                }
+                if layout.rises {
+                    h.rises = self.u32()?;
                 }
                 Some(h)
             })
@@ -2001,6 +2315,7 @@ impl<'a> Dec<'a> {
         };
         Some(HostDigest {
             lag: Lag::default(),
+            rises: 0,
             class,
             quieted,
             openings,
@@ -2163,14 +2478,24 @@ mod tests {
 
     fn record_tag(record: &Record) -> u8 {
         match record {
+            Record::Post(p) if p.enrolled.is_some() => 22,
             Record::Post(p) if p.client.is_some() => 16,
             Record::Post(_) => 1,
             Record::PathRefused(_, None) => 2,
             Record::PathRefused(_, Some(_)) => 10,
             Record::HostRefused { .. } => 3,
             Record::PeerRefused { .. } => 19,
-            Record::Watch(hosts) if hosts.iter().any(|(_, c)| *c == Class::Client) => 14,
+            Record::Observed(_) => 21,
+            Record::Watch(hosts)
+                if hosts
+                    .iter()
+                    .any(|h| h.node.is_some() || h.defender.is_some()) =>
+            {
+                20
+            }
+            Record::Watch(hosts) if hosts.iter().any(|h| h.class == Class::Client) => 14,
             Record::Watch(_) => 4,
+            Record::Digest(d) if d.hosts.iter().any(|h| h.rises > 0) => 23,
             Record::Silence(s) if s.class == Class::Client => 15,
             Record::Silence(_) => 5,
             Record::Summaries(_) => 6,
@@ -2242,7 +2567,10 @@ mod tests {
         };
         let bytes = f.encode(usize::MAX).expect("encode");
         assert_eq!(bytes[17], tag);
-        if let Record::Post(post) = &f.record {
+        // An enrolling post's own layout starts after its enrollment.
+        if let Record::Post(post) = &f.record
+            && post.enrolled.is_none()
+        {
             assert_eq!(bytes[24], post.endpoint.code());
             let outcome = match &post.outcome {
                 Outcome::Refused(_) => 1,
@@ -2327,6 +2655,7 @@ mod tests {
             gaps,
             more_gaps,
             lag: Lag::default(),
+            rises: 0,
         };
         let row = GapRow {
             channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
@@ -2484,6 +2813,7 @@ mod tests {
                     gaps: Vec::new(),
                     more_gaps: 0,
                     lag: Lag::default(),
+                    rises: 0,
                 },
                 HostDigest {
                     class: Class::Server,
@@ -2569,6 +2899,7 @@ mod tests {
             },
             body: b"{}".to_vec(),
             client: None,
+            enrolled: None,
         }));
         round_trip(Record::Post(Post {
             host: "qa".to_owned(),
@@ -2577,6 +2908,7 @@ mod tests {
             outcome: Outcome::Refused(vec![Problem::Id, Problem::Sender]),
             body: Vec::new(),
             client: None,
+            enrolled: None,
         }));
         round_trip(Record::Post(Post {
             host: "qa".to_owned(),
@@ -2617,18 +2949,31 @@ mod tests {
             },
             body: b"{}".to_vec(),
             client: None,
+            enrolled: None,
         }));
     }
 
     #[test]
     fn class_records_round_trip() {
         round_trip(Record::Watch(vec![
-            ("qa".to_owned(), Class::Server),
-            ("srv002".to_owned(), Class::Server),
+            Watched::legacy("qa", Class::Server),
+            Watched::legacy("srv002", Class::Server),
         ]));
         round_trip(Record::Watch(vec![
-            ("lap".to_owned(), Class::Client),
-            ("qa".to_owned(), Class::Server),
+            Watched::legacy("lap", Class::Client),
+            Watched::legacy("qa", Class::Server),
+        ]));
+        round_trip(Record::Watch(vec![
+            Watched {
+                key: "lap".to_owned(),
+                class: Class::Client,
+                node: Some("nAb1CNTRL".to_owned()),
+                defender: Some(Defender::Present { tamper: true }),
+            },
+            Watched {
+                defender: Some(Defender::Absent),
+                ..Watched::legacy("qa", Class::Server)
+            },
         ]));
         for class in [Class::Server, Class::Client] {
             round_trip(Record::Silence(Silence {
@@ -2656,6 +3001,7 @@ mod tests {
             gaps: Vec::new(),
             more_gaps: 0,
             lag: Lag::default(),
+            rises: 0,
         };
         // A client, or client counts on a host now a server: the class
         // layout, with empty updates and gaps.
@@ -2741,6 +3087,7 @@ mod tests {
                     },
                 ],
             }),
+            enrolled: None,
         }));
     }
 
@@ -2765,6 +3112,7 @@ mod tests {
             },
             body: b"{}".to_vec(),
             client: None,
+            enrolled: None,
         }));
     }
 
@@ -2792,11 +3140,88 @@ mod tests {
                 RecordTag::DigestClasses.code(),
                 RecordTag::DigestVersions.code(),
                 RecordTag::PeerRefused.code(),
+                RecordTag::WatchNodes.code(),
+                RecordTag::Observed.code(),
+                RecordTag::EnrollingPost.code(),
+                RecordTag::DigestRises.code(),
             ],
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
             ]
         );
+        assert_eq!(
+            EFFECTS.iter().map(|e| e.code()).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            PEER_REFUSALS.iter().map(|r| r.code()).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        );
+    }
+
+    #[test]
+    fn enrollment_records_round_trip() {
+        let seen = Seen {
+            server: false,
+            client: true,
+            resolved: Some(Class::Client),
+        };
+        round_trip(Record::Observed(Observation {
+            node: "nAb1CNTRL".to_owned(),
+            host: "lap".to_owned(),
+            pin: None,
+            seen,
+            effect: Effect::Drop,
+        }));
+        round_trip(Record::Observed(Observation {
+            node: "nAb1CNTRL".to_owned(),
+            host: "lap".to_owned(),
+            pin: Some(Class::Server),
+            seen: Seen {
+                server: true,
+                client: true,
+                resolved: Some(Class::Server),
+            },
+            effect: Effect::Disagree,
+        }));
+        for (class, client) in [
+            (Class::Server, None),
+            (Class::Client, Some(Quiet::default())),
+        ] {
+            round_trip(Record::Post(Post {
+                host: "lap".to_owned(),
+                endpoint: Endpoint::Heartbeat,
+                digest: [3; 32],
+                outcome: Outcome::Accepted {
+                    id: "a".to_owned(),
+                    reused: false,
+                    findings: Vec::new(),
+                    detail: Detail::Heartbeat {
+                        fresh: true,
+                        sent: 1,
+                        back: false,
+                        current: true,
+                        queue: Some(0),
+                        findings: Vec::new(),
+                    },
+                },
+                body: b"{}".to_vec(),
+                client,
+                enrolled: Some(Box::new(Enrollment {
+                    node: "nAb1CNTRL".to_owned(),
+                    class,
+                    defender: Defender::Absent,
+                    again: false,
+                    seen,
+                })),
+            }));
+        }
+        // A key naming a lost class has a node subject only.
+        let k = Key::new(Principal::Node("nAb1CNTRL".to_owned()), What::Unclassed);
+        let mut d = Dec(k.canonical_bytes());
+        assert_eq!(d.key(), Some(k));
+        let k = Key::new(Principal::Host("qa".to_owned()), What::Unclassed);
+        assert_eq!(Dec(k.canonical_bytes()).key(), None);
     }
 
     #[test]
@@ -2808,7 +3233,7 @@ mod tests {
             dedup: Dedup::default(),
         };
         // A classed watch of servers only does not decode.
-        let mut bytes = frame(Record::Watch(vec![("qa".to_owned(), Class::Server)]))
+        let mut bytes = frame(Record::Watch(vec![Watched::legacy("qa", Class::Server)]))
             .encode(usize::MAX)
             .expect("encodes");
         assert_eq!(bytes[17], RecordTag::Watch.code());
@@ -2830,6 +3255,7 @@ mod tests {
                     ended: Vec::new(),
                     opened: vec![what],
                 }),
+                enrolled: None,
             }))
             .encode(usize::MAX)
             .expect("encodes")
@@ -2871,6 +3297,7 @@ mod tests {
             gaps: Vec::new(),
             more_gaps: 0,
             lag: Lag::default(),
+            rises: 0,
         }
     }
 
@@ -3162,6 +3589,7 @@ mod tests {
                 outcome: Outcome::Refused(problems.to_vec()),
                 body: Vec::new(),
                 client: None,
+                enrolled: None,
             }),
             dedup: Dedup::default(),
         };

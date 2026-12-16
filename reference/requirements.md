@@ -99,8 +99,8 @@ Requirements, not design; how it's built is this project's business.
    name, and a post for another host is rejected and itself alerts. The
    only other API reachable from outside is the ntfy subscription the
    owner's phone reads alerts through (point 6), behind its own token,
-   which can read and nothing else. (Tailnet identity, point 14, is
-   built for nodes the config pins to a host.)
+   which can read and nothing else. (On the tailnet a node's identity
+   takes a token's place, point 14.)
 2. **Alert at once** on the events the senders send. Severity at least
    two levels: critical (1006, 1015, 1116-1119, protection disabled, log
    cleared, point 12's process and file events, a service change the
@@ -138,10 +138,10 @@ Requirements, not design; how it's built is this project's business.
    readings at detection and at the last fresh heartbeat or start of
    watching. When it reports kvakk's own start, that comparison also uses
    the detection time, including on replay. Every server with a sender,
-   and the watcher, is a configured host. An unknown host posting is an
-   alert, not a new host. A host pinned as a client has a long absence
-   instead (point 17); enrollment over the tailnet (point 16) is
-   specified, not built.
+   and the watcher, is a configured or enrolled host. An unknown host
+   posting with a token is an alert, not a new host; a tailnet node with a
+   class is enrolled by its first accepted post and alerts once (point
+   16). A client has a long absence instead (point 17).
 5. **Dedup and rate limiting**: one alert per (host, event ID, threat)
    within a window (configured, an hour by default), with a count; a
    storm (e.g. a scanner tripping ASR hundreds of times) becomes one alert
@@ -273,12 +273,8 @@ replay window is the optional `[outbox]` table (`delivery.md`, "Replay"),
 and the fill thresholds Linux storage is judged against the optional
 `[storage]` table (point 18).
 
-## Specified extensions, not yet built
+## Tailnet, classes, Linux hosts and versions
 
-Everything in this section is specified and not yet built, except what
-points 14, 15, 17, 18 and 19 say is built. Until a part is built, the points above and `protocol.md` outside its own "Specified
-extensions, not yet built" section describe what kvakk does; each part
-becomes binding when it lands, and this marker is then removed from it.
 Where a point below qualifies an earlier one (R1, R2, R3, R4, R5, R6 and
 R11 above, and in `protocol.md` "Transport", "Authentication", "The
 envelope", "The answers" and "Resending"), the earlier text keeps holding
@@ -304,12 +300,9 @@ that report to it.
     to the socket and must not be a Tailscale operator, and the tailnet's
     access policy grants reporters the receiver's tailnet port and the
     receiver nothing outward, so R10 and "the receiver holds no
-    credential that opens any server" still hold. `protocol.md`
-    "Specified extensions, not yet built" is the wire contract. Built for
-    pinned nodes: the listener, the lookup and a `[[host]]` pinning a node
-    by `node`, with or without a token. Until enrollment (point 16) is
-    built, a pin's binding lives in the config as a token's does, not in
-    the store, and a node no pin names is refused.
+    credential that opens any server" still hold. `protocol.md` "Tailnet
+    and classes" is the wire contract. A pin's binding is stored from the
+    first watch kvakk stores with it; earlier pin history is unknowable.
 
 15. **Classes.** Every host has a class, `server` or `client`; the class
     is the host's role, whatever it runs and posts. A server is judged as
@@ -319,8 +312,7 @@ that report to it.
     1. a pin: a `[[host]]` entry's `class` (default `server`, so every
        configuration written before keeps its meaning) fixes it whatever
        the tags say; a pinned node carrying a tag that maps to another
-       class alerts. Built: the pin, the only source while every host is
-       configured; the tags and owner sources below are not;
+       class alerts;
     2. tags: `[tailnet.classes]` maps tailnet tags, named by the
        operator, to classes; a node with several mapped tags takes the
        highest (`server` over `client`);
@@ -333,7 +325,8 @@ that report to it.
     fixed at enrollment from the OS WhoIs reports (Windows: Defender
     present and Tamper Protection required; any other OS: no Defender),
     survives later OS changes until a pin overrides it, and is never
-    lowered by a reporter leaving a field out.
+    lowered by a reporter leaving a field out. A host whose pin is removed
+    keeps the expectation it had under the pin.
 
 16. **Enrollment and class changes.** A new node with a class is
     enrolled by its first accepted post and alerts once ("new host" and
@@ -347,9 +340,11 @@ that report to it.
     lists stable IDs the owner has retired: such a node is refused and
     unwatched while listed, and its name stays reserved to it, so another
     node takes that name only by an explicit pin. A pinned host cannot be
-    forgotten; unpinning it is the config edit.
+    forgotten; unpinning it is the config edit. The new-host, drop-to-client
+    and pin-disagreement alerts are warnings; a drop to no class is
+    critical, as every tailnet refusal is.
 
-17. **Client rules.** Built. On a client, what the rules decide for an
+17. **Client rules.** On a client, what the rules decide for an
     event or a heartbeat is filtered once, at commit: critical stays
     critical and alerts as on a server; warning and notice become counted
     in the digest (logons, reconnects, firewall rule churn, 5007s that
@@ -373,7 +368,7 @@ that report to it.
     default 14) warns once; its next fresh heartbeat ends that with a
     "back" message.
 
-18. **Linux hosts.** Built, through a host's token: a Linux reporter
+18. **Linux hosts.** Through a host's token or its node: a Linux reporter
     posts its own event shape (ZFS events through a ZED hook, SMART
     failures through a `smartd -M exec` hook) to `POST linux`, not a
     mapping onto the Windows one, and pool health and filesystem fill
@@ -386,11 +381,10 @@ that report to it.
     false`. The reference reporter, the two hooks and the heartbeat with
     its pools and filesystems, is `reporters/linux/kvakk_linux.py`; its
     client side is `protocol.md` "Linux reporters". A Linux server is class
-    `server` and a Linux laptop is pinned `class = "client"`; a class
-    from tailnet tags or the owner's devices (point 15) is specified, not
-    built.
+    `server` and a Linux laptop is a client, pinned `class = "client"` or
+    given that class by its tags or as the owner's device (point 15).
 
-19. **Versions.** Built. A heartbeat may carry the reporter's version
+19. **Versions.** A heartbeat may carry the reporter's version
     and the host's Tailscale version. The digest lists hosts whose
     current heartbeat reports a version below the newest among the
     watched hosts that are neither silent nor long absent, compared when
@@ -417,9 +411,6 @@ expected and attributable by its own report of when it ran.
 
 ## Later
 
-- **Laptops** configured as clients are built (points 15 and 17); their
-  enrollment over the tailnet (point 16) is specified, not built.
-  **Linux storage** is built (point 18).
 - Other Linux sources (auditd, sshd, the journal): not specified.
 
 ## Decisions

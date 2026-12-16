@@ -47,8 +47,22 @@ All notable changes to kvakk are recorded here. The format follows
   grouped by stable ID or address; a failed lookup answers 503 and puts
   "kvakk cannot identify tailnet peers" in health, and an unbound listener
   "kvakk's tailnet listener is not bound". New record tag 19, key tag 7
-  and principal tags 3 to 5. Enrollment of unpinned nodes and classes
-  from tailnet tags are not built yet.
+  and principal tags 3 to 5.
+- Enrollment and class changes on the tailnet: `[tailnet]` `owner` and
+  `forget`, `[tailnet.classes]` (tags to classes) and
+  `[tailnet.owner_classes]` (the owner's untagged devices by OS). A node no
+  host pins, with a class, is enrolled under the first label of its
+  tailnet name by its first accepted post, which alerts "new host" once;
+  its Defender expectation comes from its OS. A host keeps the highest
+  class it has held: a drop to client warns once, a drop to no class is
+  refused and pages, a rise takes effect at once and is named in the
+  digest. A pinned node whose tags give another class warns once. A
+  forgotten node is refused and unwatched, its name kept. A name with a
+  past is never given to a new node except by a pin, and a pin giving a
+  name to another node starts that host afresh. A `[[host]]` without
+  `node` whose name a node owns stops kvakk at start. New record tags 20
+  to 23, key tag 8, peer refusal reasons 4 to 10; every watch is stored
+  under tag 20 from the first start.
 
 ### Changed
 

@@ -67,6 +67,17 @@ struct RawConfig {
 struct RawTailnet {
     listen: String,
     socket: Option<String>,
+    /// The login whose untagged devices take a class by OS.
+    owner: Option<String>,
+    /// Stable IDs of retired nodes.
+    #[serde(default)]
+    forget: Vec<String>,
+    /// Tailnet tags to classes.
+    #[serde(default)]
+    classes: HashMap<String, RawClass>,
+    /// OS names to classes, for the owner's untagged devices.
+    #[serde(default)]
+    owner_classes: HashMap<String, RawClass>,
 }
 
 /// Accounts, exact `DOMAIN\name`, whose interactive logons are stored only
@@ -285,7 +296,7 @@ pub(crate) struct Config {
     timing: Timing,
     retention: Retention,
     storage: Storage,
-    tailnet: Option<Tailnet>,
+    tailnet: Option<Box<Tailnet>>,
 }
 
 /// The validated `[tailnet]` table: where the tailnet listener binds and
@@ -294,6 +305,24 @@ pub(crate) struct Config {
 pub(crate) struct Tailnet {
     pub(crate) listen: std::net::SocketAddr,
     pub(crate) socket: std::path::PathBuf,
+    /// The owner's login, compared ASCII case-insensitively.
+    pub(crate) owner: Option<String>,
+    /// Stable IDs of nodes the owner has retired: refused and unwatched.
+    pub(crate) forget: HashSet<String>,
+    /// Tailnet tags (exact) to the class each gives.
+    pub(crate) classes: HashMap<String, Class>,
+    /// OS names (lowercase) to the class the owner's untagged devices
+    /// running them take.
+    pub(crate) owner_classes: HashMap<String, Class>,
+}
+
+impl RawClass {
+    const fn class(self) -> Class {
+        match self {
+            Self::Server => Class::Server,
+            Self::Client => Class::Client,
+        }
+    }
 }
 
 /// tailscaled's local API socket where Linux packages put it.
@@ -316,9 +345,44 @@ impl RawTailnet {
         if !socket.is_absolute() {
             return Err("socket must be an absolute path".to_owned());
         }
+        if self.owner.as_deref().is_some_and(|o| o.trim().is_empty()) {
+            return Err("owner must not be empty".to_owned());
+        }
+        let mut forget = HashSet::new();
+        for (i, id) in self.forget.into_iter().enumerate() {
+            if !crate::tailnet::is_stable_id(&id) {
+                return Err(format!(
+                    "forget entry {} must be a stable node ID: 1 to {} ASCII letters, digits, hyphens or underscores",
+                    i + 1,
+                    crate::tailnet::STABLE_ID_MAX
+                ));
+            }
+            forget.insert(id);
+        }
+        if self.classes.keys().any(|tag| tag.trim().is_empty()) {
+            return Err("classes must not map an empty tag".to_owned());
+        }
+        let mut owner_classes = HashMap::new();
+        for (os, class) in self.owner_classes {
+            let os = os.to_ascii_lowercase();
+            if os.trim().is_empty() {
+                return Err("owner_classes must not map an empty OS name".to_owned());
+            }
+            if owner_classes.insert(os, class.class()).is_some() {
+                return Err("owner_classes names one OS twice".to_owned());
+            }
+        }
         Ok(Tailnet {
             listen: std::net::SocketAddr::new(ip, listen.port()),
             socket,
+            owner: self.owner,
+            forget,
+            classes: self
+                .classes
+                .into_iter()
+                .map(|(tag, class)| (tag, class.class()))
+                .collect(),
+            owner_classes,
         })
     }
 }
@@ -326,8 +390,8 @@ impl RawTailnet {
 impl Config {
     /// The tailnet listener's settings, if the config has a `[tailnet]`
     /// table.
-    pub(crate) const fn tailnet(&self) -> Option<&Tailnet> {
-        self.tailnet.as_ref()
+    pub(crate) fn tailnet(&self) -> Option<&Tailnet> {
+        self.tailnet.as_deref()
     }
 
     /// The fill thresholds Linux storage is judged against.
@@ -369,7 +433,8 @@ impl Config {
             .tailnet
             .map(RawTailnet::validate)
             .transpose()
-            .map_err(|e| format!("tailnet: {e}"))?;
+            .map_err(|e| format!("tailnet: {e}"))?
+            .map(Box::new);
         for (i, h) in raw.host.into_iter().enumerate() {
             check_host_name(&h.name).map_err(|e| format!("host {}: name {e}", i + 1))?;
             let token = h
@@ -415,10 +480,7 @@ impl Config {
                 token,
                 node: h.node,
                 defender,
-                class: match h.class {
-                    RawClass::Server => Class::Server,
-                    RawClass::Client => Class::Client,
-                },
+                class: h.class.class(),
             });
         }
         let logins =
@@ -460,6 +522,15 @@ impl Config {
                 && !nodes.insert(node)
             {
                 return Err(format!("host {}: node pinned to two hosts", i + 1));
+            }
+            // A pinned host cannot be forgotten; unpinning it is the edit.
+            if let (Some(node), Some(t)) = (host.node(), &self.tailnet)
+                && t.forget.contains(node)
+            {
+                return Err(format!(
+                    "host {}: node is listed in [tailnet] forget; a pinned node cannot be forgotten",
+                    i + 1
+                ));
             }
         }
         let mut tokens = HashSet::new();
@@ -828,13 +899,47 @@ mod tests {
         )
         .expect_err("relative");
         assert_eq!(e, "tailnet: socket must be an absolute path");
-        // The rest of the spec's [tailnet] keys have no consumer yet.
+        // Unknown keys stay refused.
         assert!(
             with(
-                "[tailnet]\nlisten = \"100.64.0.1:8443\"\nowner = \"x\"\n",
+                "[tailnet]\nlisten = \"100.64.0.1:8443\"\nowners = \"x\"\n",
                 &format!("[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n"),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn the_tailnet_table_takes_owner_forget_and_class_maps() {
+        let qa = format!("[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n");
+        let with = |tailnet: &str, hosts: &str| {
+            Config::parse(&format!(
+                "[tailnet]\nlisten = \"100.64.0.1:8443\"\n{tailnet}{hosts}[ntfy]\ntoken = \"{T3}\"\n"
+            ))
+        };
+        let c = with(
+            "owner = \"me@example.com\"\nforget = [\"nOld1\"]\n\
+             [tailnet.classes]\n\"tag:kvakk-server\" = \"server\"\n\
+             [tailnet.owner_classes]\nWindows = \"client\"\n",
+            &qa,
+        )
+        .expect("valid");
+        let t = c.tailnet().expect("tailnet");
+        assert_eq!(t.owner.as_deref(), Some("me@example.com"));
+        assert!(t.forget.contains("nOld1"));
+        assert_eq!(t.classes.get("tag:kvakk-server"), Some(&Class::Server));
+        assert_eq!(t.owner_classes.get("windows"), Some(&Class::Client));
+        let e = with("forget = [\"n 1\"]\n", &qa).expect_err("bad id");
+        assert!(e.starts_with("tailnet: forget entry 1 must be"), "{e}");
+        assert!(with("[tailnet.classes]\n\"t\" = \"laptop\"\n", &qa).is_err());
+        let e = with(
+            "forget = [\"nAb1\"]\n",
+            "[[host]]\nname = \"nas\"\nnode = \"nAb1\"\n",
+        )
+        .expect_err("pinned and forgotten");
+        assert_eq!(
+            e,
+            "host 1: node is listed in [tailnet] forget; a pinned node cannot be forgotten"
         );
     }
 

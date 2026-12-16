@@ -42,7 +42,10 @@ receiver: missing heartbeats, which alert.
   `POST /v1/heartbeat` and `POST /v1/linux` take a JSON envelope (`id`, `host`, `sent`,
   `sender`) and content in a UTF-8 JSON body of at most 1 MiB. Each
   sender request carries a bearer token bound to one configured host name.
-  Claiming a different or unknown host causes a refusal and an alert.
+  Claiming a different or unknown host causes a refusal and an alert. On
+  the tailnet listener a node is identified by its stable ID instead, and
+  a new node with a class from tags or the owner's devices is enrolled by
+  its first accepted post, which alerts once.
   Requests without a known token get a 401 and count toward the aggregated
   refusal totals in the log and digest. Unknown fields are stored
   and otherwise ignored, so newer senders can add fields.
@@ -217,6 +220,15 @@ exclude = ["DOMAIN\\svc-account"]   # logons stored only, on every host
 # [tailnet]                      # the tailnet listener; optional
 # listen = "100.64.0.1:8443"      # this host's own tailnet address and a port
 # socket = "/var/run/tailscale/tailscaled.sock"   # the default
+# owner = "operator@example.org"  # whose untagged devices take a class by OS
+# forget = []                     # stable IDs of retired nodes
+#
+# [tailnet.classes]              # tags that enroll a node at a class
+# "tag:kvakk-server" = "server"
+# "tag:kvakk-client" = "client"
+#
+# [tailnet.owner_classes]        # the owner's untagged devices, by OS
+# windows = "client"
 ```
 
 Watcher config, at `~/.local/share/kvakk/config.toml`:
@@ -271,7 +283,8 @@ PORT=8080 kvakk
   it unbound meanwhile). It asks the host's own `tailscaled` who each peer
   is over its local API socket, so kvakk's user needs read access to that
   socket and must not be a Tailscale operator. A node no `[[host]]` pins
-  is refused and alerts.
+  is enrolled under its tailnet name by its first accepted post if its
+  tags or owner give it a class, and refused with an alert otherwise.
 - Runtime data lives in `./data` under the working directory.
 - Stops cleanly on SIGTERM or when `~/.restart-requested` appears.
 - `kvakk --status` prints what only kvakk can tell: the config on disk and

@@ -61,12 +61,13 @@ use crate::{
     deadman::{Beat, Deadman},
     dedup::{Delta, ReplayError, Windows},
     digest::{Look, Recent},
+    identity::{self, Identities},
     journal::{AppendError, Journal},
     publish::{self, Outbox, Replayed},
     record::Quiet,
     record::{
-        Dedup, Detail, Digest, Frame, Key, Outcome, Post, Principal, Record, Verdict, What,
-        unreadable_report,
+        Dedup, Detail, Digest, Effect, Enrollment, Frame, Key, Observation, Outcome, PeerRefusal,
+        Post, Principal, Record, Seen, Verdict, Watched, What, unreadable_report,
     },
     rules::{self, Class, Kind, StateFinding},
     storage::Storage,
@@ -110,7 +111,63 @@ pub(crate) enum Answer {
     /// of space included: see `watcher::probe::judge` for why the cause is
     /// not typed for the watcher.
     Unavailable,
+    /// A tailnet post refused at commit for its node's identity: 403,
+    /// the refusal recorded (true) or known unrecorded (false).
+    Forbidden(bool),
 }
+
+/// Which listener's identity a post came with.
+#[derive(Debug, Clone)]
+pub(crate) enum Via {
+    /// A token, on the public listener.
+    Token,
+    /// A pinned or enrolled node, by its stable ID.
+    Node(String),
+    /// A node admitted to enroll, by its stable ID.
+    Provisional(String),
+}
+
+/// What the tailnet listener's step 1 asks the writer about a node.
+pub(crate) struct Admission {
+    pub(crate) node: String,
+    /// Its tailnet name, as WhoIs gave it.
+    pub(crate) name: Option<String>,
+    /// The host key and class of the `[[host]]` pinning it, if any.
+    pub(crate) pin: Option<(String, Class)>,
+    pub(crate) seen: Seen,
+    /// Its `Hostinfo.OS`.
+    pub(crate) os: Option<String>,
+}
+
+/// The writer's answer to an [`Admission`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Admitted {
+    /// The node is this host, and may name it by any of `names`.
+    Host { key: String, names: Vec<String> },
+    /// The node may enroll under `key` with its first accepted post.
+    Provisional { key: String },
+    /// Refused: recorded (true) or known unrecorded (false).
+    Refused(bool),
+    /// Nothing could be stored: 503.
+    Unavailable,
+}
+
+/// The latest evidence admitted for a node that is not watched: what its
+/// enrollment will take, at most [`PENDING_MAX`] at a time, each for
+/// [`PENDING_FOR`] after its admission.
+struct Pending {
+    key: String,
+    seen: Seen,
+    os: Option<String>,
+    at: Ticks,
+}
+
+/// How long a provisional admission's evidence lasts: twice the request
+/// budget, so a post queued within its budget finds it.
+const PENDING_FOR: Ticks = crate::time::ticks_from_seconds(30);
+
+/// The most nodes admitted to enroll at once.
+const PENDING_MAX: usize = 1024;
 
 enum CommitError {
     TooLarge,
@@ -171,10 +228,18 @@ pub(crate) enum Command {
         endpoint: Endpoint,
         body: Vec<u8>,
         prepared: Prepared,
+        /// The identity it came with.
+        via: Via,
         /// The body's buffering permit, released once the writer is done
         /// with the bytes, whatever became of the request.
         permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<Answer>,
+    },
+    /// The tailnet listener's step 1 for a node: its class observation is
+    /// stored if it changed, and the writer says who it is.
+    Admit {
+        admission: Admission,
+        reply: oneshot::Sender<Admitted>,
     },
     /// A refusal to record. The 403 stands either way. The writer confirms
     /// a durable commit or closes the channel so ingress can mark degraded
@@ -258,6 +323,8 @@ pub(crate) struct Index {
     /// client, so a count is once per opening within one continuous client
     /// period.
     quiet: HashMap<String, Vec<What>>,
+    /// Every node the store has bound, and every name's owner.
+    nodes: Identities,
 }
 
 /// What "queue growing" compares, and the state a digest shows.
@@ -278,6 +345,8 @@ pub(crate) struct HostView {
     /// Its pinned class. Posts are judged by the class the committed watch
     /// holds, which startup stores from this.
     pub(crate) class: Class,
+    /// The stable ID of the tailnet node it pins, if any.
+    pub(crate) node: Option<String>,
 }
 
 /// A post, decided: a retry's earlier answer, or a record to commit with
@@ -324,6 +393,7 @@ impl Index {
             identity: None,
             recent: Recent::new(timing.digest_at),
             quiet: HashMap::new(),
+            nodes: Identities::default(),
         }
     }
 
@@ -353,7 +423,15 @@ impl Index {
         let Record::Post(p) = &frame.record else {
             return Ok(());
         };
-        let class = self.deadman.class(&p.host).unwrap_or(Class::Server);
+        // An enrolling post is judged by the class it enrolls at, and
+        // enrolls only a host not watched.
+        let class = match &p.enrolled {
+            Some(_) if self.deadman.class(&p.host).is_some() => {
+                return Err("enrollment of a watched host");
+            }
+            Some(e) => e.class,
+            None => self.deadman.class(&p.host).unwrap_or(Class::Server),
+        };
         if p.class() != class {
             return Err("post class differs from the watched class");
         }
@@ -406,17 +484,11 @@ impl Index {
         let p = match &frame.record {
             Record::Post(p) => p,
             Record::Watch(hosts) => {
-                self.deadman.watch(hosts, frame.arrival);
-                // A re-enrolled host starts with no current heartbeat.
-                // Its first current sample has no queue baseline to prove
-                // recovery from an old queue-growth window. That window
-                // follows normal R5 settlement and expires unless a later
-                // sample proves recovery while it is open. Other live
-                // rules can recover from the first sample alone.
-                self.current
-                    .retain(|host, _| hosts.iter().any(|(k, _)| k == host));
-                self.quiet
-                    .retain(|host, _| hosts.iter().any(|(k, c)| k == host && *c == Class::Client));
+                self.fold_watch(hosts, frame.arrival);
+                return;
+            }
+            Record::Observed(o) => {
+                self.fold_observed(o);
                 return;
             }
             Record::Silence(s) => {
@@ -434,6 +506,11 @@ impl Index {
             | Record::GapPages(_)
             | Record::Digest(_) => return,
         };
+        // Enrolled first, so the enrolling heartbeat is its first liveness.
+        if let Some(e) = &p.enrolled {
+            self.nodes.fold_enroll(&p.host, e);
+            self.deadman.enroll(&p.host, e.class, frame.arrival);
+        }
         let body_key = (p.host.clone(), p.endpoint, p.digest);
         // Body identity serves exact retry answers; `ids` separately serves
         // first-copy and id-reuse decisions. The live path computes this same
@@ -508,6 +585,60 @@ impl Index {
         }
     }
 
+    /// Takes in a stored class observation: a rise moves the host's class
+    /// at once.
+    fn fold_observed(&mut self, o: &Observation) {
+        self.nodes.fold_observed(o);
+        if o.effect == Effect::Rise
+            && let Some(class) = o.seen.resolved
+        {
+            self.deadman.rise(&o.host, class);
+            // A server's period as a client is over: a return to client
+            // counts its warnings afresh.
+            self.quiet.remove(&o.host);
+        }
+    }
+
+    /// Takes in a committed watch stored at `at`.
+    fn fold_watch(&mut self, hosts: &[Watched], at: Ticks) {
+        // A host the watch gives to another node starts afresh: nothing of
+        // its predecessor's is decided on again.
+        for key in self.nodes.replaced(hosts) {
+            self.purge(&key);
+        }
+        self.nodes.fold_watch(hosts);
+        self.deadman.watch(hosts, at);
+        // A host watched again starts with no current heartbeat. Its
+        // first current sample has no queue baseline to prove recovery
+        // from an old queue-growth window. That window follows normal R5
+        // settlement and expires unless a later sample proves recovery
+        // while it is open. Other live rules can recover from the first
+        // sample alone.
+        self.current
+            .retain(|host, _| hosts.iter().any(|w| &w.key == host));
+        self.quiet.retain(|host, _| {
+            hosts
+                .iter()
+                .any(|w| &w.key == host && w.class == Class::Client)
+        });
+    }
+
+    /// Drops everything kept under host `key`: retries, event identities,
+    /// IPBan threats, failure times, current state, quiet episodes,
+    /// liveness, digest history and every R5 window, episode and hold.
+    fn purge(&mut self, key: &str) {
+        self.bodies.retain(|(host, _, _), _| host != key);
+        self.ids.retain(|(host, _, _)| host != key);
+        self.events.remove(key);
+        self.ipban.remove(key);
+        self.unreadable.retain(|(host, _), _| host != key);
+        self.current.remove(key);
+        self.quiet.remove(key);
+        self.deadman.forget(key);
+        self.recent.forget(key);
+        self.windows.purge(&Principal::Host(key.to_owned()));
+    }
+
     /// Moves a client post's quiet episodes as stored: those it ended,
     /// then those it opened.
     fn fold_quiet(&mut self, p: &Post) {
@@ -568,11 +699,17 @@ impl Index {
         body: Vec<u8>,
         prepared: Prepared,
         at: (Ticks, Defender),
+        enroll: Option<Box<Enrollment>>,
     ) -> Decision {
         let (arrival, defender) = at;
         if let Some(earlier) = self.retry(&host, endpoint, &body) {
             return Decision::Retry(earlier);
         }
+        // An enrolling post is judged by the class it enrolls at.
+        let class = enroll
+            .as_ref()
+            .map(|e| e.class)
+            .or_else(|| self.deadman.class(&host));
         let digest = content::digest(&body);
         let outcome = match prepared {
             Prepared::Refused(problems) => Outcome::Refused(problems),
@@ -625,7 +762,7 @@ impl Index {
                 if let Detail::Events(verdicts) = &detail {
                     gaps.held = held_reports(&host, verdicts, &body);
                 }
-                let client = (self.deadman.class(&host) == Some(Class::Client))
+                let client = (class == Some(Class::Client))
                     .then(|| self.quiet(&host, &detail, a.sample.as_ref(), arrival));
                 let id = a.id;
                 let post = Post {
@@ -640,10 +777,12 @@ impl Index {
                     },
                     body,
                     client,
+                    enrolled: enroll,
                 };
                 return Decision::Commit(Box::new(post), closing, Box::new(gaps));
             }
         };
+        // A refused envelope enrolls nothing.
         let client = (self.deadman.class(&host) == Some(Class::Client)).then(Quiet::default);
         let post = Post {
             host,
@@ -652,6 +791,7 @@ impl Index {
             outcome,
             body,
             client,
+            enrolled: None,
         };
         Decision::Commit(Box::new(post), Vec::new(), Box::default())
     }
@@ -919,6 +1059,11 @@ pub(crate) struct Writer {
     /// silences and the digest's class), so neither contradicts the watch
     /// about to be stored. Removed hosts keep their stored class.
     settling_as: Option<HashMap<String, Class>>,
+    /// Stable IDs `[tailnet] forget` lists: left out of the watch.
+    forget: HashSet<String>,
+    /// The latest evidence admitted for each node not watched, by stable
+    /// ID, in writer order: what its enrollment takes.
+    pending: HashMap<String, Pending>,
 }
 
 /// What the writer shares with the rest of kvakk.
@@ -971,7 +1116,15 @@ impl Writer {
             retained,
             clock,
             settling_as: None,
+            forget: HashSet::new(),
+            pending: HashMap::new(),
         }
+    }
+
+    /// The stable IDs `[tailnet] forget` lists.
+    pub(crate) fn forgetting(mut self, forget: HashSet<String>) -> Self {
+        self.forget = forget;
+        self
     }
 
     /// Serves commands until every sender is gone or a stop arrives.
@@ -983,13 +1136,18 @@ impl Writer {
                     endpoint,
                     body,
                     prepared,
+                    via,
                     permit,
                     reply,
                 } => {
-                    let answer = self.post(host, endpoint, body, prepared);
+                    let answer = self.post(host, endpoint, body, prepared, &via);
                     drop(permit);
                     // A client that went away still had its post committed.
                     notify(reply, answer);
+                }
+                Command::Admit { admission, reply } => {
+                    let admitted = self.admit(&admission);
+                    notify(reply, admitted);
                 }
                 Command::Refusal { record, done } => {
                     // Closing `done` unanswered marks the refusal unrecorded.
@@ -1048,18 +1206,19 @@ impl Writer {
                     .collect(),
             );
         }
-        let mut keys: Vec<(String, Class)> = self
-            .hosts
-            .iter()
-            .map(|(k, h)| (k.clone(), h.class))
-            .collect();
-        keys.sort_by(|a, b| a.0.cmp(&b.0));
-        if self.index.deadman.changed(&keys) {
+        let keys = self.watch_entries()?;
+        if self.index.deadman.changed(&keys) || self.index.nodes.watch() != keys.as_slice() {
             // Settle at the arrival of the replacement, while the old
             // watch can still record a silence due during downtime:
-            // retained hosts by their new class, removed ones by their
-            // stored class.
-            self.settling_as = Some(keys.iter().cloned().collect());
+            // retained hosts by their new class, removed ones, and those
+            // given to another node, by their stored class.
+            let replaced = self.index.nodes.replaced(&keys);
+            self.settling_as = Some(
+                keys.iter()
+                    .filter(|w| !replaced.contains(&w.key))
+                    .map(|w| (w.key.clone(), w.class))
+                    .collect(),
+            );
             let settled = self.settle();
             self.settling_as = None;
             let arrival =
@@ -1067,10 +1226,7 @@ impl Writer {
             let previous: HashSet<String> =
                 self.index.recent.watched().map(str::to_owned).collect();
             let previous_count = previous.len();
-            let added_count = keys
-                .iter()
-                .filter(|(host, _)| !previous.contains(host))
-                .count();
+            let added_count = keys.iter().filter(|w| !previous.contains(&w.key)).count();
             let removed = self.index.deadman.removed_hosts(&keys);
             let removed_count = removed.len();
             let silent_removed = removed
@@ -1105,6 +1261,322 @@ impl Writer {
             }
         }
         Ok(())
+    }
+
+    /// The watch the config and the store make, sorted by key: every
+    /// configured host with its pin, then every enrolled node still bound
+    /// to its own name, watched and not forgotten, at the class it is
+    /// watched at. A host removed from the config whose node is bound stays
+    /// as an enrolled host: unpinning makes it one, forgetting drops it. A
+    /// configured host without `node` whose name a node owns is an error:
+    /// only an explicit pin gives a node's name to another.
+    fn watch_entries(&self) -> Result<Vec<Watched>, String> {
+        let ids = &self.index.nodes;
+        let mut out = Vec::new();
+        for (key, h) in &self.hosts {
+            if h.node.is_none()
+                && let Some(owner) = ids.owner(key)
+            {
+                return Err(format!(
+                    "host {}: its name belongs to tailnet node {owner}; pin it with node, remove the entry or rename it",
+                    h.name
+                ));
+            }
+            out.push(Watched {
+                key: key.clone(),
+                class: h.class,
+                node: h.node.clone(),
+                defender: Some(h.defender),
+            });
+        }
+        let pinned: HashSet<&str> = self
+            .hosts
+            .values()
+            .filter_map(|h| h.node.as_deref())
+            .collect();
+        for w in ids.watch() {
+            let Some(id) = &w.node else { continue };
+            if self.hosts.contains_key(&w.key)
+                || pinned.contains(id.as_str())
+                || self.forget.contains(id)
+                || ids.owner(&w.key) != Some(id.as_str())
+            {
+                continue;
+            }
+            out.push(Watched {
+                key: w.key.clone(),
+                class: self.index.deadman.class(&w.key).unwrap_or(w.class),
+                node: Some(id.clone()),
+                defender: ids.defender(&w.key).or(w.defender),
+            });
+        }
+        // Enrolled since the last watch: watched now, not yet in a watch.
+        for key in self.index.recent.watched() {
+            if out.iter().any(|w| w.key == key) {
+                continue;
+            }
+            let Some(id) = ids.owner(key) else { continue };
+            let enrolled = ids.node(id).is_some_and(|n| n.key == key);
+            if !enrolled || pinned.contains(id) || self.forget.contains(id) {
+                continue;
+            }
+            out.push(Watched {
+                key: key.to_owned(),
+                class: self.index.deadman.class(key).unwrap_or(Class::Server),
+                node: Some(id.to_owned()),
+                defender: ids.defender(key),
+            });
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
+    }
+
+    /// The tailnet listener's step 1 for a node, decided in store order
+    /// (`reference/protocol.md`, "The tailnet listener"). Settles first;
+    /// stores the node's class observation if it changed, and any refusal;
+    /// says who the node is.
+    fn admit(&mut self, a: &Admission) -> Admitted {
+        let Some(arrival) = self.settle() else {
+            return Admitted::Unavailable;
+        };
+        self.pending
+            .retain(|_, p| arrival.abs_diff(p.at) <= PENDING_FOR.unsigned_abs());
+        if let Some((key, pin)) = &a.pin {
+            if !self.observe(a, key, Some(*pin), *pin, arrival) {
+                return Admitted::Unavailable;
+            }
+            return Admitted::Host {
+                key: key.clone(),
+                names: self.names(&a.node, key),
+            };
+        }
+        let ids = &self.index.nodes;
+        let bound = ids.node(&a.node).map(|n| n.key.clone());
+        if let Some(key) = &bound
+            && ids.owner(key) == Some(a.node.as_str())
+            && let Some(watched) = self.index.deadman.class(key)
+        {
+            let stored = ids.node(&a.node).and_then(|n| n.seen);
+            let none = a.seen.resolved.is_none();
+            if stored != Some((None, a.seen)) {
+                let effect = identity::effect(stored, None, a.seen, watched);
+                // An observation that cannot be stored answers 503, even
+                // one that would refuse.
+                if !self.observe(a, key, None, watched, arrival) {
+                    return Admitted::Unavailable;
+                }
+                if effect == Effect::DropNone {
+                    return Admitted::Refused(true);
+                }
+            }
+            if none {
+                return Admitted::Refused(self.refuse(&a.node, PeerRefusal::Unclassed, a));
+            }
+            return Admitted::Host {
+                key: key.clone(),
+                names: self.names(&a.node, key),
+            };
+        }
+        if a.seen.resolved.is_none() {
+            if let Some(p) = self.pending.get_mut(&a.node) {
+                p.seen = a.seen;
+            }
+            return Admitted::Refused(self.refuse(&a.node, PeerRefusal::NoClass, a));
+        }
+        let key = match bound.or_else(|| identity::candidate(a.name.as_deref())) {
+            Some(key) => key,
+            None => return Admitted::Refused(self.refuse(&a.node, PeerRefusal::Unnamed, a)),
+        };
+        if !self.name_free(&key, &a.node) {
+            return Admitted::Refused(self.refuse(&a.node, PeerRefusal::NameTaken, a));
+        }
+        if !self.pending.contains_key(&a.node) && self.pending.len() >= PENDING_MAX {
+            return Admitted::Unavailable;
+        }
+        self.pending.insert(
+            a.node.clone(),
+            Pending {
+                key: key.clone(),
+                seen: a.seen,
+                os: a.os.clone(),
+                at: arrival,
+            },
+        );
+        Admitted::Provisional { key }
+    }
+
+    /// Stores `a`'s observation of the node bound to `key` if it differs
+    /// from the last one stored, with what it decides against the class
+    /// `watched` the host is judged by; false if it could not be stored. A
+    /// rise is settled at once, so its due silence or escalation is stored
+    /// before any later heartbeat.
+    fn observe(
+        &mut self,
+        a: &Admission,
+        key: &str,
+        pin: Option<Class>,
+        watched: Class,
+        arrival: Ticks,
+    ) -> bool {
+        let stored = self.index.nodes.node(&a.node).and_then(|n| n.seen);
+        if stored == Some((pin, a.seen)) {
+            return true;
+        }
+        let effect = identity::effect(stored, pin, a.seen, watched);
+        // A class regained, from tags, owner or a pin, ends the episode
+        // its loss opened.
+        let closing = if a.seen.resolved.is_some() || pin.is_some() {
+            self.unclassed_open(&a.node)
+        } else {
+            Vec::new()
+        };
+        let record = Record::Observed(Observation {
+            node: a.node.clone(),
+            host: key.to_owned(),
+            pin,
+            seen: a.seen,
+            effect,
+        });
+        match self.commit(record, arrival, &closing) {
+            Ok(frame) => self.publish(&frame),
+            Err(_) => return false,
+        }
+        if effect == Effect::Rise {
+            // A failed settlement stays due: every later command settles.
+            let _settled = self.settle();
+        }
+        true
+    }
+
+    /// The key of node `id`'s lost-class episode, if it is open.
+    fn unclassed_open(&self, id: &str) -> Vec<Key> {
+        let key = Key::new(Principal::Node(id.to_owned()), What::Unclassed);
+        if self.index.windows.episode_open(&key) {
+            vec![key]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Every name the node `id` bound to `key` is accepted under.
+    fn names(&self, id: &str, key: &str) -> Vec<String> {
+        let mut names = self.index.nodes.names(id);
+        if !names.iter().any(|n| n == key) {
+            names.insert(0, key.to_owned());
+        }
+        names
+    }
+
+    /// Whether node `id` may take `key`: not configured, and either owned
+    /// by it or with no past at all.
+    fn name_free(&self, key: &str, id: &str) -> bool {
+        let ids = &self.index.nodes;
+        !self.hosts.contains_key(key)
+            && match ids.owner(key) {
+                Some(owner) => owner == id,
+                None => !ids.known(key),
+            }
+    }
+
+    /// Stores a refusal of node `id` for `why`; whether it was stored.
+    fn refuse(&mut self, id: &str, why: PeerRefusal, a: &Admission) -> bool {
+        let record = Record::PeerRefused {
+            peer: Principal::Node(id.to_owned()),
+            why,
+            name: a.name.clone(),
+        };
+        self.refuse_record(record)
+    }
+
+    fn refuse_record(&mut self, record: Record) -> bool {
+        let Some(arrival) = self.settle() else {
+            return false;
+        };
+        match self.commit(record, arrival, &[]) {
+            Ok(frame) => {
+                self.publish(&frame);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// A tailnet post's node checked again at commit, before its retry is
+    /// looked up: the enrollment it makes, if any, or the answer that
+    /// ends it. A pinned node is always eligible under its pin.
+    fn eligible(&mut self, host: &str, via: &Via) -> Result<Option<Box<Enrollment>>, Answer> {
+        let refuse = |w: &mut Self, id: &str, why| {
+            let record = Record::PeerRefused {
+                peer: Principal::Node(id.to_owned()),
+                why,
+                name: None,
+            };
+            Err(Answer::Forbidden(w.refuse_record(record)))
+        };
+        match via {
+            Via::Token => Ok(None),
+            Via::Node(id) => {
+                let pinned =
+                    self.hosts.get(host).and_then(|h| h.node.as_deref()) == Some(id.as_str());
+                let lost = self
+                    .index
+                    .nodes
+                    .node(id)
+                    .and_then(|n| n.seen)
+                    .is_some_and(|(pin, seen)| pin.is_none() && seen.resolved.is_none());
+                if !pinned && lost {
+                    return refuse(self, id, PeerRefusal::Unclassed);
+                }
+                Ok(None)
+            }
+            Via::Provisional(id) => {
+                let ids = &self.index.nodes;
+                let enrolled = ids
+                    .node(id)
+                    .filter(|n| {
+                        ids.owner(&n.key) == Some(id.as_str())
+                            && self.index.deadman.class(&n.key).is_some()
+                    })
+                    .map(|n| n.key.clone());
+                let again = ids.node(id).is_some();
+                if let Some(key) = enrolled {
+                    // Enrolled meanwhile, by another of its posts.
+                    return if key == host {
+                        self.eligible(host, &Via::Node(id.clone()))
+                    } else {
+                        refuse(self, id, PeerRefusal::OtherName)
+                    };
+                }
+                // Evidence past its time is none: the sender resends and is
+                // admitted afresh.
+                let now = (self.clock)();
+                let Some(p) = self
+                    .pending
+                    .get(id)
+                    .filter(|p| now.abs_diff(p.at) <= PENDING_FOR.unsigned_abs())
+                else {
+                    return Err(Answer::Unavailable);
+                };
+                let (seen, defender) = (p.seen, identity::defender_for(p.os.as_deref()));
+                let same = p.key == host;
+                let Some(class) = seen.resolved else {
+                    return refuse(self, id, PeerRefusal::NoClass);
+                };
+                if !same {
+                    return refuse(self, id, PeerRefusal::OtherName);
+                }
+                if !self.name_free(host, id) {
+                    return refuse(self, id, PeerRefusal::NameTaken);
+                }
+                Ok(Some(Box::new(Enrollment {
+                    node: id.clone(),
+                    class,
+                    defender,
+                    again,
+                    seen,
+                })))
+            }
+        }
     }
 
     /// Commits every silence due, then returns the arrival the next
@@ -1321,9 +1793,10 @@ impl Writer {
         endpoint: Endpoint,
         body: Vec<u8>,
         prepared: Prepared,
+        via: &Via,
     ) -> Answer {
         let principal = host.clone();
-        let mut answer = self.decide_post(host, endpoint, body, prepared);
+        let mut answer = self.decide_post(host, endpoint, body, prepared, via);
         if let (Endpoint::Heartbeat, Answer::Stored { mail_open, .. }) = (endpoint, &mut answer) {
             *mail_open = self.mail_open(&principal);
         }
@@ -1365,28 +1838,52 @@ impl Writer {
         endpoint: Endpoint,
         body: Vec<u8>,
         prepared: Prepared,
+        via: &Via,
     ) -> Answer {
+        // A tailnet post's node is checked again first, in store order,
+        // before its retry is looked up: an answer stored for another
+        // identity is never its.
+        let enroll = match self.eligible(&host, via) {
+            Ok(enroll) => enroll,
+            Err(answer) => return answer,
+        };
         // Settled first, at this exact arrival: a heartbeat's "back" reads
         // the dead-man's silence, so every silence due by now must already
         // be committed. Only this path decides "back". An exact retry decides
         // nothing new, so it is answered from the stored post even while
-        // settlement cannot be stored.
+        // settlement cannot be stored; a node enrolling again stays
+        // unwatched until a post of its own is stored.
         if let Some(earlier) = self.index.retry(&host, endpoint, &body) {
             return earlier;
         }
         let Some(arrival) = self.settle() else {
             return Answer::Unavailable;
         };
-        // Only a configured host's token reaches here; the fallback is the
-        // strictest expectation.
-        let defender = self
-            .hosts
-            .get(&host)
-            .map_or(Defender::Present { tamper: true }, |h| h.defender);
+        // A configured host's expectation is its config's, an enrolled
+        // one's the store's; the fallback is the strictest.
+        let defender = enroll.as_ref().map(|e| e.defender).unwrap_or_else(|| {
+            self.hosts
+                .get(&host)
+                .map(|h| h.defender)
+                .unwrap_or_else(|| {
+                    self.index
+                        .nodes
+                        .defender(&host)
+                        .unwrap_or(Defender::Present { tamper: true })
+                })
+        });
         let at = (arrival, defender);
-        match self.index.decide(host, endpoint, body, prepared, at) {
+        match self
+            .index
+            .decide(host, endpoint, body, prepared, at, enroll)
+        {
             Decision::Retry(answer) => answer,
-            Decision::Commit(post, closing, gaps) => {
+            Decision::Commit(post, mut closing, gaps) => {
+                // An enrollment again, with a class, ends the node's
+                // lost-class episode.
+                if let Some(e) = &post.enrolled {
+                    closing.extend(self.unclassed_open(&e.node));
+                }
                 let answer = answer(&post);
                 match self.commit_with(Record::Post(*post), arrival, &closing, &gaps) {
                     Ok(frame) => {
@@ -1655,7 +2152,13 @@ mod tests {
 
     fn send(w: &mut Writer, endpoint: Endpoint, body: &str) -> Answer {
         let p = prepared(endpoint, body);
-        w.post("qa".to_owned(), endpoint, body.as_bytes().to_vec(), p)
+        w.post(
+            "qa".to_owned(),
+            endpoint,
+            body.as_bytes().to_vec(),
+            p,
+            &Via::Token,
+        )
     }
 
     fn hb(id: &str, sent: &str, queue: u32) -> String {
@@ -1794,6 +2297,7 @@ mod tests {
             Endpoint::Heartbeat,
             body.as_bytes().to_vec(),
             now_valid,
+            &Via::Token,
         );
         assert!(matches!(again, Answer::Refused(_)));
         drop(w);
@@ -1928,6 +2432,7 @@ mod tests {
                 name: "QA".to_owned(),
                 defender: Defender::Present { tamper: false },
                 class: Class::Server,
+                node: None,
             },
         )]);
         let mut w = at_noon(journal, index, hosts, Replayed::default());
@@ -2296,7 +2801,7 @@ mod tests {
         let mut w = timed(&d, timing, &clock);
         assert!(
             w.commit(
-                Record::Watch(vec![("qa".to_owned(), Class::Server)]),
+                Record::Watch(vec![Watched::legacy("qa", Class::Server)]),
                 noon(),
                 &[]
             )
@@ -2821,7 +3326,7 @@ mod tests {
         let watched = noon() - 20 * TICKS_PER_MINUTE;
         assert!(
             w.commit(
-                Record::Watch(vec![("qa".to_owned(), Class::Server)]),
+                Record::Watch(vec![Watched::legacy("qa", Class::Server)]),
                 watched,
                 &[]
             )
@@ -2897,6 +3402,7 @@ mod tests {
                 name: "QA".to_owned(),
                 defender: Defender::Absent,
                 class: Class::Server,
+                node: None,
             },
         )]);
         (at_noon(journal, index, hosts, Replayed::default()), d)
@@ -2908,7 +3414,7 @@ mod tests {
         let watched = noon() - 20 * TICKS_PER_MINUTE;
         assert!(
             w.commit(
-                Record::Watch(vec![("qa".to_owned(), Class::Server)]),
+                Record::Watch(vec![Watched::legacy("qa", Class::Server)]),
                 watched,
                 &[]
             )
@@ -2950,7 +3456,7 @@ mod tests {
         let watched = noon() - 20 * TICKS_PER_MINUTE;
         assert!(
             w.commit(
-                Record::Watch(vec![("qa".to_owned(), Class::Server)]),
+                Record::Watch(vec![Watched::legacy("qa", Class::Server)]),
                 watched,
                 &[]
             )
@@ -3015,6 +3521,7 @@ mod tests {
                 name: "QA".to_owned(),
                 defender: Defender::Absent,
                 class: Class::Server,
+                node: None,
             },
         )]);
         let mut w = at_noon(journal, index, hosts, kept.finish());
@@ -3076,6 +3583,7 @@ mod tests {
                 name: "QA".to_owned(),
                 defender: Defender::Absent,
                 class,
+                node: None,
             },
         )]);
         w
@@ -3103,6 +3611,7 @@ mod tests {
                             name: k.to_ascii_uppercase(),
                             defender: Defender::Absent,
                             class: Class::Server,
+                            node: None,
                         },
                     )
                 })
@@ -3117,7 +3626,13 @@ mod tests {
                 crate::time::rfc3339(sent)
             );
             let p = prepared(Endpoint::Heartbeat, &body);
-            let answer = w.post(host.to_owned(), Endpoint::Heartbeat, body.into_bytes(), p);
+            let answer = w.post(
+                host.to_owned(),
+                Endpoint::Heartbeat,
+                body.into_bytes(),
+                p,
+                &Via::Token,
+            );
             assert!(matches!(answer, Answer::Stored { .. }), "{answer:?}");
         };
         let both = |r: &str, t: &str| {
@@ -3297,7 +3812,7 @@ mod tests {
         assert!(w.commit(Record::Identity([1; 16]), then, &[]).is_ok());
         assert!(
             w.commit(
-                Record::Watch(vec![("old".to_owned(), Class::Server)]),
+                Record::Watch(vec![Watched::legacy("old", Class::Server)]),
                 then,
                 &[]
             )
@@ -3319,7 +3834,7 @@ mod tests {
         assert_eq!(pubs.len(), 2);
         assert!(pubs[0].title.ends_with(": old"), "{}", pubs[0].title);
         assert!(
-            matches!(&f[4].record, Record::Watch(keys) if keys.len() == 1 && keys[0].0 == "qa")
+            matches!(&f[4].record, Record::Watch(keys) if keys.len() == 1 && keys[0].key == "qa")
         );
         let w = reopen(&d);
         let (digest, _) = w.digest(dg.slot, 0, now);
@@ -3334,7 +3849,7 @@ mod tests {
         assert!(w.commit(Record::Identity([1; 16]), now, &[]).is_ok());
         assert!(
             w.commit(
-                Record::Watch(vec![("old".to_owned(), Class::Server)]),
+                Record::Watch(vec![Watched::legacy("old", Class::Server)]),
                 now,
                 &[]
             )
@@ -3390,8 +3905,12 @@ mod tests {
         // keys can hit the same append guard at much higher fixture cost.
         let key = "x".repeat(crate::journal::MAX_PAYLOAD as usize - 64);
         assert!(
-            w.commit(Record::Watch(vec![(key, Class::Server)]), refused - 1, &[])
-                .is_ok()
+            w.commit(
+                Record::Watch(vec![Watched::legacy(&key, Class::Server)]),
+                refused - 1,
+                &[]
+            )
+            .is_ok()
         );
         clock.store(refused, Ordering::Relaxed);
         w.unauthorized.note();
@@ -3463,6 +3982,7 @@ mod tests {
                 name: "QA".to_owned(),
                 defender: Defender::Absent,
                 class: Class::Server,
+                node: None,
             },
         )]);
         let read = Arc::clone(&clock);
@@ -3526,6 +4046,7 @@ mod tests {
             endpoint: Endpoint::Events,
             prepared: prepared(Endpoint::Events, &body),
             body: body.into_bytes(),
+            via: Via::Token,
             permit,
             reply,
         })
@@ -3535,5 +4056,311 @@ mod tests {
         assert_eq!(sem.available_permits(), 1);
         drop(tx);
         thread.join().expect("join");
+    }
+
+    fn saw(resolved: Option<Class>) -> Seen {
+        Seen {
+            server: resolved == Some(Class::Server),
+            client: resolved == Some(Class::Client),
+            resolved,
+        }
+    }
+
+    fn node(id: &str, name: &str, seen: Seen) -> Admission {
+        Admission {
+            node: id.to_owned(),
+            name: Some(format!("{name}.tail-net.ts.net")),
+            pin: None,
+            seen,
+            os: Some("windows".to_owned()),
+        }
+    }
+
+    /// A writer at `d` with host `qa` configured, `nas` pinned to node
+    /// `nNas1` as a server if `pinned`, started.
+    fn tailnet_writer(d: &std::path::Path, pinned: Option<&str>) -> Writer {
+        let mut w = reopen(d);
+        let view = |name: &str, node: Option<&str>| HostView {
+            name: name.to_owned(),
+            defender: Defender::Absent,
+            class: Class::Server,
+            node: node.map(str::to_owned),
+        };
+        w.hosts = HashMap::from([("qa".to_owned(), view("qa", None))]);
+        if let Some(id) = pinned {
+            w.hosts.insert("nas".to_owned(), view("nas", Some(id)));
+        }
+        w.start(|| Ok([1; 16])).expect("start");
+        w
+    }
+
+    fn post_as(w: &mut Writer, host: &str, id: &str, via: &Via) -> Answer {
+        let body = format!(
+            r#"{{"id":"{id}","host":"{host}","sent":"{}","sender":"s","queue":0,"rejected":0}}"#,
+            crate::time::rfc3339(noon())
+        );
+        let p = prepared(Endpoint::Heartbeat, &body);
+        w.post(
+            host.to_owned(),
+            Endpoint::Heartbeat,
+            body.into_bytes(),
+            p,
+            via,
+        )
+    }
+
+    #[test]
+    fn a_node_enrolls_once_with_its_first_post_and_stays_watched() {
+        let d = dir("ledger-enroll");
+        let mut w = tailnet_writer(&d, None);
+        let lap = node("nLap1", "Lap", saw(Some(Class::Client)));
+        assert_eq!(
+            w.admit(&lap),
+            Admitted::Provisional {
+                key: "lap".to_owned()
+            }
+        );
+        let via = Via::Provisional("nLap1".to_owned());
+        assert_eq!(post_as(&mut w, "lap", "a", &via), stored("a", None));
+        let f = frames(&d);
+        let Record::Post(p) = &f[f.len() - 1].record else {
+            panic!("post expected");
+        };
+        let e = p.enrolled.as_ref().expect("enrolled");
+        assert_eq!((e.class, e.again), (Class::Client, false));
+        assert_eq!(e.defender, Defender::Present { tamper: true });
+        assert_eq!(p.class(), Class::Client);
+        let texts: Vec<String> = crate::text::alerts(&f[f.len() - 1])
+            .into_iter()
+            .map(|a| a.text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("new host on the tailnet")),
+            "{texts:?}"
+        );
+        // Known from now on, as its host; a second post enrolls nothing.
+        assert_eq!(
+            w.admit(&lap),
+            Admitted::Host {
+                key: "lap".to_owned(),
+                names: vec!["lap".to_owned()]
+            }
+        );
+        let via = Via::Node("nLap1".to_owned());
+        assert_eq!(post_as(&mut w, "lap", "b", &via), stored("b", None));
+        let enrolled = frames(&d)
+            .iter()
+            .filter(|f| matches!(&f.record, Record::Post(p) if p.enrolled.is_some()))
+            .count();
+        assert_eq!(enrolled, 1);
+        // Replayed and started again, it is in the stored watch.
+        let w = tailnet_writer(&d, None);
+        assert_eq!(w.index.deadman.class("lap"), Some(Class::Client));
+        let watch = w.index.nodes.watch();
+        assert!(
+            watch
+                .iter()
+                .any(|h| h.key == "lap" && h.node.as_deref() == Some("nLap1"))
+        );
+        // Another node may not take a name with a past.
+        let mut w = w;
+        let other = node("nOther2", "lap", saw(Some(Class::Server)));
+        assert_eq!(w.admit(&other), Admitted::Refused(true));
+        let qa = node("nOther2", "qa", saw(Some(Class::Server)));
+        assert_eq!(w.admit(&qa), Admitted::Refused(true));
+        let f = frames(&d);
+        assert!(matches!(
+            f[f.len() - 1].record,
+            Record::PeerRefused {
+                why: PeerRefusal::NameTaken,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_drop_alerts_once_keeps_the_class_and_a_rise_takes_effect() {
+        let d = dir("ledger-class-changes");
+        let mut w = tailnet_writer(&d, None);
+        let at = |seen| node("nBox1", "box", seen);
+        assert!(matches!(
+            w.admit(&at(saw(Some(Class::Server)))),
+            Admitted::Provisional { .. }
+        ));
+        let via = Via::Provisional("nBox1".to_owned());
+        assert_eq!(post_as(&mut w, "box", "a", &via), stored("a", None));
+        let count = |d: &std::path::Path| frames(d).len();
+        // Dropped to client: one alert, still a server.
+        let before = count(&d);
+        assert!(matches!(
+            w.admit(&at(saw(Some(Class::Client)))),
+            Admitted::Host { .. }
+        ));
+        assert!(matches!(
+            w.admit(&at(saw(Some(Class::Client)))),
+            Admitted::Host { .. }
+        ));
+        let f = frames(&d);
+        assert_eq!(f.len(), before + 1);
+        assert!(matches!(
+            &f[before].record,
+            Record::Observed(o) if o.effect == Effect::Drop
+        ));
+        assert_eq!(w.index.deadman.class("box"), Some(Class::Server));
+        // To no class: refused, alerted under the node's lost-class key,
+        // and refused again under it.
+        assert_eq!(w.admit(&at(saw(None))), Admitted::Refused(true));
+        assert_eq!(w.admit(&at(saw(None))), Admitted::Refused(true));
+        let f = frames(&d);
+        assert!(matches!(
+            &f[f.len() - 2].record,
+            Record::Observed(o) if o.effect == Effect::DropNone
+        ));
+        assert!(matches!(
+            f[f.len() - 1].record,
+            Record::PeerRefused {
+                why: PeerRefusal::Unclassed,
+                ..
+            }
+        ));
+        let unclassed = Key::new(Principal::Node("nBox1".to_owned()), What::Unclassed);
+        assert!(w.index.windows.episode_open(&unclassed));
+        // A post admitted before the drop is refused at commit.
+        let via = Via::Node("nBox1".to_owned());
+        assert_eq!(post_as(&mut w, "box", "b", &via), Answer::Forbidden(true));
+        // A class again ends the episode.
+        assert!(matches!(
+            w.admit(&at(saw(Some(Class::Client)))),
+            Admitted::Host { .. }
+        ));
+        assert!(!w.index.windows.episode_open(&unclassed));
+        // Lost again, then pinned with no class from tags: the pin is a
+        // class, so the episode ends too.
+        assert_eq!(w.admit(&at(saw(None))), Admitted::Refused(true));
+        assert!(w.index.windows.episode_open(&unclassed));
+        let pinned = Admission {
+            pin: Some(("box".to_owned(), Class::Server)),
+            ..at(saw(None))
+        };
+        assert!(matches!(w.admit(&pinned), Admitted::Host { .. }));
+        assert!(!w.index.windows.episode_open(&unclassed));
+
+        // A client that rises is a server at once, and the digest says so.
+        let d = dir("ledger-class-rise");
+        let mut w = tailnet_writer(&d, None);
+        let at = |seen| node("nLap1", "lap", seen);
+        assert!(matches!(
+            w.admit(&at(saw(Some(Class::Client)))),
+            Admitted::Provisional { .. }
+        ));
+        let via = Via::Provisional("nLap1".to_owned());
+        assert_eq!(post_as(&mut w, "lap", "a", &via), stored("a", None));
+        assert!(matches!(
+            w.admit(&at(saw(Some(Class::Server)))),
+            Admitted::Host { .. }
+        ));
+        assert_eq!(w.index.deadman.class("lap"), Some(Class::Server));
+        let later = noon() + TICKS_PER_DAY;
+        let (slot, skipped) = w.index.recent.due(later).expect("a digest due");
+        let (digest, _) = w.digest(slot, skipped, later);
+        let lap = digest.hosts.iter().find(|h| h.host == "lap").expect("lap");
+        assert_eq!((lap.rises, lap.class), (1, Class::Server));
+    }
+
+    #[test]
+    fn a_pinned_node_alerts_when_a_tag_disagrees_and_a_new_pin_starts_afresh() {
+        let d = dir("ledger-pin-disagrees");
+        let mut w = tailnet_writer(&d, Some("nNas1"));
+        let both = Seen {
+            server: true,
+            client: true,
+            resolved: Some(Class::Server),
+        };
+        let pinned = Admission {
+            pin: Some(("nas".to_owned(), Class::Server)),
+            ..node("nNas1", "whatever", both)
+        };
+        let before = frames(&d).len();
+        assert_eq!(
+            w.admit(&pinned),
+            Admitted::Host {
+                key: "nas".to_owned(),
+                names: vec!["nas".to_owned()]
+            }
+        );
+        assert!(matches!(w.admit(&pinned), Admitted::Host { .. }));
+        let f = frames(&d);
+        assert_eq!(f.len(), before + 1);
+        assert!(matches!(
+            &f[before].record,
+            Record::Observed(o) if o.effect == Effect::Disagree
+        ));
+        // A pinned node is eligible whatever its tags.
+        let via = Via::Node("nNas1".to_owned());
+        assert_eq!(post_as(&mut w, "nas", "a", &via), stored("a", None));
+        assert!(
+            w.index
+                .retry("nas", Endpoint::Heartbeat, &frames_body(&d))
+                .is_some()
+        );
+        // Another node pinned to the name: the host starts afresh.
+        let w = tailnet_writer(&d, Some("nNas2"));
+        assert!(
+            w.index
+                .retry("nas", Endpoint::Heartbeat, &frames_body(&d))
+                .is_none()
+        );
+        assert_eq!(w.index.nodes.owner("nas"), Some("nNas2"));
+    }
+
+    /// The body of the last stored post.
+    fn frames_body(d: &std::path::Path) -> Vec<u8> {
+        frames(d)
+            .into_iter()
+            .rev()
+            .find_map(|f| match f.record {
+                Record::Post(p) => Some(p.body),
+                _ => None,
+            })
+            .expect("a post")
+    }
+
+    #[test]
+    fn a_forgotten_node_is_unwatched_and_its_name_kept() {
+        let d = dir("ledger-forget");
+        let mut w = tailnet_writer(&d, None);
+        let lap = node("nLap1", "lap", saw(Some(Class::Client)));
+        assert!(matches!(w.admit(&lap), Admitted::Provisional { .. }));
+        let via = Via::Provisional("nLap1".to_owned());
+        assert_eq!(post_as(&mut w, "lap", "a", &via), stored("a", None));
+        // Forgotten at the next start: not watched, the name still its own.
+        let mut w = reopen(&d).forgetting(HashSet::from(["nLap1".to_owned()]));
+        w.hosts = HashMap::from([(
+            "qa".to_owned(),
+            HostView {
+                name: "qa".to_owned(),
+                defender: Defender::Absent,
+                class: Class::Server,
+                node: None,
+            },
+        )]);
+        w.start(|| Ok([1; 16])).expect("start");
+        assert_eq!(w.index.deadman.class("lap"), None);
+        assert_eq!(w.index.nodes.owner("lap"), Some("nLap1"));
+        // Listed no longer: an exact retry stays a retry and enrolls
+        // nothing; its next new post enrolls it again.
+        let mut w = tailnet_writer(&d, None);
+        assert!(matches!(w.admit(&lap), Admitted::Provisional { .. }));
+        let via = Via::Provisional("nLap1".to_owned());
+        assert_eq!(post_as(&mut w, "lap", "a", &via), stored("a", None));
+        assert_eq!(w.index.deadman.class("lap"), None);
+        assert_eq!(post_as(&mut w, "lap", "b", &via), stored("b", None));
+        let f = frames(&d);
+        let Record::Post(p) = &f[f.len() - 1].record else {
+            panic!("post expected");
+        };
+        assert!(p.enrolled.as_ref().is_some_and(|e| e.again));
     }
 }

@@ -302,6 +302,7 @@ fn episodic(key: &Key) -> bool {
         What::State { rule, live: true } | What::Resource { rule, live: true, .. }
             if rule.recovers()
     ) || key.what().unreadable_channel().is_some()
+        || *key.what() == What::Unclassed
 }
 
 /// A frame's arrival and checked edits: each key it touches, with the
@@ -415,6 +416,19 @@ impl Windows {
         self.episodes.contains(key_bytes(key))
     }
 
+    /// Drops every window, episode and hold about `subject`: a host a watch
+    /// gives to another node starts with none of its predecessor's.
+    pub(crate) fn purge(&mut self, subject: &Principal) {
+        self.open.retain(|_, (k, _)| k.subject() != subject);
+        self.holds.retain(|_, (k, _)| k.subject() != subject);
+        let path = Key::new(subject.clone(), What::PathRefused);
+        let prefix = key_bytes(&path);
+        // A key's bytes begin with its subject's, which the path key's
+        // single tag byte ends.
+        let head = &prefix[..prefix.len().saturating_sub(1)];
+        self.episodes.retain(|b| !b.starts_with(head));
+    }
+
     /// Takes in a delta [`Self::transition`] made against this same state.
     pub(crate) fn fold(&mut self, delta: Delta) {
         for (bytes, edit) in delta.edits {
@@ -483,7 +497,7 @@ impl Windows {
                 let Principal::Host(h) = key.subject() else {
                     continue;
                 };
-                if !hosts.iter().any(|(k, _)| k == h) {
+                if !hosts.iter().any(|w| &w.key == h) {
                     delta.holds.insert(bytes.clone(), None);
                 }
             }

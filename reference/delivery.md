@@ -318,7 +318,7 @@ stored or sent. kvakk logs it, does not try that slot again in this run
 a later digest is stored; the 401 count keeps running from the last stored
 digest, and the next slot's digest counts the refused one as missed. The
 clear lists are capped, but nothing caps the number of hosts, so only a
-very large configuration could reach this.
+very large fleet, configured or enrolled, could reach this.
 
 A client (`requirements.md` point 17) reads `client.` after its name.
 Its events of alerting kinds that the client filter counted are listed
@@ -339,8 +339,9 @@ does not break "all quiet". A digest listing one is stored in a layout
 of its own; one that would be too large to store with these lines is
 decided again without them.
 
-Specified, not built (`requirements.md` point 16): the digest will name
-class rises.
+A host whose class rose in the window (`requirements.md` point 16) reads
+"class rose (N times), now server." It does not break "all quiet". A
+digest naming one is stored in a layout of its own.
 
 Seeing the digest arrive is the owner's proof that the whole chain works;
 kvakk's health cannot vouch for the phone.

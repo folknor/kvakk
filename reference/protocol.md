@@ -45,10 +45,10 @@ Every request to the public URL carries
 
     Authorization: Bearer <token>
 
-(A pinned node on the tailnet listener carries none: see "The tailnet
+(A node on the tailnet listener carries none: see "The tailnet
 listener". Wherever this contract speaks of the token's host, a post
-there has its pinned host instead, with the same path refusals, host
-check, body admission and retry identity.)
+there has its node's host instead, pinned or enrolled, with the same path
+refusals, host check, body admission and retry identity.)
 
 A token is an opaque string of at least 32 random bytes, written as
 hex (at least 64 digits) or unpadded base64url (at least 43 characters).
@@ -71,11 +71,10 @@ takes it from its own config. kvakk compares the envelope's `host` with the toke
 configured name, case-insensitively for ASCII letters (`SERVER-01` and
 `server-01` are the same host). Windows computer names and event metadata
 such as `System/Computer` play no part in that comparison. kvakk reports
-the configured spelling. A host may instead, or as well, be a tailnet node
-pinned in the config, identified by the receiver host's own `tailscaled`
-on the tailnet listener and carrying no token there ("The tailnet
-listener", under "Specified extensions, not yet built", which says what of
-it is built).
+the configured spelling. A host may instead, or as well, be a tailnet node,
+pinned in the config or enrolled by its first accepted post, identified by
+the receiver host's own `tailscaled` on the tailnet listener and carrying
+no token there ("The tailnet listener").
 
 ## Times
 
@@ -130,7 +129,9 @@ A request is handled in this order, and the first failing step answers:
 4. **Host.** `host` missing or not a string, or not the token's host: 403,
    and it alerts at once (R1, R4). This is the meaning of R4's "unknown host posting":
    tokens exist only for configured hosts, so a name kvakk does not know
-   can only arrive under a known token claiming it.
+   can only arrive under a known token claiming it. On the tailnet
+   listener a node kvakk does not know yet is no unknown host but a
+   candidate for enrollment ("The tailnet listener", **Binding**).
 5. **Store.** The body is appended to kvakk's append-only store (R7) as
    received and made durable, with kvakk's clock at that moment: the
    post's **arrival**. Appends are one sequence, and that sequence alone
@@ -1413,24 +1414,12 @@ Every post is safe to resend, by its `id` (see "The answers"). A queued
 post is resent byte for byte as first written, never rebuilt, so its `id`
 and `sent` stay as they were. The queue is resent in order, oldest first.
 
-## Specified extensions, not yet built
+## Tailnet and classes
 
-Everything in this section not marked built is specified and not yet built; until a part
-is built, the sections above are the contract, and each part becomes
-binding when it lands, this marker then removed from it. The paths stay
-under `/v1/`. What the receiver does with it is `requirements.md` points
-14 to 19.
+The tailnet listener, classes and versions. The paths stay under `/v1/`.
+What the receiver does with them is `requirements.md` points 14 to 19.
 
 ### The tailnet listener
-
-Built for pinned nodes: the listener, the lookup, step 1 and its
-refusals, health, and step 4 and retries for a node a `[[host]]` pins
-with `node`. Until enrollment (**Binding**, below) is built, every node
-no pin names is refused as unpinned, and a pin's binding is the
-config's, as a token's is: changing a pin's `node` hands the host, its
-liveness and its history to the new node, and retiring the old machine
-also means revoking any token it holds. **Class at each post** and the
-`forget` refusal are not built.
 
 Beside the public URL, kvakk listens on the receiver host's tailnet
 address at `http://<tailnet address>:<port>/v1/` (`[tailnet] listen`),
@@ -1456,12 +1445,17 @@ A request there is handled as under "The answers", with step 1 replaced:
    is never cached. A request carrying `Authorization` is
    refused: tokens belong to the HTTPS endpoint. A node WhoIs does not
    know, a request with `Authorization`, a node with no qualifying class
-   (`requirements.md` point 15), and a node listed in `[tailnet] forget`
+   (`requirements.md` point 15), a node listed in `[tailnet] forget`, and
+   a node that may not take the name it would enroll under (**Binding**)
    get 403 and alert, grouped under R5 by stable node ID, or by remote
    address where there is none: a peer tailscaled knows no node at (404),
    and one whose named node does not own its address, which is grouped by
    address though WhoIs named a node, since that node is not who
-   connected. A lookup that times out (5 seconds), is refused by
+   connected. A watched host's node with no class is grouped under a key
+   of its own, which the drop's alert opened (**Class at each post**).
+   Every other answer of this step, and the class observation it stores,
+   is decided by kvakk's one writer in store order, as a post is. A
+   lookup that times out (5 seconds), is refused by
    the socket, answers something unusable or finds no daemon gets 503,
    is not stored (the client keeps the post queued, as for any 5xx), and
    puts "kvakk cannot identify tailnet peers" in health until a lookup
@@ -1469,35 +1463,76 @@ A request there is handled as under "The answers", with step 1 replaced:
    that failed, not readiness between requests.
 
 Step 4 then compares `host` with the node's bound kvakk name instead of
-a token's. Authentication precedes the retry lookup on both listeners,
-and retries share one (host, path, `id`) namespace across them, so a
-post whose 200 was lost on one and is resent on the other is a retry.
+a token's, or with any earlier name of that node. Authentication precedes
+the retry lookup on both listeners, and retries share one (host, path,
+`id`) namespace across them, so a post whose 200 was lost on one and is
+resent on the other is a retry. When the post is stored, its node is
+checked again first, before the retry lookup: a node that has lost every
+class since its request was admitted is refused there (403) rather than
+answered, and a node not yet enrolled is checked as below.
 
-**Binding.** A node is known by its stable ID (`Node.StableID`). An
-unpinned node is enrolled under the first label of its `Node.Name`,
-lowercased, by its first post that is authenticated, has a valid
-envelope, names that name in `host` and is stored (malformed content
-still enrolls; a refused post does not). The enrollment, its "new host"
-alert and the start of its watch are one stored decision, made in store
-order, so concurrent first posts and replays make one. A name already
-bound, configured or reserved by a forgotten node is refused with an
-alert naming the node's stable ID. A `[[host]]` pin binds a node only
-through `node = "<stable ID>"`; a node whose name matches a pin without
-`node` is refused and alerted the same way, so a name never attaches a
-node. Two pins with one `node` are a config error. A pin added for an
-enrolled node takes its binding over; a pin with a different name renames
-the host as a config rename does today, and the node's earlier names stay
-accepted in `host` for that node, so its queued posts still drain. A
-node renamed in the tailnet keeps its kvakk name. Episodes, retries and
-history continue only across one stable ID. An enrolled name follows the
-host-name grammar of "Authentication".
+**Binding.** A node is known by its stable ID (`Node.StableID`), and the
+store keeps every binding it makes: a pin's from the first watch kvakk
+stores with it (earlier pin history is unknowable), an enrolled node's
+from its first post. An unpinned node is enrolled under the first label
+of its `Node.Name`, lowercased, by its first post that is authenticated,
+has a valid envelope, names that name in `host` and is stored (malformed
+content still enrolls; a refused envelope does not). The enrollment, its
+"new host" alert and the start of its watch are one stored decision, the
+post's own record, made in store order, so concurrent first posts and
+replays make one; its class, Defender expectation and first class
+observation are the latest the node's admissions showed before it. A
+node not yet enrolled that asks for another path, or names another host
+in `host`, is refused by its stable ID. A name configured, bound to
+another node, an earlier name of one, reserved by a forgotten node, or
+held by any host a stored watch ever had, is refused (`NameTaken`) with
+an alert naming the node's stable ID, so a new node never inherits a
+name's past; a tailnet name with no usable first label is refused
+likewise. A `[[host]]` pin binds a node only through `node = "<stable
+ID>"`; a node whose name matches a pin without `node` is refused and
+alerted the same way, so a name never attaches a node, and a `[[host]]`
+without `node` whose name the store binds to a node stops kvakk at start
+with an error naming the host. Two pins with one `node` are a config
+error. A pin added for an enrolled node takes its binding over; a pin
+with a different name renames the host as a config rename does today
+(its history stays under the old name), and the node's earlier names
+stay accepted in `host` for that node on the tailnet listener, so its
+queued posts still drain; the token route keeps its own check. A pin
+removed from an enrolled-or-pinned node's `[[host]]` leaves the host
+enrolled under its name, at the class and Defender expectation it had;
+forgetting it is what drops it. A node renamed in the tailnet keeps its
+kvakk name. Episodes, retries and history continue only across one
+stable ID: a pin that gives a name to another node starts that host
+afresh, its predecessor's retries, events, R5 windows and digest history
+dropped and any silence it owed settled under its old class first. A
+`[[host]]` gaining its first `node` keeps the history it had. An
+enrolled name follows the host-name grammar of "Authentication".
+
+A node in `[tailnet] forget` is refused and left out of the watch; its
+binding stays, so its name stays reserved to it. Listed no longer, its
+next new stored post enrolls it again under that name ("enrolled
+again"), unless a pin has taken the name since; an exact retry of a post
+it stored before is answered as one and enrolls nothing.
 
 **Class at each post.** The node's class is worked out from its pin,
-tags and owner on every post (`requirements.md` point 15). A pinned
-node with a tag mapped to another class alerts whatever else it carries.
-The effective class is the highest held since enrollment until the owner
-pins lower or forgets it: a drop alerts once; a rise is named in the next
-digest.
+tags and owner on every request (`requirements.md` point 15) and stored
+as an observation whenever it differs from the last one stored for that
+node, before anything else is decided for the request: on a retry, and on
+a request later refused for its path, body or host, too. A pinned node
+whose tags give another class than its pin alerts once, at warning,
+whatever else it carries, and again only after its tags agreed or its
+pin changed. The effective class is the highest held since enrollment
+until the owner pins lower or forgets it: a drop to client alerts once at
+warning, and once more only after a class at least as high was seen
+again; a drop to no class alerts at critical under the node's own key,
+opens the episode its refusals then count in, and a class seen again
+ends that episode; a rise takes effect at once, as a promotion does, its
+due silence or escalation stored before any later heartbeat, and is
+named in the next digest. Observations are ordered by the writer, as
+posts are: a request's lookup completes before its observation is
+stored, so of two overlapping lookups the one admitted later counts. An
+observation that cannot be stored answers the request 503, a retry
+included; nothing else of it is stored.
 
 ### Config
 
@@ -1524,11 +1559,11 @@ token = "..."               # optional when node is given
 defender = false
 ```
 
-Built: `class` on `[[host]]` (`server`, the default, or `client`),
-`[timing]` `absent_after_days`, 1 to 365, default 14, `[tailnet]`
-`listen` and `socket`, `node` and the optional token. Not built, and
-refused by the config check until they are: `[tailnet]` `owner` and
-`forget`, `[tailnet.classes]` and `[tailnet.owner_classes]`. A `[[host]]`
+`class` on `[[host]]` is `server`, the default, or `client`; `[timing]`
+`absent_after_days` is 1 to 365, default 14. `owner` is compared with the
+node's `UserProfile.LoginName` ASCII case-insensitively; `forget` lists
+stable IDs; `[tailnet.classes]` maps tags exactly; `[tailnet.owner_classes]`
+maps `Hostinfo.OS` names, compared lowercased. A `[[host]]`
 needs a token, a `node`, or both; a `node` is 1 to 64 ASCII letters,
 digits, hyphens or underscores, needs the `[tailnet]` table, and pins one
 host only. `listen` is the host's own tailnet address and a nonzero port,
@@ -1539,7 +1574,7 @@ config error.
 
 ### Heartbeat additions
 
-Built. The heartbeat's `version` ("`POST heartbeat`") is read from the
+The heartbeat's `version` ("`POST heartbeat`") is read from the
 heartbeat that becomes current, the one whose state the digest shows; a
 fresh heartbeat that does not become current changes nothing. Its two
 components are taken apart, and one that is missing or does not follow
@@ -1568,7 +1603,6 @@ interpreted.
 
 ### Silence by class
 
-Built for pinned classes; the enrollment sentence at its end is not.
 A server's dead-man is R4's. A client's is a long absence: no fresh
 heartbeat for `absent_after_days` from its last fresh one or its start of
 watching, stored as silence is, warns once, and its next fresh heartbeat
@@ -1576,9 +1610,11 @@ ends it with a "back" message. A pin promoting a client to server starts
 the server deadline from the last fresh heartbeat; an open absence
 becomes that silence, alerted at critical, with one "back" for the whole
 episode. A downgrade keeps an open silence open as an absence whatever
-its age. The heartbeat that enrolls a host also sets its liveness.
+its age. The heartbeat that enrolls a host also sets its liveness, its
+watch starting at that post's arrival. An enrolled host's class rise is
+stored as it is seen and takes effect at once, as a promotion does.
 
-A class changes with the watch kvakk stores at startup. Before storing
+A pinned class changes with the watch kvakk stores at startup. Before storing
 it, kvakk settles what fell due while it was down with each retained
 host judged by its new class (a host the change removes by its stored
 one), so a promotion's escalation can be stored and published in that

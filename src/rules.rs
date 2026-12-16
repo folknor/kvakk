@@ -32,8 +32,8 @@ use crate::{
     dedup,
     defect::DefectReason,
     record::{
-        Claim, Clearing, Detail, Frame, Key, Outcome, Page, PeerRefusal, Post, Principal, Record,
-        Silence, Verdict, What, Window,
+        Claim, Clearing, Detail, Effect, Enrollment, Frame, Key, Observation, Outcome, Page,
+        PeerRefusal, Post, Principal, Record, Silence, Verdict, What, Window,
     },
     settings::{self, Change, FirewallOperation},
     site::HostRules,
@@ -976,6 +976,10 @@ pub(crate) enum Fact<'a> {
     /// A new event, at the occurrence's position in the post's `events`.
     Event(&'a EventFacts),
     Silence(&'a Silence),
+    /// A node enrolled by the post: "new host", or enrolled again.
+    Enrolled(&'a Enrollment),
+    /// A class observation that alerts: a drop, or a pin disagreement.
+    Observed(&'a Observation),
     /// A collection-gap hold whose grace ended.
     GapPage(&'a Page),
     /// An R5 window's summary of repeats up to its deadline.
@@ -1082,10 +1086,31 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
                 why: *why,
                 name: name.as_deref(),
             };
-            let key = Key::new(peer.clone(), What::PeerRefused);
+            // A watched host's node with no class counts in the bucket its
+            // drop opened.
+            let what = if *why == PeerRefusal::Unclassed {
+                What::Unclassed
+            } else {
+                What::PeerRefused
+            };
+            let key = Key::new(peer.clone(), what);
             vec![critical(peer.clone(), fact, Some(key))]
         }
         Record::Post(p) => post_occurrences(p),
+        // Outside the client filter: identity is never quieted. A drop to
+        // no class opens the node's refusal bucket; a rise is the digest's.
+        Record::Observed(o) => match o.effect {
+            Effect::DropNone => {
+                let node = Principal::Node(o.node.clone());
+                let key = Key::new(node.clone(), What::Unclassed);
+                vec![critical(node, Fact::Observed(o), Some(key))]
+            }
+            Effect::Drop | Effect::Disagree => vec![Occurrence {
+                severity: Severity::Warning,
+                ..critical(Principal::Host(o.host.clone()), Fact::Observed(o), None)
+            }],
+            Effect::Nothing | Effect::Rise => Vec::new(),
+        },
         // A digest is published on its own terms (crate::text), not as an
         // alert.
         Record::Watch(_) | Record::Summaries(_) | Record::Identity(_) | Record::Digest(_) => {
@@ -1129,6 +1154,10 @@ fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
             fact,
         });
     };
+    // Enrollment is identity, outside the client filter.
+    if let Some(e) = &p.enrolled {
+        put(Severity::Warning, None, Fact::Enrolled(e), None, false);
+    }
     let (reused, findings, detail) = match &p.outcome {
         Outcome::Refused(problems) => {
             put(
@@ -1229,9 +1258,11 @@ fn key_severity(what: &What) -> Severity {
     match what {
         What::Event { kind, .. } => kind.severity(),
         What::State { rule, .. } | What::Resource { rule, .. } => rule.severity(),
-        What::Content { .. } | What::PathRefused | What::HostRefused { .. } | What::PeerRefused => {
-            Severity::Critical
-        }
+        What::Content { .. }
+        | What::PathRefused
+        | What::HostRefused { .. }
+        | What::PeerRefused
+        | What::Unclassed => Severity::Critical,
     }
 }
 

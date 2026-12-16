@@ -22,9 +22,11 @@
 //! the bound this way. The HTTP listener bounds header reads separately.
 //!
 //! On the tailnet listener step 1 is the peer instead of a token
-//! ([`Ingest::peer`]): a node a `[[host]]` pins is that host from then on,
-//! through the same path, host check, body slots and retry namespace as
-//! its token, so a post resent on the other listener is a retry.
+//! ([`Ingest::peer`]): the writer says which host a node is, pinned or
+//! enrolled ([`crate::identity`]), and from then on it goes through the
+//! same path, host check, body slots and retry namespace as a token, so a
+//! post resent on the other listener is a retry. A node admitted to
+//! enroll holds body slots by its stable ID and is refused by it.
 //!
 //! Every request comes here first. The token is identified before the
 //! path, so the ntfy subscription paths ([`crate::subscribe`]) are served
@@ -70,7 +72,7 @@ use crate::{
     auth::{Auth, Unauthorized},
     content::{self, Endpoint},
     contract::{API_PREFIX, Health, HeartbeatAnswer, health_problem},
-    ledger::{Answer, Command, StoreHealth},
+    ledger::{Admission, Admitted, Answer, Command, StoreHealth, Via},
     publish::Outbox,
     record::{Claim, PeerRefusal, Principal, Record},
     site::SiteRules,
@@ -115,6 +117,10 @@ fn hold_host_slot(
     (writer_reply, answer)
 }
 
+/// The body gate key prefix of a node admitted to enroll; no host name
+/// holds a space.
+const PROVISIONAL: &str = "node ";
+
 /// The maximum wait for a buffering permit or writer queue space, subject
 /// to the request deadline.
 const ADMIT: Duration = Duration::from_secs(10);
@@ -157,9 +163,10 @@ pub(crate) struct Ingest {
     unauthorized: Arc<Unauthorized>,
     writer: mpsc::Sender<Command>,
     bodies: Arc<Semaphore>,
-    /// Lazily made gates, one per host whichever listener it posts on. Only
-    /// configured host principals (by token or pinned node) can reach this
-    /// map, so its size is bounded by the host configuration.
+    /// Lazily made gates, one per host whichever listener it posts on, and
+    /// one per node admitted to enroll. Only configured, pinned, enrolled
+    /// or admitted nodes reach it, so it grows with the fleet, never with
+    /// unauthenticated traffic.
     host_bodies: Mutex<HashMap<String, Arc<Semaphore>>>,
     /// Live JSON subscription streams ([`subscribe::JSON_STREAMS`]).
     streams: Arc<Semaphore>,
@@ -176,11 +183,21 @@ pub(crate) struct Ingest {
 
 /// What the tailnet listener's step 1 needs.
 pub(crate) struct Tailnet {
-    /// tailscaled's local API socket.
-    pub(crate) socket: std::path::PathBuf,
+    /// The `[tailnet]` table: socket, forget, classes and owner.
+    pub(crate) config: crate::config::Tailnet,
+    /// Pinned nodes: stable ID to the pinning host's key and class.
+    pub(crate) pins: HashMap<String, (String, crate::rules::Class)>,
     pub(crate) health: Arc<tailnet::Health>,
     /// At most one failed-lookup line a minute.
     pub(crate) failing: crate::log::Throttle,
+}
+
+/// Who step 1 found: the principal, the identity a post carries to the
+/// writer, and, for a node, every host name it may claim.
+struct Caller {
+    who: Principal,
+    via: Via,
+    names: Vec<String>,
 }
 
 /// Which listener a request arrived on.
@@ -231,15 +248,8 @@ impl Ingest {
         listener: Listener,
     ) -> Reply {
         let deadline = Instant::now() + REQUEST_BUDGET;
-        let who = match listener {
-            Listener::Public => self.token(&req),
-            Listener::Tailnet(peer) => {
-                let authorization = req.headers().contains_key(AUTHORIZATION);
-                self.peer(peer, authorization, deadline).await
-            }
-        };
-        let who = match who {
-            Ok(who) => who,
+        let Caller { who, via, names } = match self.caller(&req, listener, deadline).await {
+            Ok(caller) => caller,
             Err(res) => return Ok(res),
         };
         if let Some(r) = subscribe::route(req.method(), req.uri().path()) {
@@ -271,7 +281,12 @@ impl Ingest {
             return Ok(too_large());
         }
         let admission = deadline.min(Instant::now() + ADMIT);
-        let host_bodies = self.host_body_gate(&host).await;
+        // A node admitted to enroll holds its slots by its stable ID.
+        let gate = match &via {
+            Via::Provisional(id) => format!("{PROVISIONAL}{id}"),
+            Via::Token | Via::Node(_) => host.clone(),
+        };
+        let host_bodies = self.host_body_gate(&gate).await;
         let Some((host_permit, permit)) =
             acquire_body_slots(Arc::clone(&self.bodies), host_bodies, admission).await
         else {
@@ -284,20 +299,12 @@ impl Ingest {
             Ok(m) => m,
             Err(why) => return Ok(refusal(StatusCode::BAD_REQUEST, why)),
         };
-        if let Err(claimed) = check_host(&host, map.get("host")) {
+        if let Some(record) = claim_refusal(&via, &host, endpoint, &names, map.get("host")) {
             drop(map);
             drop(body);
             drop(permit);
             drop(host_permit);
-            self.record(
-                Record::HostRefused {
-                    host,
-                    endpoint,
-                    claimed,
-                },
-                deadline,
-            )
-            .await;
+            self.record(record, deadline).await;
             return Ok(status(StatusCode::FORBIDDEN));
         }
         // The authenticated host decides which staff list and host-scoped
@@ -313,6 +320,7 @@ impl Ingest {
             endpoint,
             body,
             prepared,
+            via,
             permit,
             reply: writer_reply,
         };
@@ -330,10 +338,49 @@ impl Ingest {
         Ok(self.render(endpoint, answer))
     }
 
+    /// Step 1 on either listener. A node admitted to enroll is no host
+    /// yet: on a path it may not use it is refused by its stable ID.
+    async fn caller(
+        &self,
+        req: &Request<Incoming>,
+        listener: Listener,
+        deadline: Instant,
+    ) -> Result<Caller, Response<Body>> {
+        let caller = match listener {
+            Listener::Public => self.token(req).map(|who| Caller {
+                who,
+                via: Via::Token,
+                names: Vec::new(),
+            }),
+            Listener::Tailnet(peer) => {
+                let authorization = req.headers().contains_key(AUTHORIZATION);
+                self.peer(peer, authorization, deadline).await
+            }
+        }?;
+        if let Via::Provisional(id) = &caller.via
+            && route(req.method(), req.uri().path()).is_none()
+        {
+            self.record(
+                Record::PeerRefused {
+                    peer: Principal::Node(id.clone()),
+                    why: PeerRefusal::Path,
+                    name: None,
+                },
+                deadline,
+            )
+            .await;
+            return Err(status(StatusCode::FORBIDDEN));
+        }
+        Ok(caller)
+    }
+
     /// One gate per authenticated host. An accepted post keeps it until the
     /// writer has finished with the body's bytes.
     async fn host_body_gate(&self, host: &str) -> Arc<Semaphore> {
         let mut by_host = self.host_bodies.lock().await;
+        // A node admitted to enroll keeps its gate only while a request
+        // of its holds it, so distinct node IDs never pile up here.
+        by_host.retain(|k, gate| !k.starts_with(PROVISIONAL) || Arc::strong_count(gate) > 1);
         Arc::clone(
             by_host
                 .entry(host.to_owned())
@@ -355,24 +402,27 @@ impl Ingest {
         })
     }
 
-    /// Step 1 on the tailnet listener: who tailscaled says `peer` is. A
-    /// pinned node is its host; anything else is refused (403, stored and
-    /// alerted, keyed by stable ID, or by address where there is no node),
-    /// and a lookup with no usable answer is 503 with nothing stored. The
-    /// lookup comes first even for a request carrying `Authorization`, so
-    /// that refusal is keyed by the node too.
+    /// Step 1 on the tailnet listener: who tailscaled says `peer` is. The
+    /// config alone refuses a request carrying `Authorization` and a
+    /// forgotten node; the writer then stores the node's class observation
+    /// if it changed and says who it is: a pinned or enrolled host, a node
+    /// admitted to enroll, or a refusal it stored (403, alerted, keyed by
+    /// stable ID, or by address where there is no node). A lookup with no
+    /// usable answer is 503 with nothing stored. The lookup comes first even
+    /// for a request carrying `Authorization`, so that refusal is keyed by
+    /// the node too.
     async fn peer(
         &self,
         peer: std::net::SocketAddr,
         authorization: bool,
         deadline: Instant,
-    ) -> Result<Principal, Response<Body>> {
+    ) -> Result<Caller, Response<Body>> {
         // Only a server that bound a tailnet listener calls this, and it
         // binds one only from a [tailnet] table.
         let Some(t) = &self.tailnet else {
             return Err(status(StatusCode::SERVICE_UNAVAILABLE));
         };
-        let lookup = tailnet::whois(&t.socket, peer).await;
+        let lookup = tailnet::whois(&t.config.socket, peer).await;
         t.health.looked_up(&lookup);
         let (peer, why, name) = match lookup {
             tailnet::Lookup::Failed(why) => {
@@ -390,20 +440,75 @@ impl Ingest {
                 PeerRefusal::NotNode,
                 None,
             ),
-            tailnet::Lookup::Node { stable_id, name } => {
+            tailnet::Lookup::Node {
+                stable_id,
+                name,
+                tags,
+                os,
+                login,
+            } => {
                 if authorization {
                     (Principal::Node(stable_id), PeerRefusal::Authorization, name)
+                } else if t.config.forget.contains(&stable_id) {
+                    (Principal::Node(stable_id), PeerRefusal::Forgotten, name)
                 } else {
-                    match self.auth.node(&stable_id) {
-                        Some(host) => return Ok(host),
-                        None => (Principal::Node(stable_id), PeerRefusal::Unpinned, name),
-                    }
+                    let seen =
+                        crate::identity::resolve(&t.config, &tags, os.as_deref(), login.as_deref());
+                    let admission = Admission {
+                        pin: t.pins.get(&stable_id).cloned(),
+                        node: stable_id,
+                        name,
+                        seen,
+                        os,
+                    };
+                    return self.admit(admission, deadline).await;
                 }
             }
         };
         self.record(Record::PeerRefused { peer, why, name }, deadline)
             .await;
         Err(status(StatusCode::FORBIDDEN))
+    }
+
+    /// Asks the writer who an identified node is.
+    async fn admit(
+        &self,
+        admission: Admission,
+        deadline: Instant,
+    ) -> Result<Caller, Response<Body>> {
+        let node = admission.node.clone();
+        let (reply, answer) = oneshot::channel();
+        let sent = timeout_at(
+            deadline.min(Instant::now() + ADMIT),
+            self.writer.send(Command::Admit { admission, reply }),
+        );
+        if !matches!(sent.await, Ok(Ok(()))) {
+            return Err(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        let admitted = match timeout_at(deadline, answer).await {
+            Ok(Ok(a)) => a,
+            Ok(Err(_)) | Err(_) => Admitted::Unavailable,
+        };
+        match admitted {
+            Admitted::Host { key, names } => Ok(Caller {
+                who: Principal::Host(key),
+                via: Via::Node(node),
+                names,
+            }),
+            Admitted::Provisional { key } => Ok(Caller {
+                who: Principal::Host(key.clone()),
+                via: Via::Provisional(node),
+                names: vec![key],
+            }),
+            Admitted::Refused(recorded) => {
+                if !recorded {
+                    crate::log::error!("ingress", "a tailnet refusal went unrecorded");
+                    self.lost_refusal.store(true, Ordering::Relaxed);
+                }
+                Err(status(StatusCode::FORBIDDEN))
+            }
+            Admitted::Unavailable => Err(status(StatusCode::SERVICE_UNAVAILABLE)),
+        }
     }
 
     async fn refuse_path(&self, who: Principal, path: &str, deadline: Instant) -> Response<Body> {
@@ -474,6 +579,12 @@ impl Ingest {
                 "the post is too large to store with its decisions",
             ),
             Answer::Unavailable => status(StatusCode::SERVICE_UNAVAILABLE),
+            Answer::Forbidden(recorded) => {
+                if !recorded {
+                    self.lost_refusal.store(true, Ordering::Relaxed);
+                }
+                status(StatusCode::FORBIDDEN)
+            }
         }
     }
 
@@ -569,6 +680,34 @@ async fn acquire_body_slots(
     Some((host_permit, body_permit))
 }
 
+/// Step 4's refusal, if the body's `host` is not the caller's: a node may
+/// name its host by any name it is accepted under, and a node admitted to
+/// enroll that names another is refused by its stable ID.
+fn claim_refusal(
+    via: &Via,
+    host: &str,
+    endpoint: Endpoint,
+    names: &[String],
+    claimed: Option<&Value>,
+) -> Option<Record> {
+    if names.iter().any(|n| check_host(n, claimed).is_ok()) {
+        return None;
+    }
+    let claimed = check_host(host, claimed).err()?;
+    Some(match via {
+        Via::Provisional(id) => Record::PeerRefused {
+            peer: Principal::Node(id.clone()),
+            why: PeerRefusal::OtherName,
+            name: None,
+        },
+        Via::Token | Via::Node(_) => Record::HostRefused {
+            host: host.to_owned(),
+            endpoint,
+            claimed,
+        },
+    })
+}
+
 /// How much of a claimed host name a refusal keeps, in bytes. Display
 /// policy, not an encoding rule: the record stores whatever prefix this
 /// keeps, and the journal's frame cap is what bounds it on disk.
@@ -634,6 +773,7 @@ fn too_large() -> Response<Body> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::rules::Class;
     use hyper::server::conn::http1;
     use hyper_util::rt::{TokioIo, TokioTimer};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
@@ -992,7 +1132,13 @@ pub(crate) mod tests {
                 stop,
                 rules: SiteRules::default(),
                 tailnet: Some(Tailnet {
-                    socket: socket.clone(),
+                    config: config.tailnet().expect("tailnet").clone(),
+                    pins: [(
+                        PINNED.to_owned(),
+                        ("h1".to_owned(), crate::rules::Class::Server),
+                    )]
+                    .into_iter()
+                    .collect(),
                     health: Arc::clone(&health),
                     failing: crate::log::Throttle::new(Duration::from_secs(60)),
                 }),
@@ -1033,8 +1179,11 @@ pub(crate) mod tests {
         let (ingest, mut rx, socket, _health) = tailnet_fixture("ingest-tailnet-pinned");
         let seen = tailscaled(&socket, "200 OK", whois_answer(PINNED));
         let task = request_on(&ingest, tailnet_post("H1", false), peer());
+        let admission = admit(&mut rx, pinned_host()).await;
+        assert_eq!(admission.pin, Some(("h1".to_owned(), Class::Server)));
         let Command::Post {
             host,
+            via,
             reply,
             permit,
             ..
@@ -1043,6 +1192,7 @@ pub(crate) mod tests {
             panic!("post expected");
         };
         assert_eq!(host, "h1");
+        assert!(matches!(via, Via::Node(ref id) if id == PINNED));
         drop(permit);
         drop(reply.send(Answer::Stored {
             id: "a".to_owned(),
@@ -1065,6 +1215,7 @@ pub(crate) mod tests {
         let (ingest, mut rx, socket, _health) = tailnet_fixture("ingest-tailnet-claim");
         drop(tailscaled(&socket, "200 OK", whois_answer(PINNED)));
         let task = request_on(&ingest, tailnet_post("h0", false), peer());
+        admit(&mut rx, pinned_host()).await;
         let Command::Refusal { record, done } = next(&mut rx).await else {
             panic!("refusal expected");
         };
@@ -1074,12 +1225,90 @@ pub(crate) mod tests {
         assert_eq!(status_of(&response), "403");
     }
 
-    /// Refusals at step 1: an unpinned node and a request carrying
+    fn pinned_host() -> Admitted {
+        Admitted::Host {
+            key: "h1".to_owned(),
+            names: vec!["h1".to_owned()],
+        }
+    }
+
+    /// Answers the writer's admission of a node with `answer`, giving
+    /// back what ingest asked.
+    async fn admit(rx: &mut mpsc::Receiver<Command>, answer: Admitted) -> Admission {
+        let Command::Admit { admission, reply } = next(rx).await else {
+            panic!("admission expected");
+        };
+        drop(reply.send(answer));
+        admission
+    }
+
+    /// An unpinned node is admitted by the writer: refused there, or let
+    /// through to enroll under its name, which its post must claim.
+    #[tokio::test]
+    async fn an_unpinned_node_is_admitted_by_the_writer() {
+        let (ingest, mut rx, socket, _health) = tailnet_fixture("ingest-tailnet-unpinned");
+        drop(tailscaled(&socket, "200 OK", whois_answer("nOther1CNTRL")));
+        let task = request_on(&ingest, tailnet_post("box", false), peer());
+        let a = admit(&mut rx, Admitted::Refused(true)).await;
+        assert_eq!(
+            (a.pin, a.name.as_deref()),
+            (None, Some("box.tail-net.ts.net"))
+        );
+        let (response, _) = task.await.expect("task");
+        assert_eq!(status_of(&response), "403");
+        assert!(!ingest.problems().contains(&health_problem::REFUSAL));
+
+        std::fs::remove_file(&socket).expect("remove socket");
+        drop(tailscaled(&socket, "200 OK", whois_answer("nOther1CNTRL")));
+        let task = request_on(&ingest, tailnet_post("box", false), peer());
+        let provisional = Admitted::Provisional {
+            key: "box".to_owned(),
+        };
+        admit(&mut rx, provisional).await;
+        let Command::Post {
+            host, via, reply, ..
+        } = next(&mut rx).await
+        else {
+            panic!("post expected");
+        };
+        assert_eq!(host, "box");
+        assert!(matches!(via, Via::Provisional(ref id) if id == "nOther1CNTRL"));
+        drop(reply.send(Answer::Forbidden(false)));
+        let (response, _) = task.await.expect("task");
+        assert_eq!(status_of(&response), "403");
+        assert!(ingest.problems().contains(&health_problem::REFUSAL));
+
+        // Claiming another host, it is refused by its stable ID.
+        std::fs::remove_file(&socket).expect("remove socket");
+        drop(tailscaled(&socket, "200 OK", whois_answer("nOther1CNTRL")));
+        let task = request_on(&ingest, tailnet_post("h1", false), peer());
+        admit(
+            &mut rx,
+            Admitted::Provisional {
+                key: "box".to_owned(),
+            },
+        )
+        .await;
+        let Command::Refusal { record, done } = next(&mut rx).await else {
+            panic!("refusal expected");
+        };
+        assert!(matches!(
+            record,
+            Record::PeerRefused {
+                why: PeerRefusal::OtherName,
+                ..
+            }
+        ));
+        done.send(()).ok();
+        let (response, _) = task.await.expect("task");
+        assert_eq!(status_of(&response), "403");
+    }
+
+    /// Refusals at step 1 the config alone decides: a request carrying
     /// Authorization by stable ID, a peer that is no node by address.
     #[tokio::test]
     async fn refused_peers_are_stored_by_node_or_address() {
         let cases = [
-            ("200 OK", "nOther1CNTRL", false, PeerRefusal::Unpinned),
             ("200 OK", PINNED, true, PeerRefusal::Authorization),
             ("404 Not Found", PINNED, false, PeerRefusal::NotNode),
         ];

@@ -128,7 +128,10 @@ enum Kind: u8, inventory KINDS {
     SqlStopCheckFailed = 20,
     /// A firewall rule added, changed or deleted by IPBan itself, on a host
     /// configured as running it, in one of its block rules: IPBan rewrites
-    /// them on every ban, so they are counted, never alerted. IPBan's
+    /// them on every ban, so they are counted, never alerted. Since
+    /// kvakk#13 also IPBan, as SYSTEM, refreshing its Emerging Threats
+    /// blocklist rules ([`crate::settings::ipban_emerging_threats_rule`]);
+    /// such events stored before keep their decision. IPBan's
     /// allow-list rules and any other process stay [`Kind::FirewallChanged`].
     IpBanBlockRule = 21,
     /// A Defender 5007 changing, creating or removing one of its own
@@ -367,7 +370,13 @@ fn classify_fields(
         && let Some(operation) = FirewallOperation::from_id(id)
     {
         let ipban = rules.ipban();
-        let kind = if ipban.is_some_and(|a| settings::ipban_block_rule(operation, fields, a)) {
+        let kind = if settings::names_emerging_threats(fields) {
+            if ipban.is_some_and(|a| settings::ipban_emerging_threats_rule(operation, fields, a)) {
+                Kind::IpBanBlockRule
+            } else {
+                Kind::FirewallChanged
+            }
+        } else if ipban.is_some_and(|a| settings::ipban_block_rule(operation, fields, a)) {
             Kind::IpBanBlockRule
         } else if settings::windows_service_rule(operation, fields) {
             Kind::WindowsSessionRule
@@ -1268,6 +1277,75 @@ mod tests {
         assert_eq!(
             super::state(&s, d, DAY + 1, (DAY, crate::storage::DEFAULT)),
             vec![StateFinding::SignaturesStale(0)]
+        );
+    }
+
+    #[test]
+    fn only_ipban_as_system_refreshing_its_emerging_threats_blocks_is_counted() {
+        const APP: &str = "C:\\Program Files\\IPBan\\Example.IPBan.exe";
+        const SVC: &str = "S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052";
+        let rules = HostRules::with(crate::logins::Logins::default(), Vec::new(), Some(APP));
+        let rule = |id, pairs: &[(&str, &str)]| {
+            let mut fields = vec![("RuleId", "{r}")];
+            fields.extend_from_slice(pairs);
+            classify(FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, &fields, &rules).0
+        };
+        let name = ("RuleName", "IPBan_EmergingThreats_1000");
+        let by = ("ModifyingApplication", APP);
+        let system = ("ModifyingUser", "S-1-5-18");
+        for id in [2004, 2005, 2071, 2073, 2097, 2099] {
+            assert_eq!(
+                rule(id, &[name, by, system, ("Action", "2")]),
+                Kind::IpBanBlockRule,
+                "{id}"
+            );
+            // An allow rule, or no single action, warns.
+            assert_eq!(
+                rule(id, &[name, by, system, ("Action", "3")]),
+                Kind::FirewallChanged
+            );
+            assert_eq!(rule(id, &[name, by, system]), Kind::FirewallChanged);
+        }
+        for id in [2006, 2052] {
+            assert_eq!(rule(id, &[name, by, system]), Kind::IpBanBlockRule, "{id}");
+        }
+        let block = ("Action", "2");
+        // Another user, another writer, the Windows Firewall service, or a
+        // repeated name warns, and never reaches IPBan's hash memory.
+        assert_eq!(
+            rule(2097, &[name, by, ("ModifyingUser", "S-1-5-20"), block]),
+            Kind::FirewallChanged
+        );
+        assert_eq!(rule(2097, &[name, by, block]), Kind::FirewallChanged);
+        assert_eq!(
+            rule(
+                2097,
+                &[name, ("ModifyingApplication", "C:\\x.exe"), system, block]
+            ),
+            Kind::FirewallChanged
+        );
+        assert_eq!(
+            rule(
+                2097,
+                &[
+                    name,
+                    ("ModifyingApplication", crate::settings::SVCHOST),
+                    ("ModifyingUser", SVC),
+                    block
+                ]
+            ),
+            Kind::FirewallChanged
+        );
+        assert_eq!(
+            rule(2097, &[name, ("RuleName", "x"), by, system, block]),
+            Kind::FirewallChanged
+        );
+        // A host not configured as running IPBan.
+        let off = HostRules::default();
+        let fields = [("RuleId", "{r}"), name, by, system, block];
+        assert_eq!(
+            classify(FIREWALL_CHANNEL, FIREWALL_PROVIDER, 2097, &fields, &off).0,
+            Kind::FirewallChanged
         );
     }
 

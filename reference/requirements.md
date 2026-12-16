@@ -228,7 +228,9 @@ Requirements, not design; how it's built is this project's business.
     events. Routine families are counted in the digest and never alerted:
     IPBan rewriting its own block rules (`IPBan_Block_*`, by IPBan's
     executable exactly, on a host whose config gives that executable's
-    path), the Windows Firewall service (svchost as one exact service SID)
+    path) and refreshing its Emerging Threats blocklist
+    (`IPBan_EmergingThreats_*` block rules, by that executable as SYSTEM;
+    an allow rule or another writer warns), the Windows Firewall service (svchost as one exact service SID)
     adding and deleting rules, which it does for Windows' own per-app and
     per-session rules (a change still warns), Edge's installer, run as
     SYSTEM by Edge Update, adding Edge's mDNS rule, Defender writing its own

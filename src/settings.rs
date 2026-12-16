@@ -707,6 +707,52 @@ pub(crate) fn ipban_block_rule(
             .is_ok_and(|a| a == application)
 }
 
+/// The rules IPBan loads its downloaded Emerging Threats blocklist into,
+/// rewritten on every refresh of the list (kvakk#13).
+pub(crate) const IPBAN_EMERGING_THREATS_PREFIX: &str = "IPBan_EmergingThreats_";
+
+/// Whether any `RuleName` the event carries names an Emerging Threats
+/// rule. Such an event is judged by [`ipban_emerging_threats_rule`] alone:
+/// one it does not count warns as an ordinary rule event, so neither the
+/// Windows Firewall service rule nor IPBan's hash memory can absorb a
+/// write by another actor or an allow conversion.
+pub(crate) fn names_emerging_threats(fields: Fields<'_>) -> bool {
+    fields
+        .all("RuleName")
+        .any(|n| n.starts_with(IPBAN_EMERGING_THREATS_PREFIX))
+}
+
+/// Whether a rule event is IPBan itself refreshing its Emerging Threats
+/// blocklist: not a profile change; `RuleName` once, starting with the
+/// prefix (case-sensitive); `ModifyingApplication` once, exactly the
+/// configured `application`; `ModifyingUser` once, exactly SYSTEM; and
+/// for an add or a change, `Action` once and exactly `2` (block), so
+/// turning the rule into an allow rule warns. A delete carries no action
+/// and counts: the owner ruled IPBan's own writes to this blocklist
+/// routine, so IPBan disabling a chunk, narrowing its scope or removing
+/// it counts too, though each of those can widen access.
+pub(crate) fn ipban_emerging_threats_rule(
+    operation: FirewallOperation,
+    fields: Fields<'_>,
+    application: &str,
+) -> bool {
+    let action = match operation {
+        FirewallOperation::Profile => return false,
+        FirewallOperation::Deleted => true,
+        FirewallOperation::Added | FirewallOperation::Changed => {
+            fields.one("Action").is_ok_and(|a| a == "2")
+        }
+    };
+    action
+        && fields
+            .one("RuleName")
+            .is_ok_and(|n| n.starts_with(IPBAN_EMERGING_THREATS_PREFIX))
+        && fields
+            .one("ModifyingApplication")
+            .is_ok_and(|a| a == application)
+        && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
+}
+
 /// Every rule IPBan names, block and allow-list alike.
 const IPBAN_PREFIX: &str = "IPBan_";
 

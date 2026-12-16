@@ -736,6 +736,24 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   Firewall service adding or deleting it (next). On a host without
   `ipban`, neither IPBan rule applies: its events are ordinary rule events
   (or Windows Firewall service rules).
+
+  IPBan's Emerging Threats blocklist, loaded into rules named
+  `IPBan_EmergingThreats_*` on every refresh of the downloaded list, is
+  counted the same way when IPBan itself writes it as SYSTEM: a rule event
+  (not 2003) whose `RuleName`, present once, starts with
+  `IPBan_EmergingThreats_` (case-sensitive), whose `ModifyingApplication`,
+  present once, is exactly the configured path, whose `ModifyingUser`,
+  present once, is exactly `S-1-5-18`, and, for an add or a change, whose
+  `Action`, present once, is exactly `2` (block). A delete carries no
+  action and counts. A blocklist only narrows access, so its content is not
+  remembered or hashed; IPBan disabling, narrowing or removing a chunk
+  counts too, by the owner's ruling that IPBan's own writes to this list
+  are routine. Any event carrying a `RuleName` with that prefix that does
+  not match (another writer or user, the Windows Firewall service, an
+  allow rule, a missing or repeated field, a host without `ipban`) is an
+  ordinary rule event and warns; it never reaches the Windows Firewall
+  service rule or IPBan's other-rule memory below. Such events stored
+  before this rule keep their decision.
 - **A Windows Firewall service rule**: a rule added or deleted (2004,
   2071, 2097, 2006, 2052; never a change) whose `ModifyingApplication`,
   present once, is exactly `C:\Windows\System32\svchost.exe` and whose

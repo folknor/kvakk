@@ -19,6 +19,12 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- IPBan refreshing its Emerging Threats blocklist (`IPBan_EmergingThreats_*`
+  block rules written by IPBan as SYSTEM) is counted in the digest with its
+  block rules instead of paging; another writer or an allow rule still warns.
+
+### Changed
+
 - Identical lines within one push share one line ending in how many they
   are (` (2x)`), so a change Windows logs twice reads once. Never across
   pushes, and which alerts share a push is unchanged.

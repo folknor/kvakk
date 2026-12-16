@@ -86,10 +86,9 @@ impl EventKind {
 pub(crate) const PER: usize = 8;
 
 /// The most UTF-8 bytes one rendered alert or digest line takes, marker
-/// included. Each shown value is cut already ([`text::SHOWN`]); this bounds
-/// an alert that shows many of them, such as a firewall rule change listing
-/// every property. Only the text is cut: the stored event, and the threat
-/// its R5 key was decided from, stay whole.
+/// included. An alert can accumulate many individually bounded fields,
+/// including repeated event fields. The stored event and the threat used
+/// to decide its R5 key stay whole.
 const LINE_MAX: usize = 16 * 1024;
 
 /// Ends a line cut at [`LINE_MAX`].
@@ -885,9 +884,8 @@ impl Outbox {
         // bounded by POLL_BYTES worth of reference-count bumps.
         let mut budget = POLL_BYTES;
         // This stop-on-first-unfit scan needs every line to fit by
-        // construction. A per-value display cut alone is insufficient:
-        // firewall alerts append every matching property, including repeats.
-        // Keep this scan coupled to a bound on the complete rendered line.
+        // construction. LINE_MAX bounds the combined text of all fields,
+        // and the publication size bound keeps each encoded line within POLL_BYTES.
         let mut fits = |e: &&Entry| {
             let ok = e.line.len() <= budget;
             budget = budget.saturating_sub(e.line.len());

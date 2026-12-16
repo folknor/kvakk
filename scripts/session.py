@@ -534,7 +534,10 @@ def local_cases(k, r):
     p = events_post("qa", [event(DEFENDER, DEFENDER_P, 5007, [("Old Value", ""), ("New Value", new)])])
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
-    k.expect_messages(1, 5, "rotating_light", contains=["Old Value", "New Value", f"evil{n}"])
+    k.expect_messages(1, 5, "rotating_light",
+                      contains=[f"Defender exclusion added: Exclusions\\Paths\\C:\\evil{n}; "
+                                "check who changed it"],
+                      absent=["Old Value", "New Value"])
 
     r.start("a post for another host with this host's token")
     p = heartbeat("lab-02")

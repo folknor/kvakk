@@ -38,12 +38,3 @@ bookkeeping"). A table control is matched by its last component, so a
 `Default\`-keyed protective value is still judged. Open: what a protective
 value's flip to `Default\` means for its effective state (removed, its
 default applies), and whether that should be judged as a removal.
-
-## CLASSIFY-022 - `Features\Controls\<n>` removals warn
-
-Source scope: raw XML captured from the deployment's hosts, 2026-12-15.
-
-Defender removed feature flags `HKLM\SOFTWARE\Microsoft\Windows
-Defender\Features\Controls\<n>` (five in a row on one host, n = 417, 381,
-277, 418, 203), each a 5007 warning. Frequency unknown; if they recur,
-an owner ruling on counting them.

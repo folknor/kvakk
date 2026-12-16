@@ -78,6 +78,7 @@ const HOUSEKEEPING: [&str; 10] = [
     "ServiceStartStates",
     "SpyNet\\LastMAPSFailureTimeString",
     "Diagnostics\\",
+    // Removing a numbered feature flag (empty New Value) counts as housekeeping.
     "Features\\Controls\\",
     "Features\\EcsConfigs\\",
 ];

@@ -1312,6 +1312,12 @@ mod tests {
         // Defender creates and removes them as well (kvakk#8).
         assert_eq!(change("", &new), Kind::DefenderBookkeeping);
         assert_eq!(change(&old, ""), Kind::DefenderBookkeeping);
+        for flag in [417, 381, 277, 418, 203] {
+            let old = format!(
+                "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Features\\Controls\\{flag} = 0x1"
+            );
+            assert_eq!(change(&old, ""), Kind::DefenderBookkeeping, "{flag}");
+        }
         // A change from another key keeps its judgment.
         let other = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\Other = 0x1";
         assert_eq!(change(other, &new), Kind::DefenderChanged);

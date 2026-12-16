@@ -20,21 +20,3 @@ no newer number is selected for profile setting changes (if one exists it
 would alert as unrecognised critical, so not quiet, but at the wrong
 severity and text).
 
-## CLASSIFY-020 - 5007 sides keyed `Default\` instead of `HKLM\`
-
-Source scope: raw XML captured from the deployment's hosts, 2026-12-15.
-
-Some 5007 sides start `Default\` (`Default\ServiceStartStates = 0x0`,
-`Default\ProductAppDataPath = ...`). Seen in four events on one host:
-always `Default\` plus the bare value name, on one side only,
-paired with the full `HKLM\SOFTWARE\Microsoft\Windows Defender\...` key of
-the same name on the other; the owner's reading, not stated in the event:
-the side where Defender has no registry value and uses its built-in
-default. kvakk treats it as a different key, so a flip between the two
-forms is a change from another key: judged on the new side alone. The
-bookkeeping list alone counts `Default\<name>` as its full key, for the
-two values seen flipping (`reference/protocol.md`, "Defender
-bookkeeping"). A table control is matched by its last component, so a
-`Default\`-keyed protective value is still judged. Open: what a protective
-value's flip to `Default\` means for its effective state (removed, its
-default applies), and whether that should be judged as a removal.

@@ -649,9 +649,11 @@ fn defender_change_text(kind: Kind, fields: Fields<'_>) -> Option<String> {
         format!("{scope}{}", plain(short))
     };
     let was = |key: &str| match old {
-        Side::Pair(k, d) if k.eq_ignore_ascii_case(key) => format!("was {}", value(d)),
-        // Defender names a built-in default `Default\<name>`.
-        Side::Pair(..) => "was the default".to_owned(),
+        Side::Pair(k, d) => match settings::form(k, key) {
+            settings::Form::Same | settings::Form::NewDefault => format!("was {}", value(d)),
+            settings::Form::OldDefault => format!("was {}, the default", value(d)),
+            settings::Form::Other => format!("was {} = {}", setting(k), value(d)),
+        },
         Side::Empty => "new".to_owned(),
     };
     let act = if weakened {
@@ -672,7 +674,13 @@ fn defender_change_text(kind: Kind, fields: Fields<'_>) -> Option<String> {
             format!("{what}: {} (was {}){act}", setting(key), value(data))
         }
         Side::Pair(key, data) if settings::names_exclusion(new_raw) => {
-            let what = if weakened {
+            // An entry flipping between its full and `Default\` forms
+            // alerts, but the event does not say it was added.
+            let flipped = matches!(old, Side::Pair(k, _) if matches!(
+                settings::form(k, key),
+                settings::Form::OldDefault | settings::Form::NewDefault
+            ));
+            let what = if weakened && !flipped {
                 "Defender exclusion added"
             } else {
                 "Defender exclusion changed"
@@ -1541,7 +1549,21 @@ mod tests {
                 "Default\\Scan\\AvgCPULoadFactor = 0x32",
                 &format!("{scan} = 0x14")
             ),
-            "Defender setting changed: Scan\\AvgCPULoadFactor = 20 (was the default)"
+            "Defender setting changed: Scan\\AvgCPULoadFactor = 20 (was 50, the default)"
+        );
+        assert_eq!(
+            change_text(
+                &format!("{scan} = 0x14"),
+                "Default\\Scan\\AvgCPULoadFactor = 0x32"
+            ),
+            "Defender setting changed: Default\\Scan\\AvgCPULoadFactor = 50 (was 20)"
+        );
+        assert_eq!(
+            change_text(
+                &format!("{wd}\\Scan\\Other = 0x1"),
+                &format!("{scan} = 0x14")
+            ),
+            "Defender setting changed: Scan\\AvgCPULoadFactor = 20 (was Scan\\Other = 1)"
         );
         let policy =
             "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\work";

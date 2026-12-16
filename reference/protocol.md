@@ -635,8 +635,12 @@ setting's key below `HKLM\SOFTWARE\Microsoft\Windows Defender\` (or below
 its policy root, then said as `policy`; any other key whole), its new
 data (a registry number in decimal, a managed exclusion list as written,
 an exclusion entry's placeholder data left out) and what it was (`was
-<data>`, `was the default` for a `Default\` side, `new` for an empty
-one). A weakening ends `; check who changed it`. Values are written as
+<data>` for the same value, `was <data>, the default` for an old
+`Default\` side of the new side's value, `was <setting> = <data>` for
+another value, `new` for an empty one). A new `Default\` side is shown
+with its key whole, `Default\` included. An exclusion entry flipping
+between its full and `Default\` forms reads `Defender exclusion
+changed`. A weakening ends `; check who changed it`. Values are written as
 Windows writes them, backslashes single and without quotes, control and
 line-separating characters escaped, each cut to its last 80 characters
 behind `...`. If the sides cannot be read one way, both are shown raw, as
@@ -828,7 +832,20 @@ missing, repeated or invalid, or both sides empty, is unreadable. Keys are
 compared ASCII case-insensitively. A 5007 reports what Defender logged
 changing, not the effective policy (precedence between local, policy and
 Policy Manager values, and fallbacks, are not in the event), so kvakk
-judges the logged value:
+judges the logged value.
+
+A side keyed `Default\<path>` is the value at `<path>` below
+`HKLM\SOFTWARE\Microsoft\Windows Defender\`, which Defender writes where it
+uses its built-in default, the data being that default. It is classified
+as that full key would be (so `Default\Policy Manager\AllowRealtimeMonitoring`
+is a table control and `Default\Exclusions\Paths\X` an exclusion entry),
+and a `Default\` side and the full key of its value are the same value
+when the rules below compare old and new. A flip to `Default\` is judged
+on the data it carries, never as a removal: the event carries the
+fallback a removal lacks. The exception is an exclusion entry, whose
+data is a placeholder: a flip between its two forms is judged as an entry
+added. A key under the policy root is never the same value as a
+`Default\` one. The threat keeps the key as written.
 
 - **Exclusion added**: the new key is an exclusion entry and the old key is
   not the same key. An entry is a key with, after a component `Windows
@@ -843,8 +860,8 @@ judges the logged value:
   `|`. Each value directly under `Windows Defender Exploit Guard\ASR\ASROnlyPerRuleExclusions`
   holds the list for one rule, separated by `>`. The change is critical if
   the new list contains a nonempty item that was absent from the old list
-  for the same key, comparing items exactly as written. If the old key
-  differs or is missing, the old list is treated as empty.
+  for the same value, comparing items exactly as written. If the old side
+  is another value or is missing, the old list is treated as empty.
 - **Weakened**: the new key's value is in the table below and its data,
   read as `0x` hex or plain decimal, is in the weak state, or cannot be
   read as a number. Or the new side is empty and the old side's value is in
@@ -859,7 +876,7 @@ judges the logged value:
 | `EnableNetworkProtection`, `EnableControlledFolderAccess`, `PUAProtection`, `MpEnablePus` | not 1 |
 | `SpynetReporting`, `MAPSReporting` | 0 |
 | `SubmitSamplesConsent` | 0 or 2 |
-| `MpCloudBlockLevel` | 0, or lower than the old side's for the same key |
+| `MpCloudBlockLevel` | 0, or lower than the old side's for the same value |
 | `TamperProtection` | not 5 (switching it on has been seen writing 0x0 to 0x5) |
 | an ASR rule: any value whose parent components are `ASR\Rules` | not 1 |
 | `LowThreatDefaultAction`, `ModerateThreatDefaultAction`, `HighThreatDefaultAction`, `SevereThreatDefaultAction`, or any value directly under `ThreatIdDefaultAction` or `ThreatSeverityDefaultAction` | 6, 8 or 9 |

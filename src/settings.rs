@@ -13,6 +13,11 @@
 //! event. So the alert is a logged change to a protective setting, never a
 //! claim that protection is off.
 //!
+//! A side keyed `Default\<path>` is the value at `<path>` below Defender's
+//! root where Defender uses its built-in default, the data being that
+//! default ([`form`]). A flip to it is judged on that data, not as a
+//! removal: the event carries the fallback a removal lacks.
+//!
 //! Every defect threat starts with `defect:`, a prefix no well-formed threat
 //! built here can start with, so a malformed event never shares an R5 bucket
 //! with a real setting.
@@ -95,7 +100,45 @@ fn relative(key: &str) -> Option<(&str, bool)> {
     };
     strip(DEFENDER_ROOT)
         .map(|r| (r, true))
-        .or_else(|| strip("Default\\").map(|r| (r, false)))
+        .or_else(|| strip(DEFAULT_PREFIX).map(|r| (r, false)))
+}
+
+/// The leading component, lower case, of a key Defender writes for a value
+/// where it uses its built-in default: `Default\<path below DEFENDER_ROOT>`.
+const DEFAULT_PREFIX: &str = "default\\";
+
+/// How an old side's key relates to the new side's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// The same key as written (ASCII case-insensitively).
+    Same,
+    /// The old side is `Default\` for the value the new side names in full.
+    OldDefault,
+    /// The new side is `Default\` for the value the old side names in full.
+    NewDefault,
+    /// Another value.
+    Other,
+}
+
+/// How `old` relates to `new`. A `Default\<rel>` key and the full key of
+/// `<rel>` below [`DEFENDER_ROOT`] are one value: the event carries the
+/// data Defender falls back to, so a flip between the forms is judged on
+/// that data like any change, not as a removal. A key under the policy
+/// root is never the same value as a `Default\` one.
+pub(crate) fn form(old: &str, new: &str) -> Form {
+    if old.eq_ignore_ascii_case(new) {
+        return Form::Same;
+    }
+    match (relative(old), relative(new)) {
+        (Some((a, a_full)), Some((b, b_full))) if a.eq_ignore_ascii_case(b) => {
+            match (a_full, b_full) {
+                (false, true) => Form::OldDefault,
+                (true, false) => Form::NewDefault,
+                _ => Form::Other,
+            }
+        }
+        _ => Form::Other,
+    }
 }
 
 /// The start of a value name that switches part of Defender off, which is
@@ -363,6 +406,15 @@ fn classified_side(s: &str) -> Option<(Side<'_>, Class)> {
     let mut components = folded.match_indices('\\').map(|(i, _)| i).peekable();
     let mut start = 0;
     let mut parents = [""; 3];
+    // A `Default\<relative>` key names the value at `<relative>` below
+    // Defender's root, so it classifies as that full key would: a control
+    // or exclusion that depends on its parents is still recognised. Only
+    // the leading component is replaced; the side keeps the key as written.
+    if folded.starts_with(DEFAULT_PREFIX) {
+        components.next();
+        start = DEFAULT_PREFIX.len();
+        parents = ["software", "microsoft", "windows defender"];
+    }
     let mut under_exclusions = false;
     let mut entry = false;
     let mut previous = None;
@@ -383,7 +435,8 @@ fn classified_side(s: &str) -> Option<(Side<'_>, Class)> {
             parents = [parents[1], parents[2], component];
             start = separator + 1;
         }
-        let leaf = &folded[start..end];
+        // A cut inside the leading `Default` component has no leaf.
+        let leaf = folded.get(start..end).unwrap_or("");
         let current = class(
             parents,
             leaf,
@@ -495,10 +548,17 @@ fn changed(old: &Side<'_>, key: &str, data: &str, class: Class) -> Change {
         key.to_ascii_lowercase(),
         normalized.as_deref().unwrap_or(data)
     );
-    // Match the old registry key using the same ASCII-only comparison.
+    // The old data counts when it is the same value, in either form. An
+    // exclusion entry is the exception: its data is a placeholder, so a
+    // `Default\` entry says nothing about whether the entry was in force,
+    // and a flip between the forms is judged as an entry added.
     let before = match old {
-        Side::Pair(k, d) if k.eq_ignore_ascii_case(key) => Some(*d),
-        _ => None,
+        Side::Pair(k, d) => match form(k, key) {
+            Form::Same => Some(*d),
+            Form::OldDefault | Form::NewDefault if class != Class::ExclusionEntry => Some(*d),
+            _ => None,
+        },
+        Side::Empty => None,
     };
     let weak = match class {
         // A rewrite of the same entry is assumed to leave its coverage as
@@ -831,6 +891,85 @@ mod tests {
             assert!(!is(&format!("{k} = 0x0"), &format!("{k} = 0x1")), "{name}");
             assert!(!is("", &format!("{k} = 0x1")), "{name}");
         }
+    }
+
+    #[test]
+    fn a_default_side_is_the_same_value_as_its_full_key() {
+        const WD: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender";
+        let weak = |old: &str, new: &str| matches!(judge(old, new), Change::Weakened(_));
+        // A parent-dependent control is still a control under `Default\`.
+        let allow = format!("{WD}\\Policy Manager\\AllowRealtimeMonitoring");
+        assert!(weak(
+            &format!("{allow} = 0x1"),
+            "Default\\Policy Manager\\AllowRealtimeMonitoring = 0x0"
+        ));
+        assert!(!weak(
+            &format!("{allow} = 0x0"),
+            "Default\\Policy Manager\\AllowRealtimeMonitoring = 0x1"
+        ));
+        // A flip to the default is judged on the data it carries, not as a
+        // removal: a safe default warns.
+        let rt = format!("{WD}\\Real-Time Protection\\DisableRealtimeMonitoring");
+        assert!(!weak(
+            &format!("{rt} = 0x0"),
+            "Default\\Real-Time Protection\\DisableRealtimeMonitoring = 0x0"
+        ));
+        // The old data counts across the forms for a relative rule.
+        let level = format!("{WD}\\MpEngine\\MpCloudBlockLevel");
+        assert!(weak(
+            &format!("{level} = 0x4"),
+            "Default\\MpEngine\\MpCloudBlockLevel = 0x2"
+        ));
+        assert!(weak(
+            "Default\\MpEngine\\MpCloudBlockLevel = 0x4",
+            &format!("{level} = 0x2")
+        ));
+        assert!(!weak(
+            "Default\\MpEngine\\MpCloudBlockLevel = 0x2",
+            &format!("{level} = 0x4")
+        ));
+        // A managed list compares entries across the forms.
+        let paths = format!("{WD}\\Policy Manager\\ExcludedPaths");
+        assert!(!weak(
+            "Default\\Policy Manager\\ExcludedPaths = C:\\a|C:\\b",
+            &format!("{paths} = C:\\a")
+        ));
+        assert!(weak(
+            "Default\\Policy Manager\\ExcludedPaths = C:\\a",
+            &format!("{paths} = C:\\a|C:\\b")
+        ));
+        // An exclusion entry is never matched across the forms: its data is
+        // a placeholder, so either direction alerts.
+        let entry = format!("{WD}\\Exclusions\\Paths\\C:\\work");
+        assert!(weak(
+            "Default\\Exclusions\\Paths\\C:\\work = 0x0",
+            &format!("{entry} = 0x0")
+        ));
+        assert!(weak(
+            &format!("{entry} = 0x0"),
+            "Default\\Exclusions\\Paths\\C:\\work = 0x0"
+        ));
+        assert!(names_exclusion(
+            "Default\\Exclusions\\Paths\\C:\\work = 0x0"
+        ));
+        // The policy root is another value.
+        assert_eq!(
+            form(
+                "Default\\MpEngine\\MpCloudBlockLevel",
+                "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\MpEngine\\MpCloudBlockLevel"
+            ),
+            Form::Other
+        );
+        // Cuts that disagree once the alias applies are unreadable.
+        assert!(matches!(
+            judge(
+                "",
+                "Default\\Policy Manager\\AllowRealtimeMonitoring = 0 = x"
+            ),
+            Change::Unreadable(_)
+        ));
+        // A key that is only the prefix's component reads as an ordinary value.
+        assert!(matches!(judge("", "Default = 0x1"), Change::Changed(_)));
     }
 
     #[test]

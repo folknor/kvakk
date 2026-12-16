@@ -4,10 +4,11 @@
 //! committed, and written into the same record as the request's bytes: the
 //! envelope's fate, the retry key, whether the `id` was reused, each event's
 //! verdict and the identity of each new one, a heartbeat's freshness, and
-//! every problem found. Replay after a restart rebuilds kvakk's indexes from
-//! these decisions alone and never re-reads a body, so a later kvakk with a
-//! different parser decides nothing about the past differently. The body is
-//! kept as evidence, for whoever reads the store later.
+//! every problem found. Replay after a restart uses the stored decisions
+//! without judging the requests again. It can read accepted event bodies
+//! to rebuild per-channel failure times from events already marked new.
+//! The stored bodies also provide details for display and serve as evidence
+//! for whoever reads the store later.
 //!
 //! The payload starts with a format byte. Integers are little-endian.
 //! A string is a `u32` length and its UTF-8 bytes. The frame carries rules,

@@ -52,9 +52,6 @@ All notable changes to kvakk are recorded here. The format follows
   once); one read again in time is a "briefly unreadable" digest line.
   New stored kind 37, record tags 11 and 12, and store format 11, which
   still reads format 10.
-
-### Changed
-
 - Identical lines within one push share one line ending in how many they
   are (` (2x)`), so a change Windows logs twice reads once. Never across
   pushes, and which alerts share a push is unchanged.

@@ -156,7 +156,7 @@ Receiver config, in the working directory:
 
 ```toml
 [[host]]
-name = "server-01"          # 1 to 15 ASCII letters, digits or hyphens
+name = "server-01"          # a DNS label: 1 to 63 ASCII letters, digits, hyphens
 token = "<64+ hex digits or 43+ base64url chars>"
 # defender = true           # default; false for a host without Defender
 # tamper = false            # this host need not have Tamper Protection

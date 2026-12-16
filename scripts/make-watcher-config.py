@@ -46,8 +46,11 @@ def main() -> int:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     url, host, user, to = sys.argv[1:]
-    if not 1 <= len(host) <= 15 or not all(
-        c.isascii() and (c.isalnum() or c == "-") for c in host
+    if (
+        not 1 <= len(host) <= 63
+        or host.startswith("-")
+        or host.endswith("-")
+        or not all(c.isascii() and (c.isalnum() or c == "-") for c in host)
     ):
         print("refusing: invalid watcher host name", file=sys.stderr)
         return 2

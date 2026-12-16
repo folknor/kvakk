@@ -560,16 +560,17 @@ fn check_server(server: &str) -> Result<(), &'static str> {
     }
 }
 
-/// A configured kvakk host identifier: 1 to 15 ASCII letters, digits or
-/// hyphens. The 15-character cap mirrors Windows computer names: NetBIOS
-/// reserves the 16th byte for the service suffix. Only this check enforces
-/// the cap (others rely on it having run), so it stays here.
+/// A configured kvakk host identifier: a DNS label
+/// ([`crate::contract::is_host_name`]). Only this check enforces the
+/// grammar on configured names (others rely on it having run); a claimed
+/// name is accepted only when it matches a configured one.
 fn check_host_name(name: &str) -> Result<(), &'static str> {
-    let ok = (1..=15).contains(&name.len()) && name.bytes().all(crate::contract::is_host_name_byte);
-    if ok {
+    if crate::contract::is_host_name(name) {
         Ok(())
     } else {
-        Err("must be 1 to 15 ASCII letters, digits or hyphens")
+        Err(
+            "must be 1 to 63 ASCII letters, digits or hyphens, not starting or ending with a hyphen",
+        )
     }
 }
 
@@ -831,8 +832,16 @@ mod tests {
     #[test]
     fn rejects_bad_host_names() {
         assert!(check_host_name("").is_err());
-        assert!(check_host_name("a-very-long-hostname").is_err());
         assert!(check_host_name("qa.local").is_err());
+        assert!(check_host_name("-qa").is_err());
+        assert!(check_host_name("qa-").is_err());
+        assert!(check_host_name("-").is_err());
+        assert!(check_host_name(&"a".repeat(64)).is_err());
+        assert!(check_host_name(&"a".repeat(63)).is_ok());
+        assert!(check_host_name("a-very-long-hostname").is_ok());
         assert!(check_host_name("LAB-QA2").is_ok());
+        assert!(check_host_name("7").is_ok());
+        let e = Config::parse(&text("qa-", "lab-02", T2)).expect_err("edge hyphen");
+        assert!(e.starts_with("host 1: name must be 1 to 63 "), "{e}");
     }
 }

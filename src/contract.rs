@@ -27,9 +27,20 @@ pub(crate) fn is_base64url_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
 
-/// Configured host identifiers: ASCII letters, digits and hyphens.
-pub(crate) fn is_host_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'-'
+/// The longest host name, in bytes: a DNS label's limit.
+pub(crate) const HOST_NAME_MAX: usize = 63;
+
+/// Whether `name` is a host name as the sender contract defines it: a DNS
+/// label of 1 to [`HOST_NAME_MAX`] ASCII letters, digits and hyphens, not
+/// starting or ending with a hyphen.
+pub(crate) fn is_host_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=HOST_NAME_MAX).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        && bytes.first() != Some(&b'-')
+        && bytes.last() != Some(&b'-')
 }
 
 /// SMTP server names accepted by the watcher config.

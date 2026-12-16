@@ -59,8 +59,10 @@ The ntfy subscriber's read-only token (R1, R6) is the only other kind; it
 is no part of this contract and is refused on every path here. Its paths
 are `delivery.md`'s; a host token on them is refused the same way.
 
-A host name is a configured kvakk identifier. The sender takes it from
-its own config. kvakk compares the envelope's `host` with the token's
+A host name is a configured kvakk identifier, a DNS label: 1 to 63 ASCII
+letters, digits and hyphens, not starting or ending with a hyphen. The
+receiver and the watcher refuse a config naming anything else. The sender
+takes it from its own config. kvakk compares the envelope's `host` with the token's
 configured name, case-insensitively for ASCII letters (`SERVER-01` and
 `server-01` are the same host). Windows computer names and event metadata
 such as `System/Computer` play no part in that comparison. kvakk reports
@@ -1452,11 +1454,8 @@ enrolled node takes its binding over; a pin with a different name renames
 the host as a config rename does today, and the node's earlier names stay
 accepted in `host` for that node, so its queued posts still drain. A
 node renamed in the tailnet keeps its kvakk name. Episodes, retries and
-history continue only across one stable ID.
-
-Host names become DNS labels: 1 to 63 ASCII letters, digits and hyphens,
-not starting or ending with a hyphen, compared case-insensitively for
-ASCII as today; the public route takes the same grammar.
+history continue only across one stable ID. An enrolled name follows the
+host-name grammar of "Authentication".
 
 **Class at each post.** The node's class is worked out from its pin,
 tags and owner on every post (`requirements.md` point 15). A pinned

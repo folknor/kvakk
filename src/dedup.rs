@@ -180,16 +180,23 @@ impl fmt::Display for ReplayError {
 /// frame's fixed encoding overhead below.
 const BATCH: usize = 4 << 20;
 
-/// A window's variable strings all come from one request body (the host
-/// name is at most 15 bytes by config). The event key encoding and its
-/// timestamps add at most 64 fixed bytes to them.
+/// What a gap page and its opening mark add to the key bytes they hold:
+/// the key encoding's fixed fields and timestamps.
 const MAX_WINDOW_OVERHEAD: usize = 64;
 const SUMMARY_FRAME_OVERHEAD: usize = 128;
 
-const _: () = assert!(
-    BATCH + crate::contract::BODY_MAX + MAX_WINDOW_OVERHEAD + SUMMARY_FRAME_OVERHEAD
-        <= crate::journal::MAX_PAYLOAD as usize
-);
+/// A generous bound on one encoded window beyond its body-derived strings
+/// (the body's channel, provider and threat text, at most `BODY_MAX`): the
+/// key's host, which is the authenticated principal rather than body text,
+/// at most `HOST_NAME_MAX` bytes; receiver-added literals and derived
+/// threat text (a Linux key's channel and vdev prefix, a refusal's claim
+/// digest); and the encoding's fixed fields and timestamps.
+const MAX_WINDOW: usize = crate::contract::BODY_MAX + crate::contract::HOST_NAME_MAX + 1024;
+
+// A batch holds windows totalling at most `BATCH`, or one window alone
+// that is larger; the sum bounds both.
+const _: () =
+    assert!(BATCH + MAX_WINDOW + SUMMARY_FRAME_OVERHEAD <= crate::journal::MAX_PAYLOAD as usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Open {

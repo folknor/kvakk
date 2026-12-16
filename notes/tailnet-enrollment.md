@@ -34,9 +34,25 @@ Rules for the IDs:
 
 ### TE-3: classes in config
 
-Tag-to-class map, owner classes, `class` and `node` on `[[host]]`, optional
-tokens, and class as a concept in rules, dead-man and digest. Pinned
-hosts work with tokens. No tailnet, so classes are testable without one.
+The host-name grammar (DNS labels, 1 to 63) has landed. The rest is a
+chain and is not built on its own: each config field lands with its first
+consumer, since an accepted field that changes nothing is a config that
+lies. So `class` on `[[host]]` lands with TE-4, and `node`, optional
+tokens, `[tailnet] owner`, `forget`, `classes`, `owner_classes` and the
+class resolver land with TE-5.
+
+For the `class` half (with TE-4): a client leaves R4 only together with
+the client filter and the long-absence warning. `Writer::start` settles
+the old watch under the new config's views, so a removed or renamed
+overdue client cannot be told from a server without a stored class: carry
+class in a new appended Watch record tag (old tag 4 decodes as all-server,
+correct since every such watch was under R4); treat a class-only edit as a
+watch change (`Deadman::changed` compares keys only today); at startup
+settle retained keys by their new class and removed keys by their stored
+class. A promotion runs from the last fresh heartbeat or the watch start.
+For the resolver (with TE-5), test a node with only unmapped tags that
+matches the owner (no owner class: owner-by-OS needs an untagged node) and
+a pinned server carrying both a server and a client tag (still alerts).
 
 ### TE-4: client class rules
 

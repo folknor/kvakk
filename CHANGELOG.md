@@ -22,6 +22,9 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- Host names are DNS labels: up to 63 characters instead of 15, and a
+  name starting or ending with a hyphen is now refused at startup, in the
+  receiver's and the watcher's config alike.
 - IPBan refreshing its Emerging Threats blocklist (`IPBan_EmergingThreats_*`
   block rules written by IPBan as SYSTEM) is counted in the digest with its
   block rules instead of paging; another writer or an allow rule still warns.

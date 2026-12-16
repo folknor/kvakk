@@ -90,9 +90,9 @@ event names its channel and number). A line starts with its severity
 refused or breaks the contract still names its route (`/v1/events: ...`).
 
 Each value an alert shows is cut to 200 characters, except where
-`protocol.md` says otherwise (a 5007's setting, at 80). An alert, or a digest
-line, longer than 16 KiB of UTF-8 as rendered (a firewall rule change
-lists every property, for instance) is cut at a character boundary to fit
+`protocol.md` says otherwise (a 5007's setting, a logon's values and a
+firewall rule's, at 80). An alert, or a digest line, longer than 16 KiB
+of UTF-8 as rendered is cut at a character boundary to fit
 and ends in ` [alert cut at 16 KiB]`. The cut changes only the text: the
 alert stays in its message under the same id, and its R5 key was decided
 from the whole event. Eight alerts at that bound, JSON-escaped, still fit
@@ -128,20 +128,26 @@ only the first occurrence of the key in the frame appears.
 
 kvakk keeps no delivery cursor; the phone's `since=<id>` is the cursor.
 Messages stay for replay for 7 days, at most 10,000 of them, the oldest
-by sequence leaving first when there are more. A message published while
-kvakk runs stays 7 days of elapsed time, so setting kvakk's clock forward
-or back never removes it early. After a restart kvakk publishes again the
-stored records that arrived within 7 days of its clock as read once at
-start, each until 7 days after its arrival (a record dated ahead of that
-reading gets the full 7 days), then ages them by elapsed time. A message
-never leaves before one ahead of it in sequence, so after the clock was
-set back between two arrivals the later-stored one can stay longer than
-its own 7 days, never shorter, within one run. An alert committed just
+by sequence leaving first when there are more. Both are the defaults of
+the receiver config's optional `[outbox]` table: `retain_days`, 1 to 90,
+and `cap`, 1,000 to 50,000 messages, validated at startup and applied
+from the next start on. The cap is what bounds the log's memory: a
+message usually takes a few KiB with its rendered line, but one at the
+alert bound below can take over 1 MiB, so a larger cap is a larger worst
+case. Unless the cap evicts it first, a message published while kvakk
+runs stays the retention in elapsed time, so setting kvakk's clock
+forward or back never removes it early. After a restart kvakk publishes again the stored records that
+arrived within the retention of its clock as read once at start, each
+until the retention after its arrival (a record dated ahead of that
+reading gets all of it), then ages them by elapsed time. A message never
+leaves before one ahead of it in sequence, so after the clock was set
+back between two arrivals the later-stored one can stay longer than its
+own retention, never shorter, within one run. An alert committed just
 before a crash is therefore there for the phone when it reconnects,
 within the replay rules below. The one thing kvakk cannot tell apart: a
 restart while its clock is wrong ahead looks like a restart after that
-much real downtime, so the alerts the wrong clock puts outside the 7
-days are not published again.
+much real downtime, so the alerts the wrong clock puts outside the
+retention are not published again.
 
 Startup applies the same message cap while collecting replay drafts,
 before handing them to the writer to publish.
@@ -163,17 +169,21 @@ replay everything retained.
 The ntfy `time` field uses the Unix second containing the timestamp.
 An instant one tick before 1970 has `time: -1`.
 
-A poll answers at most 1 MiB. After a known id it answers the id's own
-message and those after it first, oldest first, and only then as much of
-the margin as still fits, so the margin never crowds out what the app has
-not seen; a later poll from the last id continues. Otherwise it answers the
-newest messages that fit. A live stream has no such cut.
+A poll answers at most 1 MiB. After a known id it answers the messages
+after it first, oldest first, and only if all of them fit, as much of the
+id's own message and then the margin before it as still fits, so neither
+crowds out what follows the id. Since one message always fits, a poll
+from a retained id with any message after it answers at least one of
+them, so polling again from the last id returned moves on; from the
+newest id it answers that one and its margin again. Otherwise it answers the newest messages that fit. A live
+stream has no such cut. The 1 MiB is fixed, not configurable.
 
 Each poll selects and captures its rendered lines from one view of the
 retained log. It assembles the response body after releasing the log lock.
 
 What replay cannot recover: anything older than the retention, and, after
-a poll without a known id, the older messages its 1 MiB cut off.
+a poll without a known id, the older messages its 1 MiB cut off. Both are
+still in the store, and `kvakk --history` prints them (below).
 
 ## Retained history
 
@@ -182,11 +192,22 @@ is kept in three places, each with its own readers:
 
 - The store in `./data` on the receiver host keeps every accepted post and every
   decision for good (R7); whoever can read kvakk's data directory or its
-  backups can read all of it.
+  backups can read all of it. `kvakk --history [SINCE]`, run in the
+  receiver's directory as its user, prints every message the store
+  renders, as the ntfy JSON lines above, in store order, of the records
+  that arrived at or after `SINCE` (Unix seconds) or all of them. It
+  needs no token and serves nothing, and reads the store without
+  writing to it, alongside a running kvakk or without one. It is a
+  rendering, not a delivery receipt: today's wording and host names
+  under the ids the phone got, including records the phone never got
+  (aged out unread, or committed just before a crash) and a record whose
+  append is still in flight. It checks frames as recovery does but not
+  the stored decisions' consistency, which only startup checks. A
+  failed run can leave a valid prefix of its output and exits nonzero.
 - The retained log above holds the last 7 days of messages, at most
-  10,000; anyone holding the ntfy token can read all of it with
-  `since=all`. The phone's app keeps what it received for as long as the
-  app is set to.
+  10,000, by default; anyone holding the ntfy token can read all of it
+  with `since=all`. The phone's app keeps what it received for as long as
+  the app is set to.
 - The system journal, where it captures kvakk's stderr, gets no alert
   text. Each publication is logged
   by id, priority, record sequence number and part only, enough to find it
@@ -222,8 +243,10 @@ all at priority 3 with `calendar`:
   `protocol.md` "Security settings" counts without alerting; repeats,
   excluded logons and events kvakk could not judge not counted). A host
   that is not silent, has a current state with nothing wrong and no such
-  events reads "all quiet", so a host with only counted events shows their
-  counts instead; a host with no current state never does. A host whose
+  events of an alerting kind reads "all quiet": counted kinds are routine
+  and still show their counts after it, while any alerting kind's event,
+  a notice-level logon or one R5 held back included, breaks it. A host
+  with no current state never reads it. A host whose
   staff logged on (`protocol.md`, "Logons") gets a line listing each staff
   account by its config entry, in byte order, with its logons and its
   session reconnects counted apart. A host whose Defender installed a new

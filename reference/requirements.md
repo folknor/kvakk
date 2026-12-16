@@ -137,8 +137,9 @@ Requirements, not design; how it's built is this project's business.
    (per host: last fresh heartbeat, current state, and counts of new events
    with an alerting or counted kind by arrival in the 24 h before the
    digest slot, a configured time of day, 06:00 UTC by default).
-   A non-silent host with healthy current state and no such events shows
-   "all quiet". The digest proves the whole chain works. kvakk is its own
+   A non-silent host with healthy current state and no such events of an
+   alerting kind shows "all quiet"; routine counted events keep their
+   counts beside it. The digest proves the whole chain works. kvakk is its own
    ntfy server: it serves the part of ntfy's subscription API the official
    ntfy app uses, so the app subscribes to kvakk directly and no other
    service carries the alerts. The ntfy app on Android holds its own
@@ -219,7 +220,8 @@ Requirements, not design; how it's built is this project's business.
     executable exactly, on a host whose config gives that executable's
     path), the Windows Firewall service (svchost as one exact service SID)
     adding and deleting rules, which it does for Windows' own per-app and
-    per-session rules (a change still warns), Defender writing its own
+    per-session rules (a change still warns), Edge's installer, run as
+    SYSTEM by Edge Update, adding Edge's mDNS rule, Defender writing its own
     housekeeping values (its configuration hash, toast flag, diagnostics,
     feature controls, cloud-pushed configuration, install and data
     folders, service state and last cloud failure time; the list is
@@ -238,7 +240,8 @@ each validated at startup and applied from the next start on, never to
 decisions already stored: `digest_at`, the digest slot as `HH:MM` UTC
 (point 6, default `"06:00"`); `dedup_window_minutes`, 1 to 1440 (point 5,
 default 60); `silent_after_minutes`, 12 to 1440 (point 4, default 15);
-`signatures_stale_days`, 1 to 365 (point 3, default 3).
+`signatures_stale_days`, 1 to 365 (point 3, default 3). The phone's
+replay window is the optional `[outbox]` table (`delivery.md`, "Replay").
 
 ## Log archivers and clearing
 

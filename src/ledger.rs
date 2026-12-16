@@ -2204,7 +2204,11 @@ mod tests {
         let mut index = Index::default();
         // Judged at the writer's fixed clock; the anchor is the clock the
         // writer's outbox reads, real time on this thread.
-        let mut kept = publish::Replay::at(noon(), tokio::time::Instant::now());
+        let mut kept = publish::Replay::at(
+            noon(),
+            tokio::time::Instant::now(),
+            publish::Retention::default(),
+        );
         let name = |k: &str| {
             if k == "qa" {
                 "QA".to_owned()

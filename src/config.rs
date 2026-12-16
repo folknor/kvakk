@@ -32,6 +32,7 @@ use crate::{
     content::Endpoint,
     contract::API_PREFIX,
     logins::LoginRules,
+    publish::{RawOutbox, Retention},
     settings::SVCHOST,
     site::{HostSite, SiteRules},
     sysmon::KnownProcess,
@@ -50,6 +51,8 @@ struct RawConfig {
     logins: RawLogins,
     #[serde(default)]
     timing: RawTiming,
+    #[serde(default)]
+    outbox: RawOutbox,
 }
 
 /// Accounts, exact `DOMAIN\name`, whose interactive logons are stored only
@@ -236,9 +239,15 @@ pub(crate) struct Config {
     ntfy: Token,
     rules: SiteRules,
     timing: Timing,
+    retention: Retention,
 }
 
 impl Config {
+    /// How long and how many publications stay for replay.
+    pub(crate) const fn retention(&self) -> Retention {
+        self.retention
+    }
+
     /// The digest slot, dedup window, silence threshold and signature age.
     pub(crate) const fn timing(&self) -> Timing {
         self.timing
@@ -292,11 +301,13 @@ impl Config {
             LoginRules::new(&raw.logins.exclude, &staff).map_err(|e| format!("logins: {e}"))?;
         let ntfy = Token::parse(raw.ntfy.token).map_err(|e| format!("ntfy: token {e}"))?;
         let timing = raw.timing.validate().map_err(|e| format!("timing: {e}"))?;
+        let retention = raw.outbox.validate().map_err(|e| format!("outbox: {e}"))?;
         let config = Self {
             hosts,
             ntfy,
             rules: SiteRules::new(logins, sites),
             timing,
+            retention,
         };
         config.check_unique()?;
         Ok(config)

@@ -9,7 +9,9 @@
 //! the owner's phone subscribes there to what [`publish`] renders, through
 //! [`subscribe`]), and
 //! `~/.restart-requested` or SIGTERM its cue to exit ([`shutdown`]).
-//! `kvakk --status` is deploy's `status_command` ([`status`]).
+//! `kvakk --status` is deploy's `status_command` ([`status`]), and
+//! `kvakk --history` prints every publication the store renders, beyond
+//! what the phone's replay keeps ([`history`]).
 //!
 //! The same binary is the watcher on another host (requirements R9) as `kvakk
 //! --watcher`, rooted in [`watcher::dir`] rather than the working directory
@@ -34,6 +36,7 @@ mod defect;
 mod deploy;
 mod digest;
 mod entropy;
+mod history;
 mod ingest;
 mod journal;
 mod json;
@@ -78,8 +81,20 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => cli_error(&format!("kvakk deploy: {e}"), ExitCode::FAILURE),
         },
+        [a, rest @ ..] if a == "--history" && rest.len() <= 1 => {
+            match history::since(rest.first().map(String::as_str)) {
+                Some(since) => match history::run(since) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => cli_error(&format!("kvakk --history: {e}"), ExitCode::FAILURE),
+                },
+                None => cli_error(
+                    "kvakk --history: SINCE is Unix seconds, signed",
+                    ExitCode::from(2),
+                ),
+            }
+        }
         _ => cli_error(
-            "usage: kvakk [--watcher | --status [--watcher] | deploy]",
+            "usage: kvakk [--watcher | --status [--watcher] | --history [SINCE] | deploy]",
             ExitCode::from(2),
         ),
     }
@@ -188,6 +203,7 @@ fn replay(
     root: &data::Root,
     hosts: &std::collections::HashMap<String, ledger::HostView>,
     timing: timing::Timing,
+    retention: publish::Retention,
 ) -> Result<(journal::Journal, ledger::Index, publish::Replayed), String> {
     let mut index = ledger::Index::new(timing);
     let mut frames = 0u64;
@@ -197,7 +213,7 @@ fn replay(
             .map_or(key, |host| host.name.as_str())
             .to_owned()
     };
-    let mut retained = publish::Replay::new();
+    let mut retained = publish::Replay::new(retention);
     let store_path = root.file(data::DataFile::Store);
     let journal = journal::Journal::open(&store_path, |f| {
         index.apply(&f)?;
@@ -268,12 +284,12 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
         return Ok(());
     }
     let hosts = host_views(config);
-    let (journal, index, retained) = replay(root, &hosts, config.timing())?;
+    let (journal, index, retained) = replay(root, &hosts, config.timing(), config.retention())?;
     if *stop.borrow() {
         return Ok(());
     }
     let health = Arc::new(ledger::StoreHealth::default());
-    let outbox = Arc::new(publish::Outbox::default());
+    let outbox = Arc::new(publish::Outbox::new(config.retention()));
     let unauthorized = Arc::new(auth::Unauthorized::default());
     let (tx, rx) = tokio::sync::mpsc::channel(WRITER_QUEUE);
     let links = ledger::Links {

@@ -185,6 +185,10 @@ exclude = ["DOMAIN\\svc-account"]   # logons stored only, on every host
 # dedup_window_minutes = 60       # 1 to 1440
 # silent_after_minutes = 15       # 12 to 1440
 # signatures_stale_days = 3       # 1 to 365
+
+# [outbox]                       # the phone's replay; optional, defaults shown
+# retain_days = 7                 # 1 to 90
+# cap = 10000                     # messages, 1000 to 50000; bounds its memory
 ```
 
 Watcher config, at `~/.local/share/kvakk/config.toml`:
@@ -238,6 +242,11 @@ PORT=8080 kvakk
 - Stops cleanly on SIGTERM or when `~/.restart-requested` appears.
 - `kvakk --status` prints what only kvakk can tell: the config on disk and
   whether the writer lock is held. It prints no secret.
+- `kvakk --history [SINCE]` prints every message the store renders, as
+  ntfy JSON lines, from `SINCE` (Unix seconds) or from the start, beyond
+  what the phone's replay keeps. Run it in the same directory as the
+  receiver's user; it needs no token and never writes to the store
+  (`reference/delivery.md`, "Retained history").
 
 For a managed deployment, give the receiver a fixed working directory,
 preserve `config.toml` and `data/` across releases, and configure the

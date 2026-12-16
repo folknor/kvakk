@@ -79,6 +79,16 @@ enum ScanError {
     },
 }
 
+impl ScanError {
+    /// Where the failed frame starts, if the failure is at one.
+    const fn offset(&self) -> Option<u64> {
+        match self {
+            Self::Io { offset, .. } => *offset,
+            Self::Damage { offset, .. } | Self::Replay { offset, .. } => Some(*offset),
+        }
+    }
+}
+
 impl fmt::Display for ScanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -183,82 +193,170 @@ impl Journal {
         &mut self,
         replay: &mut impl FnMut(Frame) -> Result<(), ReplayError>,
     ) -> Result<(u64, u64), ScanError> {
-        let size = self
-            .file
-            .metadata()
-            .map_err(|source| ScanError::Io {
-                offset: None,
-                operation: "inspect store size",
-                source,
-            })?
-            .len();
-        self.file
-            .seek(SeekFrom::Start(0))
-            .map_err(|source| ScanError::Io {
-                offset: Some(0),
-                operation: "seek to the start of the store",
-                source,
-            })?;
-        let mut r = BufReader::new(&self.file);
-        let mut at = 0u64;
-        loop {
-            let left = size - at;
-            if left < HEADER as u64 {
-                return Ok((at, size));
-            }
-            let mut header = [0u8; HEADER];
-            r.read_exact(&mut header).map_err(|source| ScanError::Io {
-                offset: Some(at),
-                operation: "read frame header",
-                source,
-            })?;
-            let [len, len_crc, crc] = words(header);
-            if crc32fast::hash(&len.to_le_bytes()) != len_crc || len == 0 || len > MAX_PAYLOAD {
-                return Err(ScanError::Damage {
-                    offset: at,
-                    reason: "damaged frame header",
-                });
-            }
-            if left < HEADER as u64 + u64::from(len) {
-                return Ok((at, size));
-            }
-            // Linux targets have at least 32-bit usize, and len is capped by
-            // `MAX_PAYLOAD` above.
-            let mut payload = vec![0u8; len as usize];
-            r.read_exact(&mut payload).map_err(|source| ScanError::Io {
-                offset: Some(at),
-                operation: "read frame payload",
-                source,
-            })?;
-            if crc32fast::hash(&payload) != crc {
-                return Err(ScanError::Damage {
-                    offset: at,
-                    reason: "damaged frame",
-                });
-            }
-            let frame = Frame::decode(&payload).ok_or(ScanError::Damage {
-                offset: at,
-                reason: "unreadable frame",
-            })?;
-            // Order is the sequence alone. Arrivals are kvakk's clock as it
-            // read at each commit, so a clock step shows in them.
-            if frame.seq != self.next_seq {
-                return Err(ScanError::Replay {
-                    offset: at,
-                    source: ReplayError::for_frame(&frame, None, "frame out of order"),
-                });
-            }
-            self.next_seq += 1;
-            replay(frame).map_err(|source| ScanError::Replay { offset: at, source })?;
-            at += HEADER as u64 + u64::from(len);
-        }
+        let size = size(&self.file)?;
+        let (end, next_seq) = scan(&self.file, size, replay)?;
+        self.next_seq = next_seq;
+        Ok((end, size))
     }
 
     /// The store's length: where the next frame starts.
     pub(crate) const fn end(&self) -> u64 {
         self.len
     }
+}
 
+fn size(file: &File) -> Result<u64, ScanError> {
+    Ok(file
+        .metadata()
+        .map_err(|source| ScanError::Io {
+            offset: None,
+            operation: "inspect store size",
+            source,
+        })?
+        .len())
+}
+
+/// Reads the frames of `file` from the start up to `size`, checking each
+/// as recovery does; returns where the last whole one ends and the next
+/// sequence number. A short header, or a valid header whose payload runs
+/// past `size`, ends the scan as a tail; anything else wrong is damage.
+fn scan(
+    file: &File,
+    size: u64,
+    replay: &mut impl FnMut(Frame) -> Result<(), ReplayError>,
+) -> Result<(u64, u64), ScanError> {
+    let mut file = file;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| ScanError::Io {
+            offset: Some(0),
+            operation: "seek to the start of the store",
+            source,
+        })?;
+    let mut r = BufReader::new(file);
+    let mut at = 0u64;
+    let mut next_seq = 1;
+    loop {
+        let left = size - at;
+        if left < HEADER as u64 {
+            return Ok((at, next_seq));
+        }
+        let mut header = [0u8; HEADER];
+        r.read_exact(&mut header).map_err(|source| ScanError::Io {
+            offset: Some(at),
+            operation: "read frame header",
+            source,
+        })?;
+        let [len, len_crc, crc] = words(header);
+        if crc32fast::hash(&len.to_le_bytes()) != len_crc || len == 0 || len > MAX_PAYLOAD {
+            return Err(ScanError::Damage {
+                offset: at,
+                reason: "damaged frame header",
+            });
+        }
+        if left < HEADER as u64 + u64::from(len) {
+            return Ok((at, next_seq));
+        }
+        // Linux targets have at least 32-bit usize, and len is capped by
+        // `MAX_PAYLOAD` above.
+        let mut payload = vec![0u8; len as usize];
+        r.read_exact(&mut payload).map_err(|source| ScanError::Io {
+            offset: Some(at),
+            operation: "read frame payload",
+            source,
+        })?;
+        if crc32fast::hash(&payload) != crc {
+            return Err(ScanError::Damage {
+                offset: at,
+                reason: "damaged frame",
+            });
+        }
+        let frame = Frame::decode(&payload).ok_or(ScanError::Damage {
+            offset: at,
+            reason: "unreadable frame",
+        })?;
+        // Order is the sequence alone. Arrivals are kvakk's clock as it
+        // read at each commit, so a clock step shows in them.
+        if frame.seq != next_seq {
+            return Err(ScanError::Replay {
+                offset: at,
+                source: ReplayError::for_frame(&frame, None, "frame out of order"),
+            });
+        }
+        next_seq += 1;
+        replay(frame).map_err(|source| ScanError::Replay { offset: at, source })?;
+        at += HEADER as u64 + u64::from(len);
+    }
+}
+
+/// How often [`Snapshot::open`] starts its read again after the store
+/// shrank under it.
+const SNAPSHOT_TRIES: usize = 3;
+
+/// A read-only view of the store, taken while the receiver may be
+/// appending to it: no lock, no write, no sync, no cut. It ends at the
+/// last whole frame its first read found, which can be a frame whose
+/// append is still in flight, one recovery would keep. A partial frame
+/// at the end is the writer mid-append and is where the view ends.
+///
+/// Its checks are the structural ones recovery makes (header, CRCs,
+/// decoding, sequence), not the stored decisions' consistency, which
+/// only startup replay checks.
+pub(crate) struct Snapshot {
+    file: File,
+    end: u64,
+}
+
+impl Snapshot {
+    /// Opens the store at `path` and reads it once, handing `first` each
+    /// frame. After a failure met while the store shrank (a refused append
+    /// cut back, a restart's recovery) it reads again from the start, so
+    /// `first` can see a frame more than once.
+    pub(crate) fn open(path: &Path, mut first: impl FnMut(&Frame)) -> Result<Self, String> {
+        let shown = path.display();
+        let file = File::open(path).map_err(|e| format!("{shown}: cannot open: {e}"))?;
+        for _ in 0..SNAPSHOT_TRIES {
+            let before = size(&file).map_err(|e| format!("{shown}: {e}"))?;
+            let scanned = scan(&file, before, &mut |f| {
+                first(&f);
+                Ok(())
+            });
+            match scanned {
+                Ok((end, _)) => return Ok(Self { file, end }),
+                Err(e) => {
+                    // Only a cut that reaches the failed frame's bytes can
+                    // have caused the failure; a frame is at most a header
+                    // and MAX_PAYLOAD long.
+                    let after = size(&file).map_err(|e| format!("{shown}: {e}"))?;
+                    let reach = HEADER as u64 + u64::from(MAX_PAYLOAD);
+                    let cut = e.offset().is_none_or(|at| at.saturating_add(reach) > after);
+                    if after >= before || !cut {
+                        return Err(format!("{shown}: {e}"));
+                    }
+                }
+            }
+        }
+        Err(format!("{shown}: kept shrinking while it was read"))
+    }
+
+    /// Reads the view's frames again, in order, checking each as before.
+    pub(crate) fn frames(&self, mut each: impl FnMut(Frame)) -> Result<(), String> {
+        let (end, _) = scan(&self.file, self.end, &mut |f| {
+            each(f);
+            Ok(())
+        })
+        .map_err(|e| format!("changed while it was read: {e}"))?;
+        if end == self.end {
+            Ok(())
+        } else {
+            Err(format!(
+                "changed while it was read: ends at {end}, not {}",
+                self.end
+            ))
+        }
+    }
+}
+
+impl Journal {
     /// The next frame's sequence number.
     pub(crate) const fn next_seq(&self) -> u64 {
         self.next_seq
@@ -528,6 +626,33 @@ pub(crate) mod tests {
         j.file.set_len(j.end() - 1).expect("shrink");
         let refused = io::Error::from_raw_os_error(libc::EDQUOT);
         assert!(matches!(j.roll_back(refused), AppendError::Io(_)));
+    }
+
+    #[test]
+    fn a_snapshot_reads_whole_frames_and_leaves_the_tail() {
+        let d = dir("snapshot");
+        let (mut j, _) = open(&d).expect("open");
+        j.append(&frame(1, 10)).expect("append");
+        j.append(&frame(2, 11)).expect("append");
+        let path = store_path(&d);
+        // The writer mid-append: a partial third frame.
+        let both = std::fs::read(&path).expect("read");
+        j.file
+            .write_all_at(&both[..HEADER + 2], j.end())
+            .expect("partial");
+        let torn = std::fs::read(&path).expect("read");
+        let mut first = Vec::new();
+        let s = Snapshot::open(&path, |f| first.push(f.seq)).expect("snapshot");
+        assert_eq!(first, vec![1, 2]);
+        let mut again = Vec::new();
+        s.frames(|f| again.push(f)).expect("frames");
+        assert_eq!(again, vec![frame(1, 10), frame(2, 11)]);
+        assert_eq!(std::fs::read(&path).expect("read"), torn, "nothing is cut");
+        // Damage is still an error.
+        let mut bad = torn;
+        bad[HEADER + 3] ^= 1;
+        std::fs::write(&path, &bad).expect("write");
+        assert!(Snapshot::open(&path, |_| ()).is_err());
     }
 
     #[test]

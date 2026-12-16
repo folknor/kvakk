@@ -21,9 +21,10 @@
 //! ids the phone has seen; that is accepted.
 //!
 //! The writer publishes after each commit; replay after a restart publishes
-//! the retained frames again (the last [`RETAIN_SECS`] by kvakk's clock at
-//! start, at most [`CAP`] publications; see [`Replay`]). In the log a
-//! publication ages by elapsed time, never by the wall clock. There is no delivery cursor in kvakk: the phone's
+//! the retained frames again (within the [`Retention`] by kvakk's clock at
+//! start, at most its cap; see [`Replay`]). In the log a publication ages
+//! by elapsed time, never by the wall clock. There is no delivery cursor
+//! in kvakk: the phone's
 //! `since=<id>` says where it is, and the subscription replays from a
 //! margin before it ([`crate::subscribe`]), so an alert committed just
 //! before a crash reaches the phone when it reconnects. Pushing never waits
@@ -115,16 +116,86 @@ fn capped(mut line: String) -> String {
     line
 }
 
-/// How long publications stay for replay.
+/// How long publications stay for replay by default.
 const RETAIN_SECS: i64 = 7 * SECONDS_PER_DAY;
 /// [`RETAIN_SECS`] as elapsed time, which is what the live log ages by.
+#[cfg(test)]
 const RETAIN: Duration = Duration::from_secs(RETAIN_SECS.unsigned_abs());
-/// At most this many publications stay for replay.
+/// At most this many publications stay for replay by default.
 const CAP: usize = 10_000;
 
-/// How many items to drop from the front to reach the retention cap.
-const fn excess(len: usize) -> usize {
-    len.saturating_sub(CAP)
+/// The bounds of the receiver config's optional `[outbox]` table.
+const RETAIN_DAYS_MAX: u32 = 90;
+const CAP_MIN: usize = 1_000;
+const CAP_MAX: usize = 50_000;
+
+const _: () = {
+    assert!(RETAIN_SECS % SECONDS_PER_DAY == 0);
+    assert!(RETAIN_SECS > 0 && RETAIN_SECS <= 90 * SECONDS_PER_DAY);
+    assert!(RETAIN_DAYS_MAX == 90);
+    assert!(CAP_MIN <= CAP && CAP <= CAP_MAX);
+    // A known id's margin is a small part of the smallest cap.
+    assert!(MARGIN * 10 <= CAP_MIN as u64);
+};
+
+/// How long and how many publications stay for replay: the same policy
+/// for startup replay ([`Replay`]) and the live log ([`Outbox`]). A
+/// changed value applies from the next start on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Retention {
+    /// Whole seconds, a whole number of days.
+    secs: i64,
+    cap: usize,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            secs: RETAIN_SECS,
+            cap: CAP,
+        }
+    }
+}
+
+impl Retention {
+    /// As elapsed time, which is what the live log ages by.
+    fn elapsed(self) -> Duration {
+        Duration::from_secs(self.secs.unsigned_abs())
+    }
+
+    /// How many items to drop from the front to reach the cap.
+    const fn excess(self, len: usize) -> usize {
+        len.saturating_sub(self.cap)
+    }
+}
+
+/// The `[outbox]` table as written; every field optional.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawOutbox {
+    retain_days: Option<u32>,
+    cap: Option<usize>,
+}
+
+impl RawOutbox {
+    /// Validates each field given, the default standing for each absent.
+    /// An error names the field and its rule, never the value.
+    pub(crate) fn validate(self) -> Result<Retention, String> {
+        let mut r = Retention::default();
+        if let Some(days) = self.retain_days {
+            if !(1..=RETAIN_DAYS_MAX).contains(&days) {
+                return Err(format!("retain_days must be 1 to {RETAIN_DAYS_MAX}"));
+            }
+            r.secs = i64::from(days) * SECONDS_PER_DAY;
+        }
+        if let Some(cap) = self.cap {
+            if !(CAP_MIN..=CAP_MAX).contains(&cap) {
+                return Err(format!("cap must be {CAP_MIN} to {CAP_MAX}"));
+            }
+            r.cap = cap;
+        }
+        Ok(r)
+    }
 }
 
 macro_rules! health_window {
@@ -235,19 +306,20 @@ impl Draft {
 }
 
 /// What startup publishes again: the publications of the stored frames
-/// within [`RETAIN_SECS`] of kvakk's clock as read once at start, at most
-/// [`CAP`], each with the monotonic deadline it leaves the log at.
+/// within the [`Retention`] of kvakk's clock as read once at start, at most
+/// its cap, each with the monotonic deadline it leaves the log at.
 ///
 /// kvakk's clock is read here and nowhere else in retention. A restart
 /// while the clock is wrong ahead drops recent alerts from replay, and
 /// that is accepted: a store and clock reading after a year of real
 /// downtime look the same as after a year-forward step, and anchoring on
-/// the last arrival instead would publish alerts far older than 7 days.
-/// From start on, retention is elapsed time, which no clock step moves.
+/// the last arrival instead would publish alerts far older than the
+/// retention. From start on, retention is elapsed time, which no clock
+/// step moves.
 ///
 /// Only [`Replay::finish`] builds a nonempty one, after the replay buffer
 /// has applied the same count cap as the live log, so the writer can never
-/// be handed more than [`CAP`].
+/// be handed more than the cap.
 #[derive(Debug, Default)]
 pub(crate) struct Replayed(Vec<(Draft, Instant)>);
 
@@ -264,25 +336,27 @@ impl IntoIterator for Replayed {
 pub(crate) struct Replay {
     wall: Ticks,
     at: Instant,
+    retention: Retention,
     drafts: VecDeque<(Draft, Instant)>,
 }
 
 impl Replay {
-    pub(crate) fn new() -> Self {
-        Self::at(crate::time::now(), Instant::now())
+    pub(crate) fn new(retention: Retention) -> Self {
+        Self::at(crate::time::now(), Instant::now(), retention)
     }
 
     /// Replay judged against wall clock reading `wall`, taken at `at`.
-    pub(crate) fn at(wall: Ticks, at: Instant) -> Self {
+    pub(crate) fn at(wall: Ticks, at: Instant, retention: Retention) -> Self {
         Self {
             wall,
             at,
+            retention,
             drafts: VecDeque::new(),
         }
     }
 
     /// Keeps `frame`'s publications if it arrived within retention: until
-    /// 7 days after its arrival, a future-dated one for the full 7 days.
+    /// the retention after its arrival, a future-dated one for all of it.
     pub(crate) fn frame(&mut self, frame: &Frame, name: &impl Fn(&str) -> String) {
         if let Some(deadline) = self.deadline(frame.arrival) {
             self.keep(drafts(frame, name), deadline);
@@ -292,14 +366,16 @@ impl Replay {
     /// When a frame that arrived at `arrival` leaves the log, if it is
     /// within retention at all.
     fn deadline(&self, arrival: Ticks) -> Option<Instant> {
-        let retain = ticks_from_seconds(RETAIN_SECS);
+        let retain = ticks_from_seconds(self.retention.secs);
         let age = self.wall.saturating_sub(arrival).max(0);
         let left = u64::try_from(retain.checked_sub(age)?).ok()?;
         Some(self.at + duration_from_ticks(left))
     }
 
     fn keep(&mut self, drafts: Vec<Draft>, deadline: Instant) {
-        let discard = excess(self.drafts.len().saturating_add(drafts.len()));
+        let discard = self
+            .retention
+            .excess(self.drafts.len().saturating_add(drafts.len()));
         let from_buffer = discard.min(self.drafts.len());
         drop(self.drafts.drain(..from_buffer));
         self.drafts.extend(
@@ -314,7 +390,7 @@ impl Replay {
     /// than one before it (a running maximum), so the log expires from its
     /// front alone: after the clock was set back between two arrivals, the
     /// later-stored but earlier-dated one stays as long as the one ahead
-    /// of it, never shorter than its own 7 days.
+    /// of it, never shorter than its own retention.
     pub(crate) fn finish(self) -> Replayed {
         let mut last = self.at;
         Replayed(
@@ -522,6 +598,7 @@ struct Log {
     /// Position of the most recent timestamp lower than its predecessor.
     /// Once this is at or before the floor, retained times are ordered.
     last_time_step: u64,
+    retention: Retention,
 }
 
 impl Log {
@@ -537,7 +614,7 @@ impl Log {
     /// Drops what is past its deadline at `now`, or over the cap. Deadlines
     /// never decrease along the log, so the front is the first to go.
     fn prune(&mut self, now: Instant) {
-        let mut over_cap = excess(self.entries.len());
+        let mut over_cap = self.retention.excess(self.entries.len());
         while self
             .entries
             .front()
@@ -635,12 +712,19 @@ pub(crate) struct Outbox {
 
 impl Default for Outbox {
     fn default() -> Self {
+        Self::new(Retention::default())
+    }
+}
+
+impl Outbox {
+    pub(crate) fn new(retention: Retention) -> Self {
         Self {
             log: Mutex::new(Log {
                 floor: 0,
                 entries: VecDeque::new(),
                 ids: HashMap::new(),
                 last_time_step: 0,
+                retention,
             }),
             health: Mutex::new(Health {
                 subscribers: VecDeque::new(),
@@ -666,11 +750,11 @@ impl Outbox {
         self.subscription_ids.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Appends publications just committed, each for [`RETAIN`] from now
-    /// by elapsed time, and wakes subscribers; never waits on them. No
+    /// Appends publications just committed, each for the retention from
+    /// now by elapsed time, and wakes subscribers; never waits on them. No
     /// wall clock is read: a clock step cannot expire what is in the log.
     pub(crate) fn push(&self, pubs: Vec<Publication>) {
-        let deadline = Instant::now() + RETAIN;
+        let deadline = Instant::now() + lock(&self.log).retention.elapsed();
         self.append(pubs.into_iter().map(|p| (p, deadline)).collect());
     }
 
@@ -776,9 +860,9 @@ impl Outbox {
     }
 
     /// A poll's answer within [`POLL_BYTES`], in log order. After a
-    /// retained id: the id's own publication and those after it first,
-    /// oldest first, then as much of the margin before it as still fits,
-    /// so the margin can never crowd out what the app has not seen.
+    /// retained id: the publications after it first, oldest first, then,
+    /// if all of them fit, as much of the id's own and the margin before
+    /// it as still fits, so neither can crowd out what follows the id.
     /// Otherwise the newest retained.
     pub(crate) fn poll_lines(&self, since: &Since) -> Vec<Bytes> {
         self.poll_with(since, |e| e.line.clone())
@@ -811,14 +895,18 @@ impl Outbox {
         };
         let mut out = Vec::new();
         if let Some(pos) = log.cursor(since) {
-            let mut ahead: Vec<T> = (pos..log.end())
+            // What follows the id goes first: its first line always fits
+            // an empty budget, so a poll again from the last id returned
+            // always moves on. The id's own line and the margin before it
+            // follow only if everything after it fit, as room allows.
+            let mut ahead: Vec<T> = (pos + 1..log.end())
                 .filter_map(|p| log.at(p))
                 .take_while(|e| fits(e))
                 .map(&output)
                 .collect();
-            if ahead.len() as u64 == log.end() - pos {
+            if ahead.len() as u64 == log.end() - pos - 1 {
                 let from = log.id_start(pos);
-                out = (from..pos)
+                out = (from..=pos)
                     .rev()
                     .filter_map(|p| log.at(p))
                     .take_while(|e| fits(e))
@@ -1077,12 +1165,18 @@ mod tests {
             &d,
             &format!("Messages stay for replay for {days} days, at most {cap} of them"),
         );
-        states(&d, &format!("stays {days} days of elapsed time"));
-        states(&d, &format!("arrived within {days} days of its clock"));
-        states(&d, &format!("each until {days} days after its arrival"));
         states(
             &d,
-            &format!("holds the last {days} days of messages, at most {cap};"),
+            &format!("holds the last {days} days of messages, at most {cap}, by default;"),
+        );
+        let thousands = |n: usize| format!("{},{:03}", n / 1000, n % 1000);
+        states(
+            &d,
+            &format!(
+                "`retain_days`, 1 to {RETAIN_DAYS_MAX}, and `cap`, {} to {} messages",
+                thousands(CAP_MIN),
+                thousands(CAP_MAX)
+            ),
         );
         let margin = minutes(Duration::from_secs(MARGIN_SECS.unsigned_abs()));
         states(
@@ -1287,7 +1381,7 @@ mod tests {
     fn replay_keeps_seven_days_by_the_clock_at_start() {
         let at = Instant::now();
         let wall = 1_000 * ticks_from_seconds(RETAIN_SECS);
-        let r = Replay::at(wall, at);
+        let r = Replay::at(wall, at, Retention::default());
         let day = TICKS_PER_DAY;
         let d = Duration::from_secs(SECONDS_PER_DAY.unsigned_abs());
         assert_eq!(r.deadline(wall), Some(at + RETAIN));
@@ -1303,7 +1397,7 @@ mod tests {
     fn replay_deadlines_never_decrease_along_the_log() {
         let at = Instant::now();
         let d = Duration::from_secs(SECONDS_PER_DAY.unsigned_abs());
-        let mut r = Replay::at(0, at);
+        let mut r = Replay::at(0, at, Retention::default());
         // The clock was set back between "a" and "b": "b" is older by its
         // arrival, yet stays as long as "a" ahead of it.
         r.keep(vec![draft(1)], at + 6 * d);
@@ -1441,7 +1535,67 @@ mod tests {
         // b3 and after fill the budget; the margin before it gets the rest.
         assert_eq!(times(&o.poll(&given("b3")), t0), vec![3, 4, 5]);
         assert_eq!(times(&o.poll(&given("b4")), t0), vec![3, 4, 5]);
-        assert_eq!(times(&o.poll(&given("b0")), t0), vec![0, 1, 2]);
+        // What follows the id comes before the id itself.
+        assert_eq!(times(&o.poll(&given("b0")), t0), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_poll_from_the_last_id_always_moves_on() {
+        let o = Outbox::default();
+        let t0 = base();
+        // Two messages that cannot share one poll.
+        let big = |i: i64| Publication {
+            message: "x".repeat(POLL_BYTES * 3 / 5),
+            ..p(&format!("b{i}"), t0 + i)
+        };
+        o.push((0..3).map(big).collect());
+        assert_eq!(times(&o.poll(&given("b0")), t0), vec![1]);
+        assert_eq!(times(&o.poll(&given("b1")), t0), vec![2]);
+        // At the end there is nothing to move to: the id's own again.
+        assert_eq!(times(&o.poll(&given("b2")), t0), vec![2]);
+    }
+
+    #[test]
+    fn the_outbox_table_is_range_checked() {
+        let parse = |text: &str| {
+            toml::from_str::<RawOutbox>(text)
+                .map_err(|e| e.to_string())?
+                .validate()
+        };
+        assert_eq!(parse("").expect("empty"), Retention::default());
+        let r = parse("retain_days = 90\ncap = 50000").expect("bounds");
+        assert_eq!(r.secs, 90 * SECONDS_PER_DAY);
+        assert_eq!(r.cap, CAP_MAX);
+        assert_eq!(parse("cap = 1000").expect("floor").cap, CAP_MIN);
+        for bad in [
+            "retain_days = 0",
+            "retain_days = 91",
+            "cap = 999",
+            "cap = 50001",
+        ] {
+            let e = parse(bad).expect_err(bad);
+            assert!(e.contains(" must be "), "{e}");
+        }
+        assert!(parse("poll_bytes = 1").is_err());
+    }
+
+    #[test]
+    fn a_configured_retention_rules_replay_and_the_live_log() {
+        let short = RawOutbox {
+            retain_days: Some(1),
+            cap: Some(CAP_MIN),
+        }
+        .validate()
+        .expect("valid");
+        let at = Instant::now();
+        let wall = 1_000 * TICKS_PER_DAY;
+        let r = Replay::at(wall, at, short);
+        assert_eq!(r.deadline(wall - TICKS_PER_DAY), Some(at));
+        assert_eq!(r.deadline(wall - TICKS_PER_DAY - 1), None);
+        let o = Outbox::new(short);
+        o.push((0..=CAP_MIN).map(|i| p(&format!("m{i}"), base())).collect());
+        let (batch, _, skipped) = o.read(0, CAP_MAX);
+        assert_eq!((batch.len(), skipped), (CAP_MIN, 1));
     }
 
     #[test]

@@ -209,8 +209,16 @@ enum Kind: u8, inventory KINDS {
     /// already holds or the same post carries (kvakk#15): Defender's own
     /// flag while it swaps platforms. Decided by the ledger at commit,
     /// never by the rules; counted, never alerted. Without that update it
-    /// stays [`Kind::DefenderChanged`].
+    /// is held ([`Kind::DefenderUpdateFlagHeld`]) on a server, and stays
+    /// [`Kind::DefenderChanged`] anywhere else.
     DefenderUpdateFlag = 38,
+    /// The same network sensor flag set on a server with no platform update
+    /// to match yet, held on its warning's own key for a short fixed span
+    /// ([`crate::dedup`], kvakk#15): stored only. The hold it opened or
+    /// joined decides what the owner hears: a digest count beside the
+    /// update if one follows that matches every flag it holds, or the
+    /// warning when its deadline passes.
+    DefenderUpdateFlagHeld = 39,
 }
 }
 
@@ -252,9 +260,10 @@ impl Kind {
     /// Part of the stored kind code: changing it requires a new code.
     pub(crate) const fn disposition(self) -> Disposition {
         match self {
-            Self::LogonExcluded | Self::IpBanRewrite | Self::CollectionGapHeld => {
-                Disposition::Store
-            }
+            Self::LogonExcluded
+            | Self::IpBanRewrite
+            | Self::CollectionGapHeld
+            | Self::DefenderUpdateFlagHeld => Disposition::Store,
             Self::IpBanBlockRule
             | Self::DefenderFirewallRule
             | Self::DefenderBookkeeping
@@ -1139,12 +1148,14 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
             },
             ..critical(Principal::Host(s.host.clone()), Fact::Silence(s), None)
         }],
-        // A page alerts under the channel's own key, so it opens the
-        // window and episode an unheld report would have.
+        // A page alerts under the held key itself, at that key's severity
+        // (critical for a channel, warning for a network sensor flag), so
+        // it opens the window and episode an unheld alert would have.
         Record::GapPages(pages) => pages
             .iter()
-            .map(|p| {
-                critical(
+            .map(|p| Occurrence {
+                severity: key_severity(p.key.what()),
+                ..critical(
                     p.key.subject().clone(),
                     Fact::GapPage(p),
                     Some(p.key.clone()),

@@ -244,6 +244,37 @@ impl What {
             _ => None,
         }
     }
+
+    /// Whether this is the warning key of a Defender 5007 setting the
+    /// network sensor flag ([`crate::settings::update_flag_threat`]): the
+    /// other key a hold may stand on ([`crate::dedup`], kvakk#15).
+    pub(crate) fn is_update_flag(&self) -> bool {
+        use crate::contract::channels::{DEFENDER_CHANNEL, DEFENDER_PROVIDER};
+        matches!(
+            self,
+            Self::Event {
+                kind,
+                channel,
+                provider,
+                id: crate::settings::DEFENDER_CHANGE_ID,
+                threat: Some(t),
+            } if kind.kind() == Kind::DefenderChanged
+                && channel == DEFENDER_CHANNEL
+                && provider == DEFENDER_PROVIDER
+                && crate::settings::update_flag_threat(t)
+        )
+    }
+
+    /// The warning key a held network sensor flag set
+    /// ([`Kind::DefenderUpdateFlagHeld`]) stands for: the key it would have
+    /// alerted under as [`Kind::DefenderChanged`]. None for any other event.
+    pub(crate) fn held_flag(f: &EventFacts) -> Option<Self> {
+        if f.kind != Kind::DefenderUpdateFlagHeld {
+            return None;
+        }
+        let what = crate::rules::event_what(f, AlertKind::new(Kind::DefenderChanged)?);
+        what.is_update_flag().then_some(what)
+    }
 }
 
 /// The channel (its stored threat) of a new `kvakk-sender` 2 naming one,
@@ -2686,6 +2717,7 @@ mod tests {
             Kind::DefenderFirewallRule,
             Kind::CollectionGapHeld,
             Kind::DefenderUpdateFlag,
+            Kind::DefenderUpdateFlagHeld,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -3623,12 +3655,13 @@ mod tests {
             Kind::DefenderFirewallRule,
             Kind::CollectionGapHeld,
             Kind::DefenderUpdateFlag,
+            Kind::DefenderUpdateFlagHeld,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);

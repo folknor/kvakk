@@ -542,6 +542,21 @@ pub(crate) fn update_flag(old: &str, new: &str) -> bool {
     named && before && numbers::registry_number(data).is_some_and(|n| n != 0)
 }
 
+/// The event ID of Defender's configuration change.
+pub(crate) const DEFENDER_CHANGE_ID: u64 = 5007;
+
+/// Whether a stored 5007 threat is the one an [`update_flag`] set gets: its
+/// key by its full name below [`DEFENDER_ROOT`], ` = `, and a non-zero
+/// number. What tells a held network sensor flag's key from every other
+/// 5007's, at commit and on replay.
+pub(crate) fn update_flag_threat(threat: &str) -> bool {
+    let Some((key, data)) = threat.split_once(" = ") else {
+        return false;
+    };
+    relative(key).is_some_and(|(rel, full)| full && rel.eq_ignore_ascii_case(UPDATE_FLAG))
+        && data.parse::<u64>().is_ok_and(|n| n != 0)
+}
+
 /// A housekeeping change, `rel` the value relative to [`DEFENDER_ROOT`].
 /// Its threat is the full key in lower case and the new data, or
 /// `removed <key>`, like any 5007's, so the store reads the same either

@@ -275,7 +275,10 @@ all at priority 3 with `calendar`:
   a count of platform updates, followed by the counts of Defender's own
   firewall rule rewrites and of the network sensor flags it set while
   updating in the window, which are otherwise counted like
-  any routine kind (`protocol.md`, "Security settings"). A host whose
+  any routine kind (`protocol.md`, "Security settings"). Flags held for an
+  update that came are counted in the window of the post that brought
+  it; a hold that ended with none counts as one warning, a Defender
+  setting change, in the window of its page. A host whose
   sender reported a channel unreadable and showed it read again within
   the collection-gap grace gets a "briefly unreadable" line naming each
   such channel (cut to 200 characters) with how many times and the

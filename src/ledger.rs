@@ -90,11 +90,7 @@ use crate::time::TICKS_PER_MINUTE;
 /// threshold used to judge both stored silences and pending evidence.
 pub(crate) const FRESH: Ticks = 2 * crate::time::TICKS_PER_MINUTE;
 
-/// How close, by the sender's event times, a network sensor flag set must
-/// be to a platform update on its host to be counted as Defender's own
-/// ([`Kind::DefenderUpdateFlag`], kvakk#15). A platform update's 5007s
-/// span about 20 seconds.
-const UPDATE_NEAR: Ticks = 2 * crate::time::TICKS_PER_MINUTE;
+use crate::dedup::FLAG_NEAR;
 
 /// How long, by kvakk's arrival times, a stored platform update stays
 /// evidence for a later post's flag set: a late batch never matches an
@@ -380,10 +376,10 @@ enum Decision {
     Commit(Box<Post>, Vec<Key>, Box<Gaps>),
 }
 
-/// What a post brings to the collection-gap holds ([`crate::dedup`]):
-/// its held reports' keys with each report's sender `time`, in record
-/// order, and the held channels its read evidence shows read again, with
-/// the read's time.
+/// What a post brings to the holds ([`crate::dedup`]): its held reports'
+/// and held network sensor flags' keys with each one's sender `time`, in
+/// record order, and the held keys its evidence resolves, with the
+/// evidence's time: a channel read again, or a platform update for a flag.
 #[derive(Default)]
 struct Gaps {
     held: Vec<(Key, Ticks)>,
@@ -614,7 +610,7 @@ impl Index {
     /// drops the host's evidence that arrived more than
     /// [`UPDATE_EVIDENCE`] before it, or past [`UPDATE_EVIDENCE_MAX`].
     fn fold_updates(&mut self, host: &str, arrival: Ticks, verdicts: &[Verdict], body: &[u8]) {
-        let times = platform_updates(verdicts, body);
+        let times = crate::dedup::update_times(verdicts, body);
         if times.is_empty() && !self.updates.contains_key(host) {
             return;
         }
@@ -759,7 +755,8 @@ impl Index {
             Prepared::Refused(problems) => Outcome::Refused(problems),
             Prepared::Accepted(a) => {
                 let first = !self.ids.contains(&(host.clone(), endpoint, a.id.clone()));
-                let detail = self.detail(&host, &a, &body, first, (arrival, defender));
+                let server = class.unwrap_or(Class::Server) == Class::Server;
+                let detail = self.detail(&host, &a, &body, first, (arrival, defender), server);
                 let mut gaps = Gaps::default();
                 let principal = || Principal::Host(host.clone());
                 let closing = match (&detail, &a.sample) {
@@ -805,6 +802,7 @@ impl Index {
                 };
                 if let Detail::Events(verdicts) = &detail {
                     gaps.held = held_reports(&host, verdicts, &body);
+                    gaps.reads = self.flag_resolutions(&host, verdicts, &body);
                 }
                 let client = (class == Some(Class::Client))
                     .then(|| self.quiet(&host, &detail, a.sample.as_ref(), arrival));
@@ -898,10 +896,11 @@ impl Index {
         body: &[u8],
         first: bool,
         at: (Ticks, Defender),
+        server: bool,
     ) -> Detail {
         let (arrival, defender) = at;
         let Some(sample) = &a.sample else {
-            return self.verdicts(host, a, body, arrival);
+            return self.verdicts(host, a, body, arrival, server);
         };
         let fresh =
             first && a.findings.is_empty() && a.sent.abs_diff(arrival) <= FRESH.unsigned_abs();
@@ -946,7 +945,18 @@ impl Index {
         }
     }
 
-    fn verdicts(&self, host: &str, a: &Accepted, body: &[u8], arrival: Ticks) -> Detail {
+    /// Each event's verdict. A network sensor flag set with no update to
+    /// match is held only on a server: on a client its warning is counted,
+    /// never alerted, so there is nothing to hold. Its key's flags in one
+    /// post are all held or none, the index as it stands deciding.
+    fn verdicts(
+        &self,
+        host: &str,
+        a: &Accepted,
+        body: &[u8],
+        arrival: Ticks,
+        server: bool,
+    ) -> Detail {
         let flags = self.update_flags(host, a, body, arrival);
         let stored = self.events.get(host);
         let seen = self.ipban.get(host);
@@ -967,8 +977,24 @@ impl Index {
                 Some(f) if !here.insert(f.identity) => Verdict::Known,
                 Some(f) => {
                     let mut f = f.clone();
-                    if flags.contains(&i) {
-                        f.kind = Kind::DefenderUpdateFlag;
+                    // Any other change whose warning key is a flag's
+                    // (another old side, the same new value) shares that
+                    // key, so it is held with the flags too: a mark on a
+                    // held key, or a hold on a key this post marks, is
+                    // what replay refuses.
+                    match flags.get(&i) {
+                        Some((_, true)) => f.kind = Kind::DefenderUpdateFlag,
+                        _ if server && f.kind == Kind::DefenderChanged => {
+                            let mut held = f.clone();
+                            held.kind = Kind::DefenderUpdateFlagHeld;
+                            if What::held_flag(&held).is_some_and(|what| {
+                                let key = Key::new(Principal::Host(host.to_owned()), what);
+                                self.windows.flag_holding(&key, arrival)
+                            }) {
+                                f = held;
+                            }
+                        }
+                        _ => {}
                     }
                     if let Some(threat) = ipban_threat(&f).map(str::to_owned) {
                         // Seen in history, or earlier in this same post.
@@ -998,23 +1024,45 @@ impl Index {
 }
 
 impl Index {
-    /// The positions, in `a.events`, of the network sensor flag sets
-    /// ([`crate::settings::update_flag`]) to count as Defender's own
-    /// ([`Kind::DefenderUpdateFlag`], kvakk#15): each a 5007 the rules
-    /// judged [`Kind::DefenderChanged`] whose sender `time` is within
-    /// [`UPDATE_NEAR`] of a platform update's, either one this post carries
-    /// (wherever it sits in the post) or one the host's evidence holds that
-    /// arrived within [`UPDATE_EVIDENCE`]. Only updates already committed
-    /// or in the same post count: a flag set that arrives before its
-    /// update's post pages, since an alert is never held for evidence that
-    /// may follow. The body is parsed only when the post holds a candidate.
+    /// The pending flag holds of `host` an events post resolves: a new
+    /// platform update in it within [`FLAG_NEAR`] of every flag a hold took
+    /// in, the earliest such update being the evidence stored.
+    fn flag_resolutions(&self, host: &str, verdicts: &[Verdict], body: &[u8]) -> Vec<(Key, Ticks)> {
+        let updates = crate::dedup::update_times(verdicts, body);
+        if updates.is_empty() {
+            return Vec::new();
+        }
+        let near = |u: Ticks, t: Ticks| u.abs_diff(t) <= FLAG_NEAR.unsigned_abs();
+        self.windows
+            .flag_holds(host)
+            .filter_map(|(key, p)| {
+                let u = updates
+                    .iter()
+                    .filter(|&&u| near(u, p.first) && near(u, p.last))
+                    .min()?;
+                Some((key.clone(), *u))
+            })
+            .collect()
+    }
+
+    /// The network sensor flag sets ([`crate::settings::update_flag`]) in
+    /// `a.events`, by position, each with its sender `time` and whether it
+    /// counts as Defender's own at once ([`Kind::DefenderUpdateFlag`],
+    /// kvakk#15): a 5007 the rules judged [`Kind::DefenderChanged`] whose
+    /// time is within [`FLAG_NEAR`] of a platform update's, either one this
+    /// post carries (wherever it sits in the post) or one the host's
+    /// evidence holds that arrived within [`UPDATE_EVIDENCE`]. One that
+    /// does not may be held for an update still to come
+    /// ([`Kind::DefenderUpdateFlagHeld`]); one without a readable time is
+    /// never either. The body is parsed only when the post holds a
+    /// candidate.
     fn update_flags(
         &self,
         host: &str,
         a: &Accepted,
         body: &[u8],
         arrival: Ticks,
-    ) -> HashSet<usize> {
+    ) -> HashMap<usize, (Ticks, bool)> {
         let candidates: Vec<usize> = a
             .events
             .iter()
@@ -1023,16 +1071,10 @@ impl Index {
             .map(|(i, _)| i)
             .collect();
         if candidates.is_empty() {
-            return HashSet::new();
+            return HashMap::new();
         }
         let events = rules::event_list(body);
-        let time = |i: usize| {
-            events
-                .get(i)?
-                .get("time")
-                .and_then(serde_json::Value::as_str)
-                .and_then(crate::time::parse)
-        };
+        let time = |i: usize| crate::dedup::event_time(&events, i);
         let mut updates: Vec<Ticks> = a
             .events
             .iter()
@@ -1050,15 +1092,10 @@ impl Index {
                     .map(|&(_, t)| t),
             );
         }
-        if updates.is_empty() {
-            return HashSet::new();
-        }
         candidates
             .into_iter()
-            .filter(|&i| {
-                let Some(event) = events.get(i) else {
-                    return false;
-                };
+            .filter_map(|i| {
+                let event = events.get(i)?;
                 let set = match (
                     rules::field(event, "Old Value"),
                     rules::field(event, "New Value"),
@@ -1066,40 +1103,14 @@ impl Index {
                     (Some(old), Some(new)) => crate::settings::update_flag(old, new),
                     _ => false,
                 };
-                set && time(i).is_some_and(|t| {
-                    updates
-                        .iter()
-                        .any(|&u| t.abs_diff(u) <= UPDATE_NEAR.unsigned_abs())
-                })
+                let t = time(i).filter(|_| set)?;
+                let near = updates
+                    .iter()
+                    .any(|&u| t.abs_diff(u) <= FLAG_NEAR.unsigned_abs());
+                Some((i, (t, near)))
             })
             .collect()
     }
-}
-
-/// The sender `time` of each new platform update
-/// ([`Kind::DefenderPlatformUpdate`]) in a stored post, from its body.
-/// Content checked every event's `time` at commit; one that would not read
-/// again is left out. The body is parsed only when the post holds one.
-fn platform_updates(verdicts: &[Verdict], body: &[u8]) -> Vec<Ticks> {
-    let at: Vec<usize> = verdicts
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| matches!(v, Verdict::New(f) if f.kind == Kind::DefenderPlatformUpdate))
-        .map(|(i, _)| i)
-        .collect();
-    if at.is_empty() {
-        return Vec::new();
-    }
-    let events = rules::event_list(body);
-    at.into_iter()
-        .filter_map(|i| {
-            events
-                .get(i)?
-                .get("time")
-                .and_then(serde_json::Value::as_str)
-                .and_then(crate::time::parse)
-        })
-        .collect()
 }
 
 /// An IPBan rule event's threat, the key the IPBan memory holds: its rule
@@ -1141,17 +1152,20 @@ fn unreadable_reports(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)>
         .collect()
 }
 
-/// Each new held report ([`Kind::CollectionGapHeld`]) as its key and its
+/// Each new held report ([`Kind::CollectionGapHeld`]) or held network
+/// sensor flag set ([`Kind::DefenderUpdateFlagHeld`]) as its key and its
 /// sender `time`, in record order. Content checked the `time` at commit;
-/// one that would not read again counts from the epoch.
+/// a report's that would not read again counts from the epoch, and a flag
+/// is held only with a readable one.
 fn held_reports(host: &str, verdicts: &[Verdict], body: &[u8]) -> Vec<(Key, Ticks)> {
-    let held: Vec<(usize, &str)> = verdicts
+    let held: Vec<(usize, What)> = verdicts
         .iter()
         .enumerate()
         .filter_map(|(i, v)| match v {
             Verdict::New(f) if f.kind == Kind::CollectionGapHeld => {
-                Some((i, unreadable_report(f)?))
+                Some((i, What::unreadable(unreadable_report(f)?.to_owned())?))
             }
+            Verdict::New(f) => Some((i, What::held_flag(f)?)),
             _ => None,
         })
         .collect();
@@ -1160,15 +1174,9 @@ fn held_reports(host: &str, verdicts: &[Verdict], body: &[u8]) -> Vec<(Key, Tick
     }
     let events = rules::event_list(body);
     held.into_iter()
-        .filter_map(|(i, channel)| {
-            let at = events
-                .get(i)
-                .and_then(|e| e.get("time"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(crate::time::parse)
-                .unwrap_or(0);
-            let what = What::unreadable(channel.to_owned())?;
-            Some((Key::new(Principal::Host(host.to_owned()), what), at))
+        .map(|(i, what)| {
+            let at = crate::dedup::event_time(&events, i).unwrap_or(0);
+            (Key::new(Principal::Host(host.to_owned()), what), at)
         })
         .collect()
 }
@@ -2909,20 +2917,118 @@ mod tests {
         );
         drop(w);
         let f = frames(&d);
-        let (warn, flag, update) = (
+        let (warn, flag, update, held) = (
             Kind::DefenderChanged,
             Kind::DefenderUpdateFlag,
             Kind::DefenderPlatformUpdate,
+            Kind::DefenderUpdateFlagHeld,
         );
+        // With no update to match, a set is held for one that may follow;
+        // the later one joins the first's hold. A clear is never held.
         let kinds: Vec<Vec<Kind>> = f.iter().map(new_kinds).collect();
         assert_eq!(
             kinds,
-            vec![vec![warn], vec![flag, update], vec![flag, warn, warn]]
+            vec![vec![held], vec![flag, update], vec![flag, held, warn]]
         );
+        assert_eq!(f[0].dedup.holds.len(), 1);
+        assert!(f[2].dedup.holds.is_empty(), "the later set joins");
         assert_eq!(
             Kind::DefenderUpdateFlag.disposition(),
             rules::Disposition::Count
         );
+    }
+
+    #[test]
+    fn a_held_network_sensor_flag_is_resolved_by_a_later_update_or_warns() {
+        const WD: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender";
+        let flag_old = "Default\\NIS\\Consumers\\IPS\\DisableBmNetworkSensor = 0x0";
+        let flag_new = format!("{WD}\\NIS\\Consumers\\IPS\\DisableBmNetworkSensor = 0x1");
+        let update = format!(
+            "{WD}\\InstallLocation = C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.2.3-0\\"
+        );
+        let other = format!("{WD}\\NIS\\Other = 0x0");
+        let d = dir("ledger-update-flag-hold");
+        let timing = crate::timing::DEFAULT;
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, timing, &clock);
+        let shown = |f: &Frame| crate::text::alerts(f).len();
+        // As the incident ran: the flag in one post, the update 22 seconds
+        // later in the next. Nothing pages; the update resolves the hold.
+        send(
+            &mut w,
+            Endpoint::Events,
+            &defender_post("a", &[(1, "2026-12-14T11:59:36Z", flag_old, &flag_new)]),
+        );
+        clock.store(
+            noon() + crate::time::ticks_from_seconds(20),
+            Ordering::Relaxed,
+        );
+        send(
+            &mut w,
+            Endpoint::Events,
+            &defender_post("b", &[(2, "2026-12-14T11:59:58Z", "", &update)]),
+        );
+        let f = frames(&d);
+        assert_eq!(f.iter().map(shown).sum::<usize>(), 0, "nothing pages");
+        assert_eq!(new_kinds(&f[0]), vec![Kind::DefenderUpdateFlagHeld]);
+        assert_eq!(
+            f[0].dedup.holds[0].deadline,
+            noon() + crate::dedup::FLAG_HOLD
+        );
+        assert_eq!(f[1].dedup.resolved.len(), 1);
+        assert_eq!(
+            f[1].dedup.resolved[0].after,
+            crate::time::ticks_from_seconds(22)
+        );
+        // Two sets an update cannot both explain: held together, and the
+        // one update in reach of only the first resolves nothing.
+        send(
+            &mut w,
+            Endpoint::Events,
+            &defender_post(
+                "c",
+                &[
+                    (3, "2026-12-14T12:05:00Z", flag_old, &flag_new),
+                    (4, "2026-12-14T12:08:00Z", flag_old, &flag_new),
+                    // Another change to the same value shares the key, so
+                    // it is held with them rather than marked beside them.
+                    (6, "2026-12-14T12:06:00Z", &other, &flag_new),
+                ],
+            ),
+        );
+        send(
+            &mut w,
+            Endpoint::Events,
+            &defender_post("d", &[(5, "2026-12-14T12:05:30Z", "", &update)]),
+        );
+        let f = frames(&d);
+        assert!(f[3].dedup.resolved.is_empty());
+        drop(w);
+        // Past its deadline the hold warns once, after a restart too.
+        let mut w = timed(&d, timing, &clock);
+        clock.store(
+            noon() + crate::time::ticks_from_seconds(20) + crate::dedup::FLAG_HOLD + 1,
+            Ordering::Relaxed,
+        );
+        w.settle();
+        let f = frames(&d);
+        let page = f.last().expect("a page");
+        assert!(matches!(page.record, Record::GapPages(_)));
+        let lines: Vec<String> = crate::text::alerts(page)
+            .iter()
+            .map(crate::text::Alert::line)
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("warning: Defender setting changed:")
+                && lines[0].contains("no Defender platform update explained it within 7 minutes")
+                && lines[0].contains("first set 2026-12-14 12:05 UTC, 3 changes"),
+            "{lines:?}"
+        );
+        drop(w);
+        let mut w = timed(&d, timing, &clock);
+        assert!(w.settle().is_some());
+        assert_eq!(frames(&d).len(), f.len(), "replay pages nothing again");
     }
 
     #[test]

@@ -50,7 +50,7 @@
 //!
 //! A `kvakk-sender` 2 naming a channel is held, not alerted, under the
 //! collection-gap grace ([`crate::timing::Timing::gap_grace`], kvakk#13):
-//! the only alert kvakk holds back. When its key has no episode, no window
+//! the only critical alert kvakk holds back. When its key has no episode, no window
 //! holding and no hold pending, the writer stores the report as
 //! [`crate::rules::Kind::CollectionGapHeld`] and the frame opens a hold
 //! ([`Hold`]) with a fixed deadline, its arrival plus the grace then
@@ -66,6 +66,22 @@
 //! already due when it is committed has paged in the settling before it,
 //! as a silence would. Holds, like every other decision here, are stored
 //! and replayed, never decided again.
+//!
+//! The same holds carry one warning (kvakk#15): a Defender 5007 setting
+//! the network sensor flag on a server, with no platform update stored or
+//! in its post to explain it, is stored as
+//! [`crate::rules::Kind::DefenderUpdateFlagHeld`] and held on the exact
+//! key its warning would have had, for [`FLAG_HOLD`] from its arrival,
+//! fixed in the stored deadline. Later sets of the same key join; none
+//! moves the deadline. A flag under an R5 window already open is counted in
+//! it instead. A later events post from the host whose new platform
+//! update is within [`FLAG_NEAR`], by the sender's times, of every flag
+//! the hold took in resolves it by the deadline: the digest counts the
+//! flags beside the update, and replay checks the stored offset against
+//! an update in that post's body. Otherwise the hold pages in the same
+//! [`Record::GapPages`] at the key's own severity, warning, opening its
+//! window as an unheld warning would. A post that resolves a key's hold
+//! and carries a new set of it opens a new hold for that set.
 //!
 //! Episodes, like windows, are keyed by host name and outlive a host's
 //! removal from the config: a name enrolled again is the same name to the
@@ -247,6 +263,59 @@ pub(crate) struct Pending {
     /// Reports it took in.
     pub(crate) count: u32,
     error: Option<String>,
+    /// For a network sensor flag hold, the earliest and latest sender
+    /// `time` of the flag sets it took in, read from their stored bodies:
+    /// an update resolves it only within [`FLAG_NEAR`] of both. A gap
+    /// hold has `since` for both, unused.
+    pub(crate) first: Ticks,
+    pub(crate) last: Ticks,
+}
+
+/// How long a network sensor flag set is held for its platform update
+/// (kvakk#15): the [`FLAG_NEAR`] by which the update's event may follow it,
+/// plus one 5-minute periodic sender run to carry it. Fixed at each hold's
+/// opening as its stored deadline, so a later value never re-judges one.
+pub(crate) const FLAG_HOLD: Ticks = 7 * crate::time::TICKS_PER_MINUTE;
+
+/// How close, by the sender's event times, a network sensor flag set must
+/// be to a platform update on its host to be Defender's own: a platform
+/// update's 5007s span about 20 seconds. Judged at commit only; replay
+/// checks the stored resolution against its evidence, not against this.
+pub(crate) const FLAG_NEAR: Ticks = 2 * crate::time::TICKS_PER_MINUTE;
+
+/// The sender `time` of each new platform update
+/// ([`Kind::DefenderPlatformUpdate`]) in a stored post, from its body.
+/// Content checked every event's `time` at commit; one that would not read
+/// again is left out. The body is parsed only when the post holds one.
+pub(crate) fn update_times(verdicts: &[Verdict], body: &[u8]) -> Vec<Ticks> {
+    let at: Vec<usize> = verdicts
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| matches!(v, Verdict::New(f) if f.kind == Kind::DefenderPlatformUpdate))
+        .map(|(i, _)| i)
+        .collect();
+    if at.is_empty() {
+        return Vec::new();
+    }
+    let events = crate::rules::event_list(body);
+    at.into_iter()
+        .filter_map(|i| event_time(&events, i))
+        .collect()
+}
+
+/// The sender `time` of the event at `i` in a parsed body's event list.
+pub(crate) fn event_time(events: &[serde_json::Value], i: usize) -> Option<Ticks> {
+    events
+        .get(i)?
+        .get("time")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::time::parse)
+}
+
+/// Whether `key` may stand under a hold: a `kvakk-sender` 2 naming a
+/// channel, or a network sensor flag set's warning.
+fn holdable(key: &Key) -> bool {
+    key.what().unreadable_channel().is_some() || key.what().is_update_flag()
 }
 
 impl Pending {
@@ -395,9 +464,28 @@ impl Windows {
                 && !self.open.get(bytes).is_some_and(|(_, o)| o.holds(at)))
     }
 
+    /// Whether a new network sensor flag set under `key` arriving at `at`
+    /// is held: a hold is pending for it, or no window holds at `at`. A
+    /// flag under an open window is counted in it like any repeat.
+    pub(crate) fn flag_holding(&self, key: &Key, at: Ticks) -> bool {
+        let bytes = key_bytes(key);
+        self.holds.contains_key(bytes) || !self.open.get(bytes).is_some_and(|(_, o)| o.holds(at))
+    }
+
     /// The hold pending under `key`, if any.
     pub(crate) fn pending(&self, key: &Key) -> Option<&Pending> {
         self.holds.get(key_bytes(key)).map(|(_, p)| p)
+    }
+
+    /// The network sensor flag holds pending for `host`, each with its key.
+    pub(crate) fn flag_holds<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> impl Iterator<Item = (&'a Key, &'a Pending)> + 'a {
+        self.holds.values().filter_map(move |(k, p)| {
+            (k.what().is_update_flag() && *k.subject() == Principal::Host(host.to_owned()))
+                .then_some((k, p))
+        })
     }
 
     /// Folds in a committed frame: [`Self::transition`], then
@@ -518,32 +606,55 @@ impl Windows {
         if frame.dedup.resolved.is_empty() {
             return Ok(());
         }
-        let host = match &frame.record {
-            Record::Post(p)
-                if p.endpoint == Endpoint::Heartbeat
-                    && matches!(
-                        &p.outcome,
-                        Outcome::Accepted {
-                            detail: Detail::Heartbeat { current: true, .. },
-                            ..
-                        }
-                    ) =>
-            {
-                &p.host
-            }
-            _ => {
-                return Err(ReplayError::for_frame(
-                    frame,
-                    None,
-                    "gap resolution on a record that is not a current heartbeat",
-                ));
-            }
+        let Record::Post(post) = &frame.record else {
+            return Err(ReplayError::for_frame(
+                frame,
+                None,
+                "gap resolution on a record that is not a post",
+            ));
         };
+        let heartbeat = post.endpoint == Endpoint::Heartbeat
+            && matches!(
+                &post.outcome,
+                Outcome::Accepted {
+                    detail: Detail::Heartbeat { current: true, .. },
+                    ..
+                }
+            );
+        // A flag hold's evidence: the sender `time` of each new platform
+        // update the post carries, from its stored body.
+        let updates: Vec<Ticks> = match &post.outcome {
+            Outcome::Accepted {
+                detail: Detail::Events(verdicts),
+                ..
+            } => update_times(verdicts, &post.body),
+            _ => Vec::new(),
+        };
+        if !heartbeat && updates.is_empty() {
+            return Err(ReplayError::for_frame(
+                frame,
+                None,
+                "gap resolution on a record that is not a current heartbeat",
+            ));
+        }
         for (i, r) in frame.dedup.resolved.iter().enumerate() {
             let bytes = key_bytes(&r.key);
-            let valid = r.key.subject() == &Principal::Host(host.clone())
-                && r.key.what().unreadable_channel().is_some()
-                && r.after >= 0
+            // A channel by a current heartbeat's read, at least zero after
+            // the report; a flag by a new platform update in the post at
+            // exactly the stored offset from the hold's first flag, either
+            // side of it.
+            let evidence = if r.key.what().unreadable_channel().is_some() {
+                heartbeat && r.after >= 0
+            } else {
+                r.key.what().is_update_flag()
+                    && delta.hold(self, bytes).is_some_and(|(_, p)| {
+                        p.since
+                            .checked_add(r.after)
+                            .is_some_and(|u| updates.contains(&u))
+                    })
+            };
+            let valid = r.key.subject() == &Principal::Host(post.host.clone())
+                && evidence
                 && delta.hold(self, bytes).is_some_and(|(_, p)| {
                     p.start == r.start && p.deadline == r.deadline && p.holds(frame.arrival)
                 });
@@ -614,6 +725,17 @@ impl Windows {
     /// a hold pending once the frame's holds are open.
     fn stage_holds(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
         let at = frame.arrival;
+        let reports = held_keys(frame)?;
+        self.stage_held(frame, delta, at, &reports)
+    }
+}
+
+/// A frame's held reports and held network sensor flags, by position, with
+/// the key each stands under. A flag is held only on a server, and only
+/// as a flag's warning key; anything else is refused.
+fn held_keys(frame: &Frame) -> Result<Vec<(usize, Key)>, ReplayError> {
+    {
+        let mut bad = false;
         let reports: Vec<(usize, Key)> = match &frame.record {
             Record::Post(p) => match &p.outcome {
                 Outcome::Accepted {
@@ -628,6 +750,18 @@ impl Windows {
                             let what = What::unreadable(channel.to_owned())?;
                             Some((i, Key::new(Principal::Host(p.host.clone()), what)))
                         }
+                        Verdict::New(f) if f.kind == Kind::DefenderUpdateFlagHeld => {
+                            // Held only on a server, and only as a flag's
+                            // warning key; anything else is no hold of ours.
+                            if p.class() != crate::rules::Class::Server {
+                                bad = true;
+                            }
+                            let Some(what) = What::held_flag(f) else {
+                                bad = true;
+                                return None;
+                            };
+                            Some((i, Key::new(Principal::Host(p.host.clone()), what)))
+                        }
                         _ => None,
                     })
                     .collect(),
@@ -635,15 +769,60 @@ impl Windows {
             },
             _ => Vec::new(),
         };
-        let mut events = None;
+        if bad {
+            return Err(ReplayError::for_frame(
+                frame,
+                None,
+                "held network sensor flag on a client or under another key",
+            ));
+        }
+        Ok(reports)
+    }
+}
+
+impl Windows {
+    /// [`Self::stage_holds`] past collecting the frame's held keys.
+    fn stage_held(
+        &self,
+        frame: &Frame,
+        delta: &mut Delta,
+        at: Ticks,
+        reports: &[(usize, Key)],
+    ) -> Result<(), ReplayError> {
+        // A held flag's sender `time`, which it must have: the hold and
+        // its resolution are judged by it.
+        let flagged = match &frame.record {
+            Record::Post(post) if reports.iter().any(|(_, k)| k.what().is_update_flag()) => {
+                crate::rules::event_list(&post.body)
+            }
+            _ => Vec::new(),
+        };
+        let mut times = BTreeMap::new();
+        for (i, key) in reports {
+            if key.what().is_update_flag() {
+                let Some(t) = event_time(&flagged, *i) else {
+                    return Err(ReplayError::for_frame(
+                        frame,
+                        None,
+                        "held network sensor flag without its time",
+                    ));
+                };
+                times.insert(*i, t);
+            }
+        }
         let mut reported = BTreeMap::new();
-        for (i, key) in &reports {
+        for (i, key) in reports {
             reported.entry(key_bytes(key)).or_insert(*i);
         }
+        let mut events = None;
         for (i, h) in frame.dedup.holds.iter().enumerate() {
             let bytes = key_bytes(&h.key);
             let event = reported.get(bytes);
-            let valid = h.key.what().unreadable_channel().is_some()
+            // A flag hold starts at its first flag's own time.
+            let since = !h.key.what().is_update_flag()
+                || event.and_then(|e| times.get(e)) == Some(&h.since);
+            let valid = holdable(&h.key)
+                && since
                 && event.is_some()
                 && h.deadline > at
                 && delta.hold(self, bytes).is_none()
@@ -671,12 +850,14 @@ impl Windows {
                 since: h.since,
                 count: 0,
                 error,
+                first: h.since,
+                last: h.since,
             };
             delta
                 .holds
                 .insert(bytes.to_vec(), Some((h.key.clone(), pending)));
         }
-        for (_, key) in &reports {
+        for (i, key) in reports {
             let bytes = key_bytes(key);
             let Some((k, mut p)) = delta.hold(self, bytes).cloned() else {
                 return Err(ReplayError::for_frame(
@@ -685,7 +866,18 @@ impl Windows {
                     "held gap report without a pending hold",
                 ));
             };
+            if times.contains_key(i) && !p.holds(at) {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    None,
+                    "held network sensor flag joining a hold past its deadline",
+                ));
+            }
             p.count = p.count.saturating_add(1);
+            if let Some(&t) = times.get(i) {
+                p.first = p.first.min(t);
+                p.last = p.last.max(t);
+            }
             delta.holds.insert(bytes.to_vec(), Some((k, p)));
         }
         Ok(())
@@ -909,18 +1101,8 @@ impl Windows {
         reads: &[(Key, Ticks)],
         at: Ticks,
     ) {
-        let mut opened = BTreeSet::new();
-        for (key, since) in held {
-            let bytes = key_bytes(key);
-            if self.holds.contains_key(bytes) || !opened.insert(bytes.to_vec()) {
-                continue;
-            }
-            dedup.holds.push(Hold {
-                key: key.clone(),
-                deadline: at.saturating_add(self.grace),
-                since: *since,
-            });
-        }
+        // Resolutions first: a hold this frame resolves is gone, and a held
+        // report of the same key in it opens a new one.
         let mut gone = BTreeSet::new();
         for (key, read) in reads {
             let bytes = key_bytes(key);
@@ -930,11 +1112,37 @@ impl Windows {
             if !p.holds(at) || !gone.insert(bytes.to_vec()) {
                 continue;
             }
+            // A flag's update may precede it; a channel's read never counts
+            // from before its report.
+            let after = read.saturating_sub(p.since);
             dedup.resolved.push(Resolved {
                 key: key.clone(),
                 start: p.start,
                 deadline: p.deadline,
-                after: read.saturating_sub(p.since).max(0),
+                after: if key.what().is_update_flag() {
+                    after
+                } else {
+                    after.max(0)
+                },
+            });
+        }
+        let mut opened = BTreeSet::new();
+        for (key, since) in held {
+            let bytes = key_bytes(key);
+            if (self.holds.contains_key(bytes) && !gone.contains(bytes))
+                || !opened.insert(bytes.to_vec())
+            {
+                continue;
+            }
+            let grace = if key.what().is_update_flag() {
+                FLAG_HOLD
+            } else {
+                self.grace
+            };
+            dedup.holds.push(Hold {
+                key: key.clone(),
+                deadline: at.saturating_add(grace),
+                since: *since,
             });
         }
     }

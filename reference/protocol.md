@@ -735,6 +735,7 @@ kvakk decides:
 | 5007, Defender bookkeeping (below) | counted, not alerted | none (no R5 key) | nothing |
 | 5007, a Defender platform update (below) | counted, not alerted | none (no R5 key); the stored threat is the version | nothing; the digest names the version |
 | 5007, Defender's network sensor flag near a platform update (below) | counted, not alerted | none (no R5 key) | nothing; the digest counts it beside the version |
+| 5007, the same flag on a server with no update yet (below) | held 7 minutes; a warning if no update follows | the setting, as for other | nothing until the hold ends; then one warning line for the hold, or the digest count beside the version |
 | 5007, other | warning | the setting | one line, as for a weakening |
 | 5007, unreadable | critical | `defect: 5007 <field> missing`, `repeated` or `invalid`, or `defect: 5007 both values empty` | `Old Value`, `New Value` |
 | 5013 | critical | `value ` and the compact JSON array of `Value` and `Changed Type`, `null` for a missing `Changed Type` (`value ["x = 1",null]`), so no `Value` can impersonate another pair; `defect: Changed Type repeated` for a repeated one | `Value`, `Changed Type` |
@@ -900,12 +901,26 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   when the same post carries a platform update (above) on that host, or
   the store took one in from that host no more than 10 minutes before
   the post arrived, whose event `time` is within 2 minutes of the
-  flag's. Every other such set is judged as below, a warning: one that
-  arrives before its update's post still pages, since no alert waits for
-  evidence that may follow, and one with an update counts even if the
-  value stays set, which no event or heartbeat shows. Its threat is that
-  of any 5007; it makes no R5 key. The decision is made once, at commit,
-  and stored.
+  flag's. On a server, a set with no such update yet, a readable `time`
+  and no R5 window open for its warning's key is held, in a kind of its
+  own, under that key for 7 minutes from its arrival (2 minutes for the
+  update's event plus one periodic sender run), the deadline stored with
+  the hold; later sets of the same key join it without moving the
+  deadline, and so does any other change setting the same value, since
+  it shares the warning's key. A later post from that host carrying a
+  platform update not stored before whose `time` is within 2 minutes of
+  every change the hold took in, arriving by the deadline set when the
+  hold opened, resolves it: the digest counts the changes beside that
+  update, and nothing is pushed. One update must explain them all; a
+  hold some update explains only in part pages whole. Otherwise, at the
+  deadline, the hold pages once as the warning those sets would have
+  raised ("Defender
+  setting changed", naming how many it held), opening that key's R5
+  window. Every other such set is judged as below, a warning: one under
+  an open window counts in it, and on a client it is counted like any
+  warning. One with an update counts even if the value stays set, which
+  no event or heartbeat shows. Its threat is that of any 5007. Every
+  decision is made once, at commit, and stored.
 
 **IPBan's other rules, stored only when seen before** (IPBan rewrites
 its allow-list `IPBan_GlobalWhitelist_0` unchanged every few minutes, and
@@ -1195,8 +1210,10 @@ rightly: it was built by a running sender within those two minutes.
   installer adding its mDNS rule, Defender's engine rewriting its rules,
   a Defender bookkeeping update, a Defender platform update and
   Defender's network sensor flag near one are counted, not
-  alerted (see "Security settings"); an id 2 naming a channel is held
-  under the collection-gap grace (see "Collection gaps");
+  alerted (see "Security settings"), and that flag on a server with no
+  update yet is held 7 minutes for one to follow (same section); an id
+  2 naming a channel is held under the collection-gap grace (see
+  "Collection gaps");
   every other event is critical.
 
 **Order on the wire.** On its periodic run the sender sends the fresh

@@ -24,8 +24,8 @@ use crate::{
     lag::{self, Versions},
     record::What,
     record::{
-        Clear, Detail, Effect, Frame, GapRow, HostDigest, Outcome, Principal, Record, StaffRow,
-        Verdict,
+        Clear, Detail, Effect, Frame, GapRow, HostDigest, Key, Outcome, Principal, Record,
+        StaffRow, Verdict, key_bytes,
     },
     rules::{self, Class, Disposition, Kind, StateFinding, StateRule},
     time::{TICKS_PER_DAY as DAY, Ticks},
@@ -121,6 +121,10 @@ struct HostRecent {
     last_fresh: Option<Ticks>,
     // Keyed by window start, which is itself a scheduled slot.
     windows: BTreeMap<Ticks, Window>,
+    /// Network sensor flag sets held and not yet resolved or paged, by
+    /// their key's bytes: a resolution counts them all beside the update
+    /// it found, a page drops them. At most one entry per pending hold.
+    held_flags: BTreeMap<Vec<u8>, u64>,
 }
 
 #[derive(Default)]
@@ -261,6 +265,7 @@ impl Recent {
             }
             // A page is one collection gap, counted when it pages; the held
             // reports before it were never counted.
+            // A flag page is the one warning its held flags make.
             Record::GapPages(pages) => {
                 let start = latest_slot(at, self.at);
                 for p in pages {
@@ -268,10 +273,13 @@ impl Recent {
                         continue;
                     };
                     if let Some(h) = self.hosts.get_mut(host) {
-                        h.windows
-                            .entry(start)
-                            .or_default()
-                            .count(Kind::CollectionGap);
+                        let kind = if p.key.what().is_update_flag() {
+                            h.held_flags.remove(key_bytes(&p.key));
+                            Kind::DefenderChanged
+                        } else {
+                            Kind::CollectionGap
+                        };
+                        h.windows.entry(start).or_default().count(kind);
                         h.prune(at, self.at);
                     }
                 }
@@ -305,10 +313,19 @@ impl Recent {
         }
         // Holds a heartbeat resolved in time: a brief gap each.
         if !frame.dedup.resolved.is_empty() {
-            h.windows
-                .entry(slot)
-                .or_default()
-                .brief_gaps(&frame.dedup.resolved);
+            let window = h.windows.entry(slot).or_default();
+            window.brief_gaps(&frame.dedup.resolved);
+            // Flag holds an update resolved: each flag they held counts
+            // beside that update, as one in the update's own post would.
+            for r in &frame.dedup.resolved {
+                if let Some(n) = h.held_flags.remove(key_bytes(&r.key)) {
+                    let count = window
+                        .counts
+                        .entry(Kind::DefenderUpdateFlag.code())
+                        .or_default();
+                    *count = count.saturating_add(n);
+                }
+            }
         }
         match detail {
             Detail::Heartbeat { fresh: true, .. } => h.last_fresh = Some(at),
@@ -318,6 +335,11 @@ impl Recent {
                 let mut listed = None;
                 for (i, v) in verdicts.iter().enumerate() {
                     let Verdict::New(e) = v else { continue };
+                    if let Some(what) = What::held_flag(e) {
+                        let key = Key::new(Principal::Host(p.host.clone()), what);
+                        let n = h.held_flags.entry(key_bytes(&key).to_vec()).or_default();
+                        *n = n.saturating_add(1);
+                    }
                     if e.kind.disposition() == Disposition::Store {
                         continue;
                     }

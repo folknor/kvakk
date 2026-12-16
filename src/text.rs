@@ -231,6 +231,9 @@ fn render(
 /// sender first reported it, by the sender's clock, and how many reports
 /// the hold took in. Includes the error from the opening report when stored.
 fn page_text(p: &Page, arrival: Ticks) -> String {
+    if p.key.what().is_update_flag() {
+        return flag_page_text(p, arrival);
+    }
     let channel = p
         .key
         .what()
@@ -252,6 +255,31 @@ fn page_text(p: &Page, arrival: Ticks) -> String {
         "collection gap: a channel could not be read{channel}, {when}, first reported {}, {}{error}",
         time::show(p.since),
         counted(u64::from(p.count), "report", "reports")
+    )
+}
+
+/// A network sensor flag hold that ended with no platform update matching
+/// every flag it took in: the setting as stored, how the hold ended, when
+/// the first flag was set, by the sender's clock, and how many it held.
+fn flag_page_text(p: &Page, arrival: Ticks) -> String {
+    let setting = match p.key.what() {
+        crate::record::What::Event {
+            threat: Some(t), ..
+        } => shown(t),
+        _ => String::new(),
+    };
+    let when = if arrival > p.deadline {
+        format!(
+            "no Defender platform update explained it within {}",
+            duration_text(p.deadline.abs_diff(p.start))
+        )
+    } else {
+        "its hold ended when kvakk's clock was set back".to_owned()
+    };
+    format!(
+        "Defender setting changed: {setting}, the network sensor turned off, {when}, first set {}, {}",
+        time::show(p.since),
+        counted(u64::from(p.count), "change", "changes")
     )
 }
 
@@ -588,6 +616,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::DefenderFirewallRule => "firewall rule rewrites by Defender",
         Kind::CollectionGapHeld => "unreadable channel reports held",
         Kind::DefenderUpdateFlag => "network sensor flags set by Defender while updating",
+        Kind::DefenderUpdateFlagHeld => "network sensor flags held for an update",
     }
 }
 
@@ -632,6 +661,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::DefenderFirewallRule => "firewall rule rewrite by Defender",
         Kind::CollectionGapHeld => "unreadable channel report held",
         Kind::DefenderUpdateFlag => "network sensor flag set by Defender while updating",
+        Kind::DefenderUpdateFlagHeld => "network sensor flag held for an update",
     }
 }
 
@@ -701,6 +731,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::EdgeMdnsRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
+        | Kind::DefenderUpdateFlagHeld
         | Kind::CollectionGapHeld
         | Kind::StaffLogon
         | Kind::KnownProcess
@@ -1134,6 +1165,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::EdgeMdnsRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
+        | Kind::DefenderUpdateFlagHeld
         | Kind::CollectionGapHeld
         | Kind::StaffLogon
         | Kind::KnownProcess

@@ -77,7 +77,9 @@ All notable changes to kvakk are recorded here. The format follows
   non-zero value within 2 minutes of a platform update that kvakk already
   holds, or that arrives in the same post, is counted beside the digest's
   update line instead of warning: Defender sets it for itself while it
-  swaps platforms. Set anywhere else, it still warns.
+  swaps platforms. On a server, a set with no update yet is held 7
+  minutes for one that matches it to arrive in a later post, and warns
+  only if none does. Set anywhere else, it still warns. New kind 39.
 - Host names are DNS labels: up to 63 characters instead of 15, and a
   name starting or ending with a hyphen is now refused at startup, in the
   receiver's and the watcher's config alike.

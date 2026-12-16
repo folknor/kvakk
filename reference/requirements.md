@@ -154,7 +154,10 @@ Requirements, not design; how it's built is this project's business.
    collection-gap grace (10 minutes by default, 0 pages at once); one read
    again in time is listed in the digest as briefly unreadable, and one
    still unreadable at the end of the grace pages at critical
-   (`protocol.md`, "Collection gaps").
+   (`protocol.md`, "Collection gaps"). One warning is held back too:
+   Defender's network sensor flag on a server with no platform update to
+   explain it yet waits 7 minutes for one (point 13), and warns only if
+   none follows.
 3. **State rules** on each heartbeat: alert if real-time protection or
    behaviour monitoring is off, Tamper Protection is off on a host whose
    config requires it, signatures are older than the configured age (3
@@ -291,7 +294,10 @@ Requirements, not design; how it's built is this project's business.
     does on every platform update (a WinDefend rule written by anything
     else warns), and the network sensor flag Defender sets for itself
     within 2 minutes of a platform update kvakk already holds or receives
-    in the same post (the same flag set anywhere else warns).
+    in the same post, or, on a server, of one that arrives in a later
+    post while the flag is held, by 7 minutes after the first flag of its
+    hold arrived (`protocol.md`, "Security settings", has the rule; the
+    same flag set anywhere else warns).
     IPBan's other rules (its allow-list and its static deny list) warn on
     a property hash not stored before for that rule and are stored only,
     neither alerted nor summarised, on one already stored, a return to an

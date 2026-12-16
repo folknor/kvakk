@@ -44,6 +44,7 @@ src/
   defect.rs                                          # malformed-threat wording
   entropy.rs                                         # random identifiers from the kernel
   dedup.rs, deadman.rs, digest.rs                    # timeline decisions
+  lag.rs                                             # heartbeat versions and the digest's lag
   text.rs                                            # every word the owner reads
   publish.rs, subscribe.rs                           # ntfy delivery to the phone
   watcher.rs, watcher/                               # the watcher: probe, judge, state, mail, tuning

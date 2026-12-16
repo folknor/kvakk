@@ -266,6 +266,9 @@ struct Current {
     sent: Ticks,
     queue: u64,
     findings: Vec<StateFinding>,
+    /// What the same heartbeat's `version` reported, from its stored body,
+    /// so a digest compares the heartbeat whose state it shows.
+    versions: crate::lag::Versions,
 }
 
 /// A configured host as the writer needs it.
@@ -494,6 +497,7 @@ impl Index {
                                 .filter(|f| !f.rule().historical())
                                 .cloned()
                                 .collect(),
+                            versions: crate::lag::extract(&p.body),
                         };
                         self.current.insert(p.host.clone(), c);
                     }
@@ -1137,6 +1141,10 @@ impl Writer {
             return Some((self.clock)());
         }
         let mut digested = false;
+        // Set once a digest listing version lag was refused as too large:
+        // it is decided again without the lag, which is routine and must
+        // never cost the owner the daily proof the chain works.
+        let mut without_lag = false;
         loop {
             let arrival = (self.clock)();
             let due = self
@@ -1170,18 +1178,8 @@ impl Writer {
                     && !self.oversized_digest_slots.contains(&slot)
                 {
                     digested = true;
-                    let (digest, total) = self.digest(slot, skipped, arrival);
-                    let host_count = digest.hosts.len();
-                    // The store's journal lines are operator diagnostics, not
-                    // owner text, so they stay here rather than in text.rs.
-                    if skipped > 0 {
-                        crate::log::warning!(
-                            "store",
-                            "daily digest for {} has {skipped} earlier slots without a stored digest",
-                            crate::time::show(slot)
-                        );
-                    }
-                    reported = Some((slot, total, host_count));
+                    let (digest, report) = self.due_digest(slot, skipped, arrival, without_lag);
+                    reported = Some(report);
                     Record::Digest(digest)
                 } else {
                     return Some(arrival);
@@ -1195,7 +1193,7 @@ impl Writer {
                             );
                         }
                         // The 401 baseline moves only with a stored digest.
-                        if let Some((slot, total, host_count)) = reported {
+                        if let Some((slot, total, host_count, _)) = reported {
                             self.reported = (total, arrival);
                             self.health.set_digest_refused(false);
                             crate::log::info!(
@@ -1207,8 +1205,17 @@ impl Writer {
                         self.publish(&frame);
                     }
                     Err(error) => {
-                        let (slot, _, _) = reported?;
+                        let (slot, _, _, lagging) = reported?;
                         match error {
+                            CommitError::TooLarge if lagging => {
+                                crate::log::warning!(
+                                    "store",
+                                    "daily digest for {} is too large to store with version lag; deciding it again without",
+                                    crate::time::show(slot)
+                                );
+                                without_lag = true;
+                                digested = false;
+                            }
                             CommitError::TooLarge => {
                                 self.oversized_digest_slots.insert(slot);
                                 self.health.set_digest_refused(true);
@@ -1232,6 +1239,36 @@ impl Writer {
                 }
             }
         }
+    }
+
+    /// The digest settle commits for `slot`, without version lag if
+    /// `without_lag`, and what settle reports of it: the slot, the 401
+    /// total, the host count and whether it lists any lag.
+    fn due_digest(
+        &self,
+        slot: Ticks,
+        skipped: u32,
+        arrival: Ticks,
+        without_lag: bool,
+    ) -> (Digest, (Ticks, u64, usize, bool)) {
+        let (mut digest, total) = self.digest(slot, skipped, arrival);
+        if without_lag {
+            for h in &mut digest.hosts {
+                h.lag = crate::lag::Lag::default();
+            }
+        }
+        let lagging = digest.hosts.iter().any(|h| !h.lag.is_empty());
+        // The store's journal lines are operator diagnostics, not owner
+        // text, so they stay here rather than in text.rs.
+        if skipped > 0 {
+            crate::log::warning!(
+                "store",
+                "daily digest for {} has {skipped} earlier slots without a stored digest",
+                crate::time::show(slot)
+            );
+        }
+        let host_count = digest.hosts.len();
+        (digest, (slot, total, host_count, lagging))
     }
 
     /// The digest for `slot`, decided now, with the 401 total it was counted
@@ -1258,6 +1295,12 @@ impl Writer {
                 .index
                 .current_at(k, arrival)
                 .map(|c| c.findings.clone()),
+            // The same heartbeat's versions: compared, like the state, as
+            // the fleet stands when the digest is committed.
+            versions: self
+                .index
+                .current_at(k, arrival)
+                .map(|c| c.versions.clone()),
         });
         let total = self.unauthorized.total();
         let (before, since) = self.reported;
@@ -3042,6 +3085,94 @@ mod tests {
             r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":{rejected}}}"#,
             crate::time::rfc3339(sent)
         )
+    }
+
+    #[test]
+    fn the_digest_lists_versions_behind_the_fleet_from_current_heartbeats() {
+        let d = dir("ledger-version-lag");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let writer = |clock: &Arc<std::sync::atomic::AtomicI64>| {
+            let mut w = timed(&d, crate::timing::DEFAULT, clock);
+            w.hosts = ["qa", "qb"]
+                .into_iter()
+                .map(|k| {
+                    (
+                        k.to_owned(),
+                        HostView {
+                            name: k.to_ascii_uppercase(),
+                            defender: Defender::Absent,
+                            class: Class::Server,
+                        },
+                    )
+                })
+                .collect();
+            w
+        };
+        let mut w = writer(&clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        let beat = |w: &mut Writer, host: &str, id: &str, sent: Ticks, version: &str| {
+            let body = format!(
+                r#"{{"id":"{id}","host":"{host}","sent":"{}","sender":"s","queue":0,"rejected":0{version}}}"#,
+                crate::time::rfc3339(sent)
+            );
+            let p = prepared(Endpoint::Heartbeat, &body);
+            let answer = w.post(host.to_owned(), Endpoint::Heartbeat, body.into_bytes(), p);
+            assert!(matches!(answer, Answer::Stored { .. }), "{answer:?}");
+        };
+        let both = |r: &str, t: &str| {
+            format!(
+                r#","version":{{"reporter":{{"name":"kvakk-linux","version":"{r}"}},"tailscale":"{t}"}}"#
+            )
+        };
+        let now = noon();
+        beat(&mut w, "qa", "a1", now, &both("1.0.0", "1.78.0"));
+        beat(&mut w, "qb", "b1", now, &both("1.1", "1.76.1"));
+        // A fresh heartbeat sent earlier does not become current and
+        // changes nothing; one that does without a tailscale version
+        // withdraws only that.
+        beat(
+            &mut w,
+            "qb",
+            "b0",
+            now - TICKS_PER_MINUTE,
+            &both("0.1", "0.1"),
+        );
+        beat(
+            &mut w,
+            "qa",
+            "a2",
+            now + 1,
+            r#","version":{"reporter":{"name":"kvakk-linux","version":"1.0"}}"#,
+        );
+        let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
+        let check = |w: &Writer| {
+            let (digest, _) = w.digest(slot, 0, now + 2);
+            let lag = |k: &str| {
+                digest
+                    .hosts
+                    .iter()
+                    .find(|h| h.host == k)
+                    .expect("host")
+                    .lag
+                    .clone()
+            };
+            let behind = |own: &str, newest: &str| crate::lag::Behind {
+                own: own.to_owned(),
+                newest: newest.to_owned(),
+            };
+            assert_eq!(
+                lag("qa"),
+                crate::lag::Lag {
+                    reporter: Some(("kvakk-linux".to_owned(), behind("1.0", "1.1"))),
+                    tailscale: None,
+                }
+            );
+            assert!(lag("qb").is_empty());
+        };
+        check(&w);
+        drop(w);
+        // Replay rebuilds the same comparison from the stored bodies.
+        check(&writer(&clock));
     }
 
     #[test]

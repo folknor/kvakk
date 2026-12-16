@@ -15,7 +15,7 @@ All notable changes to kvakk are recorded here. The format follows
 - Heartbeat `pools` and `filesystems`: a pool not `ONLINE` alerts, and
   fill alerts once per level reached (warning, then critical) against the
   new optional `[storage]` table, until a current heartbeat shows it below
-  the warning level. `version` is stored and not yet read.
+  the warning level.
 - The reference Linux reporter in `reporters/linux/`: a ZED hook and a
   smartd hook that queue each event durably and send it at once, and a
   5-minute heartbeat with the host's pools and watched filesystems.
@@ -30,6 +30,12 @@ All notable changes to kvakk are recorded here. The format follows
   deadline from its last fresh heartbeat, and an open absence then pages
   at critical. New record tags 14 to 17; stores written before read as
   all servers.
+- Version lag in the digest: a heartbeat's optional `version` (the
+  reporter's name and version, the host's Tailscale version) is compared
+  across the hosts that are neither silent nor absent, and a host behind
+  the newest gets a "versions behind the fleet" line. Routine: it never
+  pages or breaks "all quiet". Heartbeats stored before are read again
+  from the store. New record tag 18.
 
 ### Changed
 

@@ -68,8 +68,8 @@ Triggers:
   `Get-MpComputerStatus`: real-time protection, behaviour monitoring,
   Tamper Protection, antivirus signature age, count of active threats
   (`Get-MpThreat`), plus the sender's queue length. Its version rides
-  the envelope's `sender` text; a heartbeat field for it is specified
-  under point 19, not built.
+  the envelope's `sender` text, never interpreted; the heartbeat's
+  `version` field is what the digest compares (point 19).
 
 Behaviour:
 
@@ -276,7 +276,7 @@ and the fill thresholds Linux storage is judged against the optional
 ## Specified extensions, not yet built
 
 Everything in this section is specified and not yet built, except what
-points 15, 17 and 18 say is built. Until a part is built, the points above and `protocol.md` outside its own "Specified
+points 15, 17, 18 and 19 say is built. Until a part is built, the points above and `protocol.md` outside its own "Specified
 extensions, not yet built" section describe what kvakk does; each part
 becomes binding when it lands, and this marker is then removed from it.
 Where a point below qualifies an earlier one (R1, R2, R3, R4, R5, R6 and
@@ -386,10 +386,12 @@ that report to it.
     from tailnet tags or the owner's devices (point 15) is specified, not
     built.
 
-19. **Versions.** A heartbeat may carry the reporter's version and the
-    host's Tailscale version. The digest lists hosts whose versions lag
-    the newest current in the fleet; a lag never pages and never denies
-    "all quiet".
+19. **Versions.** Built. A heartbeat may carry the reporter's version
+    and the host's Tailscale version. The digest lists hosts whose
+    current heartbeat reports a version below the newest among the
+    watched hosts that are neither silent nor long absent, compared when
+    it is committed (`protocol.md`, "Heartbeat additions"); a lag never
+    pages and never denies "all quiet".
 
 The watcher (point 9) needs no change: it stays a pinned server
 (`[[host]]` with its token and `defender = false`) posting to the public

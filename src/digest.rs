@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
+    lag::{self, Versions},
     record::What,
     record::{
         Clear, Detail, Frame, GapRow, HostDigest, Outcome, Principal, Record, StaffRow, Verdict,
@@ -66,6 +67,8 @@ pub(crate) struct Look {
     pub(crate) silent: bool,
     /// Its current heartbeat's findings, if one is current.
     pub(crate) state: Option<Vec<StateFinding>>,
+    /// What that current heartbeat's `version` reported, if one is current.
+    pub(crate) versions: Option<Versions>,
 }
 
 /// The due slot's window starts at most two days before an arrival.
@@ -375,16 +378,25 @@ impl Recent {
     /// Every host of the latest committed watch for a digest at `slot`,
     /// each once, in byte order of display name then key. Log clears are
     /// allocated in that order until [`CLEARS_TOTAL`] runs out. `look`
-    /// supplies what this history does not hold.
+    /// supplies what this history does not hold. Versions are compared
+    /// among the hosts that are not silent and have a current heartbeat.
     pub(crate) fn hosts(&self, slot: Ticks, look: impl Fn(&str) -> Look) -> Vec<HostDigest> {
         let mut watched: Vec<(Look, &str)> = self.watched().map(|k| (look(k), k)).collect();
         watched.sort_unstable_by(|(a, ka), (b, kb)| (&a.name, ka).cmp(&(&b.name, kb)));
+        let lags = lag::compare_fleet(
+            &watched
+                .iter()
+                .map(|(l, _)| (!l.silent, l.versions.as_ref()))
+                .collect::<Vec<_>>(),
+        );
         let mut room = CLEARS_TOTAL;
         watched
             .into_iter()
-            .map(|(l, k)| {
-                let host = self.host(k, slot, &l, room);
+            .zip(lags)
+            .map(|((l, k), lag)| {
+                let mut host = self.host(k, slot, &l, room);
                 room -= host.clears.len();
+                host.lag = lag;
                 host
             })
             .collect()
@@ -458,6 +470,7 @@ impl Recent {
                 })
                 .collect(),
             more_gaps: n(window.map_or(0, |w| w.more_gaps)),
+            lag: lag::Lag::default(),
         }
     }
 }
@@ -501,6 +514,7 @@ mod tests {
             class: Class::Server,
             silent: false,
             state: None,
+            versions: None,
         }
     }
 
@@ -882,6 +896,7 @@ mod tests {
                         updates: Vec::new(),
                         gaps: Vec::new(),
                         more_gaps: 0,
+                        lag: lag::Lag::default(),
                     }],
                 }),
                 dedup: Dedup::default(),

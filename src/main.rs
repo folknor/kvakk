@@ -40,6 +40,7 @@ mod history;
 mod ingest;
 mod journal;
 mod json;
+mod lag;
 mod ledger;
 mod linux;
 mod log;

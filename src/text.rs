@@ -1372,26 +1372,9 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
     }
     head.extend(client_counts(h));
     let mut lines = vec![head.join(" ")];
-    if !h.staff.is_empty() {
-        let rows: Vec<String> = h
-            .staff
-            .iter()
-            .map(|s| {
-                let mut parts = Vec::new();
-                if s.logons > 0 {
-                    parts.push(counted(u64::from(s.logons), "logon", "logons"));
-                }
-                if s.reconnects > 0 {
-                    parts.push(counted(u64::from(s.reconnects), "reconnect", "reconnects"));
-                }
-                format!("{} {}", named(&s.account), parts.join(", "))
-            })
-            .collect();
-        lines.push(format!("staff: {}", rows.join("; ")));
-    }
-    if let Some(line) = gaps_line(h) {
-        lines.push(line);
-    }
+    lines.extend(staff_line(h));
+    lines.extend(gaps_line(h));
+    lines.extend(lag_line(&h.lag));
     for c in &h.clears {
         let mut line = format!("log cleared ({}) received {}", c.id, time::show(c.arrival));
         for (label, v) in [
@@ -1456,6 +1439,43 @@ const fn opening_text(rule: StateRule) -> &'static str {
         StateRule::FilesystemFillCritical => "a filesystem at the critical fill level",
         _ => headline(rule),
     }
+}
+
+/// Each staff account's logons and reconnects, if any staff logged on.
+fn staff_line(h: &HostDigest) -> Option<String> {
+    if h.staff.is_empty() {
+        return None;
+    }
+    let rows: Vec<String> = h
+        .staff
+        .iter()
+        .map(|s| {
+            let mut parts = Vec::new();
+            if s.logons > 0 {
+                parts.push(counted(u64::from(s.logons), "logon", "logons"));
+            }
+            if s.reconnects > 0 {
+                parts.push(counted(u64::from(s.reconnects), "reconnect", "reconnects"));
+            }
+            format!("{} {}", named(&s.account), parts.join(", "))
+        })
+        .collect();
+    Some(format!("staff: {}", rows.join("; ")))
+}
+
+/// The versions a host's current heartbeat reported below the newest in
+/// the fleet (requirements, point 19), if any: routine, never breaking all
+/// quiet. Names and versions are shown whole: their grammar keeps them
+/// short and needing no escape.
+fn lag_line(lag: &crate::lag::Lag) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some((name, b)) = &lag.reporter {
+        parts.push(format!("reporter {name} {}, newest {}", b.own, b.newest));
+    }
+    if let Some(b) = &lag.tailscale {
+        parts.push(format!("Tailscale {}, newest {}", b.own, b.newest));
+    }
+    (!parts.is_empty()).then(|| format!("versions behind the fleet: {}", parts.join("; ")))
 }
 
 /// Channels read again within the collection-gap grace (kvakk#13), if
@@ -2201,6 +2221,7 @@ mod tests {
             updates: vec!["4.18.3.4-0".to_owned()],
             gaps: Vec::new(),
             more_gaps: 0,
+            lag: crate::lag::Lag::default(),
         };
         let name = |k: &str| k.to_ascii_uppercase();
         // Defender's own firewall rule rewrites go with the update line.
@@ -2269,10 +2290,30 @@ mod tests {
             updates: Vec::new(),
             gaps: Vec::new(),
             more_gaps: 0,
+            lag: crate::lag::Lag::default(),
         };
         let name = |k: &str| k.to_ascii_uppercase();
         let lines = host_lines(&h, 0, &name);
         assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // A version lag is its own line and stays quiet.
+        let behind = |own: &str, newest: &str| crate::lag::Behind {
+            own: own.to_owned(),
+            newest: newest.to_owned(),
+        };
+        let lagging = HostDigest {
+            lag: crate::lag::Lag {
+                reporter: Some(("kvakk-linux".to_owned(), behind("1.0.0", "1.1"))),
+                tailscale: Some(behind("1.76.1", "1.78.0")),
+            },
+            ..h.clone()
+        };
+        let lines = host_lines(&lagging, 0, &name);
+        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "versions behind the fleet: reporter kvakk-linux 1.0.0, newest 1.1; Tailscale 1.76.1, newest 1.78.0"
+        );
         quiet_clients_say_so(&h);
         // A platform update reads as its version, the routine changes
         // around it as one count.

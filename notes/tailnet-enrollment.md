@@ -45,18 +45,6 @@ tags that matches the owner (no owner class: owner-by-OS needs an
 untagged node) and a pinned server carrying both a server and a client
 tag (still alerts).
 
-### TE-4: client class rules
-
-The client rules, the long absence and the pinned class have landed.
-Residue: version lag in the digest (requirements point 19, protocol
-"Heartbeat additions"). Before building, settle with the owner or the
-spar what "as of its slot" means for a digest committed late (a stored
-version observation per fresh heartbeat and the fleet comparison stored
-on the digest, rather than a live cache read at commit), and whether
-fresh heartbeats stored before the change seed versions from their
-bodies. Each parsed component is compared on its own; a fresh heartbeat
-with an omitted or invalid component withdraws that component.
-
 ### TE-5: tailnet listener and WhoIs
 
 A second listener on the tailnet address, a client for tailscaled's local

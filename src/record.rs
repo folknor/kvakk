@@ -16,6 +16,7 @@
 
 use crate::{
     content::{Endpoint, EventFacts, Finding, Problem},
+    lag::{Behind, Lag},
     rules::{AlertKind, Class, Kind, StateFinding, StateRule},
     storage::Level,
     time::Ticks,
@@ -370,6 +371,10 @@ pub(crate) struct HostDigest {
     pub(crate) gaps: Vec<GapRow>,
     /// Holds resolved in the window on channels beyond those listed.
     pub(crate) more_gaps: u32,
+    /// How far the versions its current heartbeat reported lag the fleet
+    /// when the digest was decided. A digest with any is stored under
+    /// [`RecordTag::DigestVersions`].
+    pub(crate) lag: Lag,
 }
 
 /// One channel's brief collection gaps in a digest window.
@@ -641,34 +646,46 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// the [`RecordTag::DigestGaps`] layout, each host followed by its class
     /// code, its quieted kinds and its warning openings.
     DigestClasses = 17,
+    /// A digest listing a host whose versions lag the fleet: the
+    /// [`RecordTag::DigestClasses`] layout, each host followed by its
+    /// reporter lag (name, own, newest) and its Tailscale lag (own,
+    /// newest), each optional.
+    DigestVersions = 18,
 }
 }
 
 /// Which optional sections a stored digest's hosts carry, by its tag.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct DigestLayout {
     updates: bool,
     gaps: bool,
     classes: bool,
+    versions: bool,
 }
 
 impl DigestLayout {
-    /// The one layout `hosts` is stored under.
-    fn needed_for(self, hosts: &[HostDigest]) -> Self {
-        let classes = hosts
-            .iter()
-            .any(|h| h.class == Class::Client || !h.quieted.is_empty() || !h.openings.is_empty());
+    /// The one layout `hosts` is stored under. A decoded digest must have
+    /// been stored under exactly this, so every digest has one encoding.
+    fn needed_for(hosts: &[HostDigest]) -> Self {
+        let versions = hosts.iter().any(|h| !h.lag.is_empty());
+        let classes = versions
+            || hosts.iter().any(|h| {
+                h.class == Class::Client || !h.quieted.is_empty() || !h.openings.is_empty()
+            });
         let gaps = classes || hosts.iter().any(|h| !h.gaps.is_empty() || h.more_gaps > 0);
         let updates = gaps || hosts.iter().any(|h| !h.updates.is_empty());
         Self {
             updates,
             gaps,
             classes,
+            versions,
         }
     }
 
     const fn tag(self) -> RecordTag {
-        if self.classes {
+        if self.versions {
+            RecordTag::DigestVersions
+        } else if self.classes {
             RecordTag::DigestClasses
         } else if self.gaps {
             RecordTag::DigestGaps
@@ -773,7 +790,7 @@ impl Frame {
                 e.bytes(bytes);
             }
             Record::Digest(dg) => {
-                let layout = DigestLayout::default().needed_for(&dg.hosts);
+                let layout = DigestLayout::needed_for(&dg.hosts);
                 e.u8(layout.tag().code());
                 e.digest(dg, layout);
             }
@@ -954,12 +971,19 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         RecordTag::DigestGaps => Record::Digest(d.digest(DigestLayout {
             updates: true,
             gaps: true,
-            classes: false,
+            ..DigestLayout::default()
         })?),
         RecordTag::DigestClasses => Record::Digest(d.digest(DigestLayout {
             updates: true,
             gaps: true,
             classes: true,
+            versions: false,
+        })?),
+        RecordTag::DigestVersions => Record::Digest(d.digest(DigestLayout {
+            updates: true,
+            gaps: true,
+            classes: true,
+            versions: true,
         })?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
@@ -1457,6 +1481,7 @@ impl Enc {
             updates,
             gaps,
             classes,
+            versions,
         } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
@@ -1523,6 +1548,25 @@ impl Enc {
                 for (rule, n) in &h.openings {
                     self.u8(rule.code());
                     self.u32(*n);
+                }
+            }
+            if versions {
+                match &h.lag.reporter {
+                    Some((name, b)) => {
+                        self.u8(1);
+                        self.str(name);
+                        self.str(&b.own);
+                        self.str(&b.newest);
+                    }
+                    None => self.u8(0),
+                }
+                match &h.lag.tailscale {
+                    Some(b) => {
+                        self.u8(1);
+                        self.str(&b.own);
+                        self.str(&b.newest);
+                    }
+                    None => self.u8(0),
                 }
             }
         }
@@ -1692,11 +1736,12 @@ impl<'a> Dec<'a> {
             error: if errors { self.opt_str()? } else { None },
         })
     }
-    /// A digest; `updates` for [`RecordTag::DigestUpdates`], which must list
-    /// at least one update, and `gaps` for [`RecordTag::DigestGaps`], which
-    /// must list at least one gap, so every digest has one encoding.
-    /// [`RecordTag::DigestClasses`] carries both sections whether or not
-    /// either has rows, and must hold a client or a client count.
+    /// A digest stored under `layout`, which must be the one layout its
+    /// hosts need ([`DigestLayout::needed_for`]), so every digest has one
+    /// encoding: [`RecordTag::DigestUpdates`] lists an update,
+    /// [`RecordTag::DigestGaps`] a gap, [`RecordTag::DigestClasses`] a
+    /// client or a client count and [`RecordTag::DigestVersions`] a lag,
+    /// each carrying the earlier sections whether or not they have rows.
     fn digest(&mut self, layout: DigestLayout) -> Option<Digest> {
         let slot = self.i64()?;
         let skipped = self.u32()?;
@@ -1704,17 +1749,16 @@ impl<'a> Dec<'a> {
         let unauthorized_since = self.i64()?;
         let n = self.u32()?;
         let hosts: Vec<HostDigest> = (0..n)
-            .map(|_| self.host_digest(layout))
+            .map(|_| {
+                let mut h = self.host_digest(layout)?;
+                // The last section of each host.
+                if layout.versions {
+                    h.lag = self.lag()?;
+                }
+                Some(h)
+            })
             .collect::<Option<_>>()?;
-        if layout.classes {
-            if !layout.needed_for(&hosts).classes {
-                return None;
-            }
-        } else if layout.gaps {
-            if hosts.iter().all(|h| h.gaps.is_empty() && h.more_gaps == 0) {
-                return None;
-            }
-        } else if layout.updates && hosts.iter().all(|h| h.updates.is_empty()) {
+        if DigestLayout::needed_for(&hosts) != layout {
             return None;
         }
         Some(Digest {
@@ -1725,11 +1769,37 @@ impl<'a> Dec<'a> {
             hosts,
         })
     }
+    /// A host's version lag: each row present or not, and every row one
+    /// the comparison could have made.
+    fn lag(&mut self) -> Option<Lag> {
+        let reporter = match self.u8()? {
+            0 => None,
+            1 => Some((self.str()?, self.behind()?)),
+            _ => return None,
+        };
+        let tailscale = match self.u8()? {
+            0 => None,
+            1 => Some(self.behind()?),
+            _ => return None,
+        };
+        let lag = Lag {
+            reporter,
+            tailscale,
+        };
+        lag.valid().then_some(lag)
+    }
+    fn behind(&mut self) -> Option<Behind> {
+        Some(Behind {
+            own: self.str()?,
+            newest: self.str()?,
+        })
+    }
     fn host_digest(&mut self, layout: DigestLayout) -> Option<HostDigest> {
         let DigestLayout {
             updates,
             gaps,
             classes,
+            ..
         } = layout;
         let host = self.str()?;
         let last_fresh = self.opt_i64()?;
@@ -1805,6 +1875,7 @@ impl<'a> Dec<'a> {
             (Class::Server, Vec::new(), Vec::new())
         };
         Some(HostDigest {
+            lag: Lag::default(),
             class,
             quieted,
             openings,
@@ -1966,6 +2037,7 @@ mod tests {
             Record::Silence(_) => 5,
             Record::Summaries(_) => 6,
             Record::Identity(_) => 7,
+            Record::Digest(d) if d.hosts.iter().any(|h| !h.lag.is_empty()) => 18,
             Record::Digest(d)
                 if d.hosts.iter().any(|h| {
                     h.class == Class::Client || !h.quieted.is_empty() || !h.openings.is_empty()
@@ -2106,6 +2178,7 @@ mod tests {
             updates: Vec::new(),
             gaps,
             more_gaps,
+            lag: Lag::default(),
         };
         let row = GapRow {
             channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
@@ -2198,26 +2271,16 @@ mod tests {
                     updates: Vec::new(),
                     gaps: Vec::new(),
                     more_gaps: 0,
+                    lag: Lag::default(),
                 },
                 HostDigest {
-                    host: "srv002".to_owned(),
                     class: Class::Server,
-                    quieted: Vec::new(),
-                    openings: Vec::new(),
-                    last_fresh: None,
-                    silent: false,
-                    state: None,
-                    events: Vec::new(),
-                    clears: Vec::new(),
-                    more_clears: 0,
                     staff: vec![StaffRow {
                         account: "TESTDOMAIN02\\userb".to_owned(),
                         logons: 2,
                         reconnects: 5,
                     }],
-                    updates: Vec::new(),
-                    gaps: Vec::new(),
-                    more_gaps: 0,
+                    ..quiet_host("srv002")
                 },
             ],
         };
@@ -2380,6 +2443,7 @@ mod tests {
             updates: Vec::new(),
             gaps: Vec::new(),
             more_gaps: 0,
+            lag: Lag::default(),
         };
         // A client, or client counts on a host now a server: the class
         // layout, with empty updates and gaps.
@@ -2399,6 +2463,48 @@ mod tests {
                 hosts: vec![h],
             }));
         }
+    }
+
+    #[test]
+    fn a_lag_on_a_server_takes_the_versions_layout() {
+        let host = HostDigest {
+            class: Class::Server,
+            ..quiet_host("qa")
+        };
+        // Each component alone or both.
+        let behind = |own: &str, newest: &str| Behind {
+            own: own.to_owned(),
+            newest: newest.to_owned(),
+        };
+        for lag in [
+            Lag {
+                reporter: Some(("kvakk-linux".to_owned(), behind("1.0", "1.0.1"))),
+                tailscale: None,
+            },
+            Lag {
+                reporter: None,
+                tailscale: Some(behind("1.76.1", "1.78")),
+            },
+            Lag {
+                reporter: Some(("r".to_owned(), behind("1", "2"))),
+                tailscale: Some(behind("1.76.1", "1.78")),
+            },
+        ] {
+            round_trip(Record::Digest(Digest {
+                slot: 1,
+                skipped: 0,
+                unauthorized: 0,
+                unauthorized_since: 0,
+                hosts: vec![HostDigest {
+                    lag,
+                    ..host.clone()
+                }],
+            }));
+        }
+    }
+
+    #[test]
+    fn a_client_post_round_trips() {
         // A client's post: its quiet keys after the post, ended then opened.
         round_trip(Record::Post(Post {
             host: "qa".to_owned(),
@@ -2472,8 +2578,11 @@ mod tests {
                 RecordTag::Absence.code(),
                 RecordTag::ClientPost.code(),
                 RecordTag::DigestClasses.code(),
+                RecordTag::DigestVersions.code(),
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ]
         );
     }
 
@@ -2528,6 +2637,89 @@ mod tests {
             },
         ] {
             assert_eq!(Frame::decode(&post(bad)), None);
+        }
+    }
+
+    /// A client with nothing to report.
+    fn quiet_host(name: &str) -> HostDigest {
+        HostDigest {
+            host: name.to_owned(),
+            class: Class::Client,
+            quieted: Vec::new(),
+            openings: Vec::new(),
+            last_fresh: None,
+            silent: false,
+            state: None,
+            events: Vec::new(),
+            clears: Vec::new(),
+            more_clears: 0,
+            staff: Vec::new(),
+            updates: Vec::new(),
+            gaps: Vec::new(),
+            more_gaps: 0,
+            lag: Lag::default(),
+        }
+    }
+
+    #[test]
+    fn version_layouts_have_one_encoding_and_rows_are_checked() {
+        let digest = |lag: Lag| {
+            Frame {
+                seq: 1,
+                arrival: 1,
+                record: Record::Digest(Digest {
+                    slot: 1,
+                    skipped: 0,
+                    unauthorized: 0,
+                    unauthorized_since: 0,
+                    hosts: vec![HostDigest {
+                        lag,
+                        ..quiet_host("qa")
+                    }],
+                }),
+                dedup: Dedup::default(),
+            }
+            .encode(usize::MAX)
+            .expect("encodes")
+        };
+        // The versions layout with no lag does not decode, even with a
+        // client in it.
+        let bytes = digest(Lag::default());
+        assert_eq!(bytes[17], RecordTag::DigestClasses.code());
+        assert!(Frame::decode(&bytes).is_some());
+        let at = bytes.len() - 16;
+        let mut empty = bytes[..at].to_vec();
+        empty[17] = RecordTag::DigestVersions.code();
+        empty.extend_from_slice(&[0, 0]);
+        empty.extend_from_slice(&bytes[at..]);
+        assert_eq!(Frame::decode(&empty), None);
+        // A row not behind, or outside the grammar, does not decode.
+        let behind = |own: &str, newest: &str| Behind {
+            own: own.to_owned(),
+            newest: newest.to_owned(),
+        };
+        assert!(
+            Frame::decode(&digest(Lag {
+                reporter: None,
+                tailscale: Some(behind("1.2", "1.3")),
+            }))
+            .is_some()
+        );
+        for bad in [
+            Lag {
+                reporter: None,
+                tailscale: Some(behind("1.3", "1.3.0")),
+            },
+            Lag {
+                reporter: None,
+                tailscale: Some(behind("1.3-x", "1.4")),
+            },
+            Lag {
+                reporter: Some(("a b".to_owned(), behind("1", "2"))),
+                tailscale: None,
+            },
+        ] {
+            assert_eq!(Frame::decode(&digest(bad)), None);
         }
     }
 

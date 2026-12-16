@@ -1044,7 +1044,7 @@ mail rules below.
 | `defender.error` | string | Set when the cmdlets failed, in which case none of the other `defender` fields is present |
 | `pools` | array, optional | Linux reporters: one `{"name", "guid", "health", "used"}` per ZFS pool, strings non-empty: `health` as `zpool` reports it, `used` an integer 0 to 100 (percent of capacity); see "Linux storage" |
 | `filesystems` | array, optional | Linux reporters: one `{"mount", "used"}` per watched filesystem, `mount` non-empty, `used` as above |
-| `version` | object, optional | `reporter`: `{"name": <string>, "version": <string>}`; `tailscale`: string, the host's Tailscale version. Stored with the post; kvakk reads nothing from it yet (its use is under "Specified extensions, not yet built") |
+| `version` | object, optional | `reporter`: `{"name": <string>, "version": <string>}`; `tailscale`: string, the host's Tailscale version. Never a content problem; what kvakk compares is under "Heartbeat additions" |
 
 **Fresh.** A heartbeat is fresh when its content conforms, it is the first
 copy stored under its `id`, and its `sent` is within two minutes of its
@@ -1403,7 +1403,7 @@ and `sent` stay as they were. The queue is resent in order, oldest first.
 
 ## Specified extensions, not yet built
 
-Everything in this section is specified and not yet built; until a part
+Everything in this section not marked built is specified and not yet built; until a part
 is built, the sections above are the contract, and each part becomes
 binding when it lands, this marker then removed from it. The paths stay
 under `/v1/`. What the receiver does with it is `requirements.md` points
@@ -1503,14 +1503,32 @@ both. Forgetting a pinned node is a config error.
 
 ### Heartbeat additions
 
-The heartbeat's `version` ("`POST heartbeat`") is stored and not yet
-read. A fresh heartbeat without it withdraws what an earlier one
-reported. Versions are compared as dotted decimals, missing trailing components
-read as 0, each component at most 2^32 - 1; anything else is not
-compared. The digest lists, as of its slot, hosts whose latest fresh
-heartbeat reports a reporter version below the newest of that reporter
-name, or a Tailscale version below the newest, among watched hosts that
-are neither silent nor long absent. `sender` stays never interpreted.
+Built. The heartbeat's `version` ("`POST heartbeat`") is read from the
+heartbeat that becomes current, the one whose state the digest shows; a
+fresh heartbeat that does not become current changes nothing. Its two
+components are taken apart, and one that is missing or does not follow
+the grammar is withdrawn without touching the other:
+
+- `reporter` counts only if `name` is 1 to 64 ASCII letters, digits,
+  dots, underscores and hyphens and `version` is a version;
+- `tailscale` counts only if it is a version.
+
+A version is a dotted decimal of at most 64 bytes: one or more
+components of ASCII digits, each at most 2^32 - 1, missing trailing
+components read as 0 (`1.4` equals `1.4.0`). Anything else, `1.4-beta`
+or `v1.4` included, is never a content problem and is not compared.
+
+When a digest is committed, kvakk compares the watched hosts that are
+neither silent nor long absent and have a current heartbeat: as with the
+state it shows, the fleet as it stands at commit, so a digest committed
+late (after downtime, settled under the new watch's classes, or while
+the store refused it for space) compares what kvakk holds then. A host
+whose reporter version is below the newest of that reporter name, or
+whose Tailscale version is below the newest, gets a line naming each
+with the newest; the line never pages and never breaks "all quiet". A
+digest that would be too large to store with these lines is decided
+again without them, and kvakk logs that. `sender` stays never
+interpreted.
 
 ### Silence by class
 

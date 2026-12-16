@@ -331,8 +331,16 @@ counts for its window across a class change. A digest that names a
 client or holds such a count is stored in a layout of its own; every
 other digest keeps its earlier layout byte for byte.
 
-Specified, not built (`requirements.md` points 16 and 19): the digest
-will name class rises and list hosts whose versions lag the fleet.
+A host whose current heartbeat reports a reporter or Tailscale version
+below the newest in the fleet gets a "versions behind the fleet" line
+naming each with the newest (`protocol.md`, "Heartbeat additions"). It
+is compared when the digest is committed, like the state shown, and
+does not break "all quiet". A digest listing one is stored in a layout
+of its own; one that would be too large to store with these lines is
+decided again without them.
+
+Specified, not built (`requirements.md` point 16): the digest will name
+class rises.
 
 Seeing the digest arrive is the owner's proof that the whole chain works;
 kvakk's health cannot vouch for the phone.

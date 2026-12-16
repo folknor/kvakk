@@ -240,6 +240,7 @@ pub(crate) enum Disposition {
 }
 
 impl Kind {
+    /// Part of the stored kind code: changing it requires a new code.
     pub(crate) const fn disposition(self) -> Disposition {
         match self {
             Self::LogonExcluded | Self::IpBanRewrite | Self::CollectionGapHeld => {
@@ -672,6 +673,8 @@ crate::record::stored_codes! {
     }
 }
 
+// A stored rule code fixes its severity and key shape, including whether
+// it is historical or names a resource. Use a new code for a new meaning.
 impl StateRule {
     /// A report of something past rather than of a condition: it alerts
     /// once per R5 window, keyed apart from whether its heartbeat became
@@ -1243,7 +1246,7 @@ fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
 }
 
 /// A new event's R5 key, from its stored facts.
-fn event_what(e: &EventFacts, kind: AlertKind) -> What {
+pub(crate) fn event_what(e: &EventFacts, kind: AlertKind) -> What {
     What::Event {
         kind,
         channel: e.channel.clone(),

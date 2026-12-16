@@ -140,6 +140,9 @@ The store writes and reads one payload format, named by the version byte
 `record.rs` writes first in every payload. Every stored tag namespace
 reserves code 0. On startup a complete frame with any other format byte makes kvakk refuse to start and report the
 frame's file offset. Replay uses the dedup decisions stored in each frame.
+Each frame must have one mark per distinct R5 key determined by its
+record. The subject, stored verdicts and findings, and their code
+semantics determine those keys. Replay retains the stored window deadlines and classification.
 A keyed alert appears only when its frame opened that key's window, and
 only the first occurrence of the key in the frame appears.
 

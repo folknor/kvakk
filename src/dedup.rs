@@ -732,7 +732,8 @@ impl Windows {
         cleared: &BTreeSet<Vec<u8>>,
     ) -> Result<(), ReplayError> {
         let at = frame.arrival;
-        let mut marked = BTreeSet::new();
+        let expected = frame.record.mark_keys();
+        let mut remaining: BTreeSet<_> = expected.iter().map(key_bytes).collect();
         for (i, m) in frame.dedup.marks.iter().enumerate() {
             let bytes = key_bytes(&m.key);
             // Recovery evidence and a finding of the same rule contradict.
@@ -751,11 +752,11 @@ impl Windows {
                     "dedup mark on a held gap",
                 ));
             }
-            if !marked.insert(bytes.to_vec()) {
+            if !remaining.remove(bytes) {
                 return Err(ReplayError::for_frame(
                     frame,
                     Some(At::Mark(i)),
-                    "duplicate dedup mark",
+                    "unexpected or duplicate dedup mark",
                 ));
             }
             let previous = delta.get(self, bytes).map(|(_, open)| *open);
@@ -794,6 +795,9 @@ impl Windows {
             delta
                 .edits
                 .insert(bytes.to_vec(), Some((m.key.clone(), open)));
+        }
+        if !remaining.is_empty() {
+            return Err(ReplayError::for_frame(frame, None, "missing dedup mark"));
         }
         Ok(())
     }
@@ -1049,9 +1053,63 @@ mod tests {
         f
     }
 
+    fn heartbeat(dedup: &Dedup) -> Record {
+        use crate::{
+            record::Post,
+            rules::{StateFinding, StateRule},
+        };
+        let findings = dedup
+            .marks
+            .iter()
+            .map(|m| match m.key.what() {
+                What::State {
+                    rule: StateRule::RealtimeOff,
+                    ..
+                } => StateFinding::RealtimeOff,
+                What::State {
+                    rule: StateRule::BehaviorOff,
+                    ..
+                } => StateFinding::BehaviorOff,
+                What::State {
+                    rule: StateRule::TamperOff,
+                    ..
+                } => StateFinding::TamperOff,
+                What::State {
+                    rule: StateRule::Threats,
+                    ..
+                } => StateFinding::Threats(1),
+                other => panic!("unexpected test key: {other:?}"),
+            })
+            .collect();
+        Record::Post(Post {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Heartbeat,
+            digest: [0; 32],
+            outcome: Outcome::Accepted {
+                id: "a".to_owned(),
+                reused: false,
+                findings: vec![],
+                detail: Detail::Heartbeat {
+                    fresh: true,
+                    sent: 0,
+                    back: false,
+                    current: !dedup
+                        .marks
+                        .iter()
+                        .any(|m| matches!(m.key.what(), What::State { live: false, .. })),
+                    queue: None,
+                    findings,
+                },
+            },
+            body: vec![],
+            client: None,
+            enrolled: None,
+        })
+    }
+
     fn post(w: &mut Windows, at: Ticks, keys: &[Key], closing: &[Key]) -> Dedup {
         let d = w.decide(keys, closing, at);
-        commit(w, at, Record::Watch(Vec::new()), d.clone());
+        commit(w, at, heartbeat(&d), d.clone());
         d
     }
 
@@ -1099,7 +1157,7 @@ mod tests {
         let mut replay = Windows::default();
         let k = key(1);
         let d = live.decide(std::slice::from_ref(&k), &[], 0);
-        let first = commit(&mut live, 0, Record::Watch(Vec::new()), d);
+        let first = commit(&mut live, 0, heartbeat(&d), d);
         replay.apply(&first).expect("opening replays");
 
         let last_inside = commit(
@@ -1136,7 +1194,7 @@ mod tests {
             }],
             ..Dedup::default()
         };
-        commit(&mut w, Ticks::MIN, Record::Watch(Vec::new()), dedup);
+        commit(&mut w, Ticks::MIN, heartbeat(&dedup), dedup);
         let d = post(&mut w, Ticks::MAX, &[k], &[]);
         assert_eq!(d.marks[0].opened, None);
         assert_eq!(d.marks[0].counted, 1);
@@ -1357,11 +1415,12 @@ mod tests {
             };
             let keys = pick(5);
             let closing = pick(3);
+            let dedup = w.decide(&keys, &closing, at);
             let f = Frame {
                 seq: step,
                 arrival: at,
-                record: Record::Watch(Vec::new()),
-                dedup: w.decide(&keys, &closing, at),
+                record: heartbeat(&dedup),
+                dedup,
             };
             w.apply(&f).expect("decisions pass");
         }
@@ -1382,7 +1441,7 @@ mod tests {
         let frame = |dedup| Frame {
             seq: 1,
             arrival: M,
-            record: Record::Watch(Vec::new()),
+            record: heartbeat(&dedup),
             dedup,
         };
         assert!(w.apply(&frame(both)).is_err());
@@ -1390,6 +1449,27 @@ mod tests {
         d.cleared.push(d.cleared[0].clone());
         assert!(w.apply(&frame(d)).is_err());
         assert!((w.open.clone(), w.episodes.clone()) == before);
+    }
+
+    #[test]
+    fn replay_requires_exactly_the_records_keys() {
+        let who = Principal::Host("qa".to_owned());
+        let expected = Key::new(who.clone(), What::PathRefused);
+        let w = Windows::default();
+        let mut frame = Frame {
+            seq: 1,
+            arrival: 0,
+            record: Record::PathRefused(who, None),
+            dedup: w.decide(&[expected], &[], 0),
+        };
+        assert!(w.transition(&frame).is_ok());
+        frame.dedup.marks[0].key = Key::new(Principal::Host("other".to_owned()), What::PathRefused);
+        assert!(matches!(w.transition(&frame), Err(e) if e.at == Some(At::Mark(0))));
+        frame.dedup.marks.clear();
+        assert!(matches!(w.transition(&frame), Err(e) if e.reason == "missing dedup mark"));
+        frame.record = Record::Watch(Vec::new());
+        frame.dedup = w.decide(&[key(1)], &[], 0);
+        assert!(matches!(w.transition(&frame), Err(e) if e.at == Some(At::Mark(0))));
     }
 
     #[test]

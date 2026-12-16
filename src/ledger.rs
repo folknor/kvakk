@@ -1926,10 +1926,7 @@ impl Writer {
             record,
             dedup: Dedup::default(),
         };
-        let keys: Vec<Key> = rules::occurrences(&frame)
-            .into_iter()
-            .filter_map(|a| a.key)
-            .collect();
+        let keys = frame.record.mark_keys();
         frame.dedup = self.index.windows.decide(&keys, closing, arrival);
         self.index
             .windows

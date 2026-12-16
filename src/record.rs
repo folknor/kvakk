@@ -655,6 +655,87 @@ pub(crate) struct Quiet {
     pub(crate) opened: Vec<What>,
 }
 
+impl Record {
+    /// The R5 keys encoded by this record, in occurrence order, including
+    /// repeats. Uses the stored verdicts, class and finding codes.
+    pub(crate) fn mark_keys(&self) -> Vec<Key> {
+        match self {
+            Self::PathRefused(who, _) => vec![Key::new(who.clone(), What::PathRefused)],
+            Self::HostRefused {
+                host,
+                endpoint,
+                claimed,
+            } => vec![Key::new(
+                Principal::Host(host.clone()),
+                What::HostRefused {
+                    endpoint: *endpoint,
+                    claim: claimed.as_ref().map(|c| c.digest),
+                },
+            )],
+            Self::PeerRefused { peer, why, .. } => {
+                let what = if *why == PeerRefusal::Unclassed {
+                    What::Unclassed
+                } else {
+                    What::PeerRefused
+                };
+                vec![Key::new(peer.clone(), what)]
+            }
+            Self::Observed(o) if o.effect == Effect::DropNone => {
+                vec![Key::new(Principal::Node(o.node.clone()), What::Unclassed)]
+            }
+            Self::GapPages(pages) => pages.iter().map(|p| p.key.clone()).collect(),
+            Self::Post(p) => p.mark_keys(),
+            Self::Observed(_)
+            | Self::Watch(_)
+            | Self::Summaries(_)
+            | Self::Identity(_)
+            | Self::Digest(_)
+            | Self::Silence(_) => Vec::new(),
+        }
+    }
+}
+
+impl Post {
+    fn mark_keys(&self) -> Vec<Key> {
+        let Outcome::Accepted {
+            findings, detail, ..
+        } = &self.outcome
+        else {
+            return Vec::new();
+        };
+        let key = |what| Key::new(Principal::Host(self.host.clone()), what);
+        let mut keys: Vec<_> = findings
+            .iter()
+            .map(|f| {
+                key(What::Content {
+                    endpoint: self.endpoint,
+                    problem: f.problem,
+                })
+            })
+            .collect();
+        match detail {
+            Detail::Heartbeat {
+                findings, current, ..
+            } => {
+                keys.extend(findings.iter().filter_map(|f| {
+                    let rule = f.rule();
+                    (!crate::rules::quieted(self.class(), rule.severity()))
+                        .then(|| key(f.what(*current && !rule.historical())))
+                }));
+            }
+            Detail::Events(verdicts) => {
+                keys.extend(verdicts.iter().filter_map(|v| {
+                    let Verdict::New(e) = v else { return None };
+                    let kind = AlertKind::new(e.kind)?;
+                    (!crate::rules::quieted(self.class(), kind.severity()))
+                        .then(|| key(crate::rules::event_what(e, kind)))
+                }));
+            }
+        }
+        keys
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// Step 6 refused the envelope; answered 400 and alerted.

@@ -95,7 +95,7 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// whole, so this guards against a stalled proxy connection, not a slow sender.
 const HEADER_READ: Duration = Duration::from_secs(30);
 
-/// The listener's two deadlines. Production serves with
+/// The listener's deadlines and bind retry interval. Production serves with
 /// [`Timing::PRODUCTION`], the values the assertions above check; tests on
 /// real sockets pass short ones, since paused tokio time would fire them
 /// while socket I/O is merely pending.
@@ -103,12 +103,14 @@ const HEADER_READ: Duration = Duration::from_secs(30);
 struct Timing {
     drain: Duration,
     header_read: Duration,
+    bind_retry: Duration,
 }
 
 impl Timing {
     const PRODUCTION: Self = Self {
         drain: DRAIN,
         header_read: HEADER_READ,
+        bind_retry: BIND_RETRY,
     };
 }
 
@@ -339,7 +341,7 @@ async fn serve_tailnet(
                         "ingress",
                         "tailnet listener {} not bound after {count} tries, {why}; retrying every {}s (latest error: {error})",
                         t.listen,
-                        BIND_RETRY.as_secs()
+                        timing.bind_retry.as_secs()
                     );
                 }
             }
@@ -347,7 +349,7 @@ async fn serve_tailnet(
         tokio::select! {
             biased;
             () = shutdown::stopped(&mut stop) => return true,
-            () = tokio::time::sleep(BIND_RETRY) => {}
+            () = tokio::time::sleep(timing.bind_retry) => {}
         }
     };
     t.health.bound(true);
@@ -705,7 +707,7 @@ mod tests {
         let address = listeners[0].local_addr().expect("address");
         let timing = Timing {
             drain,
-            header_read: HEADER_READ,
+            ..Timing::PRODUCTION
         };
         let serving = tokio::spawn(async move {
             let unauthorized = Unauthorized::default();
@@ -760,7 +762,7 @@ mod tests {
         let failing = log::Throttle::new(LOG_EVERY);
         let timing = Timing {
             drain: Duration::from_secs(1),
-            header_read: HEADER_READ,
+            ..Timing::PRODUCTION
         };
         let serving = serve_tailnet(t, ingest, stop.subscribe(), &failing, &drops, timing);
         tokio::pin!(serving);
@@ -773,6 +775,335 @@ mod tests {
         stop.send_replace(true);
         let clean = tokio::time::timeout(Duration::from_secs(5), serving).await;
         assert!(matches!(clean, Ok(true)), "the stop did not end it cleanly");
+    }
+
+    struct TailnetFixture {
+        ingest: Arc<Ingest>,
+        health: Arc<tailnet::Health>,
+        stop: watch::Sender<bool>,
+        whois: tokio::net::UnixListener,
+        writer: tokio::task::JoinHandle<()>,
+        store: std::path::PathBuf,
+    }
+
+    impl TailnetFixture {
+        async fn new(name: &str) -> Self {
+            use crate::{
+                auth::Auth,
+                ingest::{
+                    Shared, Tailnet,
+                    tests::{ntfy_token, token},
+                },
+                journal::Journal,
+                ledger::{Index, Links, StoreHealth, Writer},
+                publish::Outbox,
+            };
+            let dir = crate::journal::tests::dir(name);
+            let socket = dir.join("whois.sock");
+            let whois = tokio::net::UnixListener::bind(&socket).expect("bind WhoIs");
+            let path = dir.join("config.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[tailnet]\nlisten = \"100.64.0.1:8443\"\nsocket = \"{}\"\n\
+                 [[host]]\nname = \"h0\"\nnode = \"nTest1\"\ndefender = false\ntoken = \"{}\"\n\
+                 [ntfy]\ntoken = \"{}\"\n",
+                    socket.display(),
+                    token(0),
+                    ntfy_token()
+                ),
+            )
+            .expect("write config");
+            let Ok(crate::config::Mode::Receiver(config)) = crate::config::Mode::load(&path) else {
+                panic!("expected receiver");
+            };
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (stop, stopping) = watch::channel(false);
+            let health = Arc::new(tailnet::Health::new());
+            let store = dir.join("store");
+            let links = Links {
+                health: Arc::new(StoreHealth::default()),
+                outbox: Arc::new(Outbox::default()),
+                unauthorized: Arc::new(Unauthorized::default()),
+            };
+            let ingest = Arc::new(Ingest::new(
+                Auth::new(&config),
+                Shared {
+                    unauthorized: Arc::clone(&links.unauthorized),
+                    writer: tx.clone(),
+                    health: Arc::clone(&links.health),
+                    outbox: Arc::clone(&links.outbox),
+                    stop: stopping,
+                    rules: crate::site::SiteRules::default(),
+                    tailnet: Some(Tailnet {
+                        config: config.tailnet().expect("tailnet").clone(),
+                        pins: [(
+                            "nTest1".to_owned(),
+                            ("h0".to_owned(), crate::rules::Class::Server),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        health: Arc::clone(&health),
+                        failing: log::Throttle::new(LOG_EVERY),
+                    }),
+                },
+            ));
+            let writer = Writer::new(
+                Journal::open(&store, |_| Ok(())).expect("open store"),
+                Index::new(config.timing(), config.storage()),
+                links,
+                crate::host_views(&config),
+                Default::default(),
+            );
+            let writer = tokio::task::spawn_blocking(move || writer.run(rx));
+            let (done, started) = tokio::sync::oneshot::channel();
+            tx.send(Command::Start { done })
+                .await
+                .expect("start writer");
+            started.await.expect("writer answer").expect("start");
+            Self {
+                ingest,
+                health,
+                stop,
+                whois,
+                writer,
+                store,
+            }
+        }
+
+        fn serve(&self, listen: SocketAddr, bind_retry: Duration) -> tokio::task::JoinHandle<bool> {
+            let health = Arc::clone(&self.health);
+            let ingest = Arc::clone(&self.ingest);
+            let stop = self.stop.subscribe();
+            tokio::spawn(async move {
+                serve_tailnet(
+                    TailnetListener { listen, health },
+                    ingest,
+                    stop,
+                    &log::Throttle::new(LOG_EVERY),
+                    &Arc::new(DropCounts::default()),
+                    Timing {
+                        bind_retry,
+                        ..Timing::PRODUCTION
+                    },
+                )
+                .await
+            })
+        }
+
+        async fn finish(self, tail: tokio::task::JoinHandle<bool>) -> Vec<crate::record::Frame> {
+            self.stop.send_replace(true);
+            assert!(tail.await.expect("tailnet task"));
+            drop(self.ingest);
+            self.writer.await.expect("writer task");
+            let mut frames = Vec::new();
+            crate::journal::Journal::open(&self.store, |frame| {
+                frames.push(frame);
+                Ok(())
+            })
+            .expect("reopen store");
+            frames
+        }
+    }
+
+    async fn test_socket() -> TcpListener {
+        TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind")
+    }
+
+    async fn wait_for_unbound(health: &tailnet::Health, unbound: bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while health
+                .problems()
+                .contains(&crate::contract::health_problem::TAILNET_UNBOUND)
+                != unbound
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("tailnet bind health did not change");
+    }
+
+    async fn whois_request(listener: &tokio::net::UnixListener) -> tokio::net::UnixStream {
+        use tokio::io::AsyncReadExt as _;
+        let (mut socket, _) = listener.accept().await.expect("accept WhoIs");
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.expect("read WhoIs"));
+        }
+        assert!(request.starts_with(b"GET /localapi/v0/whois?addr=127.0.0.1%3A"));
+        socket
+    }
+
+    async fn answer_whois(listener: &tokio::net::UnixListener) {
+        use tokio::io::AsyncWriteExt as _;
+        let mut socket = whois_request(listener).await;
+        let body = r#"{"Node":{"StableID":"nTest1","Addresses":["127.0.0.1/32"]}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket
+            .write_all(response.as_bytes())
+            .await
+            .expect("answer WhoIs");
+    }
+
+    async fn send_heartbeat(
+        address: SocketAddr,
+        public: bool,
+        body: &str,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let auth = if public {
+            format!(
+                "Authorization: Bearer {}\r\n",
+                crate::ingest::tests::token(0)
+            )
+        } else {
+            String::new()
+        };
+        let request = format!(
+            "POST /v1/heartbeat HTTP/1.1\r\nHost: kvakk\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write post");
+        stream
+    }
+
+    async fn heartbeat(address: SocketAddr, body: &str) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut stream = send_heartbeat(address, false, body).await;
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read answer");
+        response
+    }
+
+    fn heartbeat_body() -> String {
+        format!(
+            r#"{{"host":"h0","id":"a","sent":"{}","sender":"test","queue":0,"rejected":0}}"#,
+            crate::time::rfc3339(crate::time::now())
+        )
+    }
+
+    #[tokio::test]
+    async fn tailnet_serves_after_a_failed_bind() {
+        let fixture = TailnetFixture::new("server-tailnet-rebind").await;
+        let occupied = test_socket().await;
+        let address = occupied.local_addr().expect("address");
+        // Start healthy so the test can observe the failed bind before
+        // making the address available.
+        fixture.health.bound(true);
+        let tail = fixture.serve(address, Duration::from_millis(20));
+        wait_for_unbound(&fixture.health, true).await;
+        assert_eq!(
+            fixture.health.problems(),
+            [crate::contract::health_problem::TAILNET_UNBOUND]
+        );
+        assert!(!tail.is_finished());
+        drop(occupied);
+        wait_for_unbound(&fixture.health, false).await;
+        let body = heartbeat_body();
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(heartbeat(address, &body), answer_whois(&fixture.whois))
+        })
+        .await
+        .expect("rebound request");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(fixture.health.problems().is_empty());
+        drop(fixture.finish(tail).await);
+    }
+
+    #[tokio::test]
+    async fn retry_on_tailnet_returns_the_public_answer_and_stores_one_post() {
+        let fixture = TailnetFixture::new("server-tailnet-retry").await;
+        let socket = test_socket().await;
+        let address = socket.local_addr().expect("address");
+        drop(socket);
+        let tail = fixture.serve(address, BIND_RETRY);
+        wait_for_unbound(&fixture.health, false).await;
+        let (public, serving) =
+            start(Arc::clone(&fixture.ingest), fixture.stop.subscribe(), DRAIN).await;
+        let body = heartbeat_body();
+        let second = tokio::time::timeout(Duration::from_secs(2), async {
+            // Wait for the first answer to start, then close the client
+            // without consuming it. The post is durable before the answer.
+            let client = send_heartbeat(public, true, &body).await;
+            let mut first_byte = [0];
+            assert_eq!(client.peek(&mut first_byte).await.expect("public reply"), 1);
+            assert_eq!(first_byte, [b'H']);
+            drop(client);
+            let (second, ()) =
+                tokio::join!(heartbeat(address, &body), answer_whois(&fixture.whois));
+            second
+        })
+        .await
+        .expect("both requests");
+        assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+        let (_, payload) = second.split_once("\r\n\r\n").expect("HTTP body");
+        let json: serde_json::Value = serde_json::from_str(payload).expect("heartbeat answer");
+        assert_eq!(json["id"], "a");
+        assert_eq!(json["ok"], true);
+        fixture.stop.send_replace(true);
+        assert!(serving.await.expect("public task").expect("public serve"));
+        let frames = fixture.finish(tail).await;
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(f.record, crate::record::Record::Post(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn tailnet_whois_stall_answers_503_and_degrades_health() {
+        use tokio::io::AsyncWriteExt as _;
+        let fixture = TailnetFixture::new("server-tailnet-stall").await;
+        let socket = test_socket().await;
+        let address = socket.local_addr().expect("address");
+        drop(socket);
+        let tail = fixture.serve(address, BIND_RETRY);
+        wait_for_unbound(&fixture.health, false).await;
+        let body = heartbeat_body();
+        let stalled = async {
+            let mut socket = whois_request(&fixture.whois).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .expect("partial WhoIs answer");
+            // Keep the answer open until the server sends its 503.
+            socket
+        };
+        let (answer, socket) =
+            tokio::time::timeout(tailnet::LOOKUP + Duration::from_secs(2), async {
+                tokio::join!(heartbeat(address, &body), stalled)
+            })
+            .await
+            .expect("lookup exceeded its budget");
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        assert_eq!(
+            fixture.health.problems(),
+            [crate::contract::health_problem::TAILNET_LOOKUP]
+        );
+        drop(socket);
+        let frames = fixture.finish(tail).await;
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f.record, crate::record::Record::Post(_)))
+        );
     }
 
     /// Stop closes the listeners at once; a request in flight is still

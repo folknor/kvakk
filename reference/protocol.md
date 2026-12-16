@@ -1678,5 +1678,5 @@ settling. If the watch then cannot be stored, the escalation stands: a
 start with the same config stores the watch without a second page, and
 a start with the host back as a client stores the watch again so the
 episode reads as an absence once more. The absence alert reads "absent:"
-with its age in days; the digest marks a client `client.` and an open
-absence `ABSENT.` where a server's silence reads `SILENT.`.
+with its age in days; the digest marks a client `client` and an open
+absence `ABSENT` where a server's silence reads `SILENT`.

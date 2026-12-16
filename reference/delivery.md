@@ -77,9 +77,14 @@ when they see the stop, and process exit closes any still open.
 
 Every committed record that alerts becomes one or more messages. Its alerts
 are grouped by the host they are about, in the order they first appear,
-and cut into messages of at most eight; a message's priority is its worst
-alert's (critical 5 with `rotating_light`, warning 4 with `warning`,
-"back" 3 with `white_check_mark`). A logon (`protocol.md`, "Logons") is
+and cut into messages of at most eight; a message's tag is its worst
+alert's (critical `rotating_light`, warning `warning`, "back"
+`white_check_mark`) and its priority the highest of its alerts' own:
+critical 5, warning 4, notice and "back" 3, and an R5 summary one below
+the alert it counts repeats of (a critical's summary 4), since it adds a
+count to an alert the owner has already seen. Priority is rendering, not
+stored, so replay and `--history` give older summaries the same priority.
+A logon (`protocol.md`, "Logons") is
 the exception: each is a message of its own at priority 3 with `key`,
 never grouped, so every logon is a notification; each counts against the
 retention's message limit like any other. Which alerts share a message is
@@ -253,8 +258,13 @@ Committing the changed watch discards recent digest history for removed
 hosts. A host added back starts with empty digest history.
 
 The digest is one or more messages per watched host (the host's summary,
-then its log clears, eight lines to a message) and one for kvakk itself,
-all at priority 3 with `calendar`:
+then its log clears, eight lines to a message, the host's summary
+counting as one) and one for kvakk itself,
+all at priority 3 with `calendar`. Digest lines read like alert lines: one
+fact per line, a fragment with no full stop, and no host name, which the
+title carries. The host's summary holds several facts in that one line's
+place, so how a digest splits into messages, and so their ids, never depends on its
+wording; replay and `--history` show stored digests in this form.
 
 - per host: its last fresh heartbeat, whether it is silent, the state its
   current heartbeat showed, and the new events of an alerting or counted
@@ -327,13 +337,13 @@ digest, and the next slot's digest counts the refused one as missed. The
 clear lists are capped, but nothing caps the number of hosts, so only a
 very large fleet, configured or enrolled, could reach this.
 
-A client (`requirements.md` point 17) reads `client.` after its name.
+A client (`requirements.md` point 17) reads `client` first.
 Its events of alerting kinds that the client filter counted are listed
 apart, per kind ("counted on a client"), and the warning state rules its
 current heartbeats opened, per rule and once per opening ("warnings
 opened on a client"); neither breaks "all quiet", which a client reads
-by the same rule as a server. A client long absent reads `ABSENT.`
-instead of `SILENT.` and never reads "all quiet". Each host keeps both
+by the same rule as a server. A client long absent reads `ABSENT`
+instead of `SILENT` and never reads "all quiet". Each host keeps both
 counts for its window across a class change. A digest that names a
 client or holds such a count is stored in a layout of its own; every
 other digest keeps its earlier layout byte for byte.
@@ -347,7 +357,7 @@ of its own; one that would be too large to store with these lines is
 decided again without them.
 
 A host whose class rose in the window (`requirements.md` point 16) reads
-"class rose (N times), now server." It does not break "all quiet". A
+"class rose (N times), now server". It does not break "all quiet". A
 digest naming one is stored in a layout of its own.
 
 Seeing the digest arrive is the owner's proof that the whole chain works;

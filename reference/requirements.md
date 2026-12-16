@@ -204,7 +204,8 @@ Requirements, not design; how it's built is this project's business.
 5. **Dedup and rate limiting**: one alert per (host, event ID, threat)
    within a window (configured, an hour by default), with a count; a
    storm (e.g. a scanner tripping ASR hundreds of times) becomes one alert
-   plus a summary. The summary gives the count and stored window length.
+   plus a summary. The summary gives the count and stored window length,
+   and pages one priority below the alert it follows.
    After a clock rollback, a counted repeat can have a timestamp earlier
    than the opening alert. Logons (point 11)
    are the exception: every one notifies (on a client each is counted

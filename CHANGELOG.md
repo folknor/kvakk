@@ -82,6 +82,11 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- An R5 summary pages one ntfy priority below the alert it counts
+  repeats of: a critical's summary is priority 4, no longer 5.
+- Digest lines read like alert lines: one fact per line, no full stops,
+  and no host name ahead of the host's summary, since the title names it.
+  Stored digests replay in the new form under their old ids.
 - Defender setting `NIS\Consumers\IPS\DisableBmNetworkSensor` to a
   non-zero value within 2 minutes of a platform update that kvakk already
   holds, or that arrives in the same post, is counted beside the digest's

@@ -202,6 +202,15 @@ enum Kind: u8, inventory KINDS {
     /// owner hears: a page at critical once the grace ends, or a digest line
     /// if the channel was read again in time.
     CollectionGapHeld = 37,
+    /// A Defender 5007 setting `NIS\Consumers\IPS\DisableBmNetworkSensor`
+    /// to a non-zero number ([`crate::settings::update_flag`]) within two
+    /// minutes, by the sender's event times, of a platform update
+    /// ([`Kind::DefenderPlatformUpdate`]) on the same host that the store
+    /// already holds or the same post carries (kvakk#15): Defender's own
+    /// flag while it swaps platforms. Decided by the ledger at commit,
+    /// never by the rules; counted, never alerted. Without that update it
+    /// stays [`Kind::DefenderChanged`].
+    DefenderUpdateFlag = 38,
 }
 }
 
@@ -250,6 +259,7 @@ impl Kind {
             | Self::DefenderFirewallRule
             | Self::DefenderBookkeeping
             | Self::DefenderPlatformUpdate
+            | Self::DefenderUpdateFlag
             | Self::WindowsSessionRule
             | Self::StaffLogon
             | Self::KnownProcess

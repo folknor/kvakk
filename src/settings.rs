@@ -513,6 +513,35 @@ pub(crate) fn defender_change(fields: Fields<'_>) -> Change {
     }
 }
 
+/// The one value Defender sets for itself while it swaps platforms
+/// (kvakk#15): `NIS\Consumers\IPS\DisableBmNetworkSensor`, relative to
+/// [`DEFENDER_ROOT`]. It turns the network inspection behaviour sensor
+/// off, so it is never housekeeping by its key alone: only a set close to
+/// a platform update the store holds is counted ([`update_flag`]).
+const UPDATE_FLAG: &str = "NIS\\Consumers\\IPS\\DisableBmNetworkSensor";
+
+/// Whether a 5007's `Old Value` and `New Value` set [`UPDATE_FLAG`] to a
+/// non-zero number: the new side by its full key below [`DEFENDER_ROOT`],
+/// the old side empty, the same key, or its `Default\` form. Any other
+/// transition (a policy key, another value on the old side, a clear, data
+/// that is not a number) is judged as every 5007 is. Whether the set is
+/// counted is the ledger's decision, from the platform updates the store
+/// holds; this says only that the event is such a set.
+pub(crate) fn update_flag(old: &str, new: &str) -> bool {
+    let (Some((old, _)), Some((Side::Pair(key, data), _))) =
+        (classified_side(old), classified_side(new))
+    else {
+        return false;
+    };
+    let named =
+        relative(key).is_some_and(|(rel, full)| full && rel.eq_ignore_ascii_case(UPDATE_FLAG));
+    let before = match old {
+        Side::Empty => true,
+        Side::Pair(k, _) => matches!(form(k, key), Form::Same | Form::OldDefault),
+    };
+    named && before && numbers::registry_number(data).is_some_and(|n| n != 0)
+}
+
 /// A housekeeping change, `rel` the value relative to [`DEFENDER_ROOT`].
 /// Its threat is the full key in lower case and the new data, or
 /// `removed <key>`, like any 5007's, so the store reads the same either
@@ -1035,6 +1064,41 @@ mod tests {
         // Under the policy root it is not Defender's own value.
         let policy = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Features\\EcsConfigs\\MpDisableEngineControlledResolveVid";
         assert!(!is("", &format!("{policy} = 0x1")));
+    }
+
+    #[test]
+    fn the_network_sensor_flag_set_as_the_hosts_write_it() {
+        const WD: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender";
+        let k = format!("{WD}\\NIS\\Consumers\\IPS\\DisableBmNetworkSensor");
+        let default = "Default\\NIS\\Consumers\\IPS\\DisableBmNetworkSensor";
+        let set = format!("{k} = 0x1");
+        // As captured: an old `Default\` side, the new by its full key.
+        assert!(update_flag(&format!("{default} = 0x0"), &set));
+        assert!(update_flag("", &set));
+        assert!(update_flag(&format!("{k} = 0x0"), &set));
+        assert!(update_flag(
+            "",
+            &format!("{} = 0x1", k.to_ascii_lowercase())
+        ));
+        // Judged on its own it is an ordinary warning, never bookkeeping.
+        assert!(matches!(
+            judge(&format!("{default} = 0x0"), &set),
+            Change::Changed(_)
+        ));
+        // A clear, a zero, a `Default\` new side, a policy key, another old
+        // value or data that is no number is not the set.
+        assert!(!update_flag(&set, ""));
+        assert!(!update_flag(&set, &format!("{default} = 0x0")));
+        assert!(!update_flag("", &format!("{k} = 0x0")));
+        assert!(!update_flag("", &format!("{default} = 0x1")));
+        let policy = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\NIS\\Consumers\\IPS\\DisableBmNetworkSensor";
+        assert!(!update_flag("", &format!("{policy} = 0x1")));
+        assert!(!update_flag(&format!("{WD}\\NIS\\Other = 0x0"), &set));
+        assert!(!update_flag("", &format!("{k} = on")));
+        assert!(!update_flag(
+            "",
+            &format!("{WD}\\NIS\\Consumers\\IPS\\Other = 0x1")
+        ));
     }
 
     #[test]

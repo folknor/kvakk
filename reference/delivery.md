@@ -272,8 +272,9 @@ all at priority 3 with `calendar`:
   account by its config entry, in byte order, with its logons and its
   session reconnects counted apart. A host whose Defender installed a new
   platform reads "Defender updated to" and each version once, instead of
-  a count of platform updates, followed by the count of Defender's own
-  firewall rule rewrites in the window, which are otherwise counted like
+  a count of platform updates, followed by the counts of Defender's own
+  firewall rule rewrites and of the network sensor flags it set while
+  updating in the window, which are otherwise counted like
   any routine kind (`protocol.md`, "Security settings"). A host whose
   sender reported a channel unreadable and showed it read again within
   the collection-gap grace gets a "briefly unreadable" line naming each

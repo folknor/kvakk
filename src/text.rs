@@ -587,6 +587,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::LinuxUnrecognised => "unrecognised Linux events",
         Kind::DefenderFirewallRule => "firewall rule rewrites by Defender",
         Kind::CollectionGapHeld => "unreadable channel reports held",
+        Kind::DefenderUpdateFlag => "network sensor flags set by Defender while updating",
     }
 }
 
@@ -630,6 +631,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::LinuxUnrecognised => "unrecognised Linux event",
         Kind::DefenderFirewallRule => "firewall rule rewrite by Defender",
         Kind::CollectionGapHeld => "unreadable channel report held",
+        Kind::DefenderUpdateFlag => "network sensor flag set by Defender while updating",
     }
 }
 
@@ -698,6 +700,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
         | Kind::DefenderFirewallRule
+        | Kind::DefenderUpdateFlag
         | Kind::CollectionGapHeld
         | Kind::StaffLogon
         | Kind::KnownProcess
@@ -1130,6 +1133,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
         | Kind::DefenderFirewallRule
+        | Kind::DefenderUpdateFlag
         | Kind::CollectionGapHeld
         | Kind::StaffLogon
         | Kind::KnownProcess
@@ -1441,28 +1445,38 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
     // A platform update is named by its version rather than counted; the
     // routine changes around it stay one count.
     // Defender's own firewall rule rewrites go with the update line
-    // (kvakk#13), as a count for the window, not claimed for a version.
+    // (kvakk#13), as a count for the window, not claimed for a version, and
+    // so does the network sensor flag Defender sets while updating
+    // (kvakk#15).
     let versioned = !h.updates.is_empty();
+    let beside_update = |k: Kind| {
+        matches!(
+            k,
+            Kind::DefenderPlatformUpdate | Kind::DefenderFirewallRule | Kind::DefenderUpdateFlag
+        )
+    };
     if versioned {
         let versions: Vec<String> = h.updates.iter().map(String::as_str).map(plain).collect();
-        let rewrites = h
+        let extras: Vec<String> = h
             .events
             .iter()
-            .find(|(k, _)| *k == Kind::DefenderFirewallRule)
-            .map_or_else(String::new, |(k, n)| {
-                format!(", and {}", counted(u64::from(*n), label_one(*k), label(*k)))
-            });
+            .filter(|(k, _)| matches!(k, Kind::DefenderFirewallRule | Kind::DefenderUpdateFlag))
+            .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
+            .collect();
+        let extras = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(", and {}", extras.join(", "))
+        };
         head.push(format!(
-            "Defender updated to {}{rewrites}.",
+            "Defender updated to {}{extras}.",
             versions.join(", ")
         ));
     }
     let parts: Vec<String> = h
         .events
         .iter()
-        .filter(|(k, _)| {
-            !(versioned && matches!(k, Kind::DefenderPlatformUpdate | Kind::DefenderFirewallRule))
-        })
+        .filter(|(k, _)| !(versioned && beside_update(*k)))
         .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
         .collect();
     if !parts.is_empty() {
@@ -2365,6 +2379,25 @@ mod tests {
         assert!(
             lines[0].contains(
                 "Defender updated to 4.18.3.4-0, and 4 firewall rule rewrites by Defender."
+            ),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("received"), "{lines:?}");
+        // So does the network sensor flag Defender sets while updating.
+        let flagged = HostDigest {
+            events: vec![
+                (Kind::DefenderPlatformUpdate, 1),
+                (Kind::DefenderFirewallRule, 4),
+                (Kind::DefenderUpdateFlag, 1),
+            ],
+            ..h.clone()
+        };
+        let lines = host_lines(&flagged, 0, &name);
+        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        assert!(
+            lines[0].contains(
+                "Defender updated to 4.18.3.4-0, and 4 firewall rule rewrites by Defender, \
+                 1 network sensor flag set by Defender while updating."
             ),
             "{lines:?}"
         );

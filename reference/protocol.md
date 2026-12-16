@@ -1418,8 +1418,11 @@ Linux reporter owes, beyond "The answers" and "Resending":
   mounted at its mount point now is left out of `filesystems` (its
   directory would report the filesystem beneath), and `pools` is left out
   when `zpool` could not be asked. Either ends nothing at kvakk.
-- **Plain HTTP** only to a loopback address; every other base URL is
-  HTTPS.
+- **Transport.** The token route uses HTTPS, with plain HTTP allowed
+  to a numeric loopback address. For the tailnet route, set
+  `tailnet = true` in the reporter's TOML and use the listener's plain
+  HTTP base URL without `/v1/`. The reporter adds the API paths itself.
+  See "A sender on the tailnet" for naming and authentication.
 
 ## Log-cleared events
 
@@ -1549,6 +1552,23 @@ binding stays, so its name stays reserved to it. Listed no longer, its
 next new stored post enrolls it again under that name ("enrolled
 again"), unless a pin has taken the name since; an exact retry of a post
 it stored before is answered as one and enrolls nothing.
+
+**A sender on the tailnet.** A reporter that posts here sends no
+`Authorization`, connects directly (never through a proxy, which would
+be the peer kvakk looks up) and names in `host` its pinned name, or, for
+a node no `[[host]]` pins, the name it enrolls under. The reference
+Windows and Linux reporters accept an explicit `host` for a pin. With
+no explicit host, they derive the first label of their own
+`Self.DNSName` in `tailscale status --json`, ASCII-lowercased and
+checked against the host-name grammar. They retain the latest candidate
+in `tailnet-host.json` and use it when the CLI supplies no usable name.
+A stored answer confirms the name carried by that post, so a rename in
+the tailnet then changes neither side. Posts it queued under a name the
+node was renamed away from before any post was stored are refused here
+(the name was never bound) and hold up its queue; the owner pins the
+node under that name, or removes those posts from the queue, their
+events then undelivered. Before it ever learns a name it captures
+nothing.
 
 **Class at each post.** The node's class is worked out from its pin,
 tags and owner on every request (`requirements.md` point 15) and stored

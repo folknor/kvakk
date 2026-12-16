@@ -12,7 +12,8 @@ runs the same script against kvakk itself.
 
 Before any case: pwsh at PWSH must be exactly PWSH_VERSION and
 PSScriptAnalyzer exactly ANALYZER_VERSION; every PowerShell file must parse
-and pass the analyzer with PSScriptAnalyzerSettings.psd1. A missing tool
+and pass the analyzer with PSScriptAnalyzerSettings.psd1, and strace must
+be able to kill a process at an unlink (the split-kill case). A missing tool
 fails, never skips. Scratch files live under .test-scratch/ at the
 repository root. Prints "windows reporter tests ok" as its last line when
 everything passed.
@@ -39,7 +40,9 @@ PWSH = "/opt/microsoft/powershell/7/pwsh"
 PWSH_VERSION = "7.6.11"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-REPORTER_VERSION = "3.4.0"
+REPORTER_VERSION = "3.5.0"
+STRACE = "strace"
+KILLED = (-9, 128 + 9)    # strace dies by its tracee's SIGKILL, or exits with it
 
 DEFENDER = "Microsoft-Windows-Windows Defender/Operational"
 SYSMON = "Microsoft-Windows-Sysmon/Operational"
@@ -94,8 +97,8 @@ def refused(status):
 
 class Receiver:
     """Answers each request with `answer(endpoint, body)`: (status, bytes),
-    (status, bytes, content_length), "drop" (close with no answer) or
-    "stall" (headers, then nothing)."""
+    (status, bytes, content_length), ("chunked", status, bytes, complete),
+    "drop" (close with no answer) or "stall" (headers, then nothing)."""
 
     def __init__(self):
         self.requests = []
@@ -111,6 +114,22 @@ class Receiver:
                     outer.requests.append((endpoint, data, self.headers.get("Authorization")))
                 a = outer.answer(endpoint, json.loads(data))
                 if a == "drop":
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.close_connection = True
+                    return
+                if isinstance(a, tuple) and a[0] == "chunked":
+                    # HTTP/1.1 chunked framing: the answer in one chunk,
+                    # then the closing zero chunk only if `complete`.
+                    _, status, answer, complete = a
+                    self.protocol_version = "HTTP/1.1"
+                    self.send_response(status)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"%x\r\n" % len(answer) + answer + b"\r\n")
+                    if complete:
+                        self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.close_connection = True
                     return
@@ -200,7 +219,9 @@ class Base(unittest.TestCase):
         self.scenario["channels"][channel] = {"records": recs}
         self.save()
 
-    def tailscale(self, output, code=0):
+    def tailscale(self, output, code=0, status=None):
+        """The stand-in CLI: `version` prints `output`, `status` prints
+        `status` (exit 1 when None)."""
         path = os.path.join(self.files, "Tailscale", "tailscale.exe")
         if output is None:
             if os.path.exists(path):
@@ -208,9 +229,16 @@ class Base(unittest.TestCase):
             return
         with open(path + ".out", "w") as f:
             f.write(output)
+        with open(path + ".status", "w") as f:
+            f.write("" if status is None else status)
+        status_code = 1 if status is None else 0
         with open(path, "w") as f:
-            f.write(f"#!/bin/sh\ncat '{path}.out'\nexit {code}\n")
+            f.write(f"#!/bin/sh\nif [ \"$1\" = status ]; then cat '{path}.status'; exit {status_code}; fi\n"
+                    f"cat '{path}.out'\nexit {code}\n")
         os.chmod(path, 0o755)
+
+    def tailnet_name(self, dns_name):
+        self.tailscale("1.80.3\n", status=json.dumps({"Self": {"DNSName": dns_name}}))
 
     def env(self):
         return {"PATH": os.environ.get("PATH", ""), "HOME": self.root,
@@ -367,6 +395,15 @@ class Answers(Base):
             status, data = stored(e, b["id"])
             return status, data, len(data) + 10
         self.kept_then_resent(short)
+
+    def test_chunked_answer_missing_its_last_chunk(self):
+        self.kept_then_resent(lambda e, b: ("chunked", *stored(e, b["id"]), False))
+
+    def test_complete_chunked_answer_is_stored(self):
+        self.rx.answer = lambda e, b: ("chunked", *stored(e, b["id"]), True)
+        self.run_sender()
+        self.assertEqual(len(self.rx.requests), 1)
+        self.assertEqual(self.queued(), [])
 
     def test_answers_that_are_not_kvakks(self):
         for answer in ((200, b"<html>proxy</html>"), (502, b""), (401, b""),
@@ -571,8 +608,8 @@ class Sysmon(Base):
 
 
 class Queue(Base):
-    def queue_post(self, n_events, name_no=1):
-        post = {"id": f"post-{uuid.uuid4().hex}", "host": "server-01", "sent": rtime(0),
+    def queue_post(self, n_events, name_no=1, host="server-01"):
+        post = {"id": f"post-{uuid.uuid4().hex}", "host": host, "sent": rtime(0),
                 "sender": "test", "events": [{"n": i} for i in range(n_events)]}
         path = os.path.join(self.state, "queue", f"{name_no:012d}-events-{post['id']}.json")
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -595,6 +632,61 @@ class Queue(Base):
         self.assertEqual(sorted(set(sent)), [0, 1, 2], "[3, 4] was refused")
         self.assertEqual(self.queued(), [])
         self.assertEqual(len(self.rejected()), 1)
+
+    def test_split_halves_keep_the_parent_host(self):
+        post = self.queue_post(4, host="old-name")
+        self.rx.answer = lambda e, b: refused(413) if b["id"] == post["id"] else stored(e, b["id"])
+        self.run_sender("events")
+        self.run_sender("events")
+        halves = [b for b in self.rx.bodies("events") if b["id"] != post["id"]]
+        self.assertEqual([b["host"] for b in halves], ["old-name", "old-name"])
+        self.assertEqual(self.queued(), [])
+
+    def test_kill_between_split_writes_and_removing_the_original(self):
+        """Killed at the original's unlink, before it runs: the original and
+        both halves stay queued. The contract lets the next pass split it
+        again; every event arrives, repeats included."""
+        post = self.queue_post(4)
+        name = self.queued()[0]
+        original = os.path.join(self.state, "queue", name)
+        with open(original, "rb") as f:
+            original_bytes = f.read()
+        accepted = []
+
+        def answer(e, b):
+            if b["id"] == post["id"]:
+                return refused(413)
+            accepted.append(b)
+            return stored(e, b["id"])
+        self.rx.answer = answer
+        cmd = [STRACE, "-f", "-qq", "-o", os.devnull, "-P", original, "-e", "trace=unlink,unlinkat",
+               "-e", "inject=unlink,unlinkat:signal=KILL",
+               PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        r = subprocess.run(cmd, env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=180, check=False)
+        self.assertIn(r.returncode, KILLED, f"killed at the unlink; {r.stderr!r} {self.log()!r}")
+        queued = self.queued()
+        self.assertEqual(len(queued), 3, "original and both halves")
+        self.assertIn(name, queued)
+        with open(original, "rb") as f:
+            self.assertEqual(f.read(), original_bytes)
+        halves = []
+        for n in queued:
+            if n != name:
+                with open(os.path.join(self.state, "queue", n)) as f:
+                    halves.append(json.load(f))
+        self.assertNotIn(post["id"], [h["id"] for h in halves])
+        self.assertEqual(len({h["id"] for h in halves}), 2)
+        self.assertEqual(halves[0]["events"] + halves[1]["events"], post["events"])
+        self.assertEqual(accepted, [])
+        # The next pass sends the original again, splits it again and sends
+        # the two halves it found; the two new ones wait for the pass after.
+        self.run_sender("events")
+        self.assertEqual(len(self.queued()), 2)
+        self.run_sender("events")
+        self.assertEqual(self.queued(), [])
+        delivered = [x for b in accepted for x in b["events"]]
+        self.assertEqual(sorted(delivered, key=lambda x: x["n"]), sorted(post["events"] * 2, key=lambda x: x["n"]))
 
     def test_overlapping_drains_split_once(self):
         post = self.queue_post(4)
@@ -650,6 +742,116 @@ class Queue(Base):
             self.assertGreater(time.monotonic() - started, 30)
         self.assertIn("capture.lock held by another run", self.log())
         self.assertNotIn("run failed", self.log())
+
+
+class Tailnet(Base):
+    """The tailnet route: no Authorization, no token, plain HTTP, and the
+    host from config.json or else the node's own tailnet name."""
+
+    def setUp(self):
+        super().setUp()
+        os.remove(os.path.join(self.state, "token"))
+
+    def name_file(self):
+        try:
+            with open(os.path.join(self.state, "tailnet-host.json")) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+
+    def run_sender(self, mode="periodic", code=0):
+        self.before = len(self.rx.requests)
+        return super().run_sender(mode, code)
+
+    def fresh(self):
+        """The last run's fresh heartbeat: its first request, ahead of the
+        queued posts it drains."""
+        return json.loads(self.rx.requests[self.before][1])
+
+    def test_configured_host_posts_without_a_token(self):
+        self.config(tailnet=True)
+        self.run_sender()
+        (endpoint, data, auth), = self.rx.requests
+        self.assertEqual((endpoint, auth, json.loads(data)["host"]), ("heartbeat", None, "server-01"))
+        self.assertIsNone(self.name_file(), "a configured host never touches the automatic name")
+
+    def test_unpinned_node_sends_its_first_label_and_keeps_it_once_stored(self):
+        self.config(tailnet=True, host=None)
+        self.tailnet_name("Win-Node-7.tail-abc.ts.net.")
+        self.rx.answer = lambda e, b: (503, b"")
+        self.run_sender()
+        self.assertEqual(self.fresh()["host"],"win-node-7")
+        self.assertEqual(self.name_file(), {"name": "win-node-7", "confirmed": False})
+        # Unconfirmed: a rename is followed; a CLI that cannot answer falls
+        # back to the kept candidate.
+        self.tailnet_name("renamed.tail-abc.ts.net.")
+        self.run_sender()
+        self.assertEqual(self.fresh()["host"],"renamed")
+        self.tailscale("1.80.3\n")
+        self.run_sender()
+        self.assertEqual(self.fresh()["host"],"renamed")
+        # The first stored post confirms the name it carried.
+        self.rx.answer = lambda e, b: stored(e, b["id"]) if b["host"] == "win-node-7" else (403, b"")
+        self.tailnet_name("win-node-7.tail-abc.ts.net.")
+        self.run_sender()
+        self.assertEqual(self.name_file(), {"name": "win-node-7", "confirmed": True})
+        # Confirmed: a later rename in the tailnet changes nothing.
+        self.tailnet_name("other.tail-abc.ts.net.")
+        self.run_sender()
+        self.assertEqual(self.fresh()["host"],"win-node-7")
+        self.assertTrue(all(a is None for _, _, a in self.rx.requests))
+
+    def test_no_usable_name_fails_the_run_and_sends_nothing(self):
+        self.config(tailnet=True, host=None)
+        for dns in ("", "-bad.tail-abc.ts.net.", "under_score.ts.net.", "a" * 64 + ".ts.net."):
+            self.tailnet_name(dns)
+            self.run_sender(code=1)
+        self.tailscale(None)
+        self.run_sender(code=1)
+        self.assertEqual((self.rx.requests, self.queued()), ([], []))
+        self.assertIn("no tailnet name", self.log())
+
+    def test_tailnet_needs_plain_http_and_a_boolean(self):
+        self.config(tailnet=True, url="https://127.0.0.1:1/v1/")
+        self.run_sender(code=1)
+        self.config(tailnet="yes")
+        self.run_sender(code=1)
+        self.assertEqual(self.rx.requests, [])
+
+
+class OperatorContract(unittest.TestCase):
+    """What the operator's deploy reads from these files, as it reads it."""
+
+    def test_version_line(self):
+        import re
+        with open(SENDER, encoding="utf-8") as f:
+            lines = [x for x in f.read().splitlines() if re.match(r"^\$ReporterVersion = '[0-9.]+'", x)]
+        self.assertEqual(lines, [f"$ReporterVersion = '{REPORTER_VERSION}'"])
+
+    def test_subscription_shape(self):
+        import xml.dom.minidom
+        with open(os.path.join(HERE, "subscription.xml"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("<!DOCTYPE", text)
+        doc = xml.dom.minidom.parseString(text)
+        root = doc.documentElement
+        self.assertEqual((root.tagName, root.attributes.length, root.namespaceURI), ("QueryList", 0, None))
+        kids = [n for n in root.childNodes if n.nodeType == n.ELEMENT_NODE]
+        self.assertEqual([k.tagName for k in kids], ["Query"])
+        query = kids[0]
+        self.assertEqual(dict(query.attributes.items()), {"Id": "0"})
+        selects = [n for n in query.childNodes if n.nodeType == n.ELEMENT_NODE]
+        self.assertTrue(selects)
+        with open(os.path.join(HERE, "config.example.json"), encoding="utf-8") as f:
+            channels = set(json.load(f)["channels"])
+        for s in selects:
+            self.assertEqual(s.tagName, "Select")
+            self.assertEqual(list(s.attributes.keys()), ["Path"])
+            self.assertTrue(all(c.nodeType == c.TEXT_NODE for c in s.childNodes), "plain query text")
+            self.assertIn(s.getAttribute("Path"), channels, "a channel the config reads")
+        for n in doc.getElementsByTagName("*"):
+            self.assertIsNone(n.namespaceURI)
+            self.assertNotIn(":", n.tagName)
 
 
 class Subscription(unittest.TestCase):
@@ -738,7 +940,30 @@ def preflight():
     if r.returncode != 0 or not lines or not lines[-1].startswith("preflight ok"):
         print(r.stdout + r.stderr)
         return False
-    return True
+    return strace_kills()
+
+
+def strace_kills():
+    """The split-kill case kills the sender at an unlink through strace's
+    signal injection: strace must be on PATH and able to do it here."""
+    root = os.path.join(ROOT, ".test-scratch", f"windows-strace-{uuid.uuid4().hex}")
+    os.makedirs(root)
+    try:
+        victim = os.path.join(root, "victim")
+        open(victim, "w").close()
+        try:
+            r = subprocess.run([STRACE, "-f", "-qq", "-o", os.devnull, "-P", victim, "-e", "trace=unlink,unlinkat",
+                                "-e", "inject=unlink,unlinkat:signal=KILL", "rm", "-f", victim],
+                               capture_output=True, text=True, timeout=60, check=False)
+        except FileNotFoundError:
+            print("strace not found: the split-kill case needs it on PATH")
+            return False
+        if r.returncode not in KILLED or not os.path.exists(victim):
+            print(f"strace cannot kill at an unlink here: exit {r.returncode} {r.stderr}")
+            return False
+        return True
+    finally:
+        shutil.rmtree(root)
 
 
 if __name__ == "__main__":

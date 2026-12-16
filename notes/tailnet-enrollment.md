@@ -35,9 +35,10 @@ Rules for the IDs:
 ### TE-7: Windows sender into the repo
 
 Built: `reporters/windows/` holds the scrubbed sender (kvakk-sender
-3.4.0), its trigger query and an example config; its tests run in
-`brokkr check`, and `scripts/session.py local` runs it against kvakk.
-What remains is below.
+3.5.0, with the tailnet route), its trigger query and an example config;
+its tests run in `brokkr check`, the split-kill and missing-last-chunk
+cases included, and `scripts/session.py local` runs it against kvakk.
+Only the Windows acceptance run remains.
 
 #### Decided by the owner
 
@@ -85,17 +86,16 @@ What remains is below.
   on Server 2019, MoveFileEx replacing a file a reader holds open, lock
   contention (error 32), the HTTP fault cases, and how much
   PowerShellCore log a day of heartbeats writes.
-- Not in the gate: a kill between split writes and the original's
-  removal, and an answer missing its last chunk (chunked encoding).
-- The tailnet route: the sender always sends a bearer token, so it cannot
-  post to the tailnet listener, which refuses Authorization. For that it
-  would need a tokenless mode over plain HTTP to a tailnet address, and,
-  for a node no `[[host]]` pins, `host` set to the first label of its
-  tailnet name, lowercased: the name it enrolls under.
+  The acceptance run should also cover the tailnet route (3.5.0): a real
+  `tailscale status --json` on Windows, a post with no token reaching
+  the listener, and enrollment under the first label.
 - Sender text for the owner to forward: 3.4.0 adds the heartbeat
   `version` (reporter name and version, Tailscale as a plain dotted
   decimal, left out when absent); id 2 on every failed pass and `read`
-  were already in 3.3.0.
+  were already in 3.3.0. 3.5.0 adds `"tailnet": true` (tokenless plain
+  HTTP to the tailnet listener, the name from the tailnet unless `host`
+  is set, kept in tailnet-host.json once confirmed), and a split's
+  halves keep their parent's host.
 
 Each slice keeps `reference/` in step and says what reporters must
 change.

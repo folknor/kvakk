@@ -364,8 +364,11 @@ A Linux host reports through the reference reporter in `reporters/linux/`
 `-m <nomailer> -M exec`), and a heartbeat every 5 minutes from
 `kvakk-linux-heartbeat.timer` carrying the host's ZFS pools and the
 filesystems listed in its config. The module's docstring gives the config
-and what each piece needs; configure the host in kvakk with
-`defender = false`. Its tests run in `brokkr check` against a test
+and what each piece needs. A token host or pinned Linux node uses
+`defender = false` in kvakk's config. For tailnet posting, set
+`tailnet = true` and an HTTP base URL for the tailnet listener. Set
+`host` for a pin or omit it for automatic naming and enrollment.
+Its tests run in `brokkr check` against a test
 receiver, and `scripts/session.py local` runs the hooks against kvakk
 itself.
 

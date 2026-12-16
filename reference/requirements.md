@@ -66,8 +66,27 @@ against a test receiver. Only the Windows-only commands are stood in for
 (`reporters/windows/stub/`): Get-WinEvent with raw event XML, and
 Get-CimInstance with Defender's `MSFT_MpComputerStatus` and
 `MSFT_MpThreat`, in the sender's Defender child process too. HTTP, JSON,
-the queue, the state file and the locks are the script's own.
-`scripts/session.py local` runs it against kvakk itself.
+the queue, the state file and the locks are the script's own. A crash
+between a split's writes and the original's removal is a real kill at
+that unlink through strace's signal injection, so the gate also needs
+strace and fails without it. `scripts/session.py local` runs it against
+kvakk itself. It posts with its token to the public endpoint, or with
+none to the tailnet listener (`protocol.md` "The tailnet listener").
+
+The operator's deploy reads these files, and every change keeps them as
+it reads them (the gate's `OperatorContract` cases check the first two):
+
+- The sender's version is the one line matching
+  `^$ReporterVersion = '[0-9.]+'`; another form makes the deploy refuse.
+- `subscription.xml` is one plain `<QueryList>` holding one
+  `<Query Id="0">` of plain `<Select Path="...">` elements with query
+  text only: no DTD, no namespaces; comments outside them are fine. The
+  installer drops the Sysmon `<Select>`s, matched on the exact path
+  `Microsoft-Windows-Sysmon/Operational`, on hosts without Sysmon, and
+  every other `<Select>` names a channel the host's config reads. A new
+  channel or event ID is told to the operator before it ships.
+- The operator deploys these files as committed at HEAD, never a working
+  tree.
 
 What the Linux gate cannot show is left to a recorded acceptance run on
 a disposable Windows instance, before a release of the sender is called

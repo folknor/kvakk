@@ -28,7 +28,11 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   (optional, 1 to 240, default 240) is a soft cutoff for
                   starting more work; reads, lock waits and requests
                   already under way can overrun it
-  token          bearer token; none = queue only
+                 With "tailnet": true it posts to kvakk's tailnet listener
+                  instead (below); "host" may then be left out
+  token          bearer token; none = queue only. Never read on the tailnet
+  tailnet-host.json  {"name": "<host>", "confirmed": bool}: the automatic
+                  tailnet name (below)
   state.json     {"anchors": per channel {"record": n, "time": "<SystemTime as
                   in the XML>"}, "counts": Sysmon 11 per ProcessGuid, "read":
                   per channel the time (sender clock) its last capture
@@ -57,6 +61,28 @@ the host's Sysmon configuration must include *.sorry and README.md.
 The heartbeat's version names this reporter and, where Tailscale is
 installed under %ProgramFiles%\Tailscale, its version (contract "POST
 heartbeat", "Heartbeat additions").
+
+The tailnet route (contract "The tailnet listener"): with "tailnet": true
+in config.json, "url" must be http://<kvakk's tailnet address>:<port>/v1/,
+plain HTTP by design (WireGuard carries it, and kvakk knows the node by
+WhoIs); posts carry no Authorization, go to it directly, never through a
+proxy, and the token file is not read. "host" in config.json, when given,
+is the name used, always: a node the owner pinned under a name, or any
+name the owner chose. Without it the sender names itself as kvakk enrolls
+an unpinned node: the first label of its tailnet name (`tailscale status
+--json`, Self.DNSName), ASCII-lowercased, which must be a host name. Until
+kvakk has stored a post from it, every run derives the name afresh and
+keeps the latest in tailnet-host.json, falling back to it while the
+tailscale CLI cannot answer; with neither, the run fails at start and
+captures nothing. The first stored answer confirms the name its post
+carried, and from then on that name is used and never derived again, so
+a node renamed in the tailnet keeps its kvakk name, as kvakk does. Posts
+queued under a candidate kvakk never stored, because the node was renamed
+before its first post was stored, are refused (403) and stop the drain:
+the owner either pins the node on kvakk under that name, or moves those
+files out of queue\, their events then undelivered. Moving a node to
+another receiver or another tailnet identity needs tailnet-host.json
+deleted first.
 #>
 param(
     [ValidateSet('periodic', 'events')][string]$Mode = 'periodic',
@@ -65,7 +91,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.4.0'
+$ReporterVersion = '3.5.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $CountForgetAfter = [TimeSpan]::FromHours(24)    # contract: forget a process not counted for 24 h
@@ -185,8 +211,8 @@ function Add-ToQueue([string]$kind, [string]$id, [byte[]]$bytes) {
     $path
 }
 
-function New-Envelope {
-    [ordered]@{ id = [guid]::NewGuid().ToString(); host = $script:HostName; sent = (Get-UtcString (Get-Date)); sender = $Version }
+function New-Envelope([string]$HostName = $script:HostName) {
+    [ordered]@{ id = [guid]::NewGuid().ToString(); host = $HostName; sent = (Get-UtcString (Get-Date)); sender = $Version }
 }
 
 # kvakk's answers are exactly one JSON object with unique member names; anything
@@ -224,6 +250,9 @@ function Get-HttpClient {
         $handler = [Net.Http.SocketsHttpHandler]::new()
         $handler.AllowAutoRedirect = $false
         $handler.ConnectTimeout = [TimeSpan]::FromSeconds(10)
+        # kvakk's tailnet listener knows the node by the TCP peer: a proxy
+        # in between would be the peer.
+        if ($script:Tailnet) { $handler.UseProxy = $false }
         $c = [Net.Http.HttpClient]::new($handler)
         $c.Timeout = [TimeSpan]::FromSeconds(30)
         $c.MaxResponseContentBufferSize = 1MB
@@ -248,7 +277,7 @@ function Send-BodyOnce([string]$kind, [string]$id, [byte[]]$bytes, [int]$eventCo
     $script:LastStatus = 'no-answer'
     try {
         $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, $script:Url + $kind)
-        $req.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $script:Token)
+        if (-not $script:Tailnet) { $req.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $script:Token) }
         $req.Content = [Net.Http.ByteArrayContent]::new($bytes)
         $req.Content.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::new('application/json')
         $resp = (Get-HttpClient).SendAsync($req, [Net.Http.HttpCompletionOption]::ResponseContentRead).GetAwaiter().GetResult()
@@ -261,6 +290,7 @@ function Send-BodyOnce([string]$kind, [string]$id, [byte[]]$bytes, [int]$eventCo
     }
     $j = Read-KvakkAnswer ([string]$content)
     if ($code -eq 200 -and $j -and $j['ok'] -is [bool] -and $j['ok'] -and $j['id'] -is [string] -and $j['id'] -ceq $id) {
+        if ($script:AutoName -and -not $script:NameConfirmed) { Confirm-TailnetName $bytes }
         return 'stored'
     }
     if ($code -in 400, 413 -and $j -and $j['ok'] -is [bool] -and -not $j['ok'] -and $j['refused'] -is [string]) {
@@ -304,16 +334,22 @@ function Send-QueuedFile([IO.FileInfo]$f) {
     try {
         $bytes = [byte[]]::new($fs.Length)
         $read = 0; while ($read -lt $bytes.Length) { $read += $fs.Read($bytes, $read, $bytes.Length - $read) }
-        $events = $null; $count = 0
-        if ($kind -eq 'events') { $events = @((Read-JsonText $Utf8.GetString($bytes))['events']); $count = $events.Count }
+        $events = $null; $count = 0; $parentHost = $null
+        if ($kind -eq 'events') {
+            $post = Read-JsonText $Utf8.GetString($bytes)
+            $events = @($post['events']); $count = $events.Count; $parentHost = [string]$post['host']
+        }
         $result = Send-Body $kind $id $bytes $count
         switch ($result) {
             'stored' { [IO.File]::Delete($f.FullName) }
             'rejected' { Move-Durable $f.FullName (Join-Path $RejectDir $f.Name) }
             'split' {
+                # Each half is a new post with a new id under the parent's
+                # host, not today's: the events stay with the name they were
+                # queued under.
                 $half = [int][math]::Floor($count / 2)
                 foreach ($part in @(, $events[0..($half - 1)]) + @(, $events[$half..($count - 1)])) {
-                    $env = New-Envelope; $env.events = @($part)
+                    $env = New-Envelope $parentHost; $env.events = @($part)
                     $null = Add-ToQueue 'events' $env.id (ConvertTo-Byte $env)
                 }
                 [IO.File]::Delete($f.FullName)                 # after both halves are durable
@@ -863,26 +899,110 @@ foreach ($x in $t) { if ($x.IsActive -isnot [bool]) { throw "MSFT_MpThreat.IsAct
     finally { Remove-Item -LiteralPath $out, "$out.err" -Force -ErrorAction SilentlyContinue }
 }
 
-# The installed Tailscale's version: the first line `tailscale version`
-# prints, if it is a version as the contract defines one; otherwise $null and
-# the heartbeat leaves it out. Bounded, so a stuck CLI never holds up the
-# heartbeat.
-function Get-TailscaleVersion {
+# What the installed Tailscale CLI prints for these arguments, or $null when
+# it is not installed, fails, or overruns its bound (so a stuck CLI never
+# holds up a run).
+function Invoke-Tailscale([string[]]$arguments) {
+    $what = "tailscale $($arguments -join ' ')"
     try {
         if (-not $env:ProgramFiles) { return $null }
         $exe = Join-Path (Join-Path $env:ProgramFiles 'Tailscale') 'tailscale.exe'
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
         $si = [Diagnostics.ProcessStartInfo]::new($exe)
-        $si.ArgumentList.Add('version')
+        foreach ($a in $arguments) { $si.ArgumentList.Add($a) }
         $si.UseShellExecute = $false
         $si.RedirectStandardOutput = $true
         $si.CreateNoWindow = $true
         $p = [Diagnostics.Process]::Start($si)
         $text = $p.StandardOutput.ReadToEndAsync()
-        if (-not $p.WaitForExit($TailscaleTimeoutSec * 1000)) { $p.Kill($true); Write-SenderLog 'tailscale version timed out'; return $null }
-        $first = ($text.GetAwaiter().GetResult() -split "`r?`n", 2)[0].Trim()
-        if (Test-DottedVersion $first) { $first } else { $null }
-    } catch { Write-SenderLog "tailscale version unavailable: $($_.Exception.Message)"; $null }
+        if (-not $p.WaitForExit($TailscaleTimeoutSec * 1000)) { $p.Kill($true); Write-SenderLog "$what timed out"; return $null }
+        if ($p.ExitCode -ne 0) { Write-SenderLog "$what exited $($p.ExitCode)"; return $null }
+        $text.GetAwaiter().GetResult()
+    } catch { Write-SenderLog "$what unavailable: $($_.Exception.Message)"; $null }
+}
+
+# The installed Tailscale's version: the first line `tailscale version`
+# prints, if it is a version as the contract defines one; otherwise $null and
+# the heartbeat leaves it out.
+function Get-TailscaleVersion {
+    $out = Invoke-Tailscale @('version')
+    if ($null -eq $out) { return $null }
+    $first = ($out -split "`r?`n", 2)[0].Trim()
+    if (Test-DottedVersion $first) { $first } else { $null }
+}
+
+# ---------------------------------------------------------------- tailnet name
+
+# kvakk's host-name grammar: 1 to 63 ASCII letters, digits and hyphens, not
+# starting or ending with a hyphen.
+function Test-HostName([string]$s) {
+    $s.Length -ge 1 -and $s.Length -le 63 -and $s -cmatch '\A[A-Za-z0-9-]+\z' -and -not $s.StartsWith('-') -and -not $s.EndsWith('-')
+}
+
+# The name kvakk enrolls this node under: the first label of Self.DNSName,
+# ASCII-lowercased, if a host name; otherwise $null.
+function Get-TailnetCandidate {
+    $out = Invoke-Tailscale @('status', '--json', '--peers=false')
+    if ($null -eq $out) { return $null }
+    try { $s = Read-JsonText $out } catch { Write-SenderLog 'tailscale status: not JSON'; return $null }
+    $self = if ($s -is [Collections.IDictionary]) { $s['Self'] }
+    $dns = if ($self -is [Collections.IDictionary] -and $self['DNSName'] -is [string]) { $self['DNSName'] } else { '' }
+    $label = ConvertTo-AsciiLower ($dns.Split('.')[0])
+    if (Test-HostName $label) { return $label }
+    Write-SenderLog "tailscale status: no usable tailnet name in '$dns'"
+    $null
+}
+
+$TailnetNameFile = Join-Path $Root 'tailnet-host.json'
+
+# tailnet-host.json as @{ name; confirmed }, or $null when absent or unusable.
+function Read-TailnetName {
+    if (-not (Test-Path -LiteralPath $TailnetNameFile)) { return $null }
+    try { $t = Read-JsonText ([IO.File]::ReadAllText($TailnetNameFile)) } catch { return $null }
+    if (-not ($t -is [Collections.IDictionary]) -or -not ($t['name'] -is [string]) -or -not (Test-HostName $t['name'])) { return $null }
+    @{ name = $t['name']; confirmed = ($t['confirmed'] -is [bool] -and $t['confirmed']) }
+}
+
+function Write-TailnetName([string]$name, [bool]$confirmed) {
+    Write-Durable $TailnetNameFile (ConvertTo-Byte ([ordered]@{ name = $name; confirmed = $confirmed }))
+}
+
+# The host for this run when config.json gives none. A confirmed name is
+# final. Otherwise the freshly derived candidate, kept for later runs, or the
+# kept one when none can be derived now. Written under queue.lock and
+# re-read there, so a confirmation another run made meanwhile wins.
+function Resolve-TailnetName {
+    $t = Read-TailnetName
+    if ($t -and $t.confirmed) { $script:NameConfirmed = $true; return $t.name }
+    $c = Get-TailnetCandidate
+    if ($c) {
+        $ql = Get-Lock (Join-Path $Root 'queue.lock') 30
+        if (-not $ql) { throw 'queue.lock not available in 30 s' }
+        try {
+            $t = Read-TailnetName
+            if ($t -and $t.confirmed) { $script:NameConfirmed = $true; return $t.name }
+            if (-not $t -or -not (Test-Same $t.name $c)) { Write-TailnetName $c $false }
+        } finally { $ql.Dispose() }
+        return $c
+    }
+    if ($t) { Write-SenderLog "tailnet name not derived; using the kept candidate $($t.name)"; return $t.name }
+    throw 'no tailnet name: tailscale status gives no usable name and none is kept'
+}
+
+# kvakk stored a post: the host that post carried is bound to this node, so
+# it becomes the confirmed name, unless one is confirmed already.
+function Confirm-TailnetName([byte[]]$bytes) {
+    try {
+        $h = (Read-JsonText $Utf8.GetString($bytes))['host']
+        if (-not ($h -is [string]) -or -not (Test-HostName $h)) { return }
+        $ql = Get-Lock (Join-Path $Root 'queue.lock') 30
+        if (-not $ql) { return }
+        try {
+            $t = Read-TailnetName
+            if (-not ($t -and $t.confirmed)) { Write-TailnetName $h $true; Write-SenderLog "tailnet name $h confirmed" }
+        } finally { $ql.Dispose() }
+        $script:NameConfirmed = $true
+    } catch { Write-SenderLog "tailnet name not confirmed: $($_.Exception.Message)" }
 }
 
 function New-Heartbeat {
@@ -910,12 +1030,22 @@ try {
         if (-not ($b -is [long] -or $b -is [int]) -or $b -lt 1 -or $b -gt 240) { throw 'run_budget_seconds must be a whole number from 1 to 240' }
         $RunBudget = [TimeSpan]::FromSeconds($b)
     }
-    $tp = Join-Path $Root 'token'
-    $script:Token = if (Test-Path -LiteralPath $tp) { ([string](Get-Content -LiteralPath $tp -Raw)).Trim() } else { '' }
-    if (-not $script:Token) { $NoSend = $true }
+    $script:Tailnet = $false; $script:AutoName = $false; $script:NameConfirmed = $false
+    if ($script:Cfg.Contains('tailnet')) {
+        if (-not ($script:Cfg.tailnet -is [bool])) { throw 'tailnet must be true or false' }
+        $script:Tailnet = $script:Cfg.tailnet
+    }
     # CreateDirectory succeeds if the folder exists (parallel runs may create
     # it at the same moment) and fails on a file in the way.
     foreach ($d in $QueueDir, $RejectDir) { $null = [IO.Directory]::CreateDirectory($d) }
+    if ($script:Tailnet) {
+        if (-not $script:Url.StartsWith('http://', [StringComparison]::OrdinalIgnoreCase)) { throw 'with tailnet, url must be http://<kvakk tailnet address>:<port>/v1/' }
+        if (-not $script:HostName) { $script:AutoName = $true; $script:HostName = Resolve-TailnetName }
+    } else {
+        $tp = Join-Path $Root 'token'
+        $script:Token = if (Test-Path -LiteralPath $tp) { ([string](Get-Content -LiteralPath $tp -Raw)).Trim() } else { '' }
+        if (-not $script:Token) { $NoSend = $true }
+    }
 
     if ($Mode -eq 'periodic') {
         # Fresh heartbeat first, outside the queue and without any lock.

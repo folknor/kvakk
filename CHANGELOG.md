@@ -19,6 +19,9 @@ All notable changes to kvakk are recorded here. The format follows
 - The reference Linux reporter in `reporters/linux/`: a ZED hook and a
   smartd hook that queue each event durably and send it at once, and a
   5-minute heartbeat with the host's pools and watched filesystems.
+- kvakk-linux 1.1.0 posts directly to the tailnet listener with
+  `tailnet = true`. It uses an explicit host for a pin or derives the
+  enrollment name from Tailscale and keeps it once a post is stored.
 - The reference Windows sender in `reporters/windows/`, kvakk-sender
   3.4.0 (PowerShell 7 only), with its event trigger query and an example
   config; installing it stays with the operator. New in it: the heartbeat
@@ -26,6 +29,12 @@ All notable changes to kvakk are recorded here. The format follows
   and a queued post claimed by an exclusive lock off Windows. Its tests
   run in `brokkr check` under PowerShell 7.6.11 with PSScriptAnalyzer
   1.25.0, which the build host now needs.
+- kvakk-sender 3.5.0 posts to the tailnet listener with `"tailnet": true`:
+  no token, plain HTTP, no proxy, and for an unpinned node the first
+  label of its tailnet name, kept once kvakk stores a post under it. A
+  split's halves keep their parent's `host`. The gate adds a kill between
+  a split's writes and the original's removal, which needs strace on the
+  build host, and an answer missing its last chunk.
 - Client hosts: `class = "client"` on a `[[host]]` (the default stays
   `server`). A client's critical alerts page as before; its warnings and
   notices (logons, ASR blocks, firewall changes, stale signatures, a

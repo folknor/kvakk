@@ -19,18 +19,6 @@ Store: Index::bodies, ids and per-host event identities grow with the store and 
 
 Classify and timeline: digest lines in text.rs are sentences ending in a full stop, alert lines are fragments. One form for both would read better on the phone; an owner call on which.
 
-## HYGIENE-177 - Silence texts do not say whose clock or when
-
-Timeline: silence_text's forward sentence ("no fresh heartbeat for over 15 minutes"), the never-heard one ("since kvakk began watching it ... ago") and "kvakk itself started ... ago" are differences of kvakk's wall-clock readings at the silence frame's arrival, not real elapsed time: a forward clock step can produce one seconds after a fresh heartbeat. The rollback sentence already names the clock and says the quiet time is unknown; the others do not. A replayed silence reads "ago" relative to its original arrival, which only the message timestamp reveals. Candidate wording: "at detection, the last fresh heartbeat was over 15 minutes earlier by kvakk's clock". Found sparring the whole-seconds change on 2026-12-15; predates it.
-
 ## HYGIENE-180 - An R5 summary pages at its alert's full priority
 
 Timeline and delivery: a summary ("N more within 60 minutes: ...") is published at the severity of the key it summarises, so a critical's summary is p5 an hour after the alert the owner already saw. Live run 2026-12-15: the summary of two test path refusals arrived at 10:43:45 as p5 and, with ntfy's insistent mode on, rang until the app was force-stopped. A summary adds a count, not a new danger; a lower priority (or the digest alone) may serve. An owner call.
-
-## HYGIENE-179 - The watcher's opening mail dates the last healthy answer wrongly
-
-Watcher mail: the opening mail says it "has had no healthy answer from the receiver since" the incident's opening time, but the last healthy answer came earlier (live run 2026-12-15: healthy at 10:22:20, degraded at 10:24:20, mail said "since 10:24"). It should name the last healthy answer's time, or say "since" the first unhealthy one.
-
-## HYGIENE-178 - R5 summaries say "within" a window that can count earlier arrivals
-
-Timeline: window_text writes "N more within 60 minutes", which reads as N repeats after the opening alert, but after a clock step an R5 window can count arrivals that fall before its start (dedup.rs window membership). "N more in the 60-minute window" names what the count describes. Found sparring the whole-seconds change on 2026-12-15; predates it.

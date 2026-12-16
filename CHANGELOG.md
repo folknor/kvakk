@@ -4,6 +4,57 @@ All notable changes to kvakk are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and kvakk uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-16
+
+Quieter pushes after the first days in production, alert history for the
+operator, and gaps that clear.
+
+### Added
+
+- `kvakk --history [SINCE]` prints every stored publication as ntfy JSON
+  lines, any age, read from the store without the lock or any write. Run
+  on the receiver host; no token and no new HTTP surface.
+- An optional `[outbox]` table: `retain_days` (1 to 90) and `cap` (1,000
+  to 50,000) for the phone's replay. Defaults are unchanged.
+- A collection gap now ends with "readable again" at Info once a fresh
+  heartbeat's new optional `read` object shows the channel read after the
+  latest failure. Senders must send id 2 on every failed pass and `read`
+  in each heartbeat for this to work; older senders are accepted as
+  before.
+- A refusal of the ntfy token off the subscription routes stores the
+  requested path (without query string) and names it in the alert.
+- Stricter checks in the build: rustdoc with private items, more text
+  rules, and a check that cited paths and reference sections exist.
+
+### Changed
+
+- A push is one plain line: no event ids, routes, channel numbers or
+  doubled backslashes. Firewall rule alerts name the rule, program,
+  ports, remote addresses and writer instead of every property.
+- Defender's own housekeeping (platform updates, feature controls, cloud
+  configuration, diagnostics) is counted in the digest instead of paged;
+  a platform update is one digest line naming the version. Values named
+  `MpDisable...` still alert wherever they sit.
+- Edge's installer adding its mDNS firewall rule as SYSTEM is counted,
+  not paged.
+- Routine counted changes no longer break "all quiet" in the digest.
+- A 5007 side keyed `Default\` is classified as its full key, so a
+  protective value or exclusion written that way is judged, and the
+  "was" text no longer reads backwards. An exclusion flipping between the
+  two forms alerts as "exclusion changed".
+- Silence texts say they are measured by kvakk's clock at detection, and
+  summaries count "in the window" rather than "within".
+- The watcher's opening mail dates the first unhealthy observation.
+
+### Fixed
+
+- A phone poll could stall forever when the message after its cursor did
+  not fit in one poll beside the cursor's own line.
+
+New stored codes, all appended: kind 28 (Defender platform update), kind
+29 (Edge mDNS rule), digest record tag 9, refusal-with-path record tag
+10. Stores written by 1.0.0 decode unchanged.
+
 ## [1.0.0] - 2026-12-15
 
 First release, after the first live run with senders on every Windows
@@ -25,4 +76,5 @@ server.
 - Watcher: probes the receiver from another host and mails the owner when
   the receiver itself goes quiet.
 
+[1.1.0]: https://github.com/folknor/kvakk/releases/tag/v1.1.0
 [1.0.0]: https://github.com/folknor/kvakk/releases/tag/v1.0.0

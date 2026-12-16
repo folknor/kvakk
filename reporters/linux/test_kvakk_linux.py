@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -149,6 +150,80 @@ class Config(unittest.TestCase):
             kl.Config(dict(base, filesystems=["/", "/"]))
         with self.assertRaises(kl.ConfigError):
             kl.Config(dict(base, filesystems=[f"/m{i}" for i in range(101)]))
+
+
+class Tailnet(Base):
+    def config(self, **options):
+        return kl.Config(dict({
+            "url": f"http://127.0.0.1:{self.rx.port}",
+            "tailnet": True,
+            "state": self.cfg.state,
+            "zpool": self.cfg.zpool,
+        }, **options))
+
+    def run_reporter(self, cfg, mode):
+        with patch.object(kl, "load_config", return_value=cfg):
+            return kl.main(["kvakk_linux.py", mode])
+
+    def test_route_config_and_pin(self):
+        for options in ({"tailnet": "true"}, {"url": "https://receiver.example"},
+                        {"host": "-invalid"}):
+            with self.assertRaises(kl.ConfigError):
+                self.config(**options)
+        self.config(url="http://100.64.0.1:8443")
+        with patch.object(kl, "tailnet_candidate") as candidate:
+            self.assertEqual(self.run_reporter(self.config(host="pinned", token=TOKEN),
+                                               "smartd"), 0)
+            candidate.assert_not_called()
+        self.assertIsNone(self.rx.requests[-1][2])
+        self.assertEqual(self.rx.bodies()[-1]["host"], "pinned")
+
+    def test_candidate_grammar(self):
+        for dns, expected in (("NODE-01.example.", "node-01"), ("a" * 63, "a" * 63),
+                              ("a" * 64, None), ("-node", None), ("node-", None),
+                              ("node_name", None), ("\u212a.example", None)):
+            status = json.dumps({"Self": {"DNSName": dns}}).encode()
+            with patch.object(kl.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=status)) as run:
+                self.assertEqual(kl.tailnet_candidate(), expected)
+                self.assertEqual(run.call_args.args[0],
+                                 ["tailscale", "status", "--json", "--peers=false"])
+
+    def test_no_name_fails_before_capture(self):
+        with patch.object(kl, "tailnet_candidate", return_value=None):
+            self.assertEqual(self.run_reporter(self.config(), "smartd"), 1)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(self.rx.requests, [])
+
+    def test_candidate_tracks_rename_and_confirms_host_from_queued_bytes(self):
+        self.rx.answer = lambda endpoint, body: (200, b'{"ok":true}')
+        path = os.path.join(self.cfg.state, "tailnet-host.json")
+        with patch.object(kl, "tailnet_candidate", return_value="first"):
+            self.assertEqual(self.run_reporter(self.config(), "smartd"), 0)
+        self.assertEqual(kl.read_tailnet_name(path), ("first", False))
+        cfg = self.config()
+        with patch.object(kl, "tailnet_candidate", return_value="renamed"):
+            cfg.host = kl.resolve_tailnet_name(self.spool)
+        self.assertEqual(cfg.host, "renamed")
+        with patch.object(kl, "tailnet_candidate", return_value=None):
+            self.assertEqual(kl.resolve_tailnet_name(self.spool), "renamed")
+        original = self.rx.requests[0][1]
+        self.rx.answer = lambda endpoint, body: stored(endpoint, body["id"])
+        kl.deliver(cfg, self.spool, self.spool.send_lock(0), kl.HOOK_BUDGET)
+        self.assertEqual(self.rx.requests[-1][1], original)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(kl.read_tailnet_name(path), ("first", True))
+        with patch.object(kl, "tailnet_candidate") as candidate:
+            self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 0)
+            candidate.assert_not_called()
+        self.assertEqual(self.rx.bodies()[-1]["host"], "first")
+        self.assertTrue(all(auth is None for _, _, auth in self.rx.requests))
+
+    def test_fresh_heartbeat_confirms_name(self):
+        with patch.object(kl, "tailnet_candidate", return_value="node"):
+            self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 0)
+        path = os.path.join(self.cfg.state, "tailnet-host.json")
+        self.assertEqual(kl.read_tailnet_name(path), ("node", True))
 
 
 class Events(unittest.TestCase):

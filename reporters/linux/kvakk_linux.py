@@ -20,6 +20,12 @@ The config is TOML, at $KVAKK_LINUX_CONFIG or /etc/kvakk/linux.toml, mode
   filesystems = ["/", "/srv"]          # mount points whose fill is reported
   zpool = ["zpool"]                    # the default; the zpool command to run
 
+For the tailnet listener, set tailnet = true and use an http receiver base
+URL (without /v1/). The reporter connects directly and sends no token. Set
+host for a pinned name, or omit it to derive the first label of Self.DNSName
+from tailscale status --json. The state directory keeps the candidate in
+tailnet-host.json, and a stored answer confirms the name from that post.
+
 Delivery. A hook writes its one post durably into queue/ before it sends
 anything, so a fault survives a receiver outage, a crash or a reboot. The
 post is then tried once at once, by whichever hook or heartbeat run holds the
@@ -49,6 +55,7 @@ import http.client
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -59,7 +66,7 @@ import urllib.parse
 import uuid
 
 NAME = "kvakk-linux"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SENDER = f"{NAME} {VERSION}"
 
 CONFIG = "/etc/kvakk/linux.toml"
@@ -72,6 +79,7 @@ HOOK_BUDGET = 20.0
 RUN_BUDGET = 120.0
 LOCK_WAIT = 60.0
 ZPOOL_TIMEOUT = 30.0
+TAILSCALE_TIMEOUT = 5.0
 STALE_TEMP = 3600.0
 RESOURCES_MAX = 100
 
@@ -103,20 +111,42 @@ def warn(text):
 LOOPBACK = ("127.0.0.1", "::1")
 
 
+def host_name(name):
+    return isinstance(name, str) and re.fullmatch(
+        r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", name
+    ) is not None
+
+
 class Config:
     def __init__(self, raw):
         self.url = raw.get("url")
         self.host = raw.get("host")
-        self.token = raw.get("token")
+        self.tailnet = raw.get("tailnet", False)
+        if not isinstance(self.tailnet, bool):
+            raise ConfigError("tailnet must be true or false")
+        self.auto_name = self.tailnet and self.host is None
+        self.token = None if self.tailnet else raw.get("token")
         self.state = raw.get("state", STATE)
         self.filesystems = raw.get("filesystems", [])
         self.zpool = raw.get("zpool", ["zpool"])
-        for key, value in (("url", self.url), ("host", self.host), ("token", self.token),
-                           ("state", self.state)):
+        for key, value in (("url", self.url), ("state", self.state)):
             if not isinstance(value, str) or not value:
                 raise ConfigError(f"{key} must be a non-empty string")
+        if self.tailnet:
+            if not self.auto_name and not host_name(self.host):
+                raise ConfigError("host must be a kvakk host name")
+        else:
+            for key, value in (("host", self.host), ("token", self.token)):
+                if not isinstance(value, str) or not value:
+                    raise ConfigError(f"{key} must be a non-empty string")
         u = urllib.parse.urlsplit(self.url)
-        if u.scheme == "https":
+        if not u.hostname or u.username is not None or u.password is not None:
+            raise ConfigError("url must have a receiver address without credentials")
+        if self.tailnet:
+            if u.scheme != "http":
+                raise ConfigError("with tailnet, url must be http")
+            self.https = False
+        elif u.scheme == "https":
             self.https = True
         elif u.scheme == "http" and u.hostname in LOOPBACK:
             # Plain HTTP would carry the token in clear; only to this machine.
@@ -233,10 +263,10 @@ def send(cfg, endpoint, data, limit=REQUEST_MAX):
         conn = http.client.HTTPConnection(cfg.address, cfg.port, timeout=limit)
     try:
         with _deadline(limit):
-            conn.request("POST", f"/v1/{endpoint}", body=data, headers={
-                "Authorization": f"Bearer {cfg.token}",
-                "Content-Type": "application/json",
-            })
+            headers = {"Content-Type": "application/json"}
+            if not cfg.tailnet:
+                headers["Authorization"] = f"Bearer {cfg.token}"
+            conn.request("POST", f"/v1/{endpoint}", body=data, headers=headers)
             r = conn.getresponse()
             answer = r.read(ANSWER_MAX + 1)
             # r.length is what Content-Length still owes; read() returns a
@@ -457,6 +487,84 @@ class Spool:
                     os.unlink(p)
 
 
+def tailnet_candidate():
+    try:
+        result = subprocess.run(
+            ["tailscale", "status", "--json", "--peers=false"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=True, timeout=TAILSCALE_TIMEOUT,
+        )
+        status = strict_json(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    node = status.get("Self") if isinstance(status, dict) else None
+    dns = node.get("DNSName") if isinstance(node, dict) else None
+    label = dns.split(".", 1)[0] if isinstance(dns, str) else None
+    if host_name(label):
+        return label.lower()
+    return None
+
+
+def read_tailnet_name(path):
+    try:
+        with open(path, "rb") as f:
+            kept = strict_json(f.read())
+    except (FileNotFoundError, ValueError):
+        return None, False
+    if isinstance(kept, dict) and host_name(kept.get("name")):
+        return kept["name"], kept.get("confirmed") is True
+    return None, False
+
+
+def resolve_tailnet_name(spool):
+    path = os.path.join(spool.state, "tailnet-host.json")
+    name, confirmed = read_tailnet_name(path)
+    if confirmed:
+        return name
+    candidate = tailnet_candidate()
+    # Never hold the spool lock while asking tailscale. A stored answer
+    # handled while it ran takes precedence over the candidate.
+    fd = spool.spool_lock()
+    try:
+        name, confirmed = read_tailnet_name(path)
+        if confirmed:
+            return name
+        if candidate and candidate != name:
+            spool._write(path, encode({"name": candidate, "confirmed": False}))
+        if candidate:
+            return candidate
+        if name:
+            warn(f"tailnet name unavailable; using the kept candidate {name}")
+            return name
+    finally:
+        os.close(fd)
+    raise ConfigError("no tailnet name: tailscale gives no usable name and none is kept")
+
+
+def post_outcome(cfg, spool, endpoint, data, limit=REQUEST_MAX):
+    status, answer = send(cfg, endpoint, data, limit)
+    outcome = classify(endpoint, data, status, answer)
+    if outcome != DONE or not cfg.auto_name:
+        return outcome
+    name = json.loads(data).get("host")
+    if not host_name(name):
+        return outcome
+    path = os.path.join(spool.state, "tailnet-host.json")
+
+    def confirm():
+        _, confirmed = read_tailnet_name(path)
+        if not confirmed:
+            spool._write(path, encode({"name": name, "confirmed": True}))
+
+    try:
+        spool._locked(confirm)
+    except OSError as e:
+        # Retry the same post so confirmation can still be made durable.
+        warn(f"tailnet name confirmation failed: {e}")
+        return KEEP
+    return outcome
+
+
 def _endpoint(name):
     return name.split(".")[1]
 
@@ -496,8 +604,7 @@ def _attempt(cfg, spool, name, deadline):
     except FileNotFoundError:
         return None
     endpoint = _endpoint(name)
-    status, answer = send(cfg, endpoint, data, min(REQUEST_MAX, left))
-    outcome = classify(endpoint, data, status, answer)
+    outcome = post_outcome(cfg, spool, endpoint, data, min(REQUEST_MAX, left))
     _settle(spool, name, data, outcome)
     return outcome
 
@@ -707,8 +814,7 @@ def periodic(cfg):
         body.pop("pools", None)
         body.pop("filesystems", None)
         data = encode(body)
-    status, answer = send(cfg, "heartbeat", data)
-    outcome = classify("heartbeat", data, status, answer)
+    outcome = post_outcome(cfg, spool, "heartbeat", data)
     tried = set()
     if outcome == KEEP:
         tried.add(spool.add("heartbeat", data, tried=True))
@@ -727,6 +833,8 @@ def main(argv):
         return 2
     try:
         cfg = load_config()
+        if cfg.auto_name:
+            cfg.host = resolve_tailnet_name(Spool(cfg.state))
     except (OSError, ValueError, ConfigError) as e:
         warn(f"config: {e}")
         return 1

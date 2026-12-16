@@ -263,7 +263,17 @@ all at priority 3 with `calendar`:
   account by its config entry, in byte order, with its logons and its
   session reconnects counted apart. A host whose Defender installed a new
   platform reads "Defender updated to" and each version once, instead of
-  a count of platform updates (`protocol.md`, "Security settings"). Each log clear in that window listed with `SubjectUserName`,
+  a count of platform updates, followed by the count of Defender's own
+  firewall rule rewrites in the window, which are otherwise counted like
+  any routine kind (`protocol.md`, "Security settings"). A host whose
+  sender reported a channel unreadable and showed it read again within
+  the collection-gap grace gets a "briefly unreadable" line naming each
+  such channel (cut to 200 characters) with how many times and the
+  longest span until it was read again, by the sender's clock, at most 8
+  channels with a count of the rest, in the digest whose window holds the
+  heartbeat that showed the read; it does not break "all quiet". A gap
+  that paged instead counts as one collection gap, by the page's arrival
+  (`protocol.md`, "Collection gaps"). Each log clear in that window listed with `SubjectUserName`,
   `Channel` and `BackupPath` where the event has them (each cut to 200
   characters, as alerts show them), at most 200 per host and 1,000 across
   all hosts, with a count of the rest. The 1,000 are allocated to hosts

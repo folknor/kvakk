@@ -48,6 +48,25 @@
 //! derived by replay, not stored, so a report stored before this rule has
 //! its episode open too, and the first such heartbeat ends it.
 //!
+//! A `kvakk-sender` 2 naming a channel is held, not alerted, under the
+//! collection-gap grace ([`crate::timing::Timing::gap_grace`], kvakk#13):
+//! the only alert kvakk holds back. When its key has no episode, no window
+//! holding and no hold pending, the writer stores the report as
+//! [`crate::rules::Kind::CollectionGapHeld`] and the frame opens a hold
+//! ([`Hold`]) with a fixed deadline, its arrival plus the grace then
+//! configured; later reports while it is pending join it. A fresh current
+//! heartbeat showing the channel read again by the deadline (the deadline
+//! itself included) resolves it ([`Resolved`]): the digest lists it, the
+//! phone hears nothing. Once the deadline has passed, or the clock stepped
+//! back by more than the grace, the writer commits a page
+//! ([`Record::GapPages`]) that consumes the hold and alerts at critical
+//! under the channel's key, opening its window and episode as an
+//! unheld report would have, so a later read reports "readable again". A
+//! committed watch drops the holds of the hosts it no longer lists; one
+//! already due when it is committed has paged in the settling before it,
+//! as a silence would. Holds, like every other decision here, are stored
+//! and replayed, never decided again.
+//!
 //! Episodes, like windows, are keyed by host name and outlive a host's
 //! removal from the config: a name enrolled again is the same name to the
 //! owner, and its first current heartbeat that shows the condition gone
@@ -84,9 +103,12 @@ use std::{
 };
 
 use crate::{
+    content::Endpoint,
     record::{
-        Clearing, Dedup, Frame, Held, Key, Mark, Record, What, Window, key_bytes, window_size,
+        Clearing, Dedup, Detail, Frame, Held, Hold, Key, Mark, Outcome, Page, Principal, Record,
+        Resolved, Verdict, What, Window, key_bytes, unreadable_report, window_size,
     },
+    rules::Kind,
     time::Ticks,
 };
 
@@ -115,6 +137,9 @@ pub(crate) enum At {
     Cleared(usize),
     Mark(usize),
     Summary(usize),
+    Hold(usize),
+    Resolved(usize),
+    Page(usize),
 }
 
 impl ReplayError {
@@ -141,6 +166,9 @@ impl fmt::Display for ReplayError {
             Some(At::Cleared(i)) => write!(f, " cleared {i}")?,
             Some(At::Mark(i)) => write!(f, " mark {i}")?,
             Some(At::Summary(i)) => write!(f, " summary {i}")?,
+            Some(At::Hold(i)) => write!(f, " hold {i}")?,
+            Some(At::Resolved(i)) => write!(f, " resolved {i}")?,
+            Some(At::Page(i)) => write!(f, " page {i}")?,
             None => {}
         }
         f.write_str(")")
@@ -201,11 +229,42 @@ impl From<Held> for Open {
     }
 }
 
+/// A collection-gap hold not yet resolved or paged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pending {
+    /// The opening frame's arrival.
+    pub(crate) start: Ticks,
+    pub(crate) deadline: Ticks,
+    /// The sender's `time` of the report that opened it.
+    pub(crate) since: Ticks,
+    /// Reports it took in.
+    pub(crate) count: u32,
+}
+
+impl Pending {
+    /// Whether the grace still runs at `at`: as [`Open::holds`], so a clock
+    /// set back by more than the grace ends it rather than holding the page
+    /// until the clock reaches it again.
+    fn holds(&self, at: Ticks) -> bool {
+        Open {
+            start: self.start,
+            deadline: self.deadline,
+            count: 0,
+        }
+        .holds(at)
+    }
+}
+
 /// Every window, by key, and every live episode not yet cleared, rebuilt
 /// by replay from the stored decisions.
 pub(crate) struct Windows {
     open: BTreeMap<Vec<u8>, (Key, Open)>,
     episodes: BTreeSet<Vec<u8>>,
+    /// Collection-gap holds pending, by key.
+    holds: BTreeMap<Vec<u8>, (Key, Pending)>,
+    /// The grace new holds get, as configured
+    /// ([`crate::timing::Timing::gap_grace`]); zero holds nothing.
+    grace: Ticks,
     /// How long a window stays open, as configured
     /// ([`crate::timing::Timing::dedup_window`]).
     ///
@@ -218,7 +277,10 @@ pub(crate) struct Windows {
 
 impl Default for Windows {
     fn default() -> Self {
-        Self::new(crate::timing::DEFAULT.dedup_window)
+        Self::new(
+            crate::timing::DEFAULT.dedup_window,
+            crate::timing::DEFAULT.gap_grace,
+        )
     }
 }
 
@@ -244,9 +306,19 @@ pub(crate) struct Delta {
     edits: BTreeMap<Vec<u8>, Option<(Key, Open)>>,
     /// Episodes begun (true) or ended (false).
     episodes: BTreeMap<Vec<u8>, bool>,
+    /// Holds opened or changed (`Some`) or ended (`None`).
+    holds: BTreeMap<Vec<u8>, Option<(Key, Pending)>>,
 }
 
 impl Delta {
+    /// The hold pending at `bytes` as this frame has left it so far.
+    fn hold<'a>(&'a self, base: &'a Windows, bytes: &[u8]) -> Option<&'a (Key, Pending)> {
+        match self.holds.get(bytes) {
+            Some(edit) => edit.as_ref(),
+            None => base.holds.get(bytes),
+        }
+    }
+
     /// Whether an episode is open at `bytes` as this frame has left it.
     fn episode(&self, base: &Windows, bytes: &[u8]) -> bool {
         self.episodes
@@ -293,12 +365,30 @@ impl Delta {
 }
 
 impl Windows {
-    pub(crate) const fn new(window: Ticks) -> Self {
+    pub(crate) const fn new(window: Ticks, grace: Ticks) -> Self {
         Self {
             open: BTreeMap::new(),
             episodes: BTreeSet::new(),
+            holds: BTreeMap::new(),
             window,
+            grace,
         }
+    }
+
+    /// Whether a new unreadable report under `key` arriving at `at` is held
+    /// rather than alerted: a hold is pending for it, or the grace is set
+    /// and the key has neither an episode nor a window holding at `at`.
+    pub(crate) fn holding(&self, key: &Key, at: Ticks) -> bool {
+        let bytes = key_bytes(key);
+        self.holds.contains_key(bytes)
+            || (self.grace > 0
+                && !self.episodes.contains(bytes)
+                && !self.open.get(bytes).is_some_and(|(_, o)| o.holds(at)))
+    }
+
+    /// The hold pending under `key`, if any.
+    pub(crate) fn pending(&self, key: &Key) -> Option<Pending> {
+        self.holds.get(key_bytes(key)).map(|(_, p)| *p)
     }
 
     /// Folds in a committed frame: [`Self::transition`], then
@@ -332,6 +422,12 @@ impl Windows {
                 self.episodes.remove(&bytes);
             }
         }
+        for (bytes, edit) in delta.holds {
+            match edit {
+                Some(hold) => self.holds.insert(bytes, hold),
+                None => self.holds.remove(&bytes),
+            };
+        }
         self.open
             .retain(|_, (_, open)| open.count > 0 || open.holds(delta.arrival));
     }
@@ -348,13 +444,16 @@ impl Windows {
             arrival: at,
             edits: BTreeMap::new(),
             episodes: BTreeMap::new(),
+            holds: BTreeMap::new(),
         };
         // The frame's shape first, so a malformed summary frame is blamed
         // as a whole rather than on whichever entry fails first.
+        let gaps = !frame.dedup.holds.is_empty() || !frame.dedup.resolved.is_empty();
         if let Record::Summaries(windows) = &frame.record
             && (windows.is_empty()
                 || !frame.dedup.marks.is_empty()
-                || !frame.dedup.cleared.is_empty())
+                || !frame.dedup.cleared.is_empty()
+                || gaps)
         {
             return Err(ReplayError::for_frame(
                 frame,
@@ -362,10 +461,193 @@ impl Windows {
                 "invalid dedup summary frame",
             ));
         }
+        if let Record::GapPages(pages) = &frame.record
+            && (pages.is_empty() || !frame.dedup.cleared.is_empty() || gaps)
+        {
+            return Err(ReplayError::for_frame(
+                frame,
+                None,
+                "invalid gap page frame",
+            ));
+        }
+        if let Record::Watch(hosts) = &frame.record {
+            for (bytes, (key, _)) in &self.holds {
+                let Principal::Host(h) = key.subject() else {
+                    continue;
+                };
+                if !hosts.contains(h) {
+                    delta.holds.insert(bytes.clone(), None);
+                }
+            }
+        }
         let cleared = self.stage_clearings(frame, &mut delta)?;
+        self.stage_resolved(frame, &mut delta)?;
+        self.stage_pages(frame, &mut delta)?;
         self.stage_marks(frame, &mut delta, &cleared)?;
+        self.stage_holds(frame, &mut delta)?;
         self.stage_summaries(frame, &mut delta)?;
         Ok(delta)
+    }
+
+    /// Stages the holds a heartbeat resolved: each pending exactly as
+    /// stored and its grace still running, once, on a fresh heartbeat that
+    /// became current, from the hold's own host.
+    fn stage_resolved(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
+        if frame.dedup.resolved.is_empty() {
+            return Ok(());
+        }
+        let host = match &frame.record {
+            Record::Post(p)
+                if p.endpoint == Endpoint::Heartbeat
+                    && matches!(
+                        &p.outcome,
+                        Outcome::Accepted {
+                            detail: Detail::Heartbeat { current: true, .. },
+                            ..
+                        }
+                    ) =>
+            {
+                &p.host
+            }
+            _ => {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    None,
+                    "gap resolution on a record that is not a current heartbeat",
+                ));
+            }
+        };
+        for (i, r) in frame.dedup.resolved.iter().enumerate() {
+            let bytes = key_bytes(&r.key);
+            let valid = r.key.subject() == &Principal::Host(host.clone())
+                && r.key.what().unreadable_channel().is_some()
+                && r.after >= 0
+                && delta.hold(self, bytes).is_some_and(|(_, p)| {
+                    p.start == r.start && p.deadline == r.deadline && p.holds(frame.arrival)
+                });
+            if !valid {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    Some(At::Resolved(i)),
+                    "invalid gap resolution",
+                ));
+            }
+            delta.holds.insert(bytes.to_vec(), None);
+        }
+        Ok(())
+    }
+
+    /// Stages a page frame's pages: each a pending hold exactly as stored,
+    /// its grace over, once. Its opening mark is checked with the marks.
+    fn stage_pages(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
+        let Record::GapPages(pages) = &frame.record else {
+            return Ok(());
+        };
+        for (i, page) in pages.iter().enumerate() {
+            let bytes = key_bytes(&page.key);
+            let expected = Pending {
+                start: page.start,
+                deadline: page.deadline,
+                since: page.since,
+                count: page.count,
+            };
+            let valid = delta
+                .hold(self, bytes)
+                .is_some_and(|(_, p)| *p == expected && !p.holds(frame.arrival));
+            if !valid {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    Some(At::Page(i)),
+                    "invalid gap page",
+                ));
+            }
+            delta.holds.insert(bytes.to_vec(), None);
+        }
+        // Every page alerts: one opening mark for each, and nothing else.
+        let opened: BTreeSet<&[u8]> = frame
+            .dedup
+            .marks
+            .iter()
+            .filter(|m| m.opened.is_some() && m.counted == 0)
+            .map(|m| key_bytes(&m.key))
+            .collect();
+        let paged: BTreeSet<&[u8]> = pages.iter().map(|p| key_bytes(&p.key)).collect();
+        if opened != paged || frame.dedup.marks.len() != pages.len() {
+            return Err(ReplayError::for_frame(
+                frame,
+                None,
+                "gap pages without their opening marks",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stages the holds a frame opened and the held reports it carries:
+    /// a hold opens on an unreadable key with no hold pending, no episode
+    /// and no window holding, with a deadline after the frame, and only
+    /// with a held report of its own in the frame; every held report joins
+    /// a hold pending once the frame's holds are open.
+    fn stage_holds(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
+        let at = frame.arrival;
+        let reports: Vec<Key> = match &frame.record {
+            Record::Post(p) => match &p.outcome {
+                Outcome::Accepted {
+                    detail: Detail::Events(verdicts),
+                    ..
+                } => verdicts
+                    .iter()
+                    .filter_map(|v| match v {
+                        Verdict::New(f) if f.kind == Kind::CollectionGapHeld => {
+                            let channel = unreadable_report(f)?;
+                            let what = What::unreadable(channel.to_owned())?;
+                            Some(Key::new(Principal::Host(p.host.clone()), what))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let reported: BTreeSet<&[u8]> = reports.iter().map(key_bytes).collect();
+        for (i, h) in frame.dedup.holds.iter().enumerate() {
+            let bytes = key_bytes(&h.key);
+            let valid = h.key.what().unreadable_channel().is_some()
+                && reported.contains(bytes)
+                && h.deadline > at
+                && delta.hold(self, bytes).is_none()
+                && !delta.episode(self, bytes)
+                && !delta.get(self, bytes).is_some_and(|(_, o)| o.holds(at));
+            if !valid {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    Some(At::Hold(i)),
+                    "invalid gap hold",
+                ));
+            }
+            let pending = Pending {
+                start: at,
+                deadline: h.deadline,
+                since: h.since,
+                count: 0,
+            };
+            delta
+                .holds
+                .insert(bytes.to_vec(), Some((h.key.clone(), pending)));
+        }
+        for key in &reports {
+            let bytes = key_bytes(key);
+            let Some((k, mut p)) = delta.hold(self, bytes).cloned() else {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    None,
+                    "held gap report without a pending hold",
+                ));
+            };
+            p.count = p.count.saturating_add(1);
+            delta.holds.insert(bytes.to_vec(), Some((k, p)));
+        }
+        Ok(())
     }
 
     /// Stages a frame's clearings; returns the keys cleared.
@@ -418,6 +700,14 @@ impl Windows {
                     frame,
                     Some(At::Mark(i)),
                     "dedup mark on a key cleared in the same frame",
+                ));
+            }
+            // A held key alerts only through its page.
+            if delta.hold(self, bytes).is_some() {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    Some(At::Mark(i)),
+                    "dedup mark on a held gap",
                 ));
             }
             if !marked.insert(bytes.to_vec()) {
@@ -553,7 +843,84 @@ impl Windows {
                 }
             }
         }
-        Dedup { marks, cleared }
+        Dedup {
+            marks,
+            cleared,
+            holds: Vec::new(),
+            resolved: Vec::new(),
+        }
+    }
+
+    /// Adds a frame's collection-gap decisions at `at` to `dedup`: `held`
+    /// are its held reports' keys with each report's sender `time`, in
+    /// record order, so a key with no hold pending opens one at its first
+    /// report; `reads` are the unreadable keys its read evidence shows
+    /// read again, with the read's time, which resolve a pending hold
+    /// whose grace still runs.
+    pub(crate) fn decide_gaps(
+        &self,
+        dedup: &mut Dedup,
+        held: &[(Key, Ticks)],
+        reads: &[(Key, Ticks)],
+        at: Ticks,
+    ) {
+        let mut opened = BTreeSet::new();
+        for (key, since) in held {
+            let bytes = key_bytes(key);
+            if self.holds.contains_key(bytes) || !opened.insert(bytes.to_vec()) {
+                continue;
+            }
+            dedup.holds.push(Hold {
+                key: key.clone(),
+                deadline: at.saturating_add(self.grace),
+                since: *since,
+            });
+        }
+        let mut gone = BTreeSet::new();
+        for (key, read) in reads {
+            let bytes = key_bytes(key);
+            let Some((_, p)) = self.holds.get(bytes) else {
+                continue;
+            };
+            if !p.holds(at) || !gone.insert(bytes.to_vec()) {
+                continue;
+            }
+            dedup.resolved.push(Resolved {
+                key: key.clone(),
+                start: p.start,
+                deadline: p.deadline,
+                after: read.saturating_sub(p.since).max(0),
+            });
+        }
+    }
+
+    /// The pending holds whose grace has ended at `at`, earliest deadline
+    /// first, at most one batch.
+    pub(crate) fn pages_due(&self, at: Ticks) -> Vec<Page> {
+        let mut due: Vec<(&Vec<u8>, &Key, &Pending)> = self
+            .holds
+            .iter()
+            .filter(|(_, (_, p))| !p.holds(at))
+            .map(|(b, (k, p))| (b, k, p))
+            .collect();
+        due.sort_by_key(|(b, _, p)| (p.deadline, *b));
+        let mut out = Vec::new();
+        let mut size = 0;
+        for (_, key, p) in due {
+            // A page and the opening mark it makes each hold the key once.
+            size += 2 * key_bytes(key).len() + MAX_WINDOW_OVERHEAD;
+            if size > BATCH && !out.is_empty() {
+                break;
+            }
+            out.push(Page {
+                key: key.clone(),
+                start: p.start,
+                deadline: p.deadline,
+                since: p.since,
+                count: p.count,
+            });
+        }
+        out
     }
 
     /// The windows whose deadline has passed at `at` with repeats counted,
@@ -723,7 +1090,7 @@ mod tests {
                 opened: Some(Ticks::MAX),
                 counted: 0,
             }],
-            cleared: Vec::new(),
+            ..Dedup::default()
         };
         commit(&mut w, Ticks::MIN, Record::Watch(Vec::new()), dedup);
         let d = post(&mut w, Ticks::MAX, &[k], &[]);
@@ -838,6 +1205,7 @@ mod tests {
                 key: k.clone(),
                 held: None,
             }],
+            ..Dedup::default()
         };
         let frame = |dedup: Dedup| Frame {
             seq: 1,

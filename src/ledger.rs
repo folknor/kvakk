@@ -63,7 +63,10 @@ use crate::{
     digest::{Look, Recent},
     journal::{AppendError, Journal},
     publish::{self, Outbox, Replayed},
-    record::{Dedup, Detail, Digest, Frame, Key, Outcome, Post, Principal, Record, Verdict, What},
+    record::{
+        Dedup, Detail, Digest, Frame, Key, Outcome, Post, Principal, Record, Verdict, What,
+        unreadable_report,
+    },
     rules::{self, Kind, StateFinding},
     storage::Storage,
     time::Ticks,
@@ -263,10 +266,21 @@ pub(crate) struct HostView {
 }
 
 /// A post, decided: a retry's earlier answer, or a record to commit with
-/// the live R5 windows its recovery evidence closes.
+/// the live R5 windows its recovery evidence closes and its collection-gap
+/// inputs.
 enum Decision {
     Retry(Answer),
-    Commit(Post, Vec<Key>),
+    Commit(Post, Vec<Key>, Box<Gaps>),
+}
+
+/// What a post brings to the collection-gap holds ([`crate::dedup`]):
+/// its held reports' keys with each report's sender `time`, in record
+/// order, and the held channels its read evidence shows read again, with
+/// the read's time.
+#[derive(Default)]
+struct Gaps {
+    held: Vec<(Key, Ticks)>,
+    reads: Vec<(Key, Ticks)>,
 }
 
 #[cfg(test)]
@@ -291,7 +305,7 @@ impl Index {
             unreadable: HashMap::new(),
             current: HashMap::new(),
             deadman: Deadman::new(timing.silent_after),
-            windows: Windows::new(timing.dedup_window),
+            windows: Windows::new(timing.dedup_window, timing.gap_grace),
             identity: None,
             recent: Recent::new(timing.digest_at),
         }
@@ -341,6 +355,7 @@ impl Index {
             Record::PathRefused(..)
             | Record::HostRefused { .. }
             | Record::Summaries(_)
+            | Record::GapPages(_)
             | Record::Digest(_) => return,
         };
         let body_key = (p.host.clone(), p.endpoint, p.digest);
@@ -474,6 +489,8 @@ impl Index {
             Prepared::Accepted(a) => {
                 let first = !self.ids.contains(&(host.clone(), endpoint, a.id.clone()));
                 let detail = self.detail(&host, &a, first, (arrival, defender));
+                let mut gaps = Gaps::default();
+                let principal = || Principal::Host(host.clone());
                 let closing = match (&detail, &a.sample) {
                     (
                         Detail::Heartbeat {
@@ -484,23 +501,40 @@ impl Index {
                         Some(sample),
                     ) => {
                         let has_queue_baseline = self.current_at(&host, arrival).is_some();
-                        let states =
-                            rules::recovered(sample, findings, has_queue_baseline).into_iter();
+                        let mut closing: Vec<Key> =
+                            rules::recovered(sample, findings, has_queue_baseline)
+                                .into_iter()
+                                .map(|what| Key::new(principal(), what))
+                                .collect();
                         // A channel read in a complete pass that finished
-                        // after its latest reported failure.
-                        let channels = a.read.iter().filter_map(|(channel, at)| {
-                            let failed = self.unreadable.get(&(host.clone(), channel.clone()))?;
-                            (at > failed)
-                                .then(|| What::unreadable(channel.clone()))
-                                .flatten()
-                        });
-                        states
-                            .chain(channels)
-                            .map(|what| Key::new(Principal::Host(host.clone()), what))
-                            .collect()
+                        // after its latest reported failure: it resolves a
+                        // hold pending, or ends the episode of a gap paged.
+                        for (channel, at) in &a.read {
+                            let Some(failed) =
+                                self.unreadable.get(&(host.clone(), channel.clone()))
+                            else {
+                                continue;
+                            };
+                            let Some(what) = What::unreadable(channel.clone()) else {
+                                continue;
+                            };
+                            if at <= failed {
+                                continue;
+                            }
+                            let key = Key::new(principal(), what);
+                            if self.windows.pending(&key).is_some() {
+                                gaps.reads.push((key, *at));
+                            } else {
+                                closing.push(key);
+                            }
+                        }
+                        closing
                     }
                     _ => Vec::new(),
                 };
+                if let Detail::Events(verdicts) = &detail {
+                    gaps.held = held_reports(&host, verdicts, &body);
+                }
                 let id = a.id;
                 let post = Post {
                     host,
@@ -514,7 +548,7 @@ impl Index {
                     },
                     body,
                 };
-                return Decision::Commit(post, closing);
+                return Decision::Commit(post, closing, Box::new(gaps));
             }
         };
         let post = Post {
@@ -524,7 +558,7 @@ impl Index {
             outcome,
             body,
         };
-        Decision::Commit(post, Vec::new())
+        Decision::Commit(post, Vec::new(), Box::default())
     }
 
     /// A heartbeat's freshness (only the first copy under an id,
@@ -533,7 +567,7 @@ impl Index {
     fn detail(&self, host: &str, a: &Accepted, first: bool, at: (Ticks, Defender)) -> Detail {
         let (arrival, defender) = at;
         let Some(sample) = &a.sample else {
-            return self.verdicts(host, a);
+            return self.verdicts(host, a, arrival);
         };
         let fresh =
             first && a.findings.is_empty() && a.sent.abs_diff(arrival) <= FRESH.unsigned_abs();
@@ -578,11 +612,14 @@ impl Index {
         }
     }
 
-    fn verdicts(&self, host: &str, a: &Accepted) -> Detail {
+    fn verdicts(&self, host: &str, a: &Accepted, arrival: Ticks) -> Detail {
         let stored = self.events.get(host);
         let seen = self.ipban.get(host);
         let mut here = HashSet::new();
         let mut seen_here: HashSet<String> = HashSet::new();
+        // A channel's unreadable reports in one post are all held or all
+        // alerted: the first decides, from the index as it stands.
+        let mut gaps_here: HashMap<String, bool> = HashMap::new();
         let verdicts = a
             .events
             .iter()
@@ -601,6 +638,17 @@ impl Index {
                             f.kind = Kind::IpBanRewrite;
                         }
                         seen_here.insert(threat);
+                    }
+                    if let Some(channel) = unreadable_report(&f).map(str::to_owned) {
+                        let held = *gaps_here.entry(channel.clone()).or_insert_with(|| {
+                            What::unreadable(channel).is_some_and(|what| {
+                                let key = Key::new(Principal::Host(host.to_owned()), what);
+                                self.windows.holding(&key, arrival)
+                            })
+                        });
+                        if held {
+                            f.kind = Kind::CollectionGapHeld;
+                        }
                     }
                     Verdict::New(f)
                 }
@@ -628,17 +676,7 @@ fn unreadable_reports(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)>
         .iter()
         .enumerate()
         .filter_map(|(i, v)| match v {
-            Verdict::New(f) => {
-                let what = rules::AlertKind::new(f.kind).map(|kind| What::Event {
-                    kind,
-                    channel: f.channel.clone(),
-                    provider: f.provider.clone(),
-                    id: f.id,
-                    threat: f.threat.clone(),
-                })?;
-                what.unreadable_channel()?;
-                Some((i, f.threat.as_deref()?))
-            }
+            Verdict::New(f) => Some((i, unreadable_report(f)?)),
             _ => None,
         })
         .collect();
@@ -655,6 +693,38 @@ fn unreadable_reports(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)>
                 .and_then(serde_json::Value::as_str)
                 .and_then(crate::time::parse)?;
             Some((channel.to_owned(), at))
+        })
+        .collect()
+}
+
+/// Each new held report ([`Kind::CollectionGapHeld`]) as its key and its
+/// sender `time`, in record order. Content checked the `time` at commit;
+/// one that would not read again counts from the epoch.
+fn held_reports(host: &str, verdicts: &[Verdict], body: &[u8]) -> Vec<(Key, Ticks)> {
+    let held: Vec<(usize, &str)> = verdicts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| match v {
+            Verdict::New(f) if f.kind == Kind::CollectionGapHeld => {
+                Some((i, unreadable_report(f)?))
+            }
+            _ => None,
+        })
+        .collect();
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let events = rules::event_list(body);
+    held.into_iter()
+        .filter_map(|(i, channel)| {
+            let at = events
+                .get(i)
+                .and_then(|e| e.get("time"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::time::parse)
+                .unwrap_or(0);
+            let what = What::unreadable(channel.to_owned())?;
+            Some((Key::new(Principal::Host(host.to_owned()), what), at))
         })
         .collect()
 }
@@ -884,6 +954,11 @@ impl Writer {
     /// the watched hosts, each of which can go silent once. On a poisoned
     /// store it returns a fresh sample and commits nothing.
     ///
+    /// Collection-gap pages ([`crate::dedup`]) come next, after the
+    /// silences: a hold measures from its report, a silence from the last
+    /// fresh heartbeat, so either can fall due first. A page that fails to
+    /// commit ends the pass like a silence.
+    ///
     /// R5 summaries ([`crate::dedup`]) are settled the same way, after the
     /// silences: one bounded batch per round, so silences fallen due while
     /// a batch synced go first. Bounded too: a summarised window rolls with
@@ -911,6 +986,21 @@ impl Writer {
             let arrival = (self.clock)();
             let due = self.index.deadman.due(arrival, self.started);
             if due.is_empty() {
+                // Holds whose grace ended page before anything new is
+                // decided: a late heartbeat then finds the gap paged and
+                // ends its episode, and a report joins the page's window.
+                let pages = self.index.windows.pages_due(arrival);
+                if !pages.is_empty() {
+                    let count = pages.len();
+                    match self.commit(Record::GapPages(pages), arrival, &[]) {
+                        Ok(frame) => {
+                            crate::log::info!("store", "committed {count} collection gap pages");
+                            self.publish(&frame);
+                        }
+                        Err(_) => return None,
+                    }
+                    continue;
+                }
                 let windows = self.index.windows.due(arrival);
                 let mut reported = None;
                 let mut summary_count = None;
@@ -1088,9 +1178,9 @@ impl Writer {
         let at = (arrival, defender);
         match self.index.decide(host, endpoint, body, prepared, at) {
             Decision::Retry(answer) => answer,
-            Decision::Commit(post, closing) => {
+            Decision::Commit(post, closing, gaps) => {
                 let answer = answer(&post);
-                match self.commit(Record::Post(post), arrival, &closing) {
+                match self.commit_with(Record::Post(post), arrival, &closing, &gaps) {
                     Ok(frame) => {
                         self.publish(&frame);
                         answer
@@ -1111,6 +1201,17 @@ impl Writer {
         arrival: Ticks,
         closing: &[Key],
     ) -> Result<Frame, CommitError> {
+        self.commit_with(record, arrival, closing, &Gaps::default())
+    }
+
+    /// [`Self::commit`] with a post's collection-gap inputs.
+    fn commit_with(
+        &mut self,
+        record: Record,
+        arrival: Ticks,
+        closing: &[Key],
+        gaps: &Gaps,
+    ) -> Result<Frame, CommitError> {
         if self.health.is_poisoned() {
             return Err(CommitError::Unavailable);
         }
@@ -1125,6 +1226,9 @@ impl Writer {
             .filter_map(|a| a.key)
             .collect();
         frame.dedup = self.index.windows.decide(&keys, closing, arrival);
+        self.index
+            .windows
+            .decide_gaps(&mut frame.dedup, &gaps.held, &gaps.reads, arrival);
         // Checked as replay will check it, before it is durable: a decision
         // replay would refuse is a kvakk bug, and storing it would refuse
         // every later start. Poisoned rather than skipped, so it shows as
@@ -1285,7 +1389,7 @@ mod tests {
                     opened: None,
                     counted: 1,
                 }],
-                cleared: Vec::new(),
+                ..Dedup::default()
             },
         };
         journal.append(&frame).expect("append checksummed frame");
@@ -1312,6 +1416,26 @@ mod tests {
             "{error}"
         );
         assert_eq!(std::fs::read(path).expect("unchanged store"), stored);
+    }
+
+    /// A writer at `d` deciding under `timing`, reading `clock`.
+    fn timed(
+        d: &std::path::Path,
+        timing: crate::timing::Timing,
+        clock: &Arc<std::sync::atomic::AtomicI64>,
+    ) -> Writer {
+        let mut index = Index::new(timing, crate::storage::DEFAULT);
+        let store = crate::data::in_dir(d, crate::data::DataFile::Store);
+        let journal = Journal::open(&store, |f| index.apply(&f)).expect("open");
+        let clock = Arc::clone(clock);
+        Writer::with_clock(
+            journal,
+            index,
+            links(),
+            HashMap::new(),
+            Replayed::default(),
+            Box::new(move || clock.load(Ordering::Relaxed)),
+        )
     }
 
     fn reopen(d: &std::path::Path) -> Writer {
@@ -1898,7 +2022,14 @@ mod tests {
 
     #[test]
     fn a_later_complete_read_ends_an_unreadable_channel_and_a_relapse_pages() {
-        let (mut w, d) = writer("ledger-unreadable");
+        // No grace: every report pages at once, as before the grace.
+        let d = dir("ledger-unreadable");
+        let timing = crate::timing::Timing {
+            gap_grace: 0,
+            ..crate::timing::DEFAULT
+        };
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, timing, &clock);
         let channel = crate::contract::channels::DEFENDER_CHANNEL;
         let gap = |id: &str, time: &str| {
             format!(
@@ -1923,7 +2054,7 @@ mod tests {
         send(&mut w, Endpoint::Events, &gap("g2", "2026-12-14T11:58:00Z"));
         drop(w);
         // The failure time is rebuilt by replay.
-        let mut w = reopen(&d);
+        let mut w = timed(&d, timing, &clock);
         send(&mut w, Endpoint::Heartbeat, &beat("h5", &read(56)));
         send(&mut w, Endpoint::Heartbeat, &beat("h6", &read(59)));
         drop(w);
@@ -1946,6 +2077,91 @@ mod tests {
         // The relapse after the clearing pages at once.
         assert_eq!(gaps(&f[0]), 1);
         assert_eq!(gaps(&f[5]), 1);
+    }
+
+    #[test]
+    fn a_gap_read_again_in_its_grace_is_a_digest_line_and_one_that_lasts_pages() {
+        let d = dir("ledger-gap-grace");
+        let timing = crate::timing::DEFAULT;
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, timing, &clock);
+        let channel = crate::contract::channels::DEFENDER_CHANNEL;
+        let gap = |id: &str, time: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","events":[{{"channel":"kvakk-sender","provider":"kvakk-sender","id":2,"record":0,"time":"{time}","level":1,"fields":[["channel","{channel}"],["error","denied"]]}}]}}"#,
+                now_text(0)
+            )
+        };
+        let beat = |id: &str, sent: Ticks, read: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"read":{{"{channel}":"{read}"}}}}"#,
+                crate::time::rfc3339(sent)
+            )
+        };
+        // Gap alerts only: the heartbeats here carry no Defender state.
+        let alerted = |f: &Frame| {
+            crate::text::alerts(f)
+                .iter()
+                .filter(|a| a.text.contains("collection gap") || a.text.contains("readable"))
+                .count()
+        };
+        // A two-second blip: held, then read again in time.
+        send(&mut w, Endpoint::Events, &gap("g1", "2026-12-14T11:59:00Z"));
+        send(
+            &mut w,
+            Endpoint::Events,
+            &gap("g1b", "2026-12-14T11:59:01Z"),
+        );
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &beat("h1", noon(), "2026-12-14T11:59:02Z"),
+        );
+        let f = frames(&d);
+        assert_eq!(f.iter().map(alerted).sum::<usize>(), 0, "nothing pages");
+        assert_eq!(f[0].dedup.holds.len(), 1);
+        assert!(f[1].dedup.holds.is_empty(), "the second report joins");
+        assert_eq!(f[2].dedup.resolved.len(), 1);
+        assert_eq!(
+            f[2].dedup.resolved[0].after,
+            crate::time::ticks_from_seconds(2)
+        );
+        // A gap that lasts: held, then paged once the grace has passed.
+        send(&mut w, Endpoint::Events, &gap("g2", "2026-12-14T11:59:30Z"));
+        clock.store(noon() + timing.gap_grace, Ordering::Relaxed);
+        w.settle();
+        assert_eq!(frames(&d).len(), 4, "the deadline itself still holds");
+        clock.store(noon() + timing.gap_grace + 1, Ordering::Relaxed);
+        w.settle();
+        let f = frames(&d);
+        let page = f.last().expect("a page");
+        assert!(matches!(page.record, Record::GapPages(_)));
+        let lines: Vec<String> = crate::text::alerts(page)
+            .iter()
+            .map(crate::text::Alert::line)
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("critical: collection gap: a channel could not be read")
+                && lines[0].contains("not read again within 10 minutes")
+                && lines[0].contains("1 report"),
+            "{lines:?}"
+        );
+        // Paged: a later report counts in its window, and a read ends it.
+        send(&mut w, Endpoint::Events, &gap("g3", "2026-12-14T12:09:00Z"));
+        let later = noon() + timing.gap_grace + 1;
+        send(
+            &mut w,
+            Endpoint::Heartbeat,
+            &beat("h2", later, "2026-12-14T12:10:00Z"),
+        );
+        drop(w);
+        // Replay accepts every decision.
+        let mut w = timed(&d, timing, &clock);
+        assert!(w.settle().is_some());
+        let f = frames(&d);
+        assert_eq!(alerted(&f[5]), 0, "counted in the page's window");
+        assert_eq!(f[6].dedup.cleared.len(), 1, "readable again");
     }
 
     /// The alert lines a frame shows that mention `about`.

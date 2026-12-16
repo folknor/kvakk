@@ -145,12 +145,20 @@ pub(crate) fn form(old: &str, new: &str) -> Form {
 /// never [`HOUSEKEEPING`] wherever it sits.
 const DISABLE_PREFIX: &str = "MpDisable";
 
+/// The one `MpDisable` value that is housekeeping all the same: an internal
+/// engine switch Microsoft pushes from the cloud to every server some time
+/// after a platform update (kvakk#14, owner's ruling, 2026-12-16). Exactly
+/// this relative value, ASCII case-insensitively; every other `MpDisable`
+/// name keeps alerting wherever it sits.
+const CLOUD_DISABLE: &str = "Features\\EcsConfigs\\MpDisableEngineControlledResolveVid";
+
 /// Whether a relative value name is one of [`HOUSEKEEPING`]'s.
 fn housekeeping_value(rel: &str) -> bool {
     let leaf = rel.rsplit('\\').next().unwrap_or(rel);
-    let disables = leaf
-        .get(..DISABLE_PREFIX.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(DISABLE_PREFIX));
+    let disables = !rel.eq_ignore_ascii_case(CLOUD_DISABLE)
+        && leaf
+            .get(..DISABLE_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(DISABLE_PREFIX));
     !disables
         && HOUSEKEEPING.iter().any(|&entry| {
             if entry.ends_with('\\') {
@@ -679,6 +687,76 @@ pub(crate) fn firewall_rule_property(name: &str) -> bool {
     )
 }
 
+/// The service Defender's own firewall rules are written for.
+const WINDEFEND: &str = "WinDefend";
+
+/// Defender's engine in its platform folder, by component after the drive:
+/// `<drive>:\ProgramData\Microsoft\Windows Defender\Platform\<version>\MsMpEng.exe`.
+const DEFENDER_ENGINE: [&str; 4] = ["ProgramData", "Microsoft", "Windows Defender", "Platform"];
+
+/// Whether `path` is Defender's engine in a versioned platform folder: a
+/// drive letter, the folders of [`DEFENDER_ENGINE`], a version of at least
+/// two dot-separated decimal groups with an optional `-` and decimal
+/// suffix, and `MsMpEng.exe`, every component compared ASCII
+/// case-insensitively.
+fn defender_engine(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('\\').collect();
+    let [drive, a, b, c, d, version, exe] = parts.as_slice() else {
+        return false;
+    };
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (dotted, suffix) = version.split_once('-').unwrap_or((version, "0"));
+    let groups: Vec<&str> = dotted.split('.').collect();
+    let drive_ok = drive.len() == 2
+        && drive.as_bytes()[0].is_ascii_alphabetic()
+        && drive.as_bytes()[1] == b':';
+    drive_ok
+        && [*a, *b, *c, *d]
+            .iter()
+            .zip(DEFENDER_ENGINE)
+            .all(|(p, e)| p.eq_ignore_ascii_case(e))
+        && groups.len() >= 2
+        && groups.iter().all(|g| decimal(g))
+        && decimal(suffix)
+        && exe.eq_ignore_ascii_case("MsMpEng.exe")
+}
+
+/// Whether a rule event is Defender's engine, as SYSTEM, rewriting its own
+/// rules (kvakk#13, owner's ruling, 2026-12-16): on a platform update it
+/// deletes its WinDefend rules and adds them again with the new platform
+/// path. `ModifyingUser` once and exactly SYSTEM, `ModifyingApplication`
+/// once and [`defender_engine`]. A delete carries only the rule's name and
+/// ID, and names are localized, so for a delete the writer is the match;
+/// an add or a change also needs `ServiceName` once and `WinDefend` (ASCII
+/// case-insensitively). Never a profile event.
+pub(crate) fn defender_firewall_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+    let rule = match operation {
+        FirewallOperation::Profile => return false,
+        FirewallOperation::Deleted => true,
+        FirewallOperation::Added | FirewallOperation::Changed => fields
+            .one("ServiceName")
+            .is_ok_and(|s| s.eq_ignore_ascii_case(WINDEFEND)),
+    };
+    rule && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
+        && fields
+            .one("ModifyingApplication")
+            .is_ok_and(defender_engine)
+}
+
+/// Whether an add or a change names the WinDefend service in any
+/// `ServiceName` it carries. One [`defender_firewall_rule`] does not count
+/// warns as an ordinary rule event and is never judged by the other
+/// exceptions: a WinDefend rule written by anything but Defender's engine
+/// as SYSTEM alerts.
+pub(crate) fn names_windefend(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+    matches!(
+        operation,
+        FirewallOperation::Added | FirewallOperation::Changed
+    ) && fields
+        .all("ServiceName")
+        .any(|s| s.eq_ignore_ascii_case(WINDEFEND))
+}
+
 /// IPBan's block rules; its allow-list rules (`IPBan_GlobalWhitelist_*`)
 /// are deliberately outside this, so editing that list still alerts.
 /// IPBan's rule names are IPBan's and stay built in; where IPBan is
@@ -930,13 +1008,33 @@ mod tests {
         let is = |old: &str, new: &str| matches!(judge(old, new), Change::Bookkeeping(_));
         // Even in a listed subtree, in any case.
         for name in [
-            "Features\\EcsConfigs\\MpDisableEngineControlledResolveVid",
+            "Features\\EcsConfigs\\MpDisableEngineControlledResolveVidX",
             "Features\\EcsConfigs\\mpdisableSomething",
+            "Features\\Controls\\MpDisableEngineControlledResolveVid",
+            "Diagnostics\\EcsConfigs\\MpDisableEngineControlledResolveVid",
         ] {
             let k = format!("{WD}\\{name}");
             assert!(!is(&format!("{k} = 0x0"), &format!("{k} = 0x1")), "{name}");
             assert!(!is("", &format!("{k} = 0x1")), "{name}");
         }
+    }
+
+    #[test]
+    fn microsofts_cloud_resolve_switch_is_bookkeeping() {
+        const WD: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender";
+        let is = |old: &str, new: &str| matches!(judge(old, new), Change::Bookkeeping(_));
+        for name in [
+            "Features\\EcsConfigs\\MpDisableEngineControlledResolveVid",
+            "features\\ecsconfigs\\mpdisableenginecontrolledresolvevid",
+        ] {
+            let k = format!("{WD}\\{name}");
+            assert!(is("", &format!("{k} = 0x1")), "{name}");
+            assert!(is(&format!("{k} = 0x0"), &format!("{k} = 0x1")), "{name}");
+            assert!(is(&format!("{k} = 0x1"), ""), "{name}");
+        }
+        // Under the policy root it is not Defender's own value.
+        let policy = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Features\\EcsConfigs\\MpDisableEngineControlledResolveVid";
+        assert!(!is("", &format!("{policy} = 0x1")));
     }
 
     #[test]
@@ -1376,6 +1474,74 @@ mod tests {
             Some(FirewallOperation::Added)
         );
         assert_eq!(FirewallOperation::from_id(2007), None);
+    }
+
+    #[test]
+    fn defenders_engine_rewriting_its_rules() {
+        use FirewallOperation::{Added, Changed, Deleted, Profile};
+        const ENGINE: &str =
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26100.4-0\\MsMpEng.exe";
+        let fields = |app: &str, user: &str, service: Option<&str>| {
+            let mut f = vec![
+                ("RuleId", "{abc}"),
+                ("RuleName", "Begrensningsregel for WinDefend"),
+                ("ModifyingApplication", app),
+                ("ModifyingUser", user),
+            ];
+            if let Some(s) = service {
+                f.push(("ServiceName", s));
+            }
+            f.into_iter()
+                .map(|(a, b)| (a.to_owned(), b.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let judge = |op, f: &[(String, String)]| {
+            let pairs: Vec<(&str, &str)> =
+                f.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            defender_firewall_rule(op, Fields(&pairs))
+        };
+        // A delete: the writer alone, whatever the rule.
+        assert!(judge(Deleted, &fields(ENGINE, SYSTEM_SID, None)));
+        let lower = ENGINE.to_ascii_lowercase().replace("c:", "d:");
+        assert!(judge(Deleted, &fields(&lower, SYSTEM_SID, None)));
+        for v in ["4.18.26110.10", "4.18.1"] {
+            let p = ENGINE.replace("4.18.26100.4-0", v);
+            assert!(judge(Deleted, &fields(&p, SYSTEM_SID, None)), "{v}");
+        }
+        // An add or a change needs the WinDefend service.
+        assert!(judge(Added, &fields(ENGINE, SYSTEM_SID, Some("WinDefend"))));
+        assert!(judge(
+            Changed,
+            &fields(ENGINE, SYSTEM_SID, Some("windefend"))
+        ));
+        assert!(!judge(Added, &fields(ENGINE, SYSTEM_SID, None)));
+        assert!(!judge(Added, &fields(ENGINE, SYSTEM_SID, Some("Other"))));
+        assert!(!judge(
+            Profile,
+            &fields(ENGINE, SYSTEM_SID, Some("WinDefend"))
+        ));
+        // Anyone else, or another user, or a lookalike path.
+        assert!(!judge(Deleted, &fields(ENGINE, "S-1-5-19", None)));
+        for bad in [
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4\\MsMpEng.exe",
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18-x\\MsMpEng.exe",
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\..\\MsMpEng.exe",
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.1\\x\\MsMpEng.exe",
+            "C:\\Temp\\Microsoft\\Windows Defender\\Platform\\4.18.1\\MsMpEng.exe",
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.1\\MsMpEng.exe.bak",
+            "CC:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.1\\MsMpEng.exe",
+            "C:\\Windows\\System32\\svchost.exe",
+        ] {
+            assert!(!judge(Deleted, &fields(bad, SYSTEM_SID, None)), "{bad}");
+        }
+        // A repeated writer is not evidence.
+        let mut twice = fields(ENGINE, SYSTEM_SID, None);
+        twice.push(("ModifyingApplication".to_owned(), ENGINE.to_owned()));
+        assert!(!judge(Deleted, &twice));
+        // Any WinDefend service name on an add or change is named.
+        let pairs = [("ServiceName", "x"), ("ServiceName", "WINDEFEND")];
+        assert!(names_windefend(Added, Fields(&pairs)));
+        assert!(!names_windefend(Deleted, Fields(&pairs)));
     }
 
     #[test]

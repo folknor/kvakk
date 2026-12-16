@@ -32,8 +32,8 @@ use crate::{
     dedup,
     defect::DefectReason,
     record::{
-        Claim, Clearing, Detail, Frame, Key, Outcome, Post, Principal, Record, Silence, Verdict,
-        What, Window,
+        Claim, Clearing, Detail, Frame, Key, Outcome, Page, Post, Principal, Record, Silence,
+        Verdict, What, Window,
     },
     settings::{self, Change, FirewallOperation},
     site::HostRules,
@@ -191,6 +191,17 @@ enum Kind: u8, inventory KINDS {
     /// A Linux source, ZED class or smartd fail type kvakk does not know:
     /// critical, so a hook sending something new is never quiet.
     LinuxUnrecognised = 35,
+    /// Defender's engine, as SYSTEM, deleting a firewall rule, or adding or
+    /// changing one of its WinDefend rules
+    /// ([`crate::settings::defender_firewall_rule`], kvakk#13): it rewrites
+    /// them on every platform update. Counted, never alerted.
+    DefenderFirewallRule = 36,
+    /// A `kvakk-sender` 2 naming a channel, held under the collection-gap
+    /// grace ([`crate::timing::Timing::gap_grace`], kvakk#13): stored only.
+    /// The hold it opened or joined ([`crate::dedup`]) decides what the
+    /// owner hears: a page at critical once the grace ends, or a digest line
+    /// if the channel was read again in time.
+    CollectionGapHeld = 37,
 }
 }
 
@@ -209,8 +220,11 @@ pub(crate) enum Disposition {
 impl Kind {
     pub(crate) const fn disposition(self) -> Disposition {
         match self {
-            Self::LogonExcluded | Self::IpBanRewrite => Disposition::Store,
+            Self::LogonExcluded | Self::IpBanRewrite | Self::CollectionGapHeld => {
+                Disposition::Store
+            }
             Self::IpBanBlockRule
+            | Self::DefenderFirewallRule
             | Self::DefenderBookkeeping
             | Self::DefenderPlatformUpdate
             | Self::WindowsSessionRule
@@ -370,7 +384,11 @@ fn classify_fields(
         && let Some(operation) = FirewallOperation::from_id(id)
     {
         let ipban = rules.ipban();
-        let kind = if settings::names_emerging_threats(fields) {
+        let kind = if settings::defender_firewall_rule(operation, fields) {
+            Kind::DefenderFirewallRule
+        } else if settings::names_windefend(operation, fields) {
+            Kind::FirewallChanged
+        } else if settings::names_emerging_threats(fields) {
             if ipban.is_some_and(|a| settings::ipban_emerging_threats_rule(operation, fields, a)) {
                 Kind::IpBanBlockRule
             } else {
@@ -931,6 +949,8 @@ pub(crate) enum Fact<'a> {
     /// A new event, at the occurrence's position in the post's `events`.
     Event(&'a EventFacts),
     Silence(&'a Silence),
+    /// A collection-gap hold whose grace ended.
+    GapPage(&'a Page),
     /// An R5 window's summary of repeats up to its deadline.
     Window(&'a Window),
     /// An alerted live state rule a current heartbeat showed over, with
@@ -1041,6 +1061,18 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
             Fact::Silence(s),
             None,
         )],
+        // A page alerts under the channel's own key, so it opens the
+        // window and episode an unheld report would have.
+        Record::GapPages(pages) => pages
+            .iter()
+            .map(|p| {
+                critical(
+                    p.key.subject().clone(),
+                    Fact::GapPage(p),
+                    Some(p.key.clone()),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -1466,6 +1498,66 @@ mod tests {
         // The font driver rule by another, well-formed service SID warns now.
         assert_eq!(rule(2097, name, svchost, "S-1-5-80-1-2-3-4-5"), fw);
         assert_eq!(rule(2097, name, svchost, &SERVICE.to_lowercase()), fw);
+    }
+
+    #[test]
+    fn defenders_engine_rewriting_its_rules_is_counted_before_any_other_rule() {
+        const ENGINE: &str =
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26100.4-0\\MsMpEng.exe";
+        const SERVICE: &str = "S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052";
+        let ipban = HostRules::with(
+            crate::logins::Logins::default(),
+            Vec::new(),
+            Some("C:\\Program Files\\IPBan\\DigitalRuby.IPBan.exe"),
+        );
+        let kind = |id, fields: &[(&str, &str)]| {
+            classify(FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, fields, &ipban).0
+        };
+        let by = |app, user, name, service: Option<&'static str>| {
+            let mut f = vec![
+                ("RuleId", "{r}"),
+                ("RuleName", name),
+                ("ModifyingApplication", app),
+                ("ModifyingUser", user),
+            ];
+            if let Some(s) = service {
+                f.push(("ServiceName", s));
+            }
+            f
+        };
+        let counted = Kind::DefenderFirewallRule;
+        // Every delete by the engine as SYSTEM, whatever the rule's name,
+        // even one IPBan's Emerging Threats rule would otherwise judge.
+        for name in ["WinDefend Outbound for TCP", "IPBan_EmergingThreats_0", ""] {
+            for id in [2006, 2052] {
+                assert_eq!(kind(id, &by(ENGINE, "S-1-5-18", name, None)), counted);
+            }
+        }
+        // An add or change of a WinDefend rule by it.
+        for id in [2004, 2071, 2097, 2005, 2073, 2099] {
+            let f = by(ENGINE, "S-1-5-18", "Begrensningsregel", Some("WinDefend"));
+            assert_eq!(kind(id, &f), counted, "{id}");
+        }
+        // A WinDefend rule written by anyone else warns, even the Windows
+        // Firewall service, whose adds are otherwise counted.
+        let fw = Kind::FirewallChanged;
+        let svchost = settings::SVCHOST;
+        assert_eq!(
+            kind(2004, &by(svchost, SERVICE, "x", Some("WinDefend"))),
+            fw
+        );
+        assert_eq!(
+            kind(2004, &by(svchost, SERVICE, "x", None)),
+            Kind::WindowsSessionRule
+        );
+        assert_eq!(
+            kind(2004, &by(ENGINE, "S-1-5-19", "x", Some("WinDefend"))),
+            fw
+        );
+        // The engine adding another service's rule is judged as before.
+        assert_eq!(kind(2004, &by(ENGINE, "S-1-5-18", "x", Some("Other"))), fw);
+        assert_eq!(counted.disposition(), Disposition::Count);
+        assert_eq!(Kind::CollectionGapHeld.disposition(), Disposition::Store);
     }
 
     #[test]

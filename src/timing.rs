@@ -42,6 +42,11 @@ pub(crate) struct Timing {
     pub(crate) silent_after: Ticks,
     /// Signatures older than this alert (R3).
     pub(crate) signatures_stale: Ticks,
+    /// How long a channel the sender reports unreadable may stay so before
+    /// it pages (kvakk#13, owner's ruling, 2026-12-16): whole minutes, zero
+    /// (page at once) to below `silent_after`. Each hold stores its own
+    /// deadline, so a change applies to holds opened from then on.
+    pub(crate) gap_grace: Ticks,
 }
 
 /// Each timing a config leaves out.
@@ -50,12 +55,15 @@ pub(crate) const DEFAULT: Timing = Timing {
     dedup_window: TICKS_PER_HOUR,
     silent_after: 15 * TICKS_PER_MINUTE,
     signatures_stale: 3 * TICKS_PER_DAY,
+    gap_grace: 10 * TICKS_PER_MINUTE,
 };
 
 const _: () = {
     assert!(DEFAULT.digest_at >= 0 && DEFAULT.digest_at < TICKS_PER_DAY);
     assert!(DEFAULT.silent_after >= SILENT_AFTER_MIN && DEFAULT.silent_after <= SPAN_MAX);
     assert!(DEFAULT.dedup_window >= TICKS_PER_MINUTE && DEFAULT.dedup_window <= SPAN_MAX);
+    // Below the floor, so the default fits under every silence threshold.
+    assert!(DEFAULT.gap_grace >= 0 && DEFAULT.gap_grace < SILENT_AFTER_MIN);
 };
 
 impl Default for Timing {
@@ -72,6 +80,7 @@ pub(crate) struct RawTiming {
     dedup_window_minutes: Option<u32>,
     silent_after_minutes: Option<u32>,
     signatures_stale_days: Option<u32>,
+    gap_grace_minutes: Option<u32>,
 }
 
 impl RawTiming {
@@ -105,6 +114,12 @@ impl RawTiming {
                 return Err("signatures_stale_days must be 1 to 365".to_owned());
             }
             t.signatures_stale = Ticks::from(v) * TICKS_PER_DAY;
+        }
+        if let Some(v) = self.gap_grace_minutes {
+            t.gap_grace = Ticks::from(v) * TICKS_PER_MINUTE;
+        }
+        if t.gap_grace >= t.silent_after {
+            return Err("gap_grace_minutes must be 0 to less than silent_after_minutes".to_owned());
         }
         Ok(t)
     }
@@ -179,5 +194,22 @@ mod tests {
         assert!(parse("signatures_stale_days = 0").is_err());
         assert!(parse("signatures_stale_days = 366").is_err());
         assert!(parse("silent_after = 15").is_err());
+    }
+
+    #[test]
+    fn the_gap_grace_stays_below_the_silence_threshold() {
+        assert_eq!(parse("").expect("default").gap_grace, 10 * TICKS_PER_MINUTE);
+        assert_eq!(parse("gap_grace_minutes = 0").expect("zero").gap_grace, 0);
+        assert_eq!(
+            parse("gap_grace_minutes = 14").expect("below").gap_grace,
+            14 * TICKS_PER_MINUTE
+        );
+        let e = parse("gap_grace_minutes = 15").expect_err("equal");
+        assert_eq!(
+            e,
+            "gap_grace_minutes must be 0 to less than silent_after_minutes"
+        );
+        assert!(parse("gap_grace_minutes = 20\nsilent_after_minutes = 30").is_ok());
+        assert!(parse("silent_after_minutes = 12\ngap_grace_minutes = 12").is_err());
     }
 }

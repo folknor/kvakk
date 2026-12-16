@@ -22,8 +22,8 @@ use crate::{
     defect::DefectReason,
     digest, logins, numbers,
     record::{
-        Clearing, Digest, Frame, HostDigest, Key, Outcome, Post, Principal, Record, Silence, What,
-        Window,
+        Clearing, Digest, Frame, HostDigest, Key, Outcome, Page, Post, Principal, Record, Silence,
+        What, Window,
     },
     rules::{
         self, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Disposition, Fact, Fields, Kind,
@@ -211,9 +211,35 @@ fn render(
             event_text(facts, event)
         }
         Fact::Silence(s) => silence_text(s, arrival),
+        Fact::GapPage(p) => page_text(p, arrival),
         Fact::Window(window) => window_text(window),
         Fact::Cleared(clearing) => cleared_text(clearing, post),
     }
+}
+
+/// A collection-gap page: the channel, how its grace ended (its stored
+/// span, or a clock set back, which proves no time passed), when the
+/// sender first reported it, by the sender's clock, and how many reports
+/// the hold took in.
+fn page_text(p: &Page, arrival: Ticks) -> String {
+    let channel = p
+        .key
+        .what()
+        .unreadable_channel()
+        .map_or_else(String::new, |c| format!(", {}", shown(c)));
+    let when = if arrival > p.deadline {
+        format!(
+            "not read again within {}",
+            duration_text(p.deadline.abs_diff(p.start))
+        )
+    } else {
+        "its grace ended when kvakk's clock was set back".to_owned()
+    };
+    format!(
+        "collection gap: a channel could not be read{channel}, {when}, first reported {}, {}",
+        time::show(p.since),
+        counted(u64::from(p.count), "report", "reports")
+    )
 }
 
 /// A refused envelope, as the sender's HTTP answer says it and, behind its
@@ -460,6 +486,8 @@ const fn label(kind: Kind) -> &'static str {
         Kind::SmartWarning => "SMART warnings",
         Kind::SmartTest => "smartd test messages",
         Kind::LinuxUnrecognised => "unrecognised Linux events",
+        Kind::DefenderFirewallRule => "firewall rule rewrites by Defender",
+        Kind::CollectionGapHeld => "unreadable channel reports held",
     }
 }
 
@@ -501,6 +529,8 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::SmartWarning => "SMART warning",
         Kind::SmartTest => "smartd test message",
         Kind::LinuxUnrecognised => "unrecognised Linux event",
+        Kind::DefenderFirewallRule => "firewall rule rewrite by Defender",
+        Kind::CollectionGapHeld => "unreadable channel report held",
     }
 }
 
@@ -568,6 +598,8 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::IpBanRewrite
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
+        | Kind::DefenderFirewallRule
+        | Kind::CollectionGapHeld
         | Kind::StaffLogon
         | Kind::KnownProcess
         // Linux events show their own top-level fields (`linux_details`).
@@ -998,6 +1030,8 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::IpBanRewrite
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
+        | Kind::DefenderFirewallRule
+        | Kind::CollectionGapHeld
         | Kind::StaffLogon
         | Kind::KnownProcess
         | Kind::ZfsFault
@@ -1277,15 +1311,29 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
     }
     // A platform update is named by its version rather than counted; the
     // routine changes around it stay one count.
+    // Defender's own firewall rule rewrites go with the update line
+    // (kvakk#13), as a count for the window, not claimed for a version.
     let versioned = !h.updates.is_empty();
     if versioned {
         let versions: Vec<String> = h.updates.iter().map(String::as_str).map(plain).collect();
-        head.push(format!("Defender updated to {}.", versions.join(", ")));
+        let rewrites = h
+            .events
+            .iter()
+            .find(|(k, _)| *k == Kind::DefenderFirewallRule)
+            .map_or_else(String::new, |(k, n)| {
+                format!(", and {}", counted(u64::from(*n), label_one(*k), label(*k)))
+            });
+        head.push(format!(
+            "Defender updated to {}{rewrites}.",
+            versions.join(", ")
+        ));
     }
     let parts: Vec<String> = h
         .events
         .iter()
-        .filter(|(k, _)| !(versioned && *k == Kind::DefenderPlatformUpdate))
+        .filter(|(k, _)| {
+            !(versioned && matches!(k, Kind::DefenderPlatformUpdate | Kind::DefenderFirewallRule))
+        })
         .map(|(k, n)| counted(u64::from(*n), label_one(*k), label(*k)))
         .collect();
     if !parts.is_empty() {
@@ -1309,6 +1357,9 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
             .collect();
         lines.push(format!("staff: {}", rows.join("; ")));
     }
+    if let Some(line) = gaps_line(h) {
+        lines.push(line);
+    }
     for c in &h.clears {
         let mut line = format!("log cleared ({}) received {}", c.id, time::show(c.arrival));
         for (label, v) in [
@@ -1327,6 +1378,35 @@ fn host_lines(h: &HostDigest, at: Ticks, name: &impl Fn(&str) -> String) -> Vec<
         lines.push(format!("and {more} cleared"));
     }
     lines
+}
+
+/// Channels read again within the collection-gap grace (kvakk#13), if
+/// any: routine, so they never break all quiet. The span is the sender's
+/// own, from its first failure report to the read that ended it.
+fn gaps_line(h: &HostDigest) -> Option<String> {
+    if h.gaps.is_empty() && h.more_gaps == 0 {
+        return None;
+    }
+    let mut rows: Vec<String> = h
+        .gaps
+        .iter()
+        .map(|g| {
+            let after = age_text(g.longest.unsigned_abs());
+            if g.count == 1 {
+                format!("{} readable again after {after}", shown(&g.channel))
+            } else {
+                format!(
+                    "{} {} times, the longest readable again after {after}",
+                    shown(&g.channel),
+                    g.count
+                )
+            }
+        })
+        .collect();
+    if h.more_gaps > 0 {
+        rows.push(format!("{} more on other channels", h.more_gaps));
+    }
+    Some(format!("briefly unreadable: {}", rows.join("; ")))
 }
 
 #[cfg(test)]
@@ -1998,6 +2078,74 @@ mod tests {
     }
 
     #[test]
+    fn defender_rewrites_and_brief_gaps_stay_quiet() {
+        let h = HostDigest {
+            host: "qa".to_owned(),
+            last_fresh: Some(0),
+            silent: false,
+            state: Some(Vec::new()),
+            events: vec![
+                (Kind::DefenderPlatformUpdate, 1),
+                (Kind::DefenderFirewallRule, 4),
+            ],
+            clears: Vec::new(),
+            more_clears: 0,
+            staff: Vec::new(),
+            updates: vec!["4.18.3.4-0".to_owned()],
+            gaps: Vec::new(),
+            more_gaps: 0,
+        };
+        let name = |k: &str| k.to_ascii_uppercase();
+        // Defender's own firewall rule rewrites go with the update line.
+        let lines = host_lines(&h, 0, &name);
+        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        assert!(
+            lines[0].contains(
+                "Defender updated to 4.18.3.4-0, and 4 firewall rule rewrites by Defender."
+            ),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("received"), "{lines:?}");
+        // Without an update they are an ordinary count.
+        let alone = HostDigest {
+            events: vec![(Kind::DefenderFirewallRule, 1)],
+            updates: Vec::new(),
+            ..h.clone()
+        };
+        let lines = host_lines(&alone, 0, &name);
+        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        assert!(
+            lines[0].contains("received 1 firewall rule rewrite by Defender."),
+            "{lines:?}"
+        );
+        // Brief collection gaps: their own line, still quiet.
+        let gapped = HostDigest {
+            events: Vec::new(),
+            updates: Vec::new(),
+            gaps: vec![
+                crate::record::GapRow {
+                    channel: "Defender/Operational".to_owned(),
+                    count: 1,
+                    longest: 2 * ticks_from_seconds(1),
+                },
+                crate::record::GapRow {
+                    channel: "System".to_owned(),
+                    count: 3,
+                    longest: 4 * M + ticks_from_seconds(5),
+                },
+            ],
+            more_gaps: 2,
+            ..h
+        };
+        let lines = host_lines(&gapped, 0, &name);
+        assert!(lines[0].starts_with("QA: all quiet."), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "briefly unreadable: \"Defender/Operational\" readable again after 2 seconds; \"System\" 3 times, the longest readable again after 4 minutes 5 seconds; 2 more on other channels"
+        );
+    }
+
+    #[test]
     fn quiet_hosts_say_so() {
         let h = HostDigest {
             host: "qa".to_owned(),
@@ -2009,6 +2157,8 @@ mod tests {
             more_clears: 0,
             staff: Vec::new(),
             updates: Vec::new(),
+            gaps: Vec::new(),
+            more_gaps: 0,
         };
         let name = |k: &str| k.to_ascii_uppercase();
         let lines = host_lines(&h, 0, &name);

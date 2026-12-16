@@ -39,6 +39,46 @@ pub(crate) struct Dedup {
     /// heartbeat showing a live state rule's condition gone, or a channel
     /// read again), state rules first, applied before `marks`.
     pub(crate) cleared: Vec<Clearing>,
+    /// Collection-gap holds this frame opened ([`crate::dedup`]), each
+    /// with its fixed deadline. Format 10 frames have none.
+    pub(crate) holds: Vec<Hold>,
+    /// Pending holds this frame's read evidence ended in time.
+    pub(crate) resolved: Vec<Resolved>,
+}
+
+/// A collection-gap hold opened: an unreadable channel's key held, not
+/// alerted, until `deadline` (the frame's arrival plus the grace then
+/// configured). `since` is the sender's `time` of the report that opened
+/// it.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Hold {
+    pub(crate) key: Key,
+    pub(crate) deadline: Ticks,
+    pub(crate) since: Ticks,
+}
+
+/// A pending hold ended by a heartbeat showing the channel read again by
+/// its deadline: counted in the digest, never pushed. `start` and
+/// `deadline` are the hold's; `after` is the read's time minus the hold's
+/// `since`, both the sender's, at least zero.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Resolved {
+    pub(crate) key: Key,
+    pub(crate) start: Ticks,
+    pub(crate) deadline: Ticks,
+    pub(crate) after: Ticks,
+}
+
+/// A hold whose grace ended with the channel not shown read again
+/// ([`Record::GapPages`]): it pages at critical, as a gap did at once
+/// before the grace. `count` is the reports the hold took in.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Page {
+    pub(crate) key: Key,
+    pub(crate) start: Ticks,
+    pub(crate) deadline: Ticks,
+    pub(crate) since: Ticks,
+    pub(crate) count: u32,
 }
 
 /// One alerted live state rule reported cleared: its key, and the window
@@ -195,6 +235,20 @@ impl What {
     }
 }
 
+/// The channel (its stored threat) of a new `kvakk-sender` 2 naming one,
+/// alerting ([`Kind::CollectionGap`]) or held under the grace
+/// ([`Kind::CollectionGapHeld`]): the one identity both share, so the
+/// latest failure time and the hold see every report.
+pub(crate) fn unreadable_report(f: &EventFacts) -> Option<&str> {
+    let sender = crate::contract::channels::SENDER;
+    (matches!(f.kind, Kind::CollectionGap | Kind::CollectionGapHeld)
+        && f.id == UNREADABLE_ID
+        && f.channel == sender
+        && f.provider == sender)
+        .then_some(f.threat.as_deref())
+        .flatten()
+}
+
 /// A claimed host name in a host refusal.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct Claim {
@@ -233,6 +287,9 @@ pub(crate) enum Record {
     Identity([u8; 16]),
     /// The daily digest (R6), decided when its slot came due.
     Digest(Digest),
+    /// Collection-gap holds whose grace ended: each pages at critical and
+    /// opens its R5 window and episode in this frame.
+    GapPages(Vec<Page>),
 }
 
 impl Record {
@@ -247,6 +304,7 @@ impl Record {
             Self::Summaries(_) => "summaries",
             Self::Identity(_) => "identity",
             Self::Digest(_) => "digest",
+            Self::GapPages(_) => "gap pages",
         }
     }
 }
@@ -294,6 +352,23 @@ pub(crate) struct HostDigest {
     /// with none anywhere is stored under [`RecordTag::Digest`], byte for
     /// byte as before; one with any under [`RecordTag::DigestUpdates`].
     pub(crate) updates: Vec<String>,
+    /// Channels briefly unreadable in the window: holds resolved in time,
+    /// at most [`crate::digest::GAPS_MAX`] channels, in byte order. A
+    /// digest with any is stored under [`RecordTag::DigestGaps`].
+    pub(crate) gaps: Vec<GapRow>,
+    /// Holds resolved in the window on channels beyond those listed.
+    pub(crate) more_gaps: u32,
+}
+
+/// One channel's brief collection gaps in a digest window.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct GapRow {
+    /// The channel as stored (its key's threat), cut to the digest's kept
+    /// length.
+    pub(crate) channel: String,
+    pub(crate) count: u32,
+    /// The longest `after` among them.
+    pub(crate) longest: Ticks,
 }
 
 /// One staff account's activity in a digest window.
@@ -478,7 +553,12 @@ pub(crate) use stored_codes;
 // Bump the format when changing the payload layout and update its byte fixture.
 // If replay must support another layout, dispatch to its decoder at the
 // version byte in Frame::decode so each decoder reads one complete layout.
-const VERSION: u8 = 10;
+//
+// Format 11 adds the dedup section's collection-gap holds and resolutions
+// after its clearings; format 10, which has neither, still decodes, every
+// other byte read the same way.
+const VERSION: u8 = 11;
+const VERSION_NO_HOLDS: u8 = 10;
 
 // Each stored byte has its own namespace. The explicit repr and values are
 // part of payload format 7; changing one changes replay's meaning. Code 0 is
@@ -498,6 +578,11 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// staff rows.
     DigestUpdates = 9,
     PathRefusedWithPath = 10,
+    GapPages = 11,
+    /// A digest whose hosts also list brief collection gaps: the
+    /// [`RecordTag::DigestUpdates`] layout with each host's gap rows and
+    /// the count beyond them after its updates.
+    DigestGaps = 12,
 }
 }
 
@@ -586,14 +671,27 @@ impl Frame {
                 e.bytes(bytes);
             }
             Record::Digest(dg) => {
-                let updates = dg.hosts.iter().any(|h| !h.updates.is_empty());
-                let tag = if updates {
+                let gaps = dg
+                    .hosts
+                    .iter()
+                    .any(|h| !h.gaps.is_empty() || h.more_gaps > 0);
+                let updates = gaps || dg.hosts.iter().any(|h| !h.updates.is_empty());
+                let tag = if gaps {
+                    RecordTag::DigestGaps
+                } else if updates {
                     RecordTag::DigestUpdates
                 } else {
                     RecordTag::Digest
                 };
                 e.u8(tag.code());
-                e.digest(dg, updates);
+                e.digest(dg, updates, gaps);
+            }
+            Record::GapPages(pages) => {
+                e.u8(RecordTag::GapPages.code());
+                e.len(pages.len());
+                for p in pages {
+                    e.page(p);
+                }
             }
             Record::Watch(hosts) => {
                 e.u8(RecordTag::Watch.code());
@@ -620,33 +718,17 @@ impl Frame {
                 e.u32(ev.other);
             }
         }
-        e.len(self.dedup.marks.len());
-        for m in &self.dedup.marks {
-            e.key(&m.key);
-            e.opt_i64(m.opened);
-            e.u32(m.counted);
-        }
-        e.len(self.dedup.cleared.len());
-        for c in &self.dedup.cleared {
-            e.key(&c.key);
-            match c.held {
-                Some(h) => {
-                    e.u8(1);
-                    e.i64(h.start);
-                    e.i64(h.deadline);
-                    e.u32(h.count);
-                }
-                None => e.u8(0),
-            }
-        }
+        e.dedup(&self.dedup);
         e.finish()
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut d = Dec(bytes);
-        if d.u8()? != VERSION {
-            return None;
-        }
+        let holds = match d.u8()? {
+            VERSION => true,
+            VERSION_NO_HOLDS => false,
+            _ => return None,
+        };
         let seq = d.u64()?;
         let arrival = i64::from_le_bytes(d.take(8)?.try_into().ok()?);
         let record = decode_record(&mut d)?;
@@ -676,7 +758,38 @@ impl Frame {
                 Some(Clearing { key, held })
             })
             .collect::<Option<_>>()?;
-        let dedup = Dedup { marks, cleared };
+        let (holds, resolved) = if holds {
+            let n = d.u32()?;
+            let holds = (0..n)
+                .map(|_| {
+                    Some(Hold {
+                        key: d.key()?,
+                        deadline: d.i64()?,
+                        since: d.i64()?,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            let n = d.u32()?;
+            let resolved = (0..n)
+                .map(|_| {
+                    Some(Resolved {
+                        key: d.key()?,
+                        start: d.i64()?,
+                        deadline: d.i64()?,
+                        after: d.i64()?,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            (holds, resolved)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let dedup = Dedup {
+            marks,
+            cleared,
+            holds,
+            resolved,
+        };
         d.0.is_empty().then_some(Self {
             seq,
             arrival,
@@ -712,8 +825,17 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
             Record::Summaries((0..n).map(|_| d.window()).collect::<Option<_>>()?)
         }
         RecordTag::Identity => Record::Identity(d.take(16)?.try_into().ok()?),
-        RecordTag::Digest => Record::Digest(d.digest(false)?),
-        RecordTag::DigestUpdates => Record::Digest(d.digest(true)?),
+        RecordTag::Digest => Record::Digest(d.digest(false, false)?),
+        RecordTag::DigestUpdates => Record::Digest(d.digest(true, false)?),
+        RecordTag::DigestGaps => Record::Digest(d.digest(true, true)?),
+        RecordTag::GapPages => {
+            let n = d.u32()?;
+            let pages: Vec<Page> = (0..n).map(|_| d.page()).collect::<Option<_>>()?;
+            if pages.is_empty() {
+                return None;
+            }
+            Record::GapPages(pages)
+        }
         RecordTag::Silence => Record::Silence(Silence {
             host: d.str()?,
             since: d.i64()?,
@@ -1148,7 +1270,48 @@ impl Enc {
         self.u32(w.count);
         self.opt_i64(w.next);
     }
-    fn digest(&mut self, d: &Digest, updates: bool) {
+    fn dedup(&mut self, d: &Dedup) {
+        self.len(d.marks.len());
+        for m in &d.marks {
+            self.key(&m.key);
+            self.opt_i64(m.opened);
+            self.u32(m.counted);
+        }
+        self.len(d.cleared.len());
+        for c in &d.cleared {
+            self.key(&c.key);
+            match c.held {
+                Some(h) => {
+                    self.u8(1);
+                    self.i64(h.start);
+                    self.i64(h.deadline);
+                    self.u32(h.count);
+                }
+                None => self.u8(0),
+            }
+        }
+        self.len(d.holds.len());
+        for h in &d.holds {
+            self.key(&h.key);
+            self.i64(h.deadline);
+            self.i64(h.since);
+        }
+        self.len(d.resolved.len());
+        for r in &d.resolved {
+            self.key(&r.key);
+            self.i64(r.start);
+            self.i64(r.deadline);
+            self.i64(r.after);
+        }
+    }
+    fn page(&mut self, p: &Page) {
+        self.key(&p.key);
+        self.i64(p.start);
+        self.i64(p.deadline);
+        self.i64(p.since);
+        self.u32(p.count);
+    }
+    fn digest(&mut self, d: &Digest, updates: bool, gaps: bool) {
         self.i64(d.slot);
         self.u32(d.skipped);
         self.u64(d.unauthorized);
@@ -1193,6 +1356,15 @@ impl Enc {
                 for u in &h.updates {
                     self.str(u);
                 }
+            }
+            if gaps {
+                self.len(h.gaps.len());
+                for g in &h.gaps {
+                    self.str(&g.channel);
+                    self.u32(g.count);
+                    self.i64(g.longest);
+                }
+                self.u32(h.more_gaps);
             }
         }
     }
@@ -1303,18 +1475,32 @@ impl<'a> Dec<'a> {
             next: self.opt_i64()?,
         })
     }
+    fn page(&mut self) -> Option<Page> {
+        Some(Page {
+            key: self.key()?,
+            start: self.i64()?,
+            deadline: self.i64()?,
+            since: self.i64()?,
+            count: self.u32()?,
+        })
+    }
     /// A digest; `updates` for [`RecordTag::DigestUpdates`], which must list
-    /// at least one update, so every digest has one encoding.
-    fn digest(&mut self, updates: bool) -> Option<Digest> {
+    /// at least one update, and `gaps` for [`RecordTag::DigestGaps`], which
+    /// must list at least one gap, so every digest has one encoding.
+    fn digest(&mut self, updates: bool, gaps: bool) -> Option<Digest> {
         let slot = self.i64()?;
         let skipped = self.u32()?;
         let unauthorized = self.u64()?;
         let unauthorized_since = self.i64()?;
         let n = self.u32()?;
         let hosts: Vec<HostDigest> = (0..n)
-            .map(|_| self.host_digest(updates))
+            .map(|_| self.host_digest(updates, gaps))
             .collect::<Option<_>>()?;
-        if updates && hosts.iter().all(|h| h.updates.is_empty()) {
+        if gaps {
+            if hosts.iter().all(|h| h.gaps.is_empty() && h.more_gaps == 0) {
+                return None;
+            }
+        } else if updates && hosts.iter().all(|h| h.updates.is_empty()) {
             return None;
         }
         Some(Digest {
@@ -1325,7 +1511,7 @@ impl<'a> Dec<'a> {
             hosts,
         })
     }
-    fn host_digest(&mut self, updates: bool) -> Option<HostDigest> {
+    fn host_digest(&mut self, updates: bool, gaps: bool) -> Option<HostDigest> {
         let host = self.str()?;
         let last_fresh = self.opt_i64()?;
         let silent = self.flag()?;
@@ -1370,7 +1556,24 @@ impl<'a> Dec<'a> {
         } else {
             Vec::new()
         };
+        let (gaps, more_gaps) = if gaps {
+            let n = self.u32()?;
+            let rows = (0..n)
+                .map(|_| {
+                    Some(GapRow {
+                        channel: self.str()?,
+                        count: self.u32()?,
+                        longest: self.i64()?,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            (rows, self.u32()?)
+        } else {
+            (Vec::new(), 0)
+        };
         Some(HostDigest {
+            gaps,
+            more_gaps,
             host,
             last_fresh,
             silent,
@@ -1524,8 +1727,16 @@ mod tests {
             Record::Silence(_) => 5,
             Record::Summaries(_) => 6,
             Record::Identity(_) => 7,
+            Record::Digest(d)
+                if d.hosts
+                    .iter()
+                    .any(|h| !h.gaps.is_empty() || h.more_gaps > 0) =>
+            {
+                12
+            }
             Record::Digest(d) if d.hosts.iter().any(|h| !h.updates.is_empty()) => 9,
             Record::Digest(_) => 8,
+            Record::GapPages(_) => 11,
         }
     }
 
@@ -1560,6 +1771,17 @@ mod tests {
                         held: None,
                     },
                 ],
+                holds: vec![Hold {
+                    key: keys[0].clone(),
+                    deadline: 12,
+                    since: -20,
+                }],
+                resolved: vec![Resolved {
+                    key: keys[3].clone(),
+                    start: -1,
+                    deadline: 6,
+                    after: 2,
+                }],
             },
         };
         let bytes = f.encode(usize::MAX).expect("encode");
@@ -1596,6 +1818,8 @@ mod tests {
             Kind::EdgeMdnsRule,
             Kind::ZfsRoutine,
             Kind::SmartTest,
+            Kind::DefenderFirewallRule,
+            Kind::CollectionGapHeld,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -1604,11 +1828,70 @@ mod tests {
 
     #[test]
     fn path_refusal_layouts_round_trip() {
+        round_trip(Record::HostRefused {
+            host: "qa".to_owned(),
+            endpoint: Endpoint::Heartbeat,
+            claimed: Some(Claim {
+                shown: "other".to_owned(),
+                digest: [5; 32],
+            }),
+        });
         round_trip(Record::PathRefused(Principal::Ntfy, None));
         round_trip(Record::PathRefused(
             Principal::Ntfy,
             Some("/other%20topic".to_owned()),
         ));
+    }
+
+    #[test]
+    fn collection_gap_records_round_trip_and_format_10_still_decodes() {
+        let host = |name: &str, gaps: Vec<GapRow>, more_gaps: u32| HostDigest {
+            host: name.to_owned(),
+            last_fresh: None,
+            silent: false,
+            state: None,
+            events: Vec::new(),
+            clears: Vec::new(),
+            more_clears: 0,
+            staff: Vec::new(),
+            updates: Vec::new(),
+            gaps,
+            more_gaps,
+        };
+        let row = GapRow {
+            channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
+            count: 2,
+            longest: 20_000_000,
+        };
+        round_trip(Record::Digest(Digest {
+            slot: 1,
+            skipped: 0,
+            unauthorized: 0,
+            unauthorized_since: 0,
+            hosts: vec![host("qa", vec![row], 0), host("srv002", Vec::new(), 3)],
+        }));
+        round_trip(Record::GapPages(vec![Page {
+            key: every_key().remove(0),
+            start: 1,
+            deadline: 2,
+            since: -3,
+            count: 4,
+        }]));
+        // A format 10 frame: no holds or resolutions after the clearings.
+        let f = Frame {
+            seq: 2,
+            arrival: 5,
+            record: Record::Identity([1; 16]),
+            dedup: Dedup::default(),
+        };
+        let mut bytes = f.encode(usize::MAX).expect("encodes");
+        assert_eq!(bytes[0], VERSION);
+        bytes[0] = VERSION_NO_HOLDS;
+        bytes.truncate(bytes.len() - 8);
+        assert_eq!(Frame::decode(&bytes), Some(f));
+        // Format 10 with the lists appended does not decode.
+        bytes.extend_from_slice(&[0; 8]);
+        assert_eq!(Frame::decode(&bytes), None);
     }
 
     #[test]
@@ -1660,6 +1943,8 @@ mod tests {
                     more_clears: 1,
                     staff: Vec::new(),
                     updates: Vec::new(),
+                    gaps: Vec::new(),
+                    more_gaps: 0,
                 },
                 HostDigest {
                     host: "srv002".to_owned(),
@@ -1675,6 +1960,8 @@ mod tests {
                         reconnects: 5,
                     }],
                     updates: Vec::new(),
+                    gaps: Vec::new(),
+                    more_gaps: 0,
                 },
             ],
         };
@@ -1700,21 +1987,13 @@ mod tests {
         assert_eq!(bytes[17], RecordTag::Digest.code());
         bytes[17] = RecordTag::DigestUpdates.code();
         // The one host gains an empty update list, just before the empty
-        // dedup lists.
-        let dedup_bytes = 8;
+        // dedup lists (marks, clearings, holds, resolutions).
+        let dedup_bytes = 16;
         let at = bytes.len() - dedup_bytes;
         let mut padded = bytes[..at].to_vec();
         padded.extend_from_slice(&0u32.to_le_bytes());
         padded.extend_from_slice(&bytes[at..]);
         assert_eq!(Frame::decode(&padded), None);
-        round_trip(Record::HostRefused {
-            host: "qa".to_owned(),
-            endpoint: Endpoint::Heartbeat,
-            claimed: Some(Claim {
-                shown: "other".to_owned(),
-                digest: [5; 32],
-            }),
-        });
     }
 
     #[test]
@@ -1832,7 +2111,7 @@ mod tests {
 
     #[test]
     fn record_tag_codes_are_pinned() {
-        assert_eq!(VERSION, 10);
+        assert_eq!((VERSION, VERSION_NO_HOLDS), (11, 10));
         assert_eq!(
             [
                 RecordTag::Post.code(),
@@ -1845,8 +2124,10 @@ mod tests {
                 RecordTag::Digest.code(),
                 RecordTag::DigestUpdates.code(),
                 RecordTag::PathRefusedWithPath.code(),
+                RecordTag::GapPages.code(),
+                RecordTag::DigestGaps.code(),
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
     }
 
@@ -2009,12 +2290,14 @@ mod tests {
             Kind::SmartWarning,
             Kind::SmartTest,
             Kind::LinuxUnrecognised,
+            Kind::DefenderFirewallRule,
+            Kind::CollectionGapHeld,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);
@@ -2180,7 +2463,7 @@ mod tests {
             }),
             dedup: Dedup::default(),
         };
-        let mut bytes = vec![10];
+        let mut bytes = vec![11];
         bytes.extend_from_slice(&1u64.to_le_bytes()); // sequence
         bytes.extend_from_slice(&2i64.to_le_bytes()); // arrival
         bytes.push(5); // silence tag
@@ -2193,11 +2476,12 @@ mod tests {
         bytes.push(1); // offset present
         bytes.extend_from_slice(&(-3i64).to_le_bytes()); // offset
         bytes.extend_from_slice(&2u32.to_le_bytes()); // other
-        bytes.extend_from_slice(&[0; 8]); // zero marks, zero clearings
+        // Zero marks, clearings, holds and resolutions.
+        bytes.extend_from_slice(&[0; 16]);
 
         assert_eq!(frame.encode(usize::MAX).as_deref(), Some(bytes.as_slice()));
         assert_eq!(Frame::decode(&bytes), Some(frame));
-        for version in (0..=u8::MAX).filter(|&v| v != 10) {
+        for version in (0..=u8::MAX).filter(|&v| v != 11) {
             bytes[0] = version;
             assert!(Frame::decode(&bytes).is_none(), "format {version}");
         }

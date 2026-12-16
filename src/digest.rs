@@ -21,7 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
-    record::{Clear, Detail, Frame, HostDigest, Outcome, Record, StaffRow, Verdict},
+    record::{
+        Clear, Detail, Frame, GapRow, HostDigest, Outcome, Principal, Record, StaffRow, Verdict,
+    },
     rules::{self, Disposition, Kind, StateFinding},
     time::{TICKS_PER_DAY as DAY, Ticks},
 };
@@ -122,7 +124,16 @@ struct Window {
     staff: BTreeMap<String, (u64, u64)>,
     /// Defender platform versions installed, at most [`UPDATES_MAX`].
     updates: BTreeSet<String>,
+    /// Brief collection gaps per channel (cut to [`KEPT`]): how many, and
+    /// the longest; at most [`GAPS_MAX`] channels.
+    gaps: BTreeMap<String, (u64, Ticks)>,
+    /// Brief gaps on channels beyond those.
+    more_gaps: u64,
 }
+
+/// How many channels' brief collection gaps a digest lists per host. A
+/// sender reads a handful of channels; the rest are counted.
+pub(crate) const GAPS_MAX: usize = 8;
 
 /// How many Defender platform versions a digest names per host. A host
 /// updates a few times a month; the count of updates stays exact beyond
@@ -203,6 +214,23 @@ impl Recent {
             Record::Identity(_) => {
                 self.since.get_or_insert(at);
             }
+            // A page is one collection gap, counted when it pages; the held
+            // reports before it were never counted.
+            Record::GapPages(pages) => {
+                let start = latest_slot(at, self.at);
+                for p in pages {
+                    let Principal::Host(host) = p.key.subject() else {
+                        continue;
+                    };
+                    if let Some(h) = self.hosts.get_mut(host) {
+                        h.windows
+                            .entry(start)
+                            .or_default()
+                            .count(Kind::CollectionGap);
+                        h.prune(at, self.at);
+                    }
+                }
+            }
             Record::Post(p) => {
                 let Outcome::Accepted { detail, .. } = &p.outcome else {
                     return;
@@ -210,6 +238,27 @@ impl Recent {
                 let Some(h) = self.hosts.get_mut(&p.host) else {
                     return;
                 };
+                // Holds a heartbeat resolved in time: a brief gap each.
+                if !frame.dedup.resolved.is_empty() {
+                    let window = h.windows.entry(latest_slot(at, self.at)).or_default();
+                    for r in &frame.dedup.resolved {
+                        let Some(channel) = r.key.what().unreadable_channel() else {
+                            continue;
+                        };
+                        let channel: String = channel.chars().take(KEPT).collect();
+                        let room = window.gaps.len() < GAPS_MAX;
+                        match window.gaps.get_mut(&channel) {
+                            Some((n, longest)) => {
+                                *n = n.saturating_add(1);
+                                *longest = (*longest).max(r.after);
+                            }
+                            None if room => {
+                                window.gaps.insert(channel, (1, r.after));
+                            }
+                            None => window.more_gaps = window.more_gaps.saturating_add(1),
+                        }
+                    }
+                }
                 match detail {
                     Detail::Heartbeat { fresh: true, .. } => h.last_fresh = Some(at),
                     Detail::Heartbeat { .. } => {}
@@ -358,6 +407,16 @@ impl Recent {
                 .flat_map(|w| &w.updates)
                 .cloned()
                 .collect(),
+            gaps: window
+                .into_iter()
+                .flat_map(|w| &w.gaps)
+                .map(|(channel, &(count, longest))| GapRow {
+                    channel: channel.clone(),
+                    count: n(count),
+                    longest,
+                })
+                .collect(),
+            more_gaps: n(window.map_or(0, |w| w.more_gaps)),
         }
     }
 }
@@ -760,6 +819,8 @@ mod tests {
                         more_clears: 0,
                         staff: Vec::new(),
                         updates: Vec::new(),
+                        gaps: Vec::new(),
+                        more_gaps: 0,
                     }],
                 }),
                 dedup: Dedup::default(),

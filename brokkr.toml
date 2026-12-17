@@ -7,6 +7,18 @@ debug = true
 [bin]
 default = "kvakk"
 debug = true
+# What `brokkr install` puts on a host is the kvakk package alone, by name,
+# so a member added later never ships by accident. The compiled sender is a
+# Windows executable released by its own workflow, and wmi-bindgen is a
+# development tool run with `brokkr run wmi-bindgen`.
+install = ["kvakk"]
+# `cargo install` resolves kvakk's features alone, while the workspace
+# check unifies them across all three packages, where the sender turns on
+# features of shared dependencies that kvakk does not ask for. A bare
+# `brokkr check` also type-checks kvakk's bins with kvakk selected alone,
+# as install resolves them, so a feature only the sender enables fails
+# here and not on a host.
+install_feature_check = "always"
 
 # Clippy and the tests over every member. The workspace's default member is
 # the receiver alone, so that deploy's plain build at the root builds only

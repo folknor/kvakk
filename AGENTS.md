@@ -78,6 +78,10 @@ brokkr test <name>
 brokkr run
 ```
 
+`brokkr check` and `brokkr test` need a nightly toolchain: the test lanes
+pass libtest unstable options, and the install feature check runs Cargo's
+package-mode feature unification.
+
 Rust edition 2024. Strict lints, as in the owner's other tools: see
 `[workspace.lints]` in Cargo.toml. Every deny stays a deny.
 

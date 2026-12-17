@@ -34,6 +34,9 @@ $TaskLimit = [TimeSpan]::FromMinutes(5)
 function Invoke-Task([string]$mode) {
     $name = "kvakk-e2e-$mode"
     $before = (Get-ScheduledTaskInfo -TaskName $name).LastRunTime
+    # LastRunTime has whole seconds: a run started in the same second as the
+    # last one would look like no run at all.
+    while (((Get-Date) - $before).TotalSeconds -lt 1.5) { Start-Sleep -Milliseconds 200 }
     Start-ScheduledTask -TaskName $name
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {

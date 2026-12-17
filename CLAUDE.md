@@ -17,6 +17,12 @@ Do not use your Memory functionality. Durable context belongs in CLAUDE.md or th
 - Never capture stdout into env vars (`UUID=$(...)`).
 - Keep `git commit -m` messages free of zsh metacharacters - braces `{}`, brackets `[]`, parens `()`, angle brackets `<>`, `#`. They trip the permission matcher and block the commit. Spell lists out (`syntax, vm, data and runner`, not `{syntax,vm,data,runner}`), write `5.1 per bar` not `5.1/bar`, name attributes in prose not `#[attr]`.
 
+### Windows sender
+
+- The `windows-msvc` lint sweep clippy-checks the compiled sender's Windows code from Linux; it does not run it. Anything under `#[cfg(windows)]` is unproven until it has run on a Windows box.
+- The Windows workflow (`.github/workflows/windows.yml`) runs only when triggered by hand. Trigger it before every sender release, on the commit to be released (`gh workflow run windows.yml`), and release only once it is green. The release itself is the same workflow run on the pushed `sender-v<version>` tag (`gh workflow run windows.yml --ref sender-v<version>`). Triggering it is outward-facing: ask first, as for a push.
+- `windows-core` (sender/Cargo.toml) and `windows-bindgen` (tools/wmi-bindgen) are pinned to the same release. Never bump one without the other, and rerun `brokkr run wmi-bindgen` after.
+
 ### Subagents
 
 - Always get permission from the user before launching subagents.

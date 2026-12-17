@@ -85,8 +85,9 @@ state folder's locks, claims and renames under Windows sharing) and an
 end-to-end run (`reporters/windows/test/e2e.ps1`): the executable
 installed in a versioned folder under Program Files, run as SYSTEM from
 both scheduled tasks against the runner's real Application channel and
-Defender, posting to a test receiver. A tag `sender-v<version>` publishes
-the executable and its SHA-256 as a release, which the servers pin.
+Defender, posting to a test receiver. It runs only when started by hand;
+started on a tag `sender-v<version>`, it also publishes the executable and
+its SHA-256 as a release, which the servers pin.
 
 The PowerShell sender is PowerShell 7 only, never Windows PowerShell 5.1: the servers run
 the 7.6 LTS line, the task's action is `pwsh.exe` 7, and the script

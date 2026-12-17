@@ -3,22 +3,16 @@ name: Windows sender
 # The compiled Windows sender (sender/) on Windows itself: the release build
 # and its SHA-256, the native tests (the event log and the state folder's
 # file semantics on real Windows), and an end-to-end run as SYSTEM from
-# scheduled tasks (reporters/windows/test/e2e.ps1). A tag sender-v<version>
-# publishes the executable and its hash as a release, which the servers pin.
-# Everything else is tested on Linux by brokkr check.
+# scheduled tasks (reporters/windows/test/e2e.ps1). Everything else is
+# tested on Linux by brokkr check.
+#
+# Run by hand only: `gh workflow run windows.yml` tests master. Run on a tag
+# sender-v<version> (`gh workflow run windows.yml --ref sender-v<version>`),
+# it also publishes the executable and its hash as a release, which the
+# servers pin.
 
 on:
   workflow_dispatch:
-  push:
-    branches: [master]
-    paths:
-      - sender/**
-      - src/wire.rs
-      - src/json.rs
-      - reporters/windows/test/e2e*
-      - Cargo.lock
-      - .github/workflows/windows.yml
-    tags: ['sender-v*']
 
 permissions:
   contents: read
@@ -49,7 +43,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $env:EXE dist/kvakk-sender.exe
           $h = (Get-FileHash -Algorithm SHA256 dist/kvakk-sender.exe).Hash.ToLowerInvariant()
-          Set-Content -NoNewline dist/kvakk-sender.exe.sha256 "$h  kvakk-sender.exe`n"
+          Set-Content -LiteralPath dist/kvakk-sender.exe.sha256 -Value "$h  kvakk-sender.exe`n" -NoNewline
           "sha256 $h"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

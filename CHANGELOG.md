@@ -47,7 +47,7 @@ All notable changes to kvakk are recorded here. The format follows
   root package and the default member); the Windows reporter suite runs
   every case against both senders; CI on Windows builds the release with
   its SHA-256, runs the native tests and an end-to-end run as SYSTEM, and
-  publishes `sender-v<version>` tags.
+  publishes `sender-v<version>` tags, run by hand only.
 - Client hosts: `class = "client"` on a `[[host]]` (the default stays
   `server`). A client's critical alerts page as before; its warnings and
   notices (logons, ASR blocks, firewall changes, stale signatures, a

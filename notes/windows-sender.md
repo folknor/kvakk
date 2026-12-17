@@ -42,7 +42,8 @@ tests, `reporters/windows/test/e2e.ps1`, `.github/workflows/windows.yml`.
 
 - The workflow's first run: nothing Windows has run yet. Push, then
   `gh run watch`; expect fixes in e2e.ps1 and in evt.rs/wmi.rs.
-- Release: tag `sender-v4.0.0` once CI is green.
+- Release: tag `sender-v4.0.0` once CI is green, push the tag, then
+  `gh workflow run windows.yml --ref sender-v4.0.0`.
 - The cutover and rollback text for the operations side (issue must-keep
   5). Points to carry: disable both tasks, wait for running ones to exit,
   switch both actions to `<protected folder>\<version>\kvakk-sender.exe

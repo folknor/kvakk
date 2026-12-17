@@ -74,9 +74,10 @@ receiver: missing heartbeats, which alert.
     or weakens a setting, or when the change cannot be read. Other changes
     warn, with routine Defender housekeeping counted in the digest and a
     Defender platform update named there by version. Defender
-    5013 and Security 4719 are critical. Windows Firewall profile and rule
-    changes are warnings, with exceptions for routine service and IPBan
-    rule activity. The protocol describes which changes count in the digest
+    5013 and Security 4719 are critical, except a 4719 that only adds
+    auditing, which the digest lists. Windows Firewall profile and rule
+    changes are warnings, with exceptions for routine service, updater,
+    app package and IPBan rule activity. The protocol describes which changes count in the digest
     or are stored only.
   - Interactive logons (4624 types 2, 10, 11) and session reconnects (4778)
     notify. Built-in Windows identities (by SID) and configured exclusions

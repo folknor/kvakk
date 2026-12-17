@@ -225,6 +225,17 @@ enum Kind: u8, inventory KINDS {
     /// never alerted. Such warnings stored before keep their decision, and
     /// Edge's mDNS add stays [`Kind::EdgeMdnsRule`].
     BrowserUpdaterRule = 40,
+    /// Security 4719 only adding auditing ([`crate::settings::audit_added`],
+    /// kvakk#20): counted, never alerted; the digest lists each with its
+    /// subject, subcategory and changes. A removal, an unknown token or a
+    /// malformed event stays [`Kind::AuditPolicyChanged`], as do such
+    /// events stored before.
+    AuditPolicyAdded = 41,
+    /// `svchost.exe` as SYSTEM adding a rule for a program inside a known
+    /// app package, Teams, which adds its rules on every update
+    /// ([`crate::settings::package_rule`], kvakk#21): counted, never
+    /// alerted. Such warnings stored before keep their decision.
+    PackageRule = 42,
 }
 }
 
@@ -280,6 +291,8 @@ impl Kind {
             | Self::KnownProcess
             | Self::EdgeMdnsRule
             | Self::BrowserUpdaterRule
+            | Self::AuditPolicyAdded
+            | Self::PackageRule
             | Self::ZfsRoutine
             | Self::SmartTest => Disposition::Count,
             Self::AsrBlock
@@ -451,6 +464,8 @@ fn classify_fields(
             Kind::EdgeMdnsRule
         } else if settings::browser_updater_rule(operation, fields) {
             Kind::BrowserUpdaterRule
+        } else if settings::package_rule(operation, fields) {
+            Kind::PackageRule
         } else if ipban.is_some_and(|a| settings::ipban_rule(operation, fields, a)) {
             Kind::IpBanRuleChanged
         } else {
@@ -461,7 +476,13 @@ fn classify_fields(
     if (channel, provider, id) == (SECURITY, AUDITING_PROVIDER, RECONNECT) {
         return logins.judge_reconnect(fields);
     }
-    let kind = fixed_event(channel, provider, id).map_or(Kind::Unrecognised, |(kind, _)| kind);
+    let kind = match fixed_event(channel, provider, id) {
+        Some((Kind::AuditPolicyChanged, _)) if settings::audit_added(fields) => {
+            Kind::AuditPolicyAdded
+        }
+        Some((kind, _)) => kind,
+        None => Kind::Unrecognised,
+    };
     let threat = threat(kind, id, fields);
     if kind == Kind::ProcessStart && id == 1 && rules.processes().iter().any(|p| p.matches(fields))
     {
@@ -562,7 +583,9 @@ fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
         // service or record it was reading.
         Kind::SqlStopCheckFailed => return None,
         Kind::TamperBlocked => return Some(settings::tamper_threat(fields)),
-        Kind::AuditPolicyChanged => return Some(settings::audit_threat(fields)),
+        Kind::AuditPolicyChanged | Kind::AuditPolicyAdded => {
+            return Some(settings::audit_threat(fields));
+        }
         // An unknown schema's `Threat ID` or `Threat Name` is arbitrary
         // sender text: no threat, so nothing of it reaches a key, an alert
         // headline or a summary. Its bucket is host, source and event ID.
@@ -1861,6 +1884,182 @@ mod tests {
         );
         assert_eq!(kind(2097, &swap("RuleId", "")), fw);
         assert_eq!(counted.disposition(), Disposition::Count);
+        // A forward slash in a component is a separator to Windows.
+        assert_eq!(
+            kind(
+                2097,
+                &rule(
+                    BRAVE_UPDATE,
+                    Some("C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\../x.exe")
+                )
+            ),
+            fw
+        );
+    }
+
+    #[test]
+    fn svchost_as_system_adding_a_rule_for_a_teams_package_program_is_counted() {
+        let logins = HostRules::default();
+        // kvakk#21: eight such adds on every Teams update, on each RDP server.
+        const TEAMS: &str = "C:\\Program Files\\WindowsApps\\MSTeams_25290.205.3863.3390_x64__8wekyb3d8bbwe\\ms-teams.exe";
+        let kind = |id, fields: &[(&str, &str)]| {
+            classify(FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, fields, &logins).0
+        };
+        let rule = |program: &'static str| {
+            vec![
+                ("RuleId", "{TEAMS-1}"),
+                ("RuleName", "Microsoft Teams"),
+                ("ApplicationPath", program),
+                ("ModifyingUser", "S-1-5-18"),
+                ("ModifyingApplication", "C:\\Windows\\System32\\svchost.exe"),
+            ]
+        };
+        let counted = Kind::PackageRule;
+        let fw = Kind::FirewallChanged;
+        for id in [2004, 2071, 2097] {
+            assert_eq!(kind(id, &rule(TEAMS)), counted, "{id}");
+        }
+        // Never a change or a delete.
+        for id in [2005, 2073, 2099, 2006, 2052, 2003] {
+            assert_eq!(kind(id, &rule(TEAMS)), fw, "{id}");
+        }
+        for program in [
+            "c:\\program files\\windowsapps\\msteams_1.0.0.0_X64__8WEKYB3D8BBWE\\sub\\x.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_65535.0.0.0_x64__8wekyb3d8bbwe\\a.b.exe",
+            // Not device names: no port, port 0, two digits.
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\COM.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\com0.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\LPT10.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\console.exe",
+        ] {
+            assert_eq!(kind(2097, &rule(program)), counted, "{program}");
+        }
+        for program in [
+            // The package folder itself, or no file below it.
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\",
+            // Not a package version, architecture, resource or publisher.
+            "C:\\Program Files\\WindowsApps\\MSTeams_65536.0.0.0_x64__8wekyb3d8bbwe\\x.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0_x64__8wekyb3d8bbwe\\x.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.+1_x64__8wekyb3d8bbwe\\x.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_arm64__8wekyb3d8bbwe\\x.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64_res_8wekyb3d8bbwe\\x.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__0000000000000\\x.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeamsX_1.0.0.0_x64__8wekyb3d8bbwe\\x.exe",
+            "C:\\Program Files\\WindowsApps\\Other_1.0.0.0_x64__8wekyb3d8bbwe\\x.exe",
+            // Not an ordinary file name below it.
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\NUL.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\com1",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\COM\u{b9}.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\lpt\u{b2}.txt",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\aux .exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\x.exe.",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\x:y.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\..\\x.exe",
+            "C:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\../x.exe",
+            // Elsewhere.
+            "D:\\Program Files\\WindowsApps\\MSTeams_1.0.0.0_x64__8wekyb3d8bbwe\\x.exe",
+            "C:\\Program Files\\Microsoft\\Teams\\ms-teams.exe",
+            "",
+        ] {
+            assert_eq!(kind(2097, &rule(program)), fw, "{program}");
+        }
+        let swap = |name: &str, value: &'static str| {
+            rule(TEAMS)
+                .into_iter()
+                .map(|(n, v)| (n, if n == name { value } else { v }))
+                .collect::<Vec<_>>()
+        };
+        for (name, value) in [
+            ("ModifyingUser", "S-1-5-21-1-2-3-1001"),
+            ("ModifyingUser", "S-1-5-19"),
+            ("ModifyingApplication", "C:\\Windows\\System32\\netsh.exe"),
+            ("ModifyingApplication", "c:\\windows\\system32\\svchost.exe"),
+            ("RuleId", ""),
+        ] {
+            assert_eq!(kind(2097, &swap(name, value)), fw, "{name} {value}");
+        }
+        let mut twice = rule(TEAMS);
+        twice.push(("ApplicationPath", TEAMS));
+        assert_eq!(kind(2097, &twice), fw);
+        assert_eq!(counted.disposition(), Disposition::Count);
+    }
+
+    #[test]
+    fn a_4719_only_adding_auditing_is_counted_and_anything_else_stays_critical() {
+        let logins = HostRules::default();
+        let judge =
+            |fields: &[(&str, &str)]| classify(SECURITY, AUDITING_PROVIDER, 4719, fields, &logins);
+        let event = |changes: &'static str| {
+            vec![
+                ("SubjectUserName", "Administrator"),
+                ("SubjectDomainName", "DB"),
+                ("SubcategoryGuid", "{0CCE9224-69AE-11D9-BED3-505054503030}"),
+                ("AuditPolicyChanges", changes),
+            ]
+        };
+        let added = Kind::AuditPolicyAdded;
+        let critical = Kind::AuditPolicyChanged;
+        // kvakk#20: File Share auditing turned on for a day.
+        let (kind, threat) = judge(&event("%%8449, %%8451"));
+        assert_eq!(kind, added);
+        // The threat reads as for any 4719.
+        assert_eq!(
+            threat.as_deref(),
+            Some("0cce9224-69ae-11d9-bed3-505054503030 %%8449,%%8451")
+        );
+        for changes in ["%%8449", "%%8451", " %%8451 ,%%8449", "%%8449,%%8449"] {
+            assert_eq!(judge(&event(changes)).0, added, "{changes}");
+        }
+        // Any removal, alone or beside an addition, an unknown token, an
+        // empty element or list: critical.
+        for changes in [
+            "%%8448",
+            "%%8450",
+            "%%8448, %%8451",
+            "%%8449, %%8450",
+            "%%8449, %%9999",
+            "%%8449,,",
+            "%%8449, ",
+            ",%%8449",
+            "",
+            " ",
+            "success added",
+        ] {
+            assert_eq!(judge(&event(changes)).0, critical, "{changes:?}");
+        }
+        let swap = |name: &str, value: &'static str| {
+            event("%%8449")
+                .into_iter()
+                .map(|(n, v)| (n, if n == name { value } else { v }))
+                .collect::<Vec<_>>()
+        };
+        for (name, value) in [
+            ("SubjectUserName", ""),
+            ("SubjectUserName", "  "),
+            ("SubjectDomainName", ""),
+            ("SubcategoryGuid", "{00000000-0000-0000-0000-000000000000}"),
+            ("SubcategoryGuid", "File Share"),
+        ] {
+            assert_eq!(judge(&swap(name, value)).0, critical, "{name} {value:?}");
+        }
+        // Each field missing, or twice.
+        for name in crate::settings::AUDIT_FIELDS {
+            let without: Vec<_> = event("%%8449")
+                .into_iter()
+                .filter(|(n, _)| *n != name)
+                .collect();
+            assert_eq!(judge(&without).0, critical, "{name} missing");
+            let mut twice = event("%%8449");
+            let again = twice.iter().find(|(n, _)| *n == name).copied();
+            twice.extend(again);
+            assert_eq!(judge(&twice).0, critical, "{name} twice");
+        }
+        assert_eq!(added.disposition(), Disposition::Count);
+        assert_eq!(
+            critical.disposition(),
+            Disposition::Alert(Severity::Critical)
+        );
     }
 
     #[test]

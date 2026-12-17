@@ -547,6 +547,24 @@ pub(crate) struct HostDigest {
     /// point 16). A digest with any is stored under
     /// [`RecordTag::DigestRises`].
     pub(crate) rises: u32,
+    /// Audit policy additions received in the window (kvakk#20), oldest
+    /// first, as many as [`crate::digest`]'s caps allowed. A digest with
+    /// any, or any beyond them, is stored under [`RecordTag::DigestAudits`].
+    pub(crate) audits: Vec<AuditRow>,
+    /// Audit policy additions in the window beyond those listed.
+    pub(crate) more_audits: u32,
+}
+
+/// One audit policy addition in a digest window: its arrival and the
+/// event's fields as the classifier required them, each cut to the
+/// digest's kept length.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct AuditRow {
+    pub(crate) arrival: Ticks,
+    pub(crate) user: String,
+    pub(crate) domain: String,
+    pub(crate) subcategory: String,
+    pub(crate) changes: String,
 }
 
 /// One channel's brief collection gaps in a digest window.
@@ -942,6 +960,10 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// A digest naming a class rise: the [`RecordTag::DigestVersions`]
     /// layout, each host followed by its rise count.
     DigestRises = 23,
+    /// A digest listing an audit policy addition: the
+    /// [`RecordTag::DigestRises`] layout, each host followed by its audit
+    /// rows and the count beyond them.
+    DigestAudits = 24,
 }
 }
 
@@ -953,13 +975,17 @@ struct DigestLayout {
     classes: bool,
     versions: bool,
     rises: bool,
+    audits: bool,
 }
 
 impl DigestLayout {
     /// The one layout `hosts` is stored under. A decoded digest must have
     /// been stored under exactly this, so every digest has one encoding.
     fn needed_for(hosts: &[HostDigest]) -> Self {
-        let rises = hosts.iter().any(|h| h.rises > 0);
+        let audits = hosts
+            .iter()
+            .any(|h| !h.audits.is_empty() || h.more_audits > 0);
+        let rises = audits || hosts.iter().any(|h| h.rises > 0);
         let versions = rises || hosts.iter().any(|h| !h.lag.is_empty());
         let classes = versions
             || hosts.iter().any(|h| {
@@ -973,11 +999,14 @@ impl DigestLayout {
             classes,
             versions,
             rises,
+            audits,
         }
     }
 
     const fn tag(self) -> RecordTag {
-        if self.rises {
+        if self.audits {
+            RecordTag::DigestAudits
+        } else if self.rises {
             RecordTag::DigestRises
         } else if self.versions {
             RecordTag::DigestVersions
@@ -1410,6 +1439,7 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
             classes: true,
             versions: true,
             rises: false,
+            audits: false,
         })?),
         RecordTag::DigestRises => Record::Digest(d.digest(DigestLayout {
             updates: true,
@@ -1417,6 +1447,15 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
             classes: true,
             versions: true,
             rises: true,
+            audits: false,
+        })?),
+        RecordTag::DigestAudits => Record::Digest(d.digest(DigestLayout {
+            updates: true,
+            gaps: true,
+            classes: true,
+            versions: true,
+            rises: true,
+            audits: true,
         })?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
@@ -1931,6 +1970,7 @@ impl Enc {
             classes,
             versions,
             rises,
+            audits,
         } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
@@ -2000,28 +2040,47 @@ impl Enc {
                 }
             }
             if versions {
-                match &h.lag.reporter {
-                    Some((name, b)) => {
-                        self.u8(1);
-                        self.str(name);
-                        self.str(&b.own);
-                        self.str(&b.newest);
-                    }
-                    None => self.u8(0),
-                }
-                match &h.lag.tailscale {
-                    Some(b) => {
-                        self.u8(1);
-                        self.str(&b.own);
-                        self.str(&b.newest);
-                    }
-                    None => self.u8(0),
-                }
+                self.lag(&h.lag);
             }
             if rises {
                 self.u32(h.rises);
             }
+            if audits {
+                self.audits(h);
+            }
         }
+    }
+    /// A host's version lag: each row's presence, then the row.
+    fn lag(&mut self, lag: &Lag) {
+        match &lag.reporter {
+            Some((name, b)) => {
+                self.u8(1);
+                self.str(name);
+                self.str(&b.own);
+                self.str(&b.newest);
+            }
+            None => self.u8(0),
+        }
+        match &lag.tailscale {
+            Some(b) => {
+                self.u8(1);
+                self.str(&b.own);
+                self.str(&b.newest);
+            }
+            None => self.u8(0),
+        }
+    }
+    /// A host's audit rows and the count beyond them, its last section.
+    fn audits(&mut self, h: &HostDigest) {
+        self.len(h.audits.len());
+        for a in &h.audits {
+            self.i64(a.arrival);
+            self.str(&a.user);
+            self.str(&a.domain);
+            self.str(&a.subcategory);
+            self.str(&a.changes);
+        }
+        self.u32(h.more_audits);
     }
     /// A watch, its tag first: [`RecordTag::WatchNodes`] once any host has
     /// an expectation (every watch kvakk stores now), else the older tags a
@@ -2306,6 +2365,21 @@ impl<'a> Dec<'a> {
                 if layout.rises {
                     h.rises = self.u32()?;
                 }
+                if layout.audits {
+                    let n = self.u32()?;
+                    h.audits = (0..n)
+                        .map(|_| {
+                            Some(AuditRow {
+                                arrival: self.i64()?,
+                                user: self.str()?,
+                                domain: self.str()?,
+                                subcategory: self.str()?,
+                                changes: self.str()?,
+                            })
+                        })
+                        .collect::<Option<_>>()?;
+                    h.more_audits = self.u32()?;
+                }
                 Some(h)
             })
             .collect::<Option<_>>()?;
@@ -2428,6 +2502,8 @@ impl<'a> Dec<'a> {
         Some(HostDigest {
             lag: Lag::default(),
             rises: 0,
+            audits: Vec::new(),
+            more_audits: 0,
             class,
             quieted,
             openings,
@@ -2607,6 +2683,13 @@ mod tests {
             }
             Record::Watch(hosts) if hosts.iter().any(|h| h.class == Class::Client) => 14,
             Record::Watch(_) => 4,
+            Record::Digest(d)
+                if d.hosts
+                    .iter()
+                    .any(|h| !h.audits.is_empty() || h.more_audits > 0) =>
+            {
+                24
+            }
             Record::Digest(d) if d.hosts.iter().any(|h| h.rises > 0) => 23,
             Record::Silence(s) if s.class == Class::Client => 15,
             Record::Silence(_) => 5,
@@ -2719,6 +2802,8 @@ mod tests {
             Kind::DefenderUpdateFlag,
             Kind::DefenderUpdateFlagHeld,
             Kind::BrowserUpdaterRule,
+            Kind::AuditPolicyAdded,
+            Kind::PackageRule,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -2771,6 +2856,8 @@ mod tests {
             more_gaps,
             lag: Lag::default(),
             rises: 0,
+            audits: Vec::new(),
+            more_audits: 0,
         };
         let row = GapRow {
             channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
@@ -2929,6 +3016,8 @@ mod tests {
                     more_gaps: 0,
                     lag: Lag::default(),
                     rises: 0,
+                    audits: Vec::new(),
+                    more_audits: 0,
                 },
                 HostDigest {
                     class: Class::Server,
@@ -3117,6 +3206,8 @@ mod tests {
             more_gaps: 0,
             lag: Lag::default(),
             rises: 0,
+            audits: Vec::new(),
+            more_audits: 0,
         };
         // A client, or client counts on a host now a server: the class
         // layout, with empty updates and gaps.
@@ -3136,6 +3227,86 @@ mod tests {
                 hosts: vec![h],
             }));
         }
+    }
+
+    #[test]
+    fn audit_rows_take_their_own_layout_with_one_encoding() {
+        let digest = |audits: Vec<AuditRow>, more_audits| Digest {
+            slot: 1,
+            skipped: 0,
+            unauthorized: 0,
+            unauthorized_since: 0,
+            hosts: vec![
+                quiet_host("a"),
+                HostDigest {
+                    audits,
+                    more_audits,
+                    ..quiet_host("b")
+                },
+            ],
+        };
+        let row = AuditRow {
+            arrival: 5,
+            user: "Administrator".to_owned(),
+            domain: "DB".to_owned(),
+            subcategory: "{G}".to_owned(),
+            changes: "%%8449".to_owned(),
+        };
+        round_trip(Record::Digest(digest(vec![row.clone()], 0)));
+        round_trip(Record::Digest(digest(Vec::new(), 2)));
+        round_trip(Record::Digest(digest(vec![row], 7)));
+        let frame = |record| Frame {
+            seq: 1,
+            arrival: 1,
+            record,
+            dedup: Dedup::default(),
+        };
+        let tag = |d: Digest| {
+            frame(Record::Digest(d))
+                .encode(usize::MAX)
+                .expect("encodes")[17]
+        };
+        assert_eq!(tag(digest(Vec::new(), 1)), RecordTag::DigestAudits.code());
+        // A digest with no audit rows keeps its earlier layout, and the
+        // audit layout listing none does not decode.
+        let mut bytes = frame(Record::Digest(digest(Vec::new(), 0)))
+            .encode(usize::MAX)
+            .expect("encodes");
+        assert_ne!(bytes[17], RecordTag::DigestAudits.code());
+        bytes[17] = RecordTag::DigestAudits.code();
+        assert_eq!(Frame::decode(&bytes), None);
+        // A complete audit-layout payload whose audit sections are empty
+        // is refused for its layout, not for running short.
+        let all = DigestLayout {
+            updates: true,
+            gaps: true,
+            classes: true,
+            versions: true,
+            rises: true,
+            audits: true,
+        };
+        let empty = digest(Vec::new(), 0);
+        let mut e = Enc::new(usize::MAX);
+        e.digest(&empty, all);
+        let payload = e.finish().expect("encodes");
+        let mut d = Dec(&payload);
+        assert_eq!(d.digest(all), None);
+        let rises = DigestLayout {
+            audits: false,
+            ..all
+        };
+        let mut e = Enc::new(usize::MAX);
+        e.digest(&empty, rises);
+        let payload = e.finish().expect("encodes");
+        let mut d = Dec(&payload);
+        assert_eq!(d.digest(rises), None, "rises layout with no rise");
+        let mut e = Enc::new(usize::MAX);
+        let one = digest(Vec::new(), 1);
+        e.digest(&one, all);
+        let payload = e.finish().expect("encodes");
+        let mut d = Dec(&payload);
+        assert_eq!(d.digest(all), Some(one));
+        assert!(d.0.is_empty());
     }
 
     #[test]
@@ -3259,9 +3430,11 @@ mod tests {
                 RecordTag::Observed.code(),
                 RecordTag::EnrollingPost.code(),
                 RecordTag::DigestRises.code(),
+                RecordTag::DigestAudits.code(),
             ],
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24
             ]
         );
         assert_eq!(
@@ -3413,6 +3586,8 @@ mod tests {
             more_gaps: 0,
             lag: Lag::default(),
             rises: 0,
+            audits: Vec::new(),
+            more_audits: 0,
         }
     }
 
@@ -3658,12 +3833,14 @@ mod tests {
             Kind::DefenderUpdateFlag,
             Kind::DefenderUpdateFlagHeld,
             Kind::BrowserUpdaterRule,
+            Kind::AuditPolicyAdded,
+            Kind::PackageRule,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);

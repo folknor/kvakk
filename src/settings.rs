@@ -680,6 +680,48 @@ fn tokens(changes: &str) -> Vec<&str> {
     t
 }
 
+/// The 4719 fields an addition's digest row names; each must be present
+/// once for [`audit_added`].
+pub(crate) const AUDIT_FIELDS: [&str; 4] = [
+    "SubjectUserName",
+    "SubjectDomainName",
+    "SubcategoryGuid",
+    "AuditPolicyChanges",
+];
+
+/// Whether a 4719 only adds auditing (kvakk#20): every element of the raw
+/// `AuditPolicyChanges` list, split on `,` and trimmed, is `%%8449`
+/// (success added) or `%%8451` (failure added), with at least one and no
+/// empty element; each of [`AUDIT_FIELDS`] is present once; both subject
+/// fields are non-blank after trimming, so the digest never names a blank
+/// actor; and the subcategory is a valid GUID as [`audit_threat`] reads it.
+/// A removal, alone or beside an addition, an unknown token, or anything
+/// malformed stays critical: what an attacker does to audit policy is turn
+/// it off.
+pub(crate) fn audit_added(fields: Fields<'_>) -> bool {
+    let (Ok(user), Ok(domain), Ok(subcategory), Ok(changes)) = (
+        fields.one(AUDIT_FIELDS[0]),
+        fields.one(AUDIT_FIELDS[1]),
+        fields.one(AUDIT_FIELDS[2]),
+        fields.one(AUDIT_FIELDS[3]),
+    ) else {
+        return false;
+    };
+    let mut elements = changes.split(',').map(str::trim).peekable();
+    elements.peek().is_some()
+        && elements.all(|t| matches!(t, "%%8449" | "%%8451"))
+        && !user.trim().is_empty()
+        && !domain.trim().is_empty()
+        && guid(subcategory).is_some()
+}
+
+/// A 4719's `AuditPolicyChanges` as its threat lists it: tokens trimmed,
+/// sorted, deduplicated and joined by `,`. An addition's is at most
+/// `%%8449,%%8451`, whatever padding the event carried.
+pub(crate) fn audit_changes(changes: &str) -> String {
+    tokens(changes).join(",")
+}
+
 /// A 4719's `AuditPolicyChanges` in words; an unknown token stays as
 /// written.
 pub(crate) fn audit_words(changes: &str) -> String {
@@ -974,11 +1016,14 @@ pub(crate) fn edge_mdns_rule(operation: FirewallOperation, fields: Fields<'_>) -
 
 /// How many components `path` has below `folder`, each compared ASCII
 /// case-insensitively; `None` unless `path` starts with every component of
-/// `folder` and no component of it is empty, `.` or `..`.
+/// `folder` and no component of it is empty, `.` or `..` or holds a `/`,
+/// which Windows also reads as a separator (kvakk#21).
 fn below(path: &str, folder: &[&str]) -> Option<usize> {
     let parts: Vec<&str> = path.split('\\').collect();
     let well_formed = parts.len() > folder.len()
-        && parts.iter().all(|p| !matches!(*p, "" | "." | ".."))
+        && parts
+            .iter()
+            .all(|p| !matches!(*p, "" | "." | "..") && !p.contains('/'))
         && parts
             .iter()
             .zip(folder)
@@ -1072,6 +1117,108 @@ pub(crate) fn browser_updater_rule(operation: FirewallOperation, fields: Fields<
         || fields
             .one("ApplicationPath")
             .is_ok_and(|p| browser.programs.iter().any(|f| below(p, f).is_some()))
+}
+
+/// The folder Windows installs packaged apps in, by component.
+const WINDOWS_APPS: [&str; 3] = ["C:", "Program Files", "WindowsApps"];
+
+/// A packaged app whose rules are added by `svchost.exe` as SYSTEM, by
+/// its package folder name: `<name>_<version>_<arch>__<publisher id>`.
+struct Package {
+    name: &'static str,
+    arch: &'static str,
+    publisher: &'static str,
+}
+
+/// The packages whose rule adds are counted. Teams was seen adding eight
+/// rules on every update on each RDP server (kvakk#21), x64 only.
+const PACKAGES: [Package; 1] = [Package {
+    name: "MSTeams",
+    arch: "x64",
+    publisher: "8wekyb3d8bbwe",
+}];
+
+/// Whether `folder` is `package`'s folder for some version: its name, `_`,
+/// four `.`-separated ASCII decimal groups each at most 65535, `_`, its
+/// architecture, an empty resource ID and its publisher ID, compared ASCII
+/// case-insensitively.
+fn package_folder(folder: &str, package: &Package) -> bool {
+    let mut parts = folder.split('_');
+    let (Some(name), Some(version), Some(arch), Some(""), Some(publisher), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let groups: Vec<&str> = version.split('.').collect();
+    name.eq_ignore_ascii_case(package.name)
+        && arch.eq_ignore_ascii_case(package.arch)
+        && publisher.eq_ignore_ascii_case(package.publisher)
+        && groups.len() == 4
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| b.is_ascii_digit()) && g.parse::<u16>().is_ok())
+}
+
+/// Whether `name` is an ordinary Windows file or folder name: no control
+/// character, none of `<>:"/\|?*`, not ending in `.` or a space, and not a
+/// reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM` or `LPT` and
+/// a digit `1` to `9` or a superscript one, two or three, U+00B9, U+00B2
+/// or U+00B3), with or without an extension.
+fn ordinary_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let port = |rest: &str| {
+        let mut c = rest.chars();
+        matches!(
+            (c.next(), c.next()),
+            (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+        )
+    };
+    let reserved = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|r| stem.eq_ignore_ascii_case(r))
+        || ["COM", "LPT"].iter().any(|p| {
+            stem.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(p))
+                && stem.get(3..).is_some_and(port)
+        });
+    !name.is_empty()
+        && !reserved
+        && !name.ends_with(['.', ' '])
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+}
+
+/// Whether a rule event is `svchost.exe`, as SYSTEM, adding a rule for a
+/// program inside a [`PACKAGES`] package (kvakk#21, owner's ruling): an add
+/// (never a change or a delete), `ModifyingApplication` once and exactly
+/// [`SVCHOST`], `ModifyingUser` once and exactly SYSTEM, `RuleId` once and
+/// non-empty, and `ApplicationPath` once, below [`WINDOWS_APPS`] in a
+/// [`package_folder`], with at least one [`ordinary_name`] below that. The
+/// event does not name the service svchost hosts, so this proves neither an
+/// updater nor an update: any SYSTEM service in svchost adding a rule for a
+/// program in the package counts. Ports, addresses and action are not
+/// checked: the package's own program is the boundary.
+pub(crate) fn package_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+    let program = |p: &str| {
+        below(p, &WINDOWS_APPS).is_some_and(|n| n > 1) && {
+            let rest: Vec<&str> = p.split('\\').skip(WINDOWS_APPS.len()).collect();
+            rest.first()
+                .is_some_and(|f| PACKAGES.iter().any(|k| package_folder(f, k)))
+                && rest[1..].iter().all(|n| ordinary_name(n))
+        }
+    };
+    operation == FirewallOperation::Added
+        && fields
+            .one("ModifyingApplication")
+            .is_ok_and(|a| a == SVCHOST)
+        && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
+        && fields.one("RuleId").is_ok_and(|r| !r.is_empty())
+        && fields.one("ApplicationPath").is_ok_and(program)
 }
 
 /// The operation reported by a recognised Windows Firewall event.

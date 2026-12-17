@@ -605,6 +605,8 @@ const fn label(kind: Kind) -> &'static str {
         Kind::WindowsSessionRule => "Windows Firewall service rule additions and deletions",
         Kind::EdgeMdnsRule => "Edge mDNS rules added by Edge's installer",
         Kind::BrowserUpdaterRule => "browser firewall rules rewritten by their updaters",
+        Kind::AuditPolicyAdded => "audit policy additions",
+        Kind::PackageRule => "app package firewall rules added by a system service",
         Kind::StaffLogon => "staff logons and reconnects",
         Kind::KnownProcess => "known process starts",
         Kind::DefenderWeakened => "Defender settings weakened",
@@ -651,6 +653,8 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::WindowsSessionRule => "Windows Firewall service rule addition or deletion",
         Kind::EdgeMdnsRule => "Edge mDNS rule added by Edge's installer",
         Kind::BrowserUpdaterRule => "browser firewall rule rewritten by its updater",
+        Kind::AuditPolicyAdded => "audit policy addition",
+        Kind::PackageRule => "app package firewall rule added by a system service",
         Kind::StaffLogon => "staff logon or reconnect",
         Kind::KnownProcess => "known process start",
         Kind::DefenderWeakened => "Defender setting weakened",
@@ -737,6 +741,8 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
         | Kind::BrowserUpdaterRule
+        | Kind::AuditPolicyAdded
+        | Kind::PackageRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
         | Kind::DefenderUpdateFlagHeld
@@ -1172,6 +1178,8 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::WindowsSessionRule
         | Kind::EdgeMdnsRule
         | Kind::BrowserUpdaterRule
+        | Kind::AuditPolicyAdded
+        | Kind::PackageRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
         | Kind::DefenderUpdateFlagHeld
@@ -1556,6 +1564,33 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
         let more = counted(u64::from(h.more_clears), "more log", "more logs");
         lines.push(format!("and {more} cleared"));
     }
+    lines.extend(audit_lines(h));
+    lines
+}
+
+/// Each audit policy addition the digest lists (kvakk#20), then the count
+/// beyond them.
+fn audit_lines(h: &HostDigest) -> Vec<String> {
+    let mut lines: Vec<String> = h
+        .audits
+        .iter()
+        .map(|a| {
+            format!(
+                "audit policy added received {}, SubjectDomainName {}, SubjectUserName {}, \
+                 SubcategoryGuid {}, AuditPolicyChanges {} ({})",
+                time::show(a.arrival),
+                shown(&a.domain),
+                shown(&a.user),
+                shown(&a.subcategory),
+                shown(&a.changes),
+                shown(&settings::audit_words(&a.changes))
+            )
+        })
+        .collect();
+    if h.more_audits > 0 {
+        let more = counted(u64::from(h.more_audits), "more addition", "more additions");
+        lines.push(format!("and {more} to audit policy"));
+    }
     lines
 }
 
@@ -1678,7 +1713,7 @@ mod tests {
             SYSMON_CHANNEL, SYSMON_PROVIDER,
         },
         deadman::{Deadman, SILENT_AFTER},
-        record::{Claim, Clear, Detail, Evidence, Held, Verdict},
+        record::{AuditRow, Claim, Clear, Detail, Evidence, Held, Verdict},
         site::HostRules,
         time::{TICKS_PER_HOUR, ticks_from_seconds},
     };
@@ -2412,6 +2447,8 @@ mod tests {
             more_gaps: 0,
             lag: crate::lag::Lag::default(),
             rises: 0,
+            audits: Vec::new(),
+            more_audits: 0,
         };
         // Defender's own firewall rule rewrites go with the update line.
         let lines = host_lines(&h, 0);
@@ -2500,6 +2537,8 @@ mod tests {
             more_gaps: 0,
             lag: crate::lag::Lag::default(),
             rises: 0,
+            audits: Vec::new(),
+            more_audits: 0,
         };
         let lines = host_lines(&h, 0);
         assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
@@ -2636,5 +2675,37 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(lines[2], "and 1 more log cleared");
+
+        // kvakk#20: an addition is counted, leaves the host quiet, and is
+        // listed by who, which subcategory and what.
+        let audited = HostDigest {
+            events: vec![(Kind::AuditPolicyAdded, 2)],
+            audits: vec![AuditRow {
+                arrival: 0,
+                user: "Administrator".to_owned(),
+                domain: "DB".to_owned(),
+                subcategory: "{0CCE9224-69AE-11D9-BED3-505054503030}".to_owned(),
+                changes: "%%8449,%%8451".to_owned(),
+            }],
+            more_audits: 1,
+            ..h.clone()
+        };
+        let lines = host_lines(&audited, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
+        assert!(
+            lines[0].contains("received 2 audit policy additions"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "audit policy added received {}, SubjectDomainName \"DB\", SubjectUserName \
+                 \"Administrator\", SubcategoryGuid \
+                 \"{{0CCE9224-69AE-11D9-BED3-505054503030}}\", AuditPolicyChanges \
+                 \"%%8449,%%8451\" (\"success added, failure added\")",
+                time::show(0)
+            )
+        );
+        assert_eq!(lines[2], "and 1 more addition to audit policy");
     }
 }

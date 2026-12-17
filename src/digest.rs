@@ -24,10 +24,11 @@ use crate::{
     lag::{self, Versions},
     record::What,
     record::{
-        Clear, Detail, Effect, Frame, GapRow, HostDigest, Key, Outcome, Principal, Record,
-        StaffRow, Verdict, key_bytes,
+        AuditRow, Clear, Detail, Effect, Frame, GapRow, HostDigest, Key, Outcome, Principal,
+        Record, StaffRow, Verdict, key_bytes,
     },
     rules::{self, Class, Disposition, Kind, StateFinding, StateRule},
+    settings,
     time::{TICKS_PER_DAY as DAY, Ticks},
 };
 
@@ -54,9 +55,20 @@ const CLEARS_MAX: usize = 200;
 /// bounds the number of hosts (enrolled nodes join without a config edit).
 const CLEARS_TOTAL: usize = 1_000;
 
-// The clear lists alone always fit one frame. Host summaries also take
-// space, so the append guard still checks the full digest.
-const _: () = assert!(CLEARS_TOTAL * CLEAR_MAX_BYTES < crate::journal::MAX_PAYLOAD as usize);
+/// How many audit policy additions a digest lists per host (kvakk#20). The
+/// rest are counted.
+const AUDITS_MAX: usize = 50;
+
+/// How many audit policy additions one digest lists across every host,
+/// allocated like log clears.
+const AUDITS_TOTAL: usize = 200;
+
+// The clear and audit lists together always fit one frame. Host summaries
+// also take space, so the append guard still checks the full digest.
+const _: () = assert!(
+    CLEARS_TOTAL * CLEAR_MAX_BYTES + AUDITS_TOTAL * AUDIT_MAX_BYTES
+        < crate::journal::MAX_PAYLOAD as usize
+);
 
 /// What the caller knows of one watched host when a digest is decided.
 pub(crate) struct Look {
@@ -146,6 +158,9 @@ struct Window {
     more_gaps: u64,
     /// Class rises stored in the window.
     rises: u64,
+    /// The earliest audit policy additions, at most [`AUDITS_MAX`]; the
+    /// kind's count holds them all.
+    audits: Vec<AuditRow>,
 }
 
 /// How many channels' brief collection gaps a digest lists per host. A
@@ -210,6 +225,17 @@ impl Window {
                 self.clears.pop();
             }
             self.clears.insert(pos, event());
+        }
+    }
+
+    // As for clears: the earliest, commit order breaking arrival ties.
+    fn keep_audit(&mut self, at: Ticks, event: impl FnOnce() -> AuditRow) {
+        let pos = self.audits.partition_point(|a| a.arrival <= at);
+        if pos < AUDITS_MAX {
+            if self.audits.len() == AUDITS_MAX {
+                self.audits.pop();
+            }
+            self.audits.insert(pos, event());
         }
     }
 }
@@ -368,6 +394,12 @@ impl Recent {
                             clear(at, e.id, list.get(i))
                         });
                     }
+                    if e.kind == Kind::AuditPolicyAdded {
+                        window.keep_audit(at, || {
+                            let list = listed.get_or_insert_with(|| rules::event_list(&p.body));
+                            audit(at, list.get(i))
+                        });
+                    }
                 }
             }
         }
@@ -441,12 +473,14 @@ impl Recent {
                 .collect::<Vec<_>>(),
         );
         let mut room = CLEARS_TOTAL;
+        let mut audit_room = AUDITS_TOTAL;
         watched
             .into_iter()
             .zip(lags)
             .map(|((l, k), lag)| {
-                let mut host = self.host(k, slot, &l, room);
+                let mut host = self.host(k, slot, &l, room, audit_room);
                 room -= host.clears.len();
+                audit_room -= host.audits.len();
                 host.lag = lag;
                 host
             })
@@ -454,8 +488,15 @@ impl Recent {
     }
 
     /// One host's part of the digest for a scheduled `slot`. `clear_room`
-    /// is the remaining allowance across the digest.
-    fn host(&self, host: &str, slot: Ticks, look: &Look, clear_room: usize) -> HostDigest {
+    /// and `audit_room` are the remaining allowances across the digest.
+    fn host(
+        &self,
+        host: &str,
+        slot: Ticks,
+        look: &Look,
+        clear_room: usize,
+        audit_room: usize,
+    ) -> HostDigest {
         let h = self.hosts.get(host);
         let window = h.and_then(|h| h.windows.get(&previous_slot(slot)));
         let counts = window
@@ -477,6 +518,17 @@ impl Recent {
             .unwrap_or(0);
         let more = total.saturating_sub(u64::try_from(clears.len()).unwrap_or(u64::MAX));
         let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let audits: Vec<AuditRow> = window
+            .into_iter()
+            .flat_map(|w| &w.audits)
+            .take(audit_room)
+            .cloned()
+            .collect();
+        let added = window
+            .and_then(|w| w.counts.get(&Kind::AuditPolicyAdded.code()))
+            .copied()
+            .unwrap_or(0);
+        let more_audits = n(added.saturating_sub(u64::try_from(audits.len()).unwrap_or(u64::MAX)));
         let staff = window
             .into_iter()
             .flat_map(|w| &w.staff)
@@ -523,6 +575,8 @@ impl Recent {
             more_gaps: n(window.map_or(0, |w| w.more_gaps)),
             lag: lag::Lag::default(),
             rises: n(window.map_or(0, |w| w.rises)),
+            audits,
+            more_audits,
         }
     }
 }
@@ -549,6 +603,28 @@ fn clear(arrival: Ticks, id: u64, event: Option<&serde_json::Value>) -> Clear {
         user: get("SubjectUserName"),
         channel: get("Channel"),
         backup: get("BackupPath"),
+    }
+}
+
+/// Journal bytes per audit row at the cut: arrival, then four strings (a
+/// u32 byte length and up to four UTF-8 bytes per char). Tested against
+/// [`Frame::encode`].
+const AUDIT_MAX_BYTES: usize = 8 + 4 * (4 + 4 * KEPT);
+
+/// An addition's row from its stored event. The classifier required each
+/// field once, so a missing one only reads empty on a record that broke
+/// that. Subjects are trimmed before the cut, so padding cannot push out
+/// the name the classifier found non-blank; the changes are normalized
+/// whole ([`settings::audit_changes`]), so no token is cut.
+fn audit(arrival: Ticks, event: Option<&serde_json::Value>) -> AuditRow {
+    let get = |name: &str| event.and_then(|e| rules::field(e, name)).unwrap_or("");
+    let cut = |v: &str| v.chars().take(KEPT).collect();
+    AuditRow {
+        arrival,
+        user: cut(get("SubjectUserName").trim()),
+        domain: cut(get("SubjectDomainName").trim()),
+        subcategory: cut(get("SubcategoryGuid")),
+        changes: cut(&settings::audit_changes(get("AuditPolicyChanges"))),
     }
 }
 
@@ -665,6 +741,79 @@ mod tests {
     }
 
     #[test]
+    fn a_posted_audit_addition_is_counted_and_listed_from_its_body() {
+        use crate::{
+            content::EventFacts,
+            record::{Dedup, Post},
+        };
+        let fact = |n: u8, kind| {
+            Verdict::New(EventFacts {
+                identity: [n; 32],
+                kind,
+                threat: None,
+                channel: "Security".to_owned(),
+                provider: "Microsoft-Windows-Security-Auditing".to_owned(),
+                id: 4719,
+            })
+        };
+        let body = serde_json::json!({"events": [
+            {"fields": [["SubjectUserName", "Administrator"]]},
+            {"fields": [
+                ["SubjectUserName", "Administrator"],
+                ["SubjectDomainName", "DB"],
+                ["SubcategoryGuid", "{0CCE9224-69AE-11D9-BED3-505054503030}"],
+                ["AuditPolicyChanges", "%%8449, %%8451"],
+            ]},
+        ]});
+        let mut r = Recent::default();
+        r.apply(&Frame {
+            seq: 0,
+            arrival: 0,
+            record: Record::Watch(servers(&["qa"])),
+            dedup: Dedup::default(),
+        });
+        r.apply(&Frame {
+            seq: 1,
+            arrival: H,
+            record: Record::Post(Post {
+                host: "qa".to_owned(),
+                endpoint: crate::content::Endpoint::Events,
+                digest: [0; 32],
+                outcome: Outcome::Accepted {
+                    id: "e".to_owned(),
+                    reused: false,
+                    findings: Vec::new(),
+                    // The list's index is the body's: the removal first.
+                    detail: Detail::Events(vec![
+                        fact(1, Kind::AuditPolicyChanged),
+                        fact(2, Kind::AuditPolicyAdded),
+                    ]),
+                },
+                body: body.to_string().into_bytes(),
+                client: None,
+                enrolled: None,
+            }),
+            dedup: Dedup::default(),
+        });
+        let report = r.host("qa", AT, &look(), CLEARS_MAX, AUDITS_MAX);
+        assert_eq!(
+            report.events,
+            vec![(Kind::AuditPolicyChanged, 1), (Kind::AuditPolicyAdded, 1)]
+        );
+        assert_eq!(
+            report.audits,
+            vec![AuditRow {
+                arrival: H,
+                user: "Administrator".to_owned(),
+                domain: "DB".to_owned(),
+                subcategory: "{0CCE9224-69AE-11D9-BED3-505054503030}".to_owned(),
+                changes: "%%8449,%%8451".to_owned(),
+            }]
+        );
+        assert_eq!(report.more_audits, 0);
+    }
+
+    #[test]
     fn counted_kinds_count_and_stored_only_kinds_do_not() {
         use crate::{
             content::EventFacts,
@@ -724,7 +873,7 @@ mod tests {
             }),
             dedup: Dedup::default(),
         });
-        let report = r.host("qa", AT, &look(), CLEARS_MAX);
+        let report = r.host("qa", AT, &look(), CLEARS_MAX, AUDITS_MAX);
         assert_eq!(
             report.events,
             vec![
@@ -784,7 +933,7 @@ mod tests {
             }),
             dedup: Dedup::default(),
         });
-        let report = r.host("srv002", AT, &look(), CLEARS_MAX);
+        let report = r.host("srv002", AT, &look(), CLEARS_MAX, AUDITS_MAX);
         assert_eq!(report.events, vec![(Kind::StaffLogon, 4)]);
         let row = |account: &str, logons, reconnects| StaffRow {
             account: account.to_owned(),
@@ -843,7 +992,7 @@ mod tests {
         }
         let starts: Vec<Ticks> = r.hosts["qa"].windows.keys().copied().collect();
         assert_eq!(starts, vec![AT, AT + DAY, AT + 2 * DAY]);
-        let report = r.host("qa", AT + DAY, &look(), CLEARS_MAX);
+        let report = r.host("qa", AT + DAY, &look(), CLEARS_MAX, AUDITS_MAX);
         assert_eq!(report.events, vec![(Kind::LogCleared, 1)]);
         assert_eq!(report.clears[0].arrival, 12 * H);
 
@@ -904,13 +1053,13 @@ mod tests {
             u64::try_from(CLEARS_MAX - 2).expect("test ID")
         );
 
-        let report = r.host("qa", AT + DAY, &look(), 1);
+        let report = r.host("qa", AT + DAY, &look(), 1, AUDITS_MAX);
         let total = u32::try_from(CLEARS_MAX + 2).expect("test count");
         assert!(report.events.contains(&(Kind::LogCleared, total)));
         assert!(report.events.contains(&(Kind::Logon, 1)));
         assert_eq!(report.clears.len(), 1);
         assert_eq!(report.more_clears, total - 1);
-        assert!(r.host("qa", AT, &look(), 1).events.is_empty());
+        assert!(r.host("qa", AT, &look(), 1, AUDITS_MAX).events.is_empty());
     }
 
     #[test]
@@ -955,6 +1104,8 @@ mod tests {
                         more_gaps: 0,
                         lag: lag::Lag::default(),
                         rises: 0,
+                        audits: Vec::new(),
+                        more_audits: 0,
                     }],
                 }),
                 dedup: Dedup::default(),
@@ -962,6 +1113,104 @@ mod tests {
             frame.encode(usize::MAX).expect("encodes").len()
         };
         assert_eq!(encoded(vec![cut]) - encoded(Vec::new()), CLEAR_MAX_BYTES);
+    }
+
+    #[test]
+    fn a_cut_audit_row_encodes_to_exactly_its_byte_bound() {
+        use crate::record::{Dedup, Digest};
+
+        let long = "\u{1F600}".repeat(KEPT + 5);
+        let event = serde_json::json!({"fields": [
+            ["SubjectUserName", long],
+            ["SubjectDomainName", long],
+            ["SubcategoryGuid", long],
+            ["AuditPolicyChanges", long],
+        ]});
+        let cut = audit(1, Some(&event));
+        for field in [&cut.user, &cut.domain, &cut.subcategory, &cut.changes] {
+            assert_eq!(field.chars().count(), KEPT);
+            assert_eq!(field.len(), 4 * KEPT);
+        }
+        let encoded = |audits: Vec<AuditRow>| {
+            let frame = Frame {
+                seq: 1,
+                arrival: 1,
+                record: Record::Digest(Digest {
+                    slot: AT,
+                    skipped: 0,
+                    unauthorized: 0,
+                    unauthorized_since: 0,
+                    hosts: vec![HostDigest {
+                        host: "qa".to_owned(),
+                        class: Class::Server,
+                        quieted: Vec::new(),
+                        openings: Vec::new(),
+                        last_fresh: None,
+                        silent: false,
+                        state: None,
+                        events: Vec::new(),
+                        clears: Vec::new(),
+                        more_clears: 0,
+                        staff: Vec::new(),
+                        updates: Vec::new(),
+                        gaps: Vec::new(),
+                        more_gaps: 0,
+                        lag: lag::Lag::default(),
+                        rises: 0,
+                        audits,
+                        // Keeps the audit layout for an empty list too.
+                        more_audits: 1,
+                    }],
+                }),
+                dedup: Dedup::default(),
+            };
+            frame.encode(usize::MAX).expect("encodes").len()
+        };
+        assert_eq!(encoded(vec![cut]) - encoded(Vec::new()), AUDIT_MAX_BYTES);
+    }
+
+    #[test]
+    fn audit_additions_are_listed_earliest_first_up_to_the_caps() {
+        let row = |arrival| AuditRow {
+            arrival,
+            user: "Administrator".to_owned(),
+            domain: "DB".to_owned(),
+            subcategory: "{G}".to_owned(),
+            changes: "%%8449".to_owned(),
+        };
+        let mut r = Recent::default();
+        for (key, n) in [("a", AUDITS_MAX + 3), ("b", AUDITS_MAX)] {
+            let window = r
+                .hosts
+                .entry(key.to_owned())
+                .or_default()
+                .windows
+                .entry(AT)
+                .or_default();
+            // Out of order: the window keeps the earliest.
+            for t in (0..n).rev() {
+                window.count(Kind::AuditPolicyAdded);
+                window.keep_audit(Ticks::try_from(t).expect("small"), || {
+                    row(Ticks::try_from(t).expect("small"))
+                });
+            }
+        }
+        let a = r.host("a", AT + DAY, &look(), CLEARS_MAX, AUDITS_MAX);
+        assert_eq!(a.audits.len(), AUDITS_MAX);
+        assert_eq!(a.audits[0], row(0));
+        assert_eq!(a.more_audits, 3);
+        // The room left across the digest bounds the next host.
+        let b = r.host("b", AT + DAY, &look(), CLEARS_MAX, 1);
+        assert_eq!(b.audits, vec![row(0)]);
+        assert_eq!(b.more_audits, u32::try_from(AUDITS_MAX - 1).expect("small"));
+        // The kind is counted with the rest.
+        assert_eq!(
+            a.events,
+            vec![(
+                Kind::AuditPolicyAdded,
+                u32::try_from(AUDITS_MAX + 3).expect("small")
+            )]
+        );
     }
 
     #[test]

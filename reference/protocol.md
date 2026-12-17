@@ -685,8 +685,8 @@ runs alike, with its fields as for any event:
 - **Defender 5007** (configuration changed) and **5013** (Tamper Protection
   blocked a change), from the Defender channel it already reads.
 - **Security 4719** (audit policy changed) from
-  `Microsoft-Windows-Security-Auditing`. Windows writes it only when "Audit
-  Audit Policy Change" (Policy Change, Success) is on.
+  `Microsoft-Windows-Security-Auditing`. Microsoft documents it as logged
+  whatever the "Audit Audit Policy Change" setting says.
 - From `Microsoft-Windows-Windows Firewall With Advanced Security/Firewall`,
   provider `Microsoft-Windows-Windows Firewall With Advanced Security`:
   2003 (a profile setting changed), 2004, 2071 and 2097 (a rule added),
@@ -745,13 +745,15 @@ kvakk decides:
 | 5007, other | warning | the setting | one line, as for a weakening |
 | 5007, unreadable | critical | `defect: 5007 <field> missing`, `repeated` or `invalid`, or `defect: 5007 both values empty` | `Old Value`, `New Value` |
 | 5013 | critical | `value ` and the compact JSON array of `Value` and `Changed Type`, `null` for a missing `Changed Type` (`value ["x = 1",null]`), so no `Value` can impersonate another pair; `defect: Changed Type repeated` for a repeated one | `Value`, `Changed Type` |
-| 4719 | critical | `SubcategoryGuid` lowercased without braces, a space, then the `AuditPolicyChanges` tokens trimmed, sorted, deduplicated and joined by `,`; `defect: SubcategoryGuid invalid` if it is not one GUID, with or without braces, or is all zeros | `SubjectUserName`, `SubjectDomainName`, `SubcategoryGuid`, `AuditPolicyChanges` (its `%%8448` to `%%8451` also in words) |
+| 4719, only adding auditing (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing; the digest lists it (below) |
+| 4719, other | critical | `SubcategoryGuid` lowercased without braces, a space, then the `AuditPolicyChanges` tokens trimmed, sorted, deduplicated and joined by `,`; `defect: SubcategoryGuid invalid` if it is not one GUID, with or without braces, or is all zeros | `SubjectUserName`, `SubjectDomainName`, `SubcategoryGuid`, `AuditPolicyChanges` (its `%%8448` to `%%8451` also in words) |
 | Firewall 2003 | warning | `profile ` and the JSON array of the value lists of `Profiles`, `SettingType`, `SettingValue`, `SettingValueString` | the setting's fields, `ModifyingUser`, `ModifyingApplication` |
 | Firewall rule events, Defender's engine rewriting its rules (below) | counted, not alerted | none (no R5 key) | nothing; the digest puts the count with the platform update |
 | Firewall rule events, an IPBan block rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a Windows Firewall service rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, Edge's installer adding Edge's mDNS rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a browser's updater rewriting that browser's own rule (below) | counted, not alerted | none (no R5 key) | nothing |
+| Firewall rule events, a system service adding a rule for an app package's program (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, IPBan's other rules, a property hash already stored for that rule (below) | stored only | none (no R5 key) | nothing |
 | Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | one line (below): `RuleName` (or `rule <RuleId>` where the name is missing, empty or repeated), `program <ApplicationPath>`, `ports <LocalPorts>`, `remote <RemoteAddresses>`, `by <ModifyingApplication>`, `as <ModifyingUser>` |
 
@@ -884,7 +886,70 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   Edge's change and delete were written from their updaters' layout, and
   an event the match misses warns, its `by` naming the path to add. No
   Firefox updater has been seen writing a rule, so none is listed.
-  Warnings stored before keep their decision.
+  Warnings stored before keep their decision. Since kvakk#21 no path
+  component here, nor in the Edge rule above or the package rule below,
+  may hold a `/`, which Windows also reads as a separator; such an event
+  does not qualify for those three rules, and the order above decides
+  what it is (the Windows Firewall service rule, which reads no path, can
+  still count it).
+- **A system service adding a rule for an app package's program**: Teams,
+  a packaged app, has `svchost.exe` add eight rules on every update, on
+  every RDP server. Judged after the rules above: an add (2004, 2071,
+  2097; never a change or a delete) whose `ModifyingApplication`, present
+  once, is exactly `C:\Windows\System32\svchost.exe`; whose
+  `ModifyingUser`, present once, is exactly `S-1-5-18`; whose `RuleId` is
+  present once and non-empty; and whose `ApplicationPath`, present once,
+  is a file at least one level inside a listed package's folder below
+  `C:\Program Files\WindowsApps\`:
+
+  | Package | Folder |
+  |---|---|
+  | Teams | `MSTeams_<version>_x64__8wekyb3d8bbwe` |
+
+  The version is four `.`-separated ASCII decimal groups, each at most
+  65535, and the resource ID between the architecture and the publisher
+  ID is empty. Each component below the package folder is an ordinary
+  Windows name: not empty, `.` or `..`, no control character and none of
+  `<>:"/\|?*`, not ending in `.` or a space, and not a reserved device
+  name: `CON`, `PRN`, `AUX`, `NUL`, or `COM` or `LPT` followed by a digit
+  `1` to `9` or a superscript one, two or three, with or without an
+  extension. Path components are compared ASCII case-insensitively; the
+  writer and user exactly. The event does not name the service svchost
+  hosts, so this proves neither an updater nor an update: an add by any
+  service running as SYSTEM in svchost for a program in the package
+  qualifies, by the owner's ruling (kvakk#21) that the package's own
+  program is the boundary, as for browsers. Ports, remote addresses,
+  direction and action are not checked. An event that qualifies is still
+  judged in the order above, so a WinDefend or Emerging Threats rule
+  among them warns as those rules say. A change or a delete, another
+  writer or user, another architecture, or a path the match misses does
+  not qualify and is judged by the other rules; by svchost as SYSTEM no
+  other rule counts it, so it warns. Warnings stored before keep their
+  decision.
+- **A 4719 only adding auditing** (kvakk#20): what an attacker does to
+  audit policy is turn it off, so a change that only adds auditing makes
+  the host more visible, and paging it would teach the owner to dismiss
+  the 4719 that removes it. A 4719 is counted when every one of
+  `SubjectUserName`, `SubjectDomainName`, `SubcategoryGuid` and
+  `AuditPolicyChanges` is present once; both subject fields are not blank
+  after trimming; the subcategory is a GUID as the 4719 threat reads it;
+  and `AuditPolicyChanges`, split on `,` and each element trimmed, has at
+  least one element, each `%%8449` (success added) or `%%8451` (failure
+  added), none empty. Any removal (`%%8448`, `%%8450`), alone or beside an
+  addition, an unknown token, an empty element or anything malformed is
+  the critical 4719 above, as are 4719s stored before. Every subcategory
+  and every subject counts alike, by the owner's ruling. The trade is
+  known: more auditing fills the Security log faster, and on a log set to
+  overwrite, older records the sender never selected age out with no event
+  to say so; the next digest counts every addition, and lists the first of
+  them by who and what.
+  The digest counts every such event received in its window, and lists
+  them earliest first, at most 50 per host and 200 across all hosts
+  (allocated as log clears are, `delivery.md`), with a count of the rest:
+  each with its arrival, `SubjectDomainName` and `SubjectUserName`
+  (trimmed), `SubcategoryGuid` as posted, and `AuditPolicyChanges` with
+  its tokens as the threat lists them, then those changes in words, each value shown as alerts
+  show values, cut to 200 characters.
 - **Defender bookkeeping**: a 5007 about one of Defender's own
   housekeeping values below `HKLM\SOFTWARE\Microsoft\Windows Defender\`
   (chosen from captured events; a platform update alone wrote about 20):
@@ -1245,7 +1310,9 @@ rightly: it was built by a running sender within those two minutes.
   (see "Logons"), a known process (see "Sysmon and services"), an IPBan
   block rule event, a Windows Firewall service rule event, Edge's
   installer adding its mDNS rule, a browser's updater rewriting that
-  browser's own rule, Defender's engine rewriting its rules,
+  browser's own rule, svchost as SYSTEM adding a rule for an app
+  package's program, a 4719 only adding auditing, Defender's engine
+  rewriting its rules,
   a Defender bookkeeping update, a Defender platform update and
   Defender's network sensor flag near one are counted, not
   alerted (see "Security settings"), and that flag on a server with no

@@ -129,6 +129,17 @@ All notable changes to kvakk are recorded here. The format follows
   deleting a rule) is counted in the digest instead of warning; the same
   updater writing a rule for any other program still warns. New stored
   kind 40.
+- svchost as SYSTEM adding a firewall rule for a program inside the Teams
+  package (`C:\Program Files\WindowsApps\MSTeams_<version>_x64__8wekyb3d8bbwe\`),
+  as Teams does on every update, is counted in the digest instead of
+  warning; a change, a delete, another writer or a path outside the
+  package still warns. New stored kind 42. A path component holding a `/`
+  no longer matches the browser updater, Edge mDNS or package rules.
+- A Security 4719 that only adds auditing (`%%8449`, `%%8451`), well formed
+  with a non-blank subject, is counted and listed in the digest by
+  subject, subcategory and changes instead of paging at critical; any
+  removal, unknown token or malformed event still pages. New stored kind
+  41 and digest record tag 24.
 - Microsoft's cloud-pushed `Features\EcsConfigs\MpDisableEngineControlledResolveVid`
   counts as a routine Defender change; every other `MpDisable` value still
   alerts.

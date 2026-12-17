@@ -355,7 +355,10 @@ Requirements, not design; how it's built is this project's business.
     setting, its new value and what it was, the raw values staying in the
     store (`protocol.md`, "Security settings"); Defender 5013 (Tamper Protection
     blocked a change) and Security 4719 (audit policy changed) are
-    critical; Windows Firewall profile setting changes and rules added,
+    critical, except a well-formed 4719 that only adds auditing, which is
+    counted in the digest, the digest listing the first of them, up to its
+    caps, by who, which subcategory and what;
+    Windows Firewall profile setting changes and rules added,
     changed or deleted (2003 to 2006, and the numbers newer Windows builds
     write for the same operations) are warnings. Not Sysmon registry
     events. Routine families are counted in the digest and never alerted:
@@ -369,7 +372,10 @@ Requirements, not design; how it's built is this project's business.
     SYSTEM by Edge Update, adding Edge's mDNS rule, a browser's updater
     (Brave's, Google's or Edge's), as SYSTEM, writing a rule for that
     browser's own program or deleting a rule (a rule for any other program
-    warns), Defender writing its own
+    warns), svchost as SYSTEM adding a rule for a program inside a listed
+    app package (Teams; a change, a delete or another writer is judged by
+    the other rules),
+    Defender writing its own
     housekeeping values (its configuration hash, toast flag, diagnostics,
     feature controls, cloud-pushed configuration, install and data
     folders, service state and last cloud failure time; the list is

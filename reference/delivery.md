@@ -258,8 +258,8 @@ Committing the changed watch discards recent digest history for removed
 hosts. A host added back starts with empty digest history.
 
 The digest is one or more messages per watched host (the host's summary,
-then its log clears, eight lines to a message, the host's summary
-counting as one) and one for kvakk itself,
+then its log clears, then its audit policy additions, eight lines to a
+message, the host's summary counting as one) and one for kvakk itself,
 all at priority 3 with `calendar`. Digest lines read like alert lines: one
 fact per line, a fragment with no full stop, and no host name, which the
 title carries. The host's summary holds several facts in that one line's
@@ -301,7 +301,14 @@ wording; replay and `--history` show stored digests in this form.
   characters, as alerts show them), at most 200 per host and 1,000 across
   all hosts, with a count of the rest. The 1,000 are allocated to hosts
   in byte order of their configured display names, using the stored
-  host key for a host that is no longer configured;
+  host key for a host that is no longer configured. Audit policy
+  additions (`protocol.md`, "Security settings") in that window, every
+  one counted, are listed earliest first, at most 50 per host and 200
+  across all hosts, allocated in the same host order, with a count of the
+  rest: each with its arrival, subject, subcategory and changes, then the
+  changes in words, each value cut to 200 characters. A counted kind,
+  they do not break "all quiet". A digest listing one, or counting one
+  beyond the list, is stored in a layout of its own;
 - for kvakk: the window, the requests without a known token over the
   interval this process counted them (the count lives in memory), and how
   many earlier slots have no digest recorded (kvakk not running, a store

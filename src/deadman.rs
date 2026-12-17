@@ -92,6 +92,17 @@ impl Host {
     }
 }
 
+/// A watched host's liveness, as the roster lists it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Liveness {
+    /// Its class in the latest committed watch, or the rise since.
+    pub(crate) class: Class,
+    /// The open episode's level, as [`Host::silent`].
+    pub(crate) silent: Option<Class>,
+    /// The last fresh heartbeat's arrival since its watch began.
+    pub(crate) last_fresh: Option<Ticks>,
+}
+
 /// A stored heartbeat as the dead-man reads it.
 pub(crate) struct Beat {
     pub(crate) fresh: bool,
@@ -238,6 +249,18 @@ impl Deadman {
     /// `host`'s class in the committed watch; none if unwatched.
     pub(crate) fn class(&self, host: &str) -> Option<Class> {
         self.hosts.get(host).map(|h| h.class)
+    }
+
+    /// Every watched host's liveness, in host order.
+    pub(crate) fn hosts(&self) -> impl Iterator<Item = (&str, Liveness)> {
+        self.hosts.iter().map(|(key, h)| {
+            let liveness = Liveness {
+                class: h.class,
+                silent: h.silent,
+                last_fresh: h.heard.then_some(h.baseline),
+            };
+            (key.as_str(), liveness)
+        })
     }
 
     /// Every silence due at `at`, in host order, each host judged by its

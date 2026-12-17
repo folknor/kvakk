@@ -297,6 +297,10 @@ PORT=8080 kvakk
   what the phone's replay keeps. Run it in the same directory as the
   receiver's user; it needs no token and never writes to the store
   (`reference/delivery.md`, "Retained history").
+- `kvakk --hosts` prints the hosts the store watches and the tailnet
+  nodes it has bound, as one JSON document: each host's key, node,
+  class, watch state and last fresh heartbeat. Run it the same way
+  (`reference/delivery.md`, "Watched hosts").
 
 For a managed deployment, give the receiver a fixed working directory,
 preserve `config.toml` and `data/` across releases, and configure the

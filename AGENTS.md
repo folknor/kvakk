@@ -35,6 +35,7 @@ with every change.
 src/
   main.rs, config.rs, data.rs, status.rs, deploy.rs   # startup, config, data dir, --status, kvakk deploy
   history.rs                                         # stored publications for kvakk --history
+  hosts.rs, roster.rs                                # kvakk --hosts, and the watch and bindings fold it shares
   server.rs, shutdown.rs                             # HTTP listener, stopping
   log.rs                                             # the daemon's one stderr owner
   contract.rs                                        # API constants and response types

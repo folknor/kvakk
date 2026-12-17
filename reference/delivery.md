@@ -241,6 +241,74 @@ is kept in three places, each with its own readers:
   host names (and, for a logon, the event's place in its post), not alert
   text.
 
+## Watched hosts
+
+`kvakk --hosts`, run in the receiver's directory as its user, prints the
+hosts the store watches and the tailnet nodes it has bound, as one JSON
+document, for an operator's check from outside that every device that
+should report does. Like `--history` it needs no token, serves nothing,
+and reads the store without writing to it, alongside a running kvakk or
+without one. It reads no config.
+
+```json
+{
+  "writer_lock": "held",
+  "last_seq": 48213,
+  "hosts": [
+    {"host": "lap", "node": "nL1", "class": null, "state": "forgotten", "last_fresh": null},
+    {"host": "qa", "node": null, "class": "server", "state": "watched", "last_fresh": 1800000000}
+  ]
+}
+```
+
+- `writer_lock` is `held` or `free`, sampled on its own: it says whether
+  a receiver holds the store, not that it is ready or healthy.
+- `last_seq` is the sequence number of the last whole frame read, or null
+  when there is none; a missing store or data directory fails the
+  command.
+- `hosts` holds a row per host the store watches and a row per bound
+  node not watched under its own name, together sorted by `host` and
+  then `node`. A host key alone does not identify a row: a node whose
+  name a pin gave to another node can share that name with its
+  successor's row.
+- `host` is the stored host key, lowercase. On a watched row `node` is
+  the stable ID of the node bound to the host now, pinned or enrolled,
+  or null; on a row not watched it is that row's own node.
+- `class` is `server` or `client`, the class a watched host is judged
+  by, its rises included; null for a node not watched.
+- `state` is `watched`, `silent` (a server's silence is open), `absent` (a
+  client's long absence is open), `forgotten` or `displaced`. The episode
+  is read on its own, not from `class`: a class rise stored before the
+  escalation it makes due shows a server `absent` until that escalation
+  is stored, and a receiver start that stored a promotion's escalation
+  shows a client `silent` until it stores the watch that promotes it, or
+  for good if that watch is never stored. `forgotten`
+  is a node that owns its name and is not watched; the receiver leaves
+  such a node out of a watch only when `[tailnet] forget` lists it, so it
+  was forgotten and has not enrolled again since, whether or not the
+  config still lists it. `displaced` is a node not watched whose last
+  name a pin gave to another node.
+- `last_fresh` is the Unix second the host's last fresh heartbeat
+  arrived in its current watch period, or null if none has since its
+  watch began (a host removed from the watch and watched again, a
+  re-enrolled node, or a name a pin gave to a new node starts afresh);
+  always null for a node not watched. It is the host's liveness, not
+  proof the bound node sent it: a pinned host may also post by token.
+
+It is a replay of the whole frames the store shows when it is read,
+through the same fold the receiver's index makes of them, not a
+projection of the config on disk: a config edit shows once a started
+receiver has stored the watch it makes. Like `--history`, it can include
+a frame whose append is still in flight, so it can be a frame ahead of
+what the running receiver has synced and acts on, and it checks frames
+as recovery does but not the stored decisions' consistency. It shows
+only the silences and absences stored: one a stopped or failing receiver
+has not stored shows as `watched`, and neither `last_fresh` nor anything
+else here says when one falls due, since a host never heard from runs
+from the start of its watch, which the listing does not give. A failure
+to probe the lock or read the store prints nothing on stdout and exits
+nonzero; the document is printed only after a complete read.
+
 ## The daily digest
 
 A digest is due every day at its slot, a time of day in UTC that kvakk's

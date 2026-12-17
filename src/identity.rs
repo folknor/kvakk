@@ -168,6 +168,11 @@ impl Identities {
         self.nodes.get(id)
     }
 
+    /// Every node bound, by stable ID, in no particular order.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = (&str, &Node)> {
+        self.nodes.iter().map(|(id, n)| (id.as_str(), n))
+    }
+
     /// The node that owns `key`, if any.
     pub(crate) fn owner(&self, key: &str) -> Option<&str> {
         self.owners.get(key).map(String::as_str)

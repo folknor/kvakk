@@ -11,7 +11,8 @@
 //! `~/.restart-requested` or SIGTERM its cue to exit ([`shutdown`]).
 //! `kvakk --status` is deploy's `status_command` ([`status`]), and
 //! `kvakk --history` prints every publication the store renders, beyond
-//! what the phone's replay keeps ([`history`]).
+//! what the phone's replay keeps ([`history`]), and `kvakk --hosts` the
+//! hosts and nodes the store watches and has bound ([`hosts`]).
 //!
 //! The same binary is the watcher on another host (requirements R9) as `kvakk
 //! --watcher`, rooted in [`watcher::dir`] rather than the working directory
@@ -37,6 +38,7 @@ mod deploy;
 mod digest;
 mod entropy;
 mod history;
+mod hosts;
 mod identity;
 mod ingest;
 mod journal;
@@ -49,6 +51,7 @@ mod logins;
 mod numbers;
 mod publish;
 mod record;
+mod roster;
 mod rules;
 mod server;
 mod settings;
@@ -86,6 +89,10 @@ fn main() -> ExitCode {
         [a] if a == "--watcher" => daemon(Role::Watcher),
         [a] if a == "--status" => status::print(Role::Receiver),
         [a, b] if a == "--status" && b == "--watcher" => status::print(Role::Watcher),
+        [a] if a == "--hosts" => match hosts::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => cli_error(&format!("kvakk --hosts: {e}"), ExitCode::FAILURE),
+        },
         [a] if a == "deploy" => match deploy::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => cli_error(&format!("kvakk deploy: {e}"), ExitCode::FAILURE),
@@ -103,7 +110,7 @@ fn main() -> ExitCode {
             }
         }
         _ => cli_error(
-            "usage: kvakk [--watcher | --status [--watcher] | --history [SINCE] | deploy]",
+            "usage: kvakk [--watcher | --status [--watcher] | --history [SINCE] | --hosts | deploy]",
             ExitCode::from(2),
         ),
     }

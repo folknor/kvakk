@@ -58,10 +58,10 @@ use crate::{
     auth::Unauthorized,
     config::Defender,
     content::{self, Accepted, Endpoint, EventFacts, Identity, Prepared},
-    deadman::{Beat, Deadman},
+    deadman::Deadman,
     dedup::{Delta, ReplayError, Windows},
     digest::{Look, Recent},
-    identity::{self, Identities},
+    identity,
     journal::{AppendError, Journal},
     publish::{self, Outbox, Replayed},
     record::Quiet,
@@ -69,6 +69,7 @@ use crate::{
         Dedup, Detail, Digest, Effect, Enrollment, Frame, Key, Observation, Outcome, PeerRefusal,
         Post, Principal, Record, Seen, Verdict, Watched, What, unreadable_report,
     },
+    roster::Roster,
     rules::{self, Class, Kind, StateFinding},
     storage::Storage,
     time::Ticks,
@@ -326,8 +327,10 @@ pub(crate) struct Index {
     /// equals.
     current: HashMap<String, Current>,
     /// Each watched host's liveness (R4), from every fresh heartbeat by
-    /// arrival, apart from `current`'s choice by `sent`.
-    deadman: Deadman,
+    /// arrival, apart from `current`'s choice by `sent`, and every node the
+    /// store has bound and every name's owner: the fold `kvakk --hosts`
+    /// shares.
+    pub(crate) roster: Roster,
     /// R5's open windows.
     windows: Windows,
     /// The store's publication identity, once written.
@@ -342,8 +345,6 @@ pub(crate) struct Index {
     /// client, so a count is once per opening within one continuous client
     /// period.
     quiet: HashMap<String, Vec<What>>,
-    /// Every node the store has bound, and every name's owner.
-    nodes: Identities,
 }
 
 /// What "queue growing" compares, and the state a digest shows.
@@ -408,12 +409,11 @@ impl Index {
             updates: HashMap::new(),
             unreadable: HashMap::new(),
             current: HashMap::new(),
-            deadman: Deadman::new(timing.silent_after, timing.absent_after),
+            roster: Roster::new(Deadman::new(timing.silent_after, timing.absent_after)),
             windows: Windows::new(timing.dedup_window, timing.gap_grace),
             identity: None,
             recent: Recent::new(timing.digest_at),
             quiet: HashMap::new(),
-            nodes: Identities::default(),
         }
     }
 
@@ -446,11 +446,11 @@ impl Index {
         // An enrolling post is judged by the class it enrolls at, and
         // enrolls only a host not watched.
         let class = match &p.enrolled {
-            Some(_) if self.deadman.class(&p.host).is_some() => {
+            Some(_) if self.roster.deadman.class(&p.host).is_some() => {
                 return Err("enrollment of a watched host");
             }
             Some(e) => e.class,
-            None => self.deadman.class(&p.host).unwrap_or(Class::Server),
+            None => self.roster.deadman.class(&p.host).unwrap_or(Class::Server),
         };
         if p.class() != class {
             return Err("post class differs from the watched class");
@@ -501,36 +501,37 @@ impl Index {
     fn fold(&mut self, frame: &Frame, delta: Delta) {
         self.windows.fold(delta);
         self.recent.apply(frame);
+        // Liveness and bindings: a host a watch gives to another node
+        // starts afresh, nothing of its predecessor's decided on again.
+        for key in self.roster.fold(frame) {
+            self.purge(&key);
+        }
         let p = match &frame.record {
             Record::Post(p) => p,
             Record::Watch(hosts) => {
-                self.fold_watch(hosts, frame.arrival);
+                self.fold_watch(hosts);
                 return;
             }
             Record::Observed(o) => {
-                self.fold_observed(o);
-                return;
-            }
-            Record::Silence(s) => {
-                self.deadman.silence(&s.host, s.class);
+                if o.effect == Effect::Rise && o.seen.resolved.is_some() {
+                    // A server's period as a client is over: a return to
+                    // client counts its warnings afresh.
+                    self.quiet.remove(&o.host);
+                }
                 return;
             }
             Record::Identity(id) => {
                 self.identity.get_or_insert(*id);
                 return;
             }
-            Record::PathRefused(..)
+            Record::Silence(_)
+            | Record::PathRefused(..)
             | Record::HostRefused { .. }
             | Record::PeerRefused { .. }
             | Record::Summaries(_)
             | Record::GapPages(_)
             | Record::Digest(_) => return,
         };
-        // Enrolled first, so the enrolling heartbeat is its first liveness.
-        if let Some(e) = &p.enrolled {
-            self.nodes.fold_enroll(&p.host, e);
-            self.deadman.enroll(&p.host, e.class, frame.arrival);
-        }
         let body_key = (p.host.clone(), p.endpoint, p.digest);
         // Body identity serves exact retry answers; `ids` separately serves
         // first-copy and id-reuse decisions. The live path computes this same
@@ -539,21 +540,8 @@ impl Index {
         self.fold_quiet(p);
         match &p.outcome {
             Outcome::Refused(_) => {}
-            Outcome::Accepted {
-                id,
-                detail,
-                reused,
-                findings,
-            } => {
+            Outcome::Accepted { id, detail, .. } => {
                 self.ids.insert((p.host.clone(), p.endpoint, id.clone()));
-                if let Detail::Heartbeat { fresh, sent, .. } = detail {
-                    let beat = Beat {
-                        fresh: *fresh,
-                        sent: *sent,
-                        faulty: *reused || !findings.is_empty(),
-                    };
-                    self.deadman.heartbeat(&p.host, frame.arrival, &beat);
-                }
                 match detail {
                     Detail::Events(verdicts) => {
                         let known = self.events.entry(p.host.clone()).or_default();
@@ -624,29 +612,8 @@ impl Index {
         }
     }
 
-    /// Takes in a stored class observation: a rise moves the host's class
-    /// at once.
-    fn fold_observed(&mut self, o: &Observation) {
-        self.nodes.fold_observed(o);
-        if o.effect == Effect::Rise
-            && let Some(class) = o.seen.resolved
-        {
-            self.deadman.rise(&o.host, class);
-            // A server's period as a client is over: a return to client
-            // counts its warnings afresh.
-            self.quiet.remove(&o.host);
-        }
-    }
-
-    /// Takes in a committed watch stored at `at`.
-    fn fold_watch(&mut self, hosts: &[Watched], at: Ticks) {
-        // A host the watch gives to another node starts afresh: nothing of
-        // its predecessor's is decided on again.
-        for key in self.nodes.replaced(hosts) {
-            self.purge(&key);
-        }
-        self.nodes.fold_watch(hosts);
-        self.deadman.watch(hosts, at);
+    /// Takes in a committed watch, after the roster has.
+    fn fold_watch(&mut self, hosts: &[Watched]) {
         // A host watched again starts with no current heartbeat. Its
         // first current sample has no queue baseline to prove recovery
         // from an old queue-growth window. That window follows normal R5
@@ -662,9 +629,12 @@ impl Index {
         });
     }
 
-    /// Drops everything kept under host `key`: retries, event identities,
-    /// IPBan threats, platform update evidence, failure times, current state, quiet episodes,
-    /// liveness, digest history and every R5 window, episode and hold.
+    /// Drops everything kept under host `key` outside the roster, which
+    /// dropped its liveness itself: retries, event identities, IPBan
+    /// threats, platform update evidence, failure times, current state,
+    /// quiet episodes, digest history and every R5 window, episode and
+    /// hold. Run after the roster folded the watch, so it must not touch
+    /// the liveness the new watch just started.
     fn purge(&mut self, key: &str) {
         self.bodies.retain(|(host, _, _), _| host != key);
         self.ids.retain(|(host, _, _)| host != key);
@@ -674,7 +644,6 @@ impl Index {
         self.unreadable.retain(|(host, _), _| host != key);
         self.current.remove(key);
         self.quiet.remove(key);
-        self.deadman.forget(key);
         self.recent.forget(key);
         self.windows.purge(&Principal::Host(key.to_owned()));
     }
@@ -749,7 +718,7 @@ impl Index {
         let class = enroll
             .as_ref()
             .map(|e| e.class)
-            .or_else(|| self.deadman.class(&host));
+            .or_else(|| self.roster.deadman.class(&host));
         let digest = content::digest(&body);
         let outcome = match prepared {
             Prepared::Refused(problems) => Outcome::Refused(problems),
@@ -825,7 +794,7 @@ impl Index {
             }
         };
         // A refused envelope enrolls nothing.
-        let client = (self.deadman.class(&host) == Some(Class::Client)).then(Quiet::default);
+        let client = (self.roster.deadman.class(&host) == Some(Class::Client)).then(Quiet::default);
         let post = Post {
             host,
             endpoint,
@@ -938,7 +907,7 @@ impl Index {
         Detail::Heartbeat {
             fresh,
             sent: a.sent,
-            back: fresh && self.deadman.silent(host),
+            back: fresh && self.roster.deadman.silent(host),
             current,
             queue: sample.queue,
             findings,
@@ -1379,12 +1348,14 @@ impl Writer {
             );
         }
         let keys = self.watch_entries()?;
-        if self.index.deadman.changed(&keys) || self.index.nodes.watch() != keys.as_slice() {
+        if self.index.roster.deadman.changed(&keys)
+            || self.index.roster.nodes.watch() != keys.as_slice()
+        {
             // Settle at the arrival of the replacement, while the old
             // watch can still record a silence due during downtime:
             // retained hosts by their new class, removed ones, and those
             // given to another node, by their stored class.
-            let replaced = self.index.nodes.replaced(&keys);
+            let replaced = self.index.roster.nodes.replaced(&keys);
             self.settling_as = Some(
                 keys.iter()
                     .filter(|w| !replaced.contains(&w.key))
@@ -1399,7 +1370,7 @@ impl Writer {
                 self.index.recent.watched().map(str::to_owned).collect();
             let previous_count = previous.len();
             let added_count = keys.iter().filter(|w| !previous.contains(&w.key)).count();
-            let removed = self.index.deadman.removed_hosts(&keys);
+            let removed = self.index.roster.deadman.removed_hosts(&keys);
             let removed_count = removed.len();
             let silent_removed = removed
                 .iter()
@@ -1443,7 +1414,7 @@ impl Writer {
     /// configured host without `node` whose name a node owns is an error:
     /// only an explicit pin gives a node's name to another.
     fn watch_entries(&self) -> Result<Vec<Watched>, String> {
-        let ids = &self.index.nodes;
+        let ids = &self.index.roster.nodes;
         let mut out = Vec::new();
         for (key, h) in &self.hosts {
             if h.node.is_none()
@@ -1477,7 +1448,7 @@ impl Writer {
             }
             out.push(Watched {
                 key: w.key.clone(),
-                class: self.index.deadman.class(&w.key).unwrap_or(w.class),
+                class: self.index.roster.deadman.class(&w.key).unwrap_or(w.class),
                 node: Some(id.clone()),
                 defender: ids.defender(&w.key).or(w.defender),
             });
@@ -1494,7 +1465,12 @@ impl Writer {
             }
             out.push(Watched {
                 key: key.to_owned(),
-                class: self.index.deadman.class(key).unwrap_or(Class::Server),
+                class: self
+                    .index
+                    .roster
+                    .deadman
+                    .class(key)
+                    .unwrap_or(Class::Server),
                 node: Some(id.to_owned()),
                 defender: ids.defender(key),
             });
@@ -1522,11 +1498,11 @@ impl Writer {
                 names: self.names(&a.node, key),
             };
         }
-        let ids = &self.index.nodes;
+        let ids = &self.index.roster.nodes;
         let bound = ids.node(&a.node).map(|n| n.key.clone());
         if let Some(key) = &bound
             && ids.owner(key) == Some(a.node.as_str())
-            && let Some(watched) = self.index.deadman.class(key)
+            && let Some(watched) = self.index.roster.deadman.class(key)
         {
             let stored = ids.node(&a.node).and_then(|n| n.seen);
             let none = a.seen.resolved.is_none();
@@ -1590,7 +1566,7 @@ impl Writer {
         watched: Class,
         arrival: Ticks,
     ) -> bool {
-        let stored = self.index.nodes.node(&a.node).and_then(|n| n.seen);
+        let stored = self.index.roster.nodes.node(&a.node).and_then(|n| n.seen);
         if stored == Some((pin, a.seen)) {
             return true;
         }
@@ -1632,7 +1608,7 @@ impl Writer {
 
     /// Every name the node `id` bound to `key` is accepted under.
     fn names(&self, id: &str, key: &str) -> Vec<String> {
-        let mut names = self.index.nodes.names(id);
+        let mut names = self.index.roster.nodes.names(id);
         if !names.iter().any(|n| n == key) {
             names.insert(0, key.to_owned());
         }
@@ -1642,7 +1618,7 @@ impl Writer {
     /// Whether node `id` may take `key`: not configured, and either owned
     /// by it or with no past at all.
     fn name_free(&self, key: &str, id: &str) -> bool {
-        let ids = &self.index.nodes;
+        let ids = &self.index.roster.nodes;
         !self.hosts.contains_key(key)
             && match ids.owner(key) {
                 Some(owner) => owner == id,
@@ -1692,6 +1668,7 @@ impl Writer {
                     self.hosts.get(host).and_then(|h| h.node.as_deref()) == Some(id.as_str());
                 let lost = self
                     .index
+                    .roster
                     .nodes
                     .node(id)
                     .and_then(|n| n.seen)
@@ -1702,12 +1679,12 @@ impl Writer {
                 Ok(None)
             }
             Via::Provisional(id) => {
-                let ids = &self.index.nodes;
+                let ids = &self.index.roster.nodes;
                 let enrolled = ids
                     .node(id)
                     .filter(|n| {
                         ids.owner(&n.key) == Some(id.as_str())
-                            && self.index.deadman.class(&n.key).is_some()
+                            && self.index.roster.deadman.class(&n.key).is_some()
                     })
                     .map(|n| n.key.clone());
                 let again = ids.node(id).is_some();
@@ -1792,10 +1769,11 @@ impl Writer {
         let mut without_lag = false;
         loop {
             let arrival = (self.clock)();
-            let due = self
-                .index
-                .deadman
-                .due_with(arrival, self.started, self.settling_as.as_ref());
+            let due = self.index.roster.deadman.due_with(
+                arrival,
+                self.started,
+                self.settling_as.as_ref(),
+            );
             if due.is_empty() {
                 // Holds whose grace ended page before anything new is
                 // decided: a late heartbeat then finds the gap paged and
@@ -1927,9 +1905,9 @@ impl Writer {
                 .settling_as
                 .as_ref()
                 .and_then(|c| c.get(k).copied())
-                .or_else(|| self.index.deadman.class(k))
+                .or_else(|| self.index.roster.deadman.class(k))
                 .unwrap_or(Class::Server),
-            silent: self.index.deadman.silent(k),
+            silent: self.index.roster.deadman.silent(k),
             // The state shown is the last heartbeat that became current.
             // After the host's clock steps back, its later fresh heartbeats
             // carry an earlier `sent` and do not replace it, so the state
@@ -2039,6 +2017,7 @@ impl Writer {
                 .map(|h| h.defender)
                 .unwrap_or_else(|| {
                     self.index
+                        .roster
                         .nodes
                         .defender(&host)
                         .unwrap_or(Defender::Present { tamper: true })
@@ -3692,7 +3671,7 @@ mod tests {
             Answer::Unavailable
         );
         assert!(store_problem(&w));
-        assert!(!w.index.deadman.silent("qa"));
+        assert!(!w.index.roster.deadman.silent("qa"));
         assert_eq!(w.journal.end(), end);
         // An exact retry decides nothing: answered past the due silence,
         // with no append, so an armed refusal stays armed and the store
@@ -3797,7 +3776,7 @@ mod tests {
         assert!(back.iter().any(|a| a.text.contains("back")), "{back:?}");
         // Replay: the silence is closed and nothing is due again.
         let mut w = reopen(&d);
-        assert!(!w.index.deadman.silent("qa"));
+        assert!(!w.index.roster.deadman.silent("qa"));
         w.settle();
         drop(w);
         assert_eq!(frames(&d).len(), 4);
@@ -3820,7 +3799,7 @@ mod tests {
             send(&mut w, Endpoint::Heartbeat, &hb("p1", &now_text(0), 0)),
             Answer::Unavailable
         );
-        assert!(!w.index.deadman.silent("qa"));
+        assert!(!w.index.roster.deadman.silent("qa"));
     }
 
     #[test]
@@ -4354,18 +4333,18 @@ mod tests {
         let ahead = t0 + 365 * TICKS_PER_DAY;
         clock.store(ahead, Ordering::Relaxed);
         w.settle();
-        assert!(w.index.deadman.silent("qa"));
+        assert!(w.index.roster.deadman.silent("qa"));
         // Set back to the truth: a correctly dated heartbeat is fresh and
         // back, and becomes current.
         let t1 = t0 + TICKS_PER_MINUTE;
         clock.store(t1, Ordering::Relaxed);
         send(&mut w, Endpoint::Heartbeat, &hb("b", &at(t1), 0));
-        assert!(!w.index.deadman.silent("qa"));
+        assert!(!w.index.roster.deadman.silent("qa"));
         assert_eq!(w.index.current["qa"].sent, t1);
         // The dead-man runs again on the real clock.
         clock.store(t1 + 16 * TICKS_PER_MINUTE, Ordering::Relaxed);
         w.settle();
-        assert!(w.index.deadman.silent("qa"));
+        assert!(w.index.roster.deadman.silent("qa"));
         // The digest written a year ahead does not hold back today's next.
         clock.store(t0 + TICKS_PER_DAY, Ordering::Relaxed);
         w.settle();
@@ -4382,7 +4361,7 @@ mod tests {
         assert!(slots[1] < slots[0] && slots[2] > slots[1], "{slots:?}");
         // Replay accepts arrivals that went back.
         let w = reopen(&d);
-        assert!(w.index.deadman.silent("qa"));
+        assert!(w.index.roster.deadman.silent("qa"));
     }
 
     #[tokio::test]
@@ -4513,8 +4492,8 @@ mod tests {
         assert_eq!(enrolled, 1);
         // Replayed and started again, it is in the stored watch.
         let w = tailnet_writer(&d, None);
-        assert_eq!(w.index.deadman.class("lap"), Some(Class::Client));
-        let watch = w.index.nodes.watch();
+        assert_eq!(w.index.roster.deadman.class("lap"), Some(Class::Client));
+        let watch = w.index.roster.nodes.watch();
         assert!(
             watch
                 .iter()
@@ -4564,7 +4543,7 @@ mod tests {
             &f[before].record,
             Record::Observed(o) if o.effect == Effect::Drop
         ));
-        assert_eq!(w.index.deadman.class("box"), Some(Class::Server));
+        assert_eq!(w.index.roster.deadman.class("box"), Some(Class::Server));
         // To no class: refused, alerted under the node's lost-class key,
         // and refused again under it.
         assert_eq!(w.admit(&at(saw(None))), Admitted::Refused(true));
@@ -4617,7 +4596,7 @@ mod tests {
             w.admit(&at(saw(Some(Class::Server)))),
             Admitted::Host { .. }
         ));
-        assert_eq!(w.index.deadman.class("lap"), Some(Class::Server));
+        assert_eq!(w.index.roster.deadman.class("lap"), Some(Class::Server));
         let later = noon() + TICKS_PER_DAY;
         let (slot, skipped) = w.index.recent.due(later).expect("a digest due");
         let (digest, _) = w.digest(slot, skipped, later);
@@ -4668,7 +4647,7 @@ mod tests {
                 .retry("nas", Endpoint::Heartbeat, &frames_body(&d))
                 .is_none()
         );
-        assert_eq!(w.index.nodes.owner("nas"), Some("nNas2"));
+        assert_eq!(w.index.roster.nodes.owner("nas"), Some("nNas2"));
     }
 
     /// The body of the last stored post.
@@ -4681,6 +4660,59 @@ mod tests {
                 _ => None,
             })
             .expect("a post")
+    }
+
+    #[test]
+    fn the_hosts_listing_reads_the_roster_the_writer_holds() {
+        use crate::roster::State;
+        let d = dir("ledger-hosts");
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let mut w = tailnet_writer(&d, Some("nNas1"));
+        let lap = node("nLap1", "lap", saw(Some(Class::Client)));
+        assert!(matches!(w.admit(&lap), Admitted::Provisional { .. }));
+        let via = Via::Provisional("nLap1".to_owned());
+        assert_eq!(post_as(&mut w, "lap", "a", &via), stored("a", None));
+        let (_, rows) = crate::hosts::read(&store).expect("read");
+        assert_eq!(rows, w.index.roster.rows());
+        let row = rows.iter().find(|r| r.host == "lap").expect("lap");
+        assert_eq!(
+            (row.state, row.class, row.node.as_deref(), row.last_fresh),
+            (
+                State::Watched,
+                Some(Class::Client),
+                Some("nLap1"),
+                Some(noon())
+            )
+        );
+        // At the next start lap is forgotten and nas pinned to another node.
+        let view = |name: &str, node: Option<&str>| HostView {
+            name: name.to_owned(),
+            defender: Defender::Absent,
+            class: Class::Server,
+            node: node.map(str::to_owned),
+        };
+        let mut w = reopen(&d).forgetting(HashSet::from(["nLap1".to_owned()]));
+        w.hosts = HashMap::from([
+            ("qa".to_owned(), view("qa", None)),
+            ("nas".to_owned(), view("nas", Some("nNas2"))),
+        ]);
+        w.start(|| Ok([1; 16])).expect("start");
+        let (seq, rows) = crate::hosts::read(&store).expect("read");
+        assert_eq!(rows, w.index.roster.rows());
+        assert_eq!(seq, frames(&d).last().map(|f| f.seq));
+        let states: Vec<(&str, Option<&str>, State)> = rows
+            .iter()
+            .map(|r| (r.host.as_str(), r.node.as_deref(), r.state))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("lap", Some("nLap1"), State::Forgotten),
+                ("nas", Some("nNas1"), State::Displaced),
+                ("nas", Some("nNas2"), State::Watched),
+                ("qa", None, State::Watched),
+            ]
+        );
     }
 
     #[test]
@@ -4703,15 +4735,15 @@ mod tests {
             },
         )]);
         w.start(|| Ok([1; 16])).expect("start");
-        assert_eq!(w.index.deadman.class("lap"), None);
-        assert_eq!(w.index.nodes.owner("lap"), Some("nLap1"));
+        assert_eq!(w.index.roster.deadman.class("lap"), None);
+        assert_eq!(w.index.roster.nodes.owner("lap"), Some("nLap1"));
         // Listed no longer: an exact retry stays a retry and enrolls
         // nothing; its next new post enrolls it again.
         let mut w = tailnet_writer(&d, None);
         assert!(matches!(w.admit(&lap), Admitted::Provisional { .. }));
         let via = Via::Provisional("nLap1".to_owned());
         assert_eq!(post_as(&mut w, "lap", "a", &via), stored("a", None));
-        assert_eq!(w.index.deadman.class("lap"), None);
+        assert_eq!(w.index.roster.deadman.class("lap"), None);
         assert_eq!(post_as(&mut w, "lap", "b", &via), stored("b", None));
         let f = frames(&d);
         let Record::Post(p) = &f[f.len() - 1].record else {

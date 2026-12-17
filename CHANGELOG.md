@@ -35,6 +35,19 @@ All notable changes to kvakk are recorded here. The format follows
   split's halves keep their parent's `host`. The gate adds a kill between
   a split's writes and the original's removal, which needs strace on the
   build host, and an answer missing its last chunk.
+- The compiled Windows sender, `sender/`, kvakk-sender 4.0.0: one
+  executable, `kvakk-sender.exe periodic` or `events`, run by the same two
+  scheduled tasks as SYSTEM, that reads the event log through the Windows
+  Event Log API and Defender's state over WMI in a child it kills at its
+  deadline, so a run writes nothing to PowerShellCore/Operational, where
+  the PowerShell sender wrote dozens of records of itself every run. It
+  posts what the PowerShell sender posts and keeps its state folder as it
+  does, so either takes over from the other. HTTPS is Windows' own
+  Schannel. The repository becomes a workspace (the receiver stays the
+  root package and the default member); the Windows reporter suite runs
+  every case against both senders; CI on Windows builds the release with
+  its SHA-256, runs the native tests and an end-to-end run as SYSTEM, and
+  publishes `sender-v<version>` tags.
 - Client hosts: `class = "client"` on a `[[host]]` (the default stays
   `server`). A client's critical alerts page as before; its warnings and
   notices (logons, ASR blocks, firewall changes, stale signatures, a

@@ -8,9 +8,9 @@ README and the reference documents themselves point into it by path
 or a heading reworded, so a citation can go on pointing at nothing. This
 checks, over every Git-visible file outside the transient folder:
 
-  1. every path into reference/, docs/, src/, scripts/ or reporters/ names a file or
-     directory that exists (a path led by `../` is read from the citing
-     file's own directory; a glob is skipped);
+  1. every path into reference/, docs/, src/, scripts/, reporters/ or sender/
+     names a file or directory that exists (a path led by `../` is read from
+     the citing file's own directory; a glob is skipped);
   2. every bare markdown file name in src/, reference/, docs/ or scripts/ is
      a document at the root or in reference/ or docs/;
   3. every section cited as a document name followed by one or more quoted
@@ -45,8 +45,10 @@ PATHS_ONLY = {"AGENTS.md", "CLAUDE.md"}
 BARE_NAME_DIRS = ("src", "reference", "docs", "scripts")
 DOC_DIRS = ("", "reference", "docs")
 
+# Not inside a longer path (sender/src/... is not src/...), but after a
+# `../` lead, which resolve() reads.
 PATH_RE = re.compile(
-    r"\b(?:reference|docs|src|scripts|reporters)/[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*"
+    r"(?<![A-Za-z0-9_-]/)\b(?:reference|docs|src|scripts|reporters|sender)/[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*"
 )
 LEAD_RE = re.compile(r"(?:\.\./)+$")
 BARE_RE = re.compile(r"(?<![\w/.-])([A-Za-z0-9_-]+\.md)\b")

@@ -1,0 +1,14 @@
+[package]
+name = "wmi-bindgen"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Keep the generator and the generated code's runtime (sender/Cargo.toml's
+# windows-core) on the same release.
+windows-bindgen = "=0.101.0"
+
+[lints]
+workspace = true

@@ -48,14 +48,47 @@ the operator. Its obligations on the wire are `protocol.md`'s;
 the operator's own tooling should check that the task is present, enabled,
 last ran successfully and last posted recently.
 
-The reference sender is `reporters/windows/kvakk-sender.ps1`, with its
-trigger query (`subscription.xml`) and the channel selection that goes
-with it (`config.example.json`); the script's header gives the task
-action, the state folder and the config. Installing it (the tasks, the
-folder's ACL, the token) and updating it are the operator's tooling and
-stay out of this repository.
+There are two implementations, one state folder and one wire behaviour:
 
-It is PowerShell 7 only, never Windows PowerShell 5.1: the servers run
+- The compiled sender, `sender/` (the `kvakk-sender` package, a member of
+  this workspace that is never published): one executable,
+  `kvakk-sender.exe periodic` or `events`, that reads the event log
+  through the Windows Event Log API and Defender's state over WMI, so a
+  run writes nothing to PowerShellCore/Operational. Its crate
+  documentation gives the task action, the state folder and the config.
+- The PowerShell reference sender, `reporters/windows/kvakk-sender.ps1`,
+  which the compiled one replaces. Under script block logging, which the
+  servers keep on, every run of it writes dozens of records of itself to
+  PowerShellCore/Operational, the channel that logging exists for.
+
+They share the trigger query (`subscription.xml`) and the channel
+selection that goes with it (`config.example.json`), and every file of
+the state folder, read and written the same way, locks and sharing
+included, so either takes over from the other: the cutover and its
+rollback both keep the queue and the anchors. Installing either (the
+tasks, the folder's ACL, the token) and updating it are the operator's
+tooling and stay out of this repository.
+
+`reporters/windows/test_kvakk_sender.py` is the conformance suite of both:
+every case of the sender's behaviour runs against the PowerShell sender
+(the `windows-reporter` check) and against the compiled one (`--exe`, the
+`windows-sender` check), which builds itself with cargo into
+`target/sender-suite`. Off Windows the compiled sender answers the event
+log and Defender's classes from the same scenario files as the
+PowerShell stand-in module (`sender/src/stand_in.rs`, never in the
+Windows build). Its Windows code is linted from Linux by brokkr's
+`windows-msvc` lint sweep; the COM and WMI surface it uses is generated
+by `tools/wmi-bindgen` into a checked-in file that a test keeps current.
+On Windows itself, `.github/workflows/windows.yml` builds the release
+executable and its SHA-256, runs the native tests (the event log, and the
+state folder's locks, claims and renames under Windows sharing) and an
+end-to-end run (`reporters/windows/test/e2e.ps1`): the executable
+installed in a versioned folder under Program Files, run as SYSTEM from
+both scheduled tasks against the runner's real Application channel and
+Defender, posting to a test receiver. A tag `sender-v<version>` publishes
+the executable and its SHA-256 as a release, which the servers pin.
+
+The PowerShell sender is PowerShell 7 only, never Windows PowerShell 5.1: the servers run
 the 7.6 LTS line, the task's action is `pwsh.exe` 7, and the script
 starts with `#Requires -Version 7`. Its tests in `brokkr check`
 (`reporters/windows/test_kvakk_sender.py`) run it under the installed
@@ -96,9 +129,14 @@ Those, like every Windows-only path, are left to review and the
 Windows acceptance run.
 
 The operator's deploy reads these files, and every change keeps them as
-it reads them (the gate's `OperatorContract` cases check the first two):
+it reads them (the gate's `OperatorContract` cases check the second and
+third):
 
-- The sender's version is the one line matching
+- The compiled sender is the release asset `kvakk-sender.exe` of the tag
+  `sender-v<version>`, `<version>` being `sender/Cargo.toml`'s, beside
+  `kvakk-sender.exe.sha256`, the hash as lowercase hexadecimal, two
+  spaces and the file name.
+- The PowerShell sender's version is the one line matching
   `^$ReporterVersion = '[0-9.]+'`; another form makes the deploy refuse.
 - `subscription.xml` is one plain `<QueryList>` holding one
   `<Query Id="0">` of plain `<Select Path="...">` elements with query
@@ -110,16 +148,17 @@ it reads them (the gate's `OperatorContract` cases check the first two):
 - The operator deploys these files as committed at HEAD, never a working
   tree.
 
-What the Linux gate cannot show is left to a recorded acceptance run on
-a disposable Windows instance, before a release of the sender is called
-supported there: the real task action as SYSTEM, native Event Log and
-Defender data, the trigger query through the native query engine,
-trigger delivery and overlapping runs, the token and queue ACLs, HTTPS
-with normal certificate validation on the oldest supported Windows,
-MoveFileEx replacing a file a reader holds open, lock contention (a
-sharing violation, error 32, where the tests see error 11 from Linux's
-file lock), the HTTP fault cases, and how much PowerShellCore log a day
-of heartbeats writes. Nothing of it is repeated under `powershell.exe`.
+What neither the Linux gate nor the CI runner can show is left to a
+recorded acceptance run on a disposable Windows instance like the
+servers, before a release of a sender is called supported there: the
+trigger query through the native query engine on real Defender, Security
+and Sysmon events, trigger delivery and overlapping runs, the token and
+queue ACLs, HTTPS with normal certificate validation on the oldest
+supported Windows, the HTTP fault cases against a real network, Defender
+with its protections on (the compiled sender gets no exclusion: whether
+Defender blocks or quarantines the unsigned executable is found out
+there, before any server runs it), and how much PowerShellCore log a day
+of runs writes. Nothing of it is repeated under `powershell.exe`.
 
 Triggers:
 
@@ -141,11 +180,13 @@ Triggers:
 - **Every 5 minutes**: heartbeat carrying Defender's state as
   `Get-MpComputerStatus` reports it: real-time protection, behaviour
   monitoring, Tamper Protection, antivirus signature age, count of active
-  threats (`Get-MpThreat`), plus the sender's queue length. The reference
-  sender reads the CIM classes behind those cmdlets
-  (`MSFT_MpComputerStatus`, `MSFT_MpThreat`) instead: under PowerShell 7
-  the cmdlets load through the Windows PowerShell compatibility layer,
-  which floods the PowerShellCore log. Its version rides
+  threats (`Get-MpThreat`), plus the sender's queue length. Both senders
+  read the WMI classes behind those cmdlets (`MSFT_MpComputerStatus`,
+  `MSFT_MpThreat`) instead, in a child process the run kills at its
+  deadline: under PowerShell 7 the cmdlets load through the Windows
+  PowerShell compatibility layer, which floods the PowerShellCore log. A
+  failed, hung or malformed query is the heartbeat's `defender.error`,
+  never a lost heartbeat. Its version rides
   the envelope's `sender` text, never interpreted; the heartbeat's
   `version` field is what the digest compares (point 19).
 

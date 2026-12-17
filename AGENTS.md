@@ -5,9 +5,11 @@ owner within minutes: Defender detections, disabled protection, cleared
 logs, and servers that go silent. The receiver runs on an internet-facing
 host behind Caddy, deployed with `deploy` (`~/Programs/deploy`, project
 type `rust`); the watcher runs on a second host. The sender is a
-PowerShell scheduled task; its reference implementation is in
-`reporters/windows/`, while installing and updating it is the owner's
-operations tooling, not here.
+scheduled task on each Windows server: the compiled sender in `sender/`,
+which replaces the PowerShell reference implementation in
+`reporters/windows/`; both share one state folder and one test suite.
+Installing and updating either is the owner's operations tooling, not
+here.
 
 The repository is public: nothing in it names the owner's hosts, domains,
 companies or people. Deployment facts live in the owner's private
@@ -36,6 +38,7 @@ src/
   server.rs, shutdown.rs                             # HTTP listener, stopping
   log.rs                                             # the daemon's one stderr owner
   contract.rs                                        # API constants and response types
+  wire.rs                                            # wire values the compiled sender shares, by path
   auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
   tailnet.rs                                         # WhoIs of tailnet peers over tailscaled's socket
   identity.rs                                        # tailnet node classes, bindings and names
@@ -53,8 +56,16 @@ src/
   publish.rs, subscribe.rs                           # ntfy delivery to the phone
   watcher.rs, watcher/                               # the watcher: probe, judge, state, mail, tuning
 reporters/linux/                                     # the reference Linux reporter: ZED and smartd hooks, heartbeat
-reporters/windows/                                   # the reference Windows sender (pwsh 7), trigger query, test stand-ins
+reporters/windows/                                   # the PowerShell Windows sender (pwsh 7), trigger query, both senders' tests
+sender/                                              # the compiled Windows sender (kvakk-sender.exe), never published
+tools/wmi-bindgen/                                   # generates sender/src/wmi/bindings.rs (brokkr run wmi-bindgen)
+.github/workflows/windows.yml                        # the compiled sender on Windows: build, hash, tests, end to end, release
 ```
+
+The workspace's default member is the receiver alone, so `deploy`'s plain
+build at the root builds only it; `brokkr check` names every member. The
+compiled sender's Windows code is linted here by the `windows-msvc` lint
+sweep and built and tested on Windows only in CI.
 
 ## Build & run
 
@@ -68,7 +79,7 @@ brokkr run
 ```
 
 Rust edition 2024. Strict lints, as in the owner's other tools: see
-`[lints]` in Cargo.toml. Every deny stays a deny.
+`[workspace.lints]` in Cargo.toml. Every deny stays a deny.
 
 ## Running under deploy
 

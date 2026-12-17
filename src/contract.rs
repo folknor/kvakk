@@ -5,14 +5,11 @@
 //! age) stays beside the rule that reads it, citing its contract section,
 //! so the number and its meaning are read together.
 
-/// One mebibyte, in bytes.
-pub(crate) const MIB: usize = 1 << 20;
-
-/// Maximum UTF-8 body size accepted by either `POST` endpoint.
-pub(crate) const BODY_MAX: usize = MIB;
-
-/// Maximum number of events accepted in one `POST /v1/events` body.
-pub(crate) const EVENTS_MAX: usize = 500;
+/// The values the compiled Windows sender shares, kept where it can read
+/// them without the receiver's crate.
+pub(crate) use crate::wire::{
+    BODY_MAX, EVENTS_MAX, HOST_NAME_MAX, MIB, channels, is_base64url_byte, is_host_name,
+};
 
 /// Path of the sender API, including its trailing slash.
 pub(crate) const API_PREFIX: &str = "/v1/";
@@ -20,27 +17,6 @@ pub(crate) const API_PREFIX: &str = "/v1/";
 /// Byte classes shared by wire fields whose alphabets overlap.
 pub(crate) fn is_token_hex_byte(byte: u8) -> bool {
     byte.is_ascii_hexdigit()
-}
-
-/// Unpadded base64url tokens and post ids use the same ASCII alphabet.
-pub(crate) fn is_base64url_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-}
-
-/// The longest host name, in bytes: a DNS label's limit.
-pub(crate) const HOST_NAME_MAX: usize = 63;
-
-/// Whether `name` is a host name as the sender contract defines it: a DNS
-/// label of 1 to [`HOST_NAME_MAX`] ASCII letters, digits and hyphens, not
-/// starting or ending with a hyphen.
-pub(crate) fn is_host_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    (1..=HOST_NAME_MAX).contains(&bytes.len())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-        && bytes.first() != Some(&b'-')
-        && bytes.last() != Some(&b'-')
 }
 
 /// SMTP server names accepted by the watcher config.
@@ -126,23 +102,4 @@ pub(crate) mod health_problem {
         "two ntfy messages got the same id; one may not have reached the phone";
     pub(crate) const TAILNET_UNBOUND: &str = "kvakk's tailnet listener is not bound";
     pub(crate) const TAILNET_LOOKUP: &str = "kvakk cannot identify tailnet peers";
-}
-
-/// Channel and provider spellings used as event identities. Wire fixtures
-/// may spell them independently to exercise the sender's side of the contract.
-pub(crate) mod channels {
-    pub(crate) const DEFENDER_CHANNEL: &str = "Microsoft-Windows-Windows Defender/Operational";
-    pub(crate) const DEFENDER_PROVIDER: &str = "Microsoft-Windows-Windows Defender";
-    pub(crate) const EVENTLOG_PROVIDER: &str = "Microsoft-Windows-Eventlog";
-    pub(crate) const SENDER: &str = "kvakk-sender";
-    pub(crate) const SECURITY: &str = "Security";
-    pub(crate) const SYSTEM: &str = "System";
-    pub(crate) const AUDITING_PROVIDER: &str = "Microsoft-Windows-Security-Auditing";
-    pub(crate) const SYSMON_CHANNEL: &str = "Microsoft-Windows-Sysmon/Operational";
-    pub(crate) const SYSMON_PROVIDER: &str = "Microsoft-Windows-Sysmon";
-    pub(crate) const SCM_PROVIDER: &str = "Service Control Manager";
-    pub(crate) const FIREWALL_CHANNEL: &str =
-        "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall";
-    pub(crate) const FIREWALL_PROVIDER: &str =
-        "Microsoft-Windows-Windows Firewall With Advanced Security";
 }

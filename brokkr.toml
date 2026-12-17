@@ -8,12 +8,27 @@ debug = true
 default = "kvakk"
 debug = true
 
+# Clippy and the tests over every member. The workspace's default member is
+# the receiver alone, so that deploy's plain build at the root builds only
+# it; the check names all three.
+[[check]]
+name = "workspace"
+packages = ["kvakk", "kvakk-sender", "wmi-bindgen"]
+
 # Rustdoc is the one compiler pass clippy and the tests never run, so a broken
 # intra-doc link in a doc comment rots unseen, and kvakk's comments link each
 # other by name. kvakk is a binary whose doc comments are written for its own
 # developers, so private items are documented and links to them resolve.
 [rustdoc]
 document_private_items = true
+
+# The compiled sender's Windows code linted from here (clippy and rustdoc,
+# no linking); needs `rustup target add x86_64-pc-windows-msvc`. The
+# receiver refuses to build off Linux, so the sweep names the sender alone.
+[[lint_sweep]]
+name = "windows-msvc"
+packages = ["kvakk-sender"]
+target = "x86_64-pc-windows-msvc"
 
 # The Windows reporter's PowerShell, its example config and its trigger
 # query are text the owner and the servers read, like any other source.
@@ -22,17 +37,20 @@ include = ["reporters/**/*.ps1", "reporters/**/*.psm1", "reporters/**/*.psd1", "
 
 [[textlint]]
 name = "event source names"
-paths = ["src/**/*.rs"]
-exclude = ["src/contract.rs"]
+paths = ["src/**/*.rs", "sender/src/**/*.rs"]
+exclude = ["src/wire.rs"]
+# The reporter's own name, which the sender's events carry as their channel
+# because it is the reporter's; the event XML's System element.
+except = ['^pub\(crate\) const REPORTER: &str = "kvakk-sender";$', 'child\(root, "System"\)']
 region = "string"
 test_code = "skip"
 pattern = '"(?:Security|System|kvakk-sender|Service Control Manager|Microsoft-Windows-(?:Eventlog|Security-Auditing|Sysmon(?:/Operational)?|Windows Defender(?:/Operational)?|Windows Firewall With Advanced Security(?:/Firewall)?))"'
-message = "Use the event source constants in crate::contract::channels."
+message = "Use the event source constants in src/wire.rs, channels."
 
 [[textlint]]
 name = "time unit conversions"
-paths = ["src/**/*.rs"]
-exclude = ["src/time.rs"]
+paths = ["src/**/*.rs", "sender/src/**/*.rs"]
+exclude = ["src/time.rs", "sender/src/time.rs"]
 region = "code"
 # Leave second-valued policy literals such as a 60-second write deadline
 # at their call sites. Flag 60 used as an arithmetic conversion factor.
@@ -57,7 +75,7 @@ message = "Handle the store commit result; do not discard it with drop()."
 [[textlint]]
 name = "durable files never cite notes"
 pattern = '\bnotes/'
-paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "reporters/**", "README.md", "CHANGELOG.md", "Cargo.toml"]
+paths = ["src/**/*.rs", "sender/**", "reference/**", "docs/**", "scripts/**", "reporters/**", "README.md", "CHANGELOG.md", "Cargo.toml"]
 must_scan = ["src/main.rs", "reference/protocol.md", "README.md"]
 message = "notes/ is transient; a durable file carries its own context"
 
@@ -67,7 +85,7 @@ message = "notes/ is transient; a durable file carries its own context"
 [[textlint]]
 name = "documents cite no line numbers"
 pattern = '\b[\w/.-]+\.(?:rs|py|toml|md):\d+|#L\d+\b'
-paths = ["reference/**", "docs/**", "notes/**", "README.md", "CHANGELOG.md", "AGENTS.md", "src/**/*.rs"]
+paths = ["reference/**", "docs/**", "notes/**", "README.md", "CHANGELOG.md", "AGENTS.md", "src/**/*.rs", "sender/src/**/*.rs"]
 must_scan = ["reference/protocol.md", "src/main.rs"]
 message = "source line numbers drift; cite the file and the symbol instead"
 
@@ -88,7 +106,7 @@ message = "a plan's work-slice label means nothing outside notes/; say what the 
 [[textlint]]
 name = "no machine-local paths"
 pattern = '/home/|/Users/'
-paths = ["src/**/*.rs", "reference/**", "docs/**", "scripts/**", "reporters/**", "*.md", "*.toml"]
+paths = ["src/**/*.rs", "sender/**", "reference/**", "docs/**", "scripts/**", "reporters/**", "*.md", "*.toml"]
 exclude = ["brokkr.toml"]
 must_scan = ["src/main.rs", "reference/protocol.md", "README.md"]
 message = "durable files use portable paths; deployment facts live in the owner's operations project"
@@ -98,7 +116,7 @@ message = "durable files use portable paths; deployment facts live in the owner'
 [[textlint]]
 name = "no system temp directory"
 pattern = '\btemp_dir\s*\(|\btempfile\b|\bTempDir\b'
-paths = ["src/**/*.rs"]
+paths = ["src/**/*.rs", "sender/src/**/*.rs"]
 region = "code"
 require_live_paths = true
 must_scan = ["src/data.rs"]
@@ -157,8 +175,8 @@ message = "only src/log.rs and the command-line modes may allow a print lint; lo
 [[textlint]]
 name = "wall clock through time"
 pattern = '\bSystemTime::now\b'
-paths = ["src/**/*.rs"]
-exclude = ["src/time.rs"]
+paths = ["src/**/*.rs", "sender/src/**/*.rs"]
+exclude = ["src/time.rs", "sender/src/time.rs"]
 region = "code"
 require_live_paths = true
 must_scan = ["src/ledger.rs", "src/watcher.rs"]
@@ -182,6 +200,18 @@ command = "python3 -B reporters/windows/test_kvakk_sender.py"
 expect = "windows reporter tests ok"
 match = "last-line"
 stage = "pre-clippy"
+
+# The compiled Windows sender through the same cases as the reference one
+# above: the script builds it with cargo into target/sender-suite, a target
+# directory of its own, so it runs in the background beside clippy and the
+# builds. Off Windows the sender answers the event log and Defender from
+# the same scenario files as the PowerShell stub module.
+[[script_check]]
+name = "windows-sender"
+command = "python3 -B reporters/windows/test_kvakk_sender.py --exe"
+expect = "windows sender tests ok"
+match = "last-line"
+stage = "background"
 
 # The Windows reporter's PowerShell kept to the oldest accepted line, the one
 # the servers run: a static scan for what powershell-lines.psd1 lists as new

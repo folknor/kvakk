@@ -1,0 +1,45 @@
+[package]
+name = "kvakk-sender"
+version = "4.0.0"
+edition = "2024"
+description = "The compiled Windows sender of kvakk: security events and heartbeats from a Windows server"
+license = "MIT"
+repository = "https://github.com/folknor/kvakk"
+# Shipped as a release executable pinned by its SHA-256, never through
+# crates.io; it compiles src/wire.rs and src/json.rs from the receiver's
+# tree, outside this package.
+publish = false
+rust-version = "1.97"
+
+[dependencies]
+getrandom = "0.4"
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+# Never preserve_order or arbitrary_precision: features unify across the
+# workspace, and the receiver's map order and number rules must not change
+# under a workspace build. A split keeps each event as its raw bytes.
+serde_json = { version = "1", features = ["raw_value"] }
+# Plain HTTP everywhere: the tailnet route, and the only route the tests on
+# Linux use, which therefore build no TLS at all.
+ureq = { version = "3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# HTTPS through Schannel, Windows' own TLS, verifying against Windows' own
+# store: nothing compiled from C, no CPU floor (graviola, the receiver's
+# provider, needs AVX2, ADX and BMI2, which a VM host can hide), and the
+# protocol versions are the operating system's to keep current.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+# The runtime of the generated WMI bindings (sender/src/wmi/bindings.rs), on the
+# release of the generator in tools/wmi-bindgen.
+windows-core = "=0.101.0"
+# Plain Win32: the event log, files and processes.
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_EventLog",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

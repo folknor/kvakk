@@ -1,0 +1,203 @@
+//! Building posts and queueing them (contract "The envelope", "POST
+//! events", "What the sender owes"). A queued post is sent later byte for
+//! byte, so its bytes are fixed here, once.
+
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde::Serialize;
+
+use crate::{
+    error::{Error, Result},
+    event::WireEvent,
+    files,
+    log::log,
+    root::Root,
+    time,
+    wire::EVENTS_MAX,
+};
+
+/// The reporter's name, in every post's `sender` and the heartbeat's
+/// `version`.
+pub(crate) const REPORTER: &str = "kvakk-sender";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Posts are kept to this many bytes, whole body: the contract asks
+/// clients to stay within 512 KiB.
+const POST_MAX: usize = 500 * 1024;
+/// The envelope and `"events":[]`, generously.
+const ENVELOPE_OVERHEAD: usize = 400;
+/// How long a run waits for queue.lock.
+const QUEUE_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// `<name> <version>`, the envelope's `sender`.
+pub(crate) fn sender() -> String {
+    format!("{REPORTER} {VERSION}")
+}
+
+#[derive(Serialize)]
+pub(crate) struct Envelope {
+    pub(crate) id: String,
+    pub(crate) host: String,
+    pub(crate) sent: String,
+    pub(crate) sender: String,
+}
+
+impl Envelope {
+    pub(crate) fn new(host: &str) -> Result<Self> {
+        Ok(Self {
+            id: crate::entropy::guid()?,
+            host: host.to_owned(),
+            sent: time::format_utc(time::now()),
+            sender: sender(),
+        })
+    }
+}
+
+/// An events post for `host` from events already serialised: the
+/// envelope's JSON with `"events":[...]` spliced in, so each event is
+/// serialised once. Returns the post's id and its bytes.
+pub(crate) fn event_post<S: AsRef<str>>(host: &str, events: &[S]) -> Result<(String, Vec<u8>)> {
+    let env = Envelope::new(host)?;
+    let mut text = serde_json::to_string(&env)?;
+    text.pop();
+    text.push_str(",\"events\":[");
+    for (i, e) in events.iter().enumerate() {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(e.as_ref());
+    }
+    text.push_str("]}");
+    Ok((env.id, text.into_bytes()))
+}
+
+/// A queue file's name: its number, kind and id.
+pub(crate) fn queue_name(n: u64, kind: &str, id: &str) -> String {
+    format!("{n:012}-{kind}-{id}.json")
+}
+
+/// Puts a post in the queue under the next number. Numbered and published
+/// under queue.lock, so a higher number never shows before a lower one;
+/// a counter, not the clock, which can be set back.
+pub(crate) fn enqueue(root: &Root, kind: &str, id: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let lock = files::lock(&root.queue_lock(), QUEUE_LOCK_WAIT)?
+        .ok_or_else(|| Error::new("queue.lock not available in 30 s"))?;
+    let counter = root.file("queue.counter");
+    let last = if counter.exists() {
+        let text = files::read_text(&counter)?;
+        text.trim()
+            .parse::<u64>()
+            .map_err(|_| Error::new(format!("queue.counter is not a number: {text}")))?
+    } else {
+        0
+    };
+    let n = last + 1;
+    files::write_durable(&counter, n.to_string().as_bytes())?;
+    let path = root.queue().join(queue_name(n, kind, id));
+    files::write_durable(&path, bytes)?;
+    drop(lock);
+    Ok(path)
+}
+
+/// Queues events as posts within the event count and the whole-body byte
+/// limit. An event too big alone loses its optional `message`; if still too
+/// big it goes straight to rejected\ (counted in heartbeats, so kvakk
+/// alerts), never left to block the queue.
+pub(crate) fn queue_events(
+    root: &Root,
+    host: &str,
+    events: Vec<WireEvent>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut batch: Vec<String> = Vec::new();
+    let mut size = ENVELOPE_OVERHEAD;
+    for mut e in events {
+        let mut j = serde_json::to_string(&e)?;
+        if j.len() + ENVELOPE_OVERHEAD > POST_MAX && e.message.is_some() {
+            e.message = None;
+            j = serde_json::to_string(&e)?;
+        }
+        let b = j.len() + 1;
+        if b + ENVELOPE_OVERHEAD > POST_MAX {
+            let (id, bytes) = event_post(host, &[j])?;
+            files::write_durable(&root.rejected().join(queue_name(0, "events", &id)), &bytes)?;
+            let ch = e.channel.as_deref().unwrap_or_default();
+            log!(
+                "event {ch}/{} too large ({b} bytes): to rejected\\",
+                e.record
+            );
+            continue;
+        }
+        if !batch.is_empty() && (batch.len() >= EVENTS_MAX || size + b > POST_MAX) {
+            paths.push(flush(root, host, &mut batch)?);
+            size = ENVELOPE_OVERHEAD;
+        }
+        batch.push(j);
+        size += b;
+    }
+    if !batch.is_empty() {
+        paths.push(flush(root, host, &mut batch)?);
+    }
+    Ok(paths)
+}
+
+fn flush(root: &Root, host: &str, batch: &mut Vec<String>) -> Result<PathBuf> {
+    let (id, bytes) = event_post(host, batch)?;
+    batch.clear();
+    enqueue(root, "events", &id, &bytes)
+}
+
+/// A queue or rejected file's kind and id from its name, if it is one of
+/// the sender's.
+pub(crate) fn parse_name(path: &Path) -> Option<(&'static str, String)> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_suffix(".json")?;
+    let (number, rest) = rest.split_at_checked(12)?;
+    let rest = rest.strip_prefix('-')?;
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (kind, id) = if let Some(id) = rest.strip_prefix("events-") {
+        ("events", id)
+    } else {
+        ("heartbeat", rest.strip_prefix("heartbeat-")?)
+    };
+    ((1..=64).contains(&id.len()) && id.bytes().all(crate::wire::is_base64url_byte))
+        .then(|| (kind, id.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_names_round_trip() {
+        let n = queue_name(42, "events", "ab-c_1");
+        assert_eq!(n, "000000000042-events-ab-c_1.json");
+        assert_eq!(
+            parse_name(Path::new(&n)),
+            Some(("events", "ab-c_1".to_owned()))
+        );
+        for bad in [
+            "000000000042-linux-x.json",
+            "42-events-x.json",
+            "000000000042-events-.json",
+            "000000000042-events-a.b.json",
+            "000000000042-heartbeat-x.json.tmp",
+        ] {
+            assert_eq!(parse_name(Path::new(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn event_post_splices_events_into_the_envelope() {
+        let (id, bytes) = event_post("h", &["{\"a\":1}", "{\"b\":2}"]).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(v["id"], id.as_str());
+        assert_eq!(v["host"], "h");
+        assert_eq!(v["events"], serde_json::json!([{"a": 1}, {"b": 2}]));
+    }
+}

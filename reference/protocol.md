@@ -1,8 +1,10 @@
 # The sender contract
 
 The wire contract between kvakk and everything that posts to it: the sender
-on the Windows servers (deployed separately from kvakk; the reference
-implementation is `reporters/windows/kvakk-sender.ps1`), the
+on the Windows servers (deployed separately from kvakk; the compiled sender
+in `sender/`, and the PowerShell reference implementation
+`reporters/windows/kvakk-sender.ps1` it replaces, both post as
+`kvakk-sender`), the
 hooks of a Linux reporter ("`POST linux`") and kvakk's own watcher on the
 watcher host. It fixes every decision two independent
 implementations could otherwise make differently: what a client may delete,
@@ -1117,7 +1119,7 @@ mail rules below.
 | `defender.tamper` | bool | `IsTamperProtected` |
 | `defender.signatures` | time | `AntivirusSignatureLastUpdated` |
 | `defender.threats` | integer | The number of `Get-MpThreat` results with `IsActive` true; `Get-MpThreat` also returns past, resolved threats |
-| `defender.error` | string | Set when the cmdlets failed, in which case none of the other `defender` fields is present |
+| `defender.error` | string | Set when reading Defender's state failed, timed out, or found a value missing or malformed, in which case none of the other `defender` fields is present |
 | `pools` | array, optional | Linux reporters: one `{"name", "guid", "health", "used"}` per ZFS pool, strings non-empty: `health` as `zpool` reports it, `used` an integer 0 to 100 (percent of capacity); see "Linux storage" |
 | `filesystems` | array, optional | Linux reporters: one `{"mount", "used"}` per watched filesystem, `mount` non-empty, `used` as above |
 | `version` | object, optional | `reporter`: `{"name": <string>, "version": <string>}`; `tailscale`: string, the host's Tailscale version. Never a content problem; what kvakk compares is under "Heartbeat additions" |

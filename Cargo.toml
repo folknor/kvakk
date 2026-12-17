@@ -60,9 +60,19 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 # production admission and request deadlines cost nothing to exercise.
 tokio = { version = "1", features = ["io-util", "test-util"] }
 
+[lints]
+workspace = true
+
+# The receiver is the root package and what a plain build here builds. The
+# compiled Windows sender is a member that is never published: it ships as
+# a release executable pinned by its hash.
+[workspace]
+resolver = "3"
+members = [".", "sender", "tools/wmi-bindgen"]
+
 # Every deny below stays a deny, as in the owner's other tools: a function
 # that trips too_many_lines gets split, a large enum variant gets boxed.
-[lints.rust]
+[workspace.lints.rust]
 future_incompatible = "deny"
 non_ascii_idents = "deny"
 rust_2018_idioms = "deny"
@@ -73,7 +83,7 @@ unreachable_pub = "deny"
 unused = "deny"
 variant_size_differences = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 uninlined_format_args = "deny"
 cloned_instead_of_copied = "deny"
 redundant_closure_for_method_calls = "deny"
@@ -105,7 +115,8 @@ cast_possible_wrap = "deny"
 unwrap_used = "deny"
 too_many_lines = "deny"
 # The daemon's stderr has one owner, src/log.rs; the command-line modes
-# allow their own output where they write it.
+# allow their own output where they write it. The sender writes neither:
+# it logs to its own file.
 print_stderr = "deny"
 print_stdout = "deny"
 

@@ -16,9 +16,10 @@ It is one Linux binary with two roles:
   answer, and mails the operator when the receiver stops answering or
   reports itself unhealthy, and again when it recovers.
 
-Operators deploy a scheduled task on each Windows server; the reference
-sender it runs is in [`reporters/windows/`](reporters/windows/). Its wire
-contract is in [`reference/protocol.md`](reference/protocol.md).
+Operators deploy a scheduled task on each Windows server; the sender it
+runs is the compiled one in [`sender/`](sender/), which replaces the
+PowerShell reference sender in [`reporters/windows/`](reporters/windows/).
+Its wire contract is in [`reference/protocol.md`](reference/protocol.md).
 
 ```
  Windows server (SYSTEM task)          receiver host (public, reverse proxy)
@@ -330,14 +331,18 @@ paths and startup steps are in [the watcher runbook](src/watcher.rs).
 ## The sender contract
 
 The sender is a SYSTEM scheduled task on each Windows server. The
-reference sender is `reporters/windows/kvakk-sender.ps1` (PowerShell 7
-only), with its event trigger query and an example config beside it;
-installing and updating it is the operator's own tooling. Its tests run
-in `brokkr check` under the PowerShell at
+compiled sender, `sender/` (`kvakk-sender.exe`, released on its own
+`sender-v<version>` tags with its SHA-256), replaces the PowerShell
+reference sender `reporters/windows/kvakk-sender.ps1` (PowerShell 7
+only); both use the event trigger query and the example config in
+`reporters/windows/` and the same state folder. Installing and updating
+either is the operator's own tooling. One suite tests both in `brokkr
+check`: the PowerShell sender under the PowerShell at
 `/opt/microsoft/powershell/7/pwsh`, which must be a release of a line
 `reporters/windows/powershell-lines.psd1` accepts, with PSScriptAnalyzer
-1.25.0, and fail without them. A static check keeps the sender to the oldest
-accepted line, the one the servers run.
+1.25.0, and fails without them; a static check keeps it to the oldest
+accepted line, the one the servers run. The compiled sender's Windows
+code is linted from Linux and built and tested on Windows in CI.
 [`reference/protocol.md`](reference/protocol.md)
 is the full contract; in short, a sender:
 

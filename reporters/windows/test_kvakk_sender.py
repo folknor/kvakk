@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Tests of the Windows reporter (kvakk-sender.ps1) against a test receiver.
+"""Tests of the Windows reporters against a test receiver: the PowerShell
+reference sender (kvakk-sender.ps1) by default, the compiled sender
+(sender/, the kvakk-sender package) with --exe. Every case of the sender's
+behaviour runs against both; the two must agree.
 
-The sender runs as the scheduled task runs it, `pwsh -NoProfile
+The PowerShell sender runs as the scheduled task runs it, `pwsh -NoProfile
 -NonInteractive -File kvakk-sender.ps1 -Mode <mode>`, in a fresh process per
 run, under the installed pwsh at PWSH. Only the Windows-only commands
 are stood in for: stub/KvakkStub, put on PSModulePath, answers Get-WinEvent
@@ -10,7 +13,16 @@ the run and in its Defender child pwsh alike. HTTP, JSON, the queue, the
 state file and the locks are the sender's own. scripts/session.py local
 runs the same script against kvakk itself.
 
-Before any case, test/preflight.ps1 checks four things. pwsh at PWSH must
+With --exe the script builds the compiled sender with cargo into a target
+directory of its own (SENDER_TARGET), as brokkr asks of a script check that
+drives cargo, and runs it as `kvakk-sender <mode>`. Off Windows it answers
+the event log and Defender's WMI classes from the same scenario files as
+the stub module (`sender/src/stand_in.rs`), so the same cases drive it. The
+cases about files rather than behaviour (the PowerShell version line, the
+trigger query) run only in the PowerShell pass.
+
+Before any case of the PowerShell pass, test/preflight.ps1 checks four
+things; the --exe pass needs only the strace check. pwsh at PWSH must
 be a release of a line that powershell-lines.psd1 accepts. PSScriptAnalyzer
 must be exactly ANALYZER_VERSION. Every PowerShell file must parse and pass
 the analyzer with PSScriptAnalyzerSettings.psd1. strace must be able to kill
@@ -19,7 +31,8 @@ skips. The servers run the oldest accepted line, and a pass on a newer one
 says nothing about what that line lacks. The windows-compat script check
 (test/compat.ps1) covers what of that shows in the source. Scratch files
 live under .test-scratch/ at the repository root. Prints "windows reporter
-tests ok" as its last line when everything passed.
+tests ok" (with --exe "windows sender tests ok") as its last line when
+everything passed.
 """
 
 import datetime
@@ -44,7 +57,27 @@ SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-REPORTER_VERSION = "3.5.0"
+PS_VERSION = "3.5.0"
+EXE = "--exe" in sys.argv[1:]
+SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
+
+
+def exe_version():
+    """The compiled sender's version, from its Cargo.toml."""
+    import tomllib
+    with open(os.path.join(ROOT, "sender", "Cargo.toml"), "rb") as f:
+        return tomllib.load(f)["package"]["version"]
+
+
+REPORTER_VERSION = exe_version() if EXE else PS_VERSION
+SENDER_EXE = os.path.join(SENDER_TARGET, "debug", "kvakk-sender")
+
+
+def sender_cmd(mode):
+    """The command line a scheduled task runs, for this pass's sender."""
+    if EXE:
+        return [SENDER_EXE, mode]
+    return [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", mode]
 STRACE = "strace"
 KILLED = (-9, 128 + 9)    # strace dies by its tracee's SIGKILL, or exits with it
 
@@ -253,7 +286,7 @@ class Base(unittest.TestCase):
 
     def start(self, mode="periodic", out=subprocess.DEVNULL):
         """A run left going; its failures show in sender.log."""
-        return subprocess.Popen([PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", mode],
+        return subprocess.Popen(sender_cmd(mode),
                                 env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
                                 stdout=out, stderr=out, text=True)
 
@@ -664,8 +697,7 @@ class Queue(Base):
             return stored(e, b["id"])
         self.rx.answer = answer
         cmd = [STRACE, "-f", "-qq", "-o", os.devnull, "-P", original, "-e", "trace=unlink,unlinkat",
-               "-e", "inject=unlink,unlinkat:signal=KILL",
-               PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+               "-e", "inject=unlink,unlinkat:signal=KILL", *sender_cmd("events")]
         r = subprocess.run(cmd, env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=180, check=False)
         self.assertIn(r.returncode, KILLED, f"killed at the unlink; {r.stderr!r} {self.log()!r}")
@@ -940,11 +972,31 @@ def strace_kills():
         shutil.rmtree(root)
 
 
+def build_exe():
+    """The compiled sender, built into SENDER_TARGET with the workspace's
+    lockfile as it stands."""
+    r = subprocess.run(["cargo", "build", "--locked", "-p", "kvakk-sender", "--bin", "kvakk-sender",
+                        "--target-dir", SENDER_TARGET],
+                       cwd=ROOT, capture_output=True, text=True, timeout=1200, check=False)
+    if r.returncode != 0 or not os.access(SENDER_EXE, os.X_OK):
+        print(r.stdout + r.stderr)
+        print("the compiled sender did not build")
+        return False
+    return True
+
+
+if EXE:
+    # Files, not behaviour: the PowerShell pass covers them.
+    del OperatorContract, Subscription
+
+
 if __name__ == "__main__":
-    if not preflight():
+    ready = build_exe() and strace_kills() if EXE else preflight()
+    if not ready:
         sys.exit(1)
-    result = unittest.main(exit=False, verbosity=1).result
+    argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a != "--exe"]
+    result = unittest.main(argv=argv, exit=False, verbosity=1).result
     if result.wasSuccessful() and result.testsRun > 0:
-        print("windows reporter tests ok")
+        print("windows sender tests ok" if EXE else "windows reporter tests ok")
         sys.exit(0)
     sys.exit(1)

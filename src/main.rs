@@ -63,6 +63,7 @@ mod text;
 mod time;
 mod timing;
 mod watcher;
+mod wire;
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 

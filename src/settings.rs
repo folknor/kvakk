@@ -1221,6 +1221,56 @@ pub(crate) fn package_rule(operation: FirewallOperation, fields: Fields<'_>) -> 
         && fields.one("ApplicationPath").is_ok_and(program)
 }
 
+/// The Click-to-Run roots Microsoft 365 Apps installs in, by component:
+/// 64-bit Office (seen, kvakk#24) and 32-bit Office on 64-bit Windows,
+/// which has the same layout below its root.
+const OFFICE_ROOTS: [[&str; 4]; 2] = [
+    ["C:", "Program Files", "Microsoft Office", "root"],
+    ["C:", "Program Files (x86)", "Microsoft Office", "root"],
+];
+
+/// Office's Integrator below an [`OFFICE_ROOTS`] root, by component.
+const OFFICE_INTEGRATOR: [&str; 2] = ["Integration", "Integrator.exe"];
+
+/// Whether a rule event is Office's Integrator, as SYSTEM, adding or
+/// changing a rule for a program inside its own Office root (kvakk#24,
+/// owner's ruling): it re-registers Office's rules on every Office update.
+/// An add or a change (never a delete, which names no program, nor a
+/// profile event), `ModifyingUser` once and exactly SYSTEM, `RuleId` once
+/// and non-empty, `ModifyingApplication` once and exactly
+/// [`OFFICE_INTEGRATOR`] below a root, and `ApplicationPath` once, below
+/// that same root with every component below it an [`ordinary_name`].
+/// Components compare ASCII case-insensitively, as [`below`] reads them. A
+/// change is judged by the rule it leaves: what it allowed before is not in
+/// the event. Ports, addresses and action are not checked: Office's own
+/// program is the boundary, as for browsers.
+pub(crate) fn office_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+    if !matches!(
+        operation,
+        FirewallOperation::Added | FirewallOperation::Changed
+    ) || !fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
+        || !fields.one("RuleId").is_ok_and(|r| !r.is_empty())
+    {
+        return false;
+    }
+    let (Ok(writer), Ok(program)) = (
+        fields.one("ModifyingApplication"),
+        fields.one("ApplicationPath"),
+    ) else {
+        return false;
+    };
+    OFFICE_ROOTS.iter().any(|root| {
+        below(writer, root) == Some(OFFICE_INTEGRATOR.len())
+            && writer
+                .split('\\')
+                .skip(root.len())
+                .zip(OFFICE_INTEGRATOR)
+                .all(|(p, e)| p.eq_ignore_ascii_case(e))
+            && below(program, root).is_some()
+            && program.split('\\').skip(root.len()).all(ordinary_name)
+    })
+}
+
 /// The operation reported by a recognised Windows Firewall event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FirewallOperation {

@@ -140,6 +140,21 @@ All notable changes to kvakk are recorded here. The format follows
   subject, subcategory and changes instead of paging at critical; any
   removal, unknown token or malformed event still pages. New stored kind
   41 and digest record tag 24.
+- Office's Integrator (`<root>\Integration\Integrator.exe` below
+  `C:\Program Files\Microsoft Office\root` or its `Program Files (x86)`
+  twin) adding or changing a firewall rule, as SYSTEM, for a program below
+  its own root, as it does on every Office update, is counted in the
+  digest instead of warning; a delete, another writer or a program
+  outside that root is judged by the other rules. New stored kind 43.
+- The sender's queue warns only when two current heartbeats running both
+  report posts in it, whether it grew, held or shrank, and the warning
+  ends only when a current heartbeat reports it empty. A queue back at
+  zero by the next current heartbeat, with no queue warning owed, is
+  counted in the digest instead of paging "the sender's queue grew". New stored state
+  rule 20, heartbeat detail tag 3 and digest record tag 25. Rule 10, the
+  growth, is no longer decided; one stored before still ends where the
+  queue no longer grows. A growth warning open at the upgrade can overlap
+  once with the new warning for the same queue.
 - Microsoft's cloud-pushed `Features\EcsConfigs\MpDisableEngineControlledResolveVid`
   counts as a routine Defender change; every other `MpDisable` value still
   alerts.

@@ -70,7 +70,7 @@ use crate::{
         Post, Principal, Record, Seen, Verdict, Watched, What, unreadable_report,
     },
     roster::Roster,
-    rules::{self, Class, Kind, StateFinding},
+    rules::{self, Class, Kind, StateFinding, StateRule},
     storage::Storage,
     time::Ticks,
     timing::Timing,
@@ -347,7 +347,7 @@ pub(crate) struct Index {
     quiet: HashMap<String, Vec<What>>,
 }
 
-/// What "queue growing" compares, and the state a digest shows.
+/// What the queue rule compares, and the state a digest shows.
 #[derive(Clone)]
 struct Current {
     sent: Ticks,
@@ -737,12 +737,11 @@ impl Index {
                         },
                         Some(sample),
                     ) => {
-                        let has_queue_baseline = self.current_at(&host, arrival).is_some();
-                        let mut closing: Vec<Key> =
-                            rules::recovered(sample, findings, has_queue_baseline)
-                                .into_iter()
-                                .map(|what| Key::new(principal(), what))
-                                .collect();
+                        let baseline = self.current_at(&host, arrival).map(|c| c.queue);
+                        let mut closing: Vec<Key> = rules::recovered(sample, findings, baseline)
+                            .into_iter()
+                            .map(|what| Key::new(principal(), what))
+                            .collect();
                         // A channel read in a complete pass that finished
                         // after its latest reported failure: it resolves a
                         // hold pending, or ends the episode of a gap paged.
@@ -833,10 +832,10 @@ impl Index {
             return Quiet::default();
         };
         let open = self.quiet.get(host);
-        let has_queue_baseline = self.current_at(host, arrival).is_some();
+        let baseline = self.current_at(host, arrival).map(|c| c.queue);
         // A repeated pool guid can list one resource twice; each key once.
         let mut ended: Vec<What> = Vec::new();
-        for w in rules::recovered(sample, findings, has_queue_baseline) {
+        for w in rules::recovered(sample, findings, baseline) {
             if open.is_some_and(|o| o.contains(&w)) && !ended.contains(&w) {
                 ended.push(w);
             }
@@ -898,11 +897,16 @@ impl Index {
                 }
             }
         }
+        let mut drained = None;
         if let (true, Some(to)) = (current, sample.queue)
             && let Some(c) = self.current_at(host, arrival)
-            && to > c.queue
+            && c.queue > 0
         {
-            findings.push(StateFinding::QueueGrowing { from: c.queue, to });
+            if to > 0 {
+                findings.push(StateFinding::QueueBacklog { from: c.queue, to });
+            } else if !self.queue_warned(host, c) {
+                drained = Some(c.queue);
+            }
         }
         Detail::Heartbeat {
             fresh,
@@ -911,7 +915,28 @@ impl Index {
             current,
             queue: sample.queue,
             findings,
+            drained,
         }
+    }
+
+    /// Whether the posts `host`'s current heartbeat `c` held are part of a
+    /// queue warning: `c` carries a queue finding, or one is still owed,
+    /// whatever the host's class now, an R5 episode open from when it was a
+    /// server or a quiet opening from when it was a client. A queue back at
+    /// zero then clears the warning rather than counting as a drain, even
+    /// where a lost baseline left the reading before `c` unknown.
+    fn queue_warned(&self, host: &str, c: &Current) -> bool {
+        const QUEUE: [StateRule; 2] = [StateRule::QueueGrowing, StateRule::QueueBacklog];
+        let live = |rule| What::State { rule, live: true };
+        c.findings.iter().any(|f| QUEUE.contains(&f.rule()))
+            || QUEUE.into_iter().any(|rule| {
+                self.windows
+                    .episode_open(&Key::new(Principal::Host(host.to_owned()), live(rule)))
+                    || self
+                        .quiet
+                        .get(host)
+                        .is_some_and(|open| open.contains(&live(rule)))
+            })
     }
 
     /// Each event's verdict. A network sensor flag set with no update to
@@ -2511,8 +2536,178 @@ mod tests {
         crate::time::rfc3339(noon() + offset)
     }
 
+    fn drained(f: &Frame) -> Option<u64> {
+        match &f.record {
+            Record::Post(Post {
+                outcome:
+                    Outcome::Accepted {
+                        detail: Detail::Heartbeat { drained, .. },
+                        ..
+                    },
+                ..
+            }) => *drained,
+            _ => panic!("heartbeat expected"),
+        }
+    }
+
     #[test]
-    fn queue_growth_compares_current_heartbeats_across_restarts() {
+    fn a_queue_back_at_zero_is_a_drain_and_two_readings_with_posts_warn() {
+        let d = dir("ledger-queue-drain");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pinned(&d, Class::Server, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        // Kvakk#25: 0, 1, 0 paged "grew from 0 to 1".
+        for (id, queue) in [
+            ("d1", 0),
+            ("d2", 1),
+            ("d3", 0),
+            ("d4", 2),
+            ("d5", 3),
+            ("d6", 0),
+            ("d7", 4),
+            ("d8", 0),
+            ("d9", 0),
+        ] {
+            send(&mut w, Endpoint::Heartbeat, &hb(id, &now_text(0), queue));
+        }
+        drop(w);
+        // The heartbeats, after what starting the watch stored.
+        let f: Vec<Frame> = frames(&d)
+            .into_iter()
+            .filter(|x| matches!(x.record, Record::Post(_)))
+            .collect();
+        assert_eq!(f.len(), 9);
+        let queue_findings: Vec<Vec<StateFinding>> = f
+            .iter()
+            .map(|x| {
+                let mut v = state_findings(x);
+                v.retain(|s| *s != StateFinding::DefenderAbsent);
+                v
+            })
+            .collect();
+        let none = Vec::new;
+        assert_eq!(
+            queue_findings,
+            vec![
+                none(),
+                none(),
+                none(),
+                none(),
+                vec![StateFinding::QueueBacklog { from: 2, to: 3 }],
+                none(),
+                none(),
+                none(),
+                none(),
+            ]
+        );
+        // A queue back at zero after one reading with posts is a drain; one
+        // after a backlog is its clearing, never also a drain.
+        assert_eq!(
+            f.iter().map(drained).collect::<Vec<_>>(),
+            vec![None, None, Some(1), None, None, None, None, Some(4), None]
+        );
+        let shown: Vec<Vec<String>> = f.iter().map(|x| lines(x, "queue")).collect();
+        assert!(shown[..4].iter().all(Vec::is_empty), "{shown:?}");
+        assert_eq!(
+            shown[4],
+            vec![
+                "warning: the sender's queue held posts at two current heartbeats running: 2, then 3"
+                    .to_owned()
+            ]
+        );
+        assert_eq!(
+            shown[5],
+            vec![
+                "info: cleared in current state: the sender's queue held posts at two current heartbeats running"
+                    .to_owned()
+            ]
+        );
+        assert!(shown[6..].iter().all(Vec::is_empty), "{shown:?}");
+        // Replay folds the two stored drains into the digest, by the
+        // arrival of the heartbeats that found the queue empty.
+        let w = pinned(&d, Class::Server, &clock);
+        let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
+        let (digest, _) = w.digest(slot, 0, slot);
+        assert_eq!(digest.hosts[0].drains, 2);
+        // The window before, which holds none of these heartbeats.
+        let (earlier, _) = w.digest(slot - TICKS_PER_DAY, 0, slot - TICKS_PER_DAY);
+        assert_eq!(earlier.hosts[0].drains, 0);
+    }
+
+    #[test]
+    fn a_client_queue_back_at_zero_after_a_lost_baseline_clears_its_opening_and_is_no_drain() {
+        let d = dir("ledger-queue-client-owed");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pinned(&d, Class::Client, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        let beat = |id: &str, sent: Ticks, queue| hb(id, &crate::time::rfc3339(sent), queue);
+        for (id, queue) in [("c1", 0), ("c2", 2), ("c3", 2)] {
+            send(&mut w, Endpoint::Heartbeat, &beat(id, noon(), queue));
+        }
+        // A client's backlog is a quiet opening, not an episode.
+        let backlog = What::State {
+            rule: StateRule::QueueBacklog,
+            live: true,
+        };
+        assert!(w.index.quiet["qa"].contains(&backlog));
+        let back = noon() - 10 * TICKS_PER_MINUTE;
+        clock.store(back, Ordering::Relaxed);
+        send(&mut w, Endpoint::Heartbeat, &beat("c4", back, 1));
+        send(&mut w, Endpoint::Heartbeat, &beat("c5", back, 0));
+        assert!(
+            !w.index
+                .quiet
+                .get("qa")
+                .is_some_and(|q| q.contains(&backlog))
+        );
+        drop(w);
+        let last = frames(&d).pop().expect("a heartbeat");
+        assert_eq!(drained(&last), None);
+    }
+
+    #[test]
+    fn a_queue_back_at_zero_that_clears_a_backlog_is_no_drain_after_a_lost_baseline() {
+        let d = dir("ledger-queue-owed");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        let beat = |id: &str, sent: Ticks, queue| hb(id, &crate::time::rfc3339(sent), queue);
+        for (id, queue) in [("o1", 0), ("o2", 2), ("o3", 2)] {
+            send(&mut w, Endpoint::Heartbeat, &beat(id, noon(), queue));
+        }
+        // The clock set back ten minutes retires the current heartbeat: the
+        // next one has no baseline and carries no finding, though the
+        // backlog's episode is still open.
+        let back = noon() - 10 * TICKS_PER_MINUTE;
+        clock.store(back, Ordering::Relaxed);
+        send(&mut w, Endpoint::Heartbeat, &beat("o4", back, 1));
+        send(&mut w, Endpoint::Heartbeat, &beat("o5", back, 0));
+        drop(w);
+        let f = frames(&d);
+        assert_eq!(
+            state_findings(&f[2])
+                .into_iter()
+                .filter(|s| *s != StateFinding::DefenderAbsent)
+                .collect::<Vec<_>>(),
+            vec![StateFinding::QueueBacklog { from: 2, to: 2 }]
+        );
+        assert!(
+            !state_findings(&f[3])
+                .iter()
+                .any(|s| matches!(s, StateFinding::QueueBacklog { .. }))
+        );
+        // The zero clears the owed warning and is not counted as a drain.
+        assert_eq!(drained(&f[4]), None);
+        assert_eq!(
+            lines(&f[4], "queue"),
+            vec![
+                "info: cleared in current state: the sender's queue held posts at two current heartbeats running"
+                    .to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn queue_backlog_compares_current_heartbeats_across_restarts() {
         let (mut w, d) = writer("ledger-queue");
         let s = ticks_from_seconds(1);
         send(
@@ -2555,9 +2750,10 @@ mod tests {
             vec![
                 vec![],
                 vec![],
-                vec![StateFinding::QueueGrowing { from: 2, to: 5 }],
+                vec![StateFinding::QueueBacklog { from: 2, to: 5 }],
                 vec![],
-                vec![],
+                // Shrinking, still a backlog.
+                vec![StateFinding::QueueBacklog { from: 5, to: 1 }],
             ]
         );
     }

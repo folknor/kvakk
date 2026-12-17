@@ -414,6 +414,9 @@ const fn headline(rule: StateRule) -> &'static str {
         StateRule::SignaturesFuture => "signatures are dated in the future",
         StateRule::Rejected => "posts in the sender's rejected folder",
         StateRule::QueueGrowing => "the sender's queue grew",
+        StateRule::QueueBacklog => {
+            "the sender's queue held posts at two current heartbeats running"
+        }
         StateRule::MailCheckFailed => {
             "the watcher's mail server check failed: connect, TLS, login or NOOP (check its app password)"
         }
@@ -481,6 +484,7 @@ fn finding_text(f: &StateFinding, arrival: Ticks) -> String {
             }
         }
         StateFinding::QueueGrowing { from, to } => format!("{headline} from {from} to {to}"),
+        StateFinding::QueueBacklog { from, to } => format!("{headline}: {from}, then {to}"),
         StateFinding::RealtimeOff
         | StateFinding::BehaviorOff
         | StateFinding::TamperOff
@@ -607,6 +611,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::BrowserUpdaterRule => "browser firewall rules rewritten by their updaters",
         Kind::AuditPolicyAdded => "audit policy additions",
         Kind::PackageRule => "app package firewall rules added by a system service",
+        Kind::OfficeRule => "Office firewall rules written by its Integrator",
         Kind::StaffLogon => "staff logons and reconnects",
         Kind::KnownProcess => "known process starts",
         Kind::DefenderWeakened => "Defender settings weakened",
@@ -655,6 +660,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::BrowserUpdaterRule => "browser firewall rule rewritten by its updater",
         Kind::AuditPolicyAdded => "audit policy addition",
         Kind::PackageRule => "app package firewall rule added by a system service",
+        Kind::OfficeRule => "Office firewall rule written by its Integrator",
         Kind::StaffLogon => "staff logon or reconnect",
         Kind::KnownProcess => "known process start",
         Kind::DefenderWeakened => "Defender setting weakened",
@@ -743,6 +749,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::BrowserUpdaterRule
         | Kind::AuditPolicyAdded
         | Kind::PackageRule
+        | Kind::OfficeRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
         | Kind::DefenderUpdateFlagHeld
@@ -1180,6 +1187,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::BrowserUpdaterRule
         | Kind::AuditPolicyAdded
         | Kind::PackageRule
+        | Kind::OfficeRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
         | Kind::DefenderUpdateFlagHeld
@@ -1535,14 +1543,7 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
         head.push(format!("received {}", parts.join(", ")));
     }
     head.extend(client_counts(h));
-    // A rise never breaks "all quiet": the host is judged more strictly.
-    if h.rises > 0 {
-        head.push(format!(
-            "class rose ({}), now {}",
-            counted(u64::from(h.rises), "time", "times"),
-            class_name(h.class)
-        ));
-    }
+    head.extend(routine_counts(h));
     let mut lines = vec![head.join("\n")];
     lines.extend(staff_line(h));
     lines.extend(gaps_line(h));
@@ -1566,6 +1567,27 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     }
     lines.extend(audit_lines(h));
     lines
+}
+
+/// The host's class rises and queue drains in the window, if any. Neither
+/// breaks all quiet: a rise judges the host more strictly, and a drain is
+/// a queue back at zero by the next current heartbeat (kvakk#25).
+fn routine_counts(h: &HostDigest) -> Vec<String> {
+    let mut out = Vec::new();
+    if h.rises > 0 {
+        out.push(format!(
+            "class rose ({}), now {}",
+            counted(u64::from(h.rises), "time", "times"),
+            class_name(h.class)
+        ));
+    }
+    if h.drains > 0 {
+        out.push(format!(
+            "sender queue back at zero by the next current heartbeat ({})",
+            counted(u64::from(h.drains), "time", "times")
+        ));
+    }
+    out
 }
 
 /// Each audit policy addition the digest lists (kvakk#20), then the count
@@ -2449,6 +2471,7 @@ mod tests {
             rises: 0,
             audits: Vec::new(),
             more_audits: 0,
+            drains: 0,
         };
         // Defender's own firewall rule rewrites go with the update line.
         let lines = host_lines(&h, 0);
@@ -2539,6 +2562,7 @@ mod tests {
             rises: 0,
             audits: Vec::new(),
             more_audits: 0,
+            drains: 0,
         };
         let lines = host_lines(&h, 0);
         assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
@@ -2707,5 +2731,52 @@ mod tests {
             )
         );
         assert_eq!(lines[2], "and 1 more addition to audit policy");
+    }
+
+    #[test]
+    fn a_queue_back_at_zero_is_counted_and_stays_quiet() {
+        // kvakk#25: a queue back at zero by the next current heartbeat is
+        // routine.
+        let h = HostDigest {
+            host: "qa".to_owned(),
+            class: Class::Server,
+            quieted: Vec::new(),
+            openings: Vec::new(),
+            last_fresh: Some(0),
+            silent: false,
+            state: Some(Vec::new()),
+            events: Vec::new(),
+            clears: Vec::new(),
+            more_clears: 0,
+            staff: Vec::new(),
+            updates: Vec::new(),
+            gaps: Vec::new(),
+            more_gaps: 0,
+            lag: crate::lag::Lag::default(),
+            rises: 0,
+            audits: Vec::new(),
+            more_audits: 0,
+            drains: 2,
+        };
+        assert_eq!(
+            host_lines(&h, 0),
+            vec![format!(
+                "all quiet\nlast fresh heartbeat {}\nsender queue back at zero by the next current heartbeat (2 times)",
+                time::show(0)
+            )]
+        );
+        // A backlog in current state is not quiet, and says how it stands.
+        let backlog = HostDigest {
+            state: Some(vec![StateFinding::QueueBacklog { from: 3, to: 1 }]),
+            ..h
+        };
+        let lines = host_lines(&backlog, 0);
+        assert!(
+            lines[0].contains(
+                "state: the sender's queue held posts at two current heartbeats running: 3, then 1"
+            ),
+            "{lines:?}"
+        );
+        assert!(!lines[0].starts_with("all quiet"), "{lines:?}");
     }
 }

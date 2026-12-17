@@ -245,7 +245,9 @@ Requirements, not design; how it's built is this project's business.
    behaviour monitoring is off, Tamper Protection is off on a host whose
    config requires it, signatures are older than the configured age (3
    days by default), active threats >
-   0, or the sender's queue is growing. Tamper Protection is a per-host
+   0, or the sender's queue held posts at two current heartbeats running
+   (a queue back at zero by the next current heartbeat is routine and
+   counted in the digest). Tamper Protection is a per-host
    expectation: it cannot be set by script, and Windows Server 2019 cannot
    have it without Defender for Endpoint, so a global rule would alert on
    every heartbeat from such hosts forever. A host's `tamper = false` in
@@ -372,7 +374,10 @@ Requirements, not design; how it's built is this project's business.
     SYSTEM by Edge Update, adding Edge's mDNS rule, a browser's updater
     (Brave's, Google's or Edge's), as SYSTEM, writing a rule for that
     browser's own program or deleting a rule (a rule for any other program
-    warns), svchost as SYSTEM adding a rule for a program inside a listed
+    warns), Office's Integrator, as SYSTEM, adding or changing a rule for
+    a program in its own Office root (a delete or another writer is judged
+    by the other rules),
+    svchost as SYSTEM adding a rule for a program inside a listed
     app package (Teams; a change, a delete or another writer is judged by
     the other rules),
     Defender writing its own
@@ -487,7 +492,7 @@ that report to it.
     critical and alerts as on a server; warning and notice become counted
     in the digest (logons, reconnects, firewall rule churn, 5007s that
     weaken nothing, ASR blocks, a SQL Server stop, stale signatures,
-    `rejected`, a growing queue, storage warnings), each warning state
+    `rejected`, a queue backlog, storage warnings), each warning state
     rule counted once per opening; counted and stored-only decisions are
     unchanged. Content, envelope, identity, enrollment and kvakk's own
     health stay outside the filter. A post is judged by the class the

@@ -161,6 +161,9 @@ struct Window {
     /// The earliest audit policy additions, at most [`AUDITS_MAX`]; the
     /// kind's count holds them all.
     audits: Vec<AuditRow>,
+    /// Current heartbeats that found the queue back at zero, as the ledger
+    /// decided and stored them (kvakk#25).
+    drains: u64,
 }
 
 /// How many channels' brief collection gaps a digest lists per host. A
@@ -354,8 +357,15 @@ impl Recent {
             }
         }
         match detail {
-            Detail::Heartbeat { fresh: true, .. } => h.last_fresh = Some(at),
-            Detail::Heartbeat { .. } => {}
+            Detail::Heartbeat { fresh, drained, .. } => {
+                if *fresh {
+                    h.last_fresh = Some(at);
+                }
+                if drained.is_some() {
+                    let window = h.windows.entry(slot).or_default();
+                    window.drains = window.drains.saturating_add(1);
+                }
+            }
             Detail::Events(verdicts) => {
                 let start = latest_slot(at, self.at);
                 let mut listed = None;
@@ -577,6 +587,7 @@ impl Recent {
             rises: n(window.map_or(0, |w| w.rises)),
             audits,
             more_audits,
+            drains: n(window.map_or(0, |w| w.drains)),
         }
     }
 }
@@ -1106,6 +1117,7 @@ mod tests {
                         rises: 0,
                         audits: Vec::new(),
                         more_audits: 0,
+                        drains: 0,
                     }],
                 }),
                 dedup: Dedup::default(),
@@ -1160,6 +1172,7 @@ mod tests {
                         audits,
                         // Keeps the audit layout for an empty list too.
                         more_audits: 1,
+                        drains: 0,
                     }],
                 }),
                 dedup: Dedup::default(),

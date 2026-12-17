@@ -236,6 +236,12 @@ enum Kind: u8, inventory KINDS {
     /// ([`crate::settings::package_rule`], kvakk#21): counted, never
     /// alerted. Such warnings stored before keep their decision.
     PackageRule = 42,
+    /// Office's Integrator, as SYSTEM, adding or changing a firewall rule
+    /// for a program in its own Office root, as it does on every Office
+    /// update ([`crate::settings::office_rule`], kvakk#24): counted, never
+    /// alerted. A delete by it still warns. Such warnings stored before
+    /// keep their decision.
+    OfficeRule = 43,
 }
 }
 
@@ -293,6 +299,7 @@ impl Kind {
             | Self::BrowserUpdaterRule
             | Self::AuditPolicyAdded
             | Self::PackageRule
+            | Self::OfficeRule
             | Self::ZfsRoutine
             | Self::SmartTest => Disposition::Count,
             Self::AsrBlock
@@ -464,6 +471,8 @@ fn classify_fields(
             Kind::EdgeMdnsRule
         } else if settings::browser_updater_rule(operation, fields) {
             Kind::BrowserUpdaterRule
+        } else if settings::office_rule(operation, fields) {
+            Kind::OfficeRule
         } else if settings::package_rule(operation, fields) {
             Kind::PackageRule
         } else if ipban.is_some_and(|a| settings::ipban_rule(operation, fields, a)) {
@@ -660,7 +669,18 @@ pub(crate) enum StateFinding {
     /// The signatures' time.
     SignaturesFuture(Ticks),
     Rejected(u64),
+    /// The queue grew between two current heartbeats. No longer decided
+    /// (kvakk#25): one post waiting one run paged. Stored ones keep their
+    /// meaning, and an episode open from one still clears as it did.
     QueueGrowing {
+        from: u64,
+        to: u64,
+    },
+    /// The queue held posts at two current heartbeats running, `from` at
+    /// the earlier and `to` at this one, whether it grew, held or shrank
+    /// (kvakk#25): posts waited more than one run. Only a current heartbeat
+    /// reporting an empty queue ends it.
+    QueueBacklog {
         from: u64,
         to: u64,
     },
@@ -721,6 +741,7 @@ crate::record::stored_codes! {
         PoolFillCritical = 17,
         FilesystemFillWarning = 18,
         FilesystemFillCritical = 19,
+        QueueBacklog = 20,
     }
 }
 
@@ -759,6 +780,7 @@ impl StateRule {
             | Self::SignaturesFuture
             | Self::Rejected
             | Self::QueueGrowing
+            | Self::QueueBacklog
             | Self::PoolFillWarning
             | Self::FilesystemFillWarning => Severity::Warning,
             Self::RealtimeOff
@@ -780,11 +802,13 @@ impl StateRule {
         }
     }
 
+    /// Whether a current heartbeat shows the rule over. `baseline` is the
+    /// queue of the current heartbeat before it, if there is one.
     fn is_recovered(
         self,
         sample: &Sample,
         findings: &[StateFinding],
-        has_queue_baseline: bool,
+        baseline: Option<u64>,
     ) -> bool {
         let absent = || !findings.iter().any(|finding| finding.rule() == self);
         match self {
@@ -799,7 +823,12 @@ impl StateRule {
                 matches!(sample.defender, Reading::State { .. }) && absent()
             }
             Self::Rejected => sample.rejected == Some(0),
-            Self::QueueGrowing => has_queue_baseline && sample.queue.is_some() && absent(),
+            // Growth was decided only between current heartbeats, so this
+            // is the test the absence of its finding once stood for.
+            Self::QueueGrowing => {
+                baseline.is_some_and(|from| sample.queue.is_some_and(|to| to <= from))
+            }
+            Self::QueueBacklog => sample.queue == Some(0),
             // Positive evidence of the kind that failed: a passing check
             // ends a failed check, only a send ends a failed send. A send
             // failing says nothing of the check, so it ends neither.
@@ -833,6 +862,7 @@ impl StateFinding {
             Self::SignaturesFuture(_) => StateRule::SignaturesFuture,
             Self::Rejected(_) => StateRule::Rejected,
             Self::QueueGrowing { .. } => StateRule::QueueGrowing,
+            Self::QueueBacklog { .. } => StateRule::QueueBacklog,
             Self::MailCheckFailed => StateRule::MailCheckFailed,
             Self::MailSendFailed => StateRule::MailSendFailed,
             Self::MailCheckReported => StateRule::MailCheckReported,
@@ -1328,9 +1358,9 @@ fn key_severity(what: &What) -> Severity {
 /// absent or malformed one ends none; `rejected` of 0 ends `rejected`;
 /// `mail` `ok` ends both mail rules, `check-ok` the failed check only, and
 /// an absent or malformed `mail` none.
-/// Queue recovery requires a comparison with the previous current
-/// heartbeat. With both queue readings usable, absence of a growth
-/// finding means the queue held steady or shrank. `tamper` false ends
+/// An empty queue ends a backlog, whatever came before it. A growth, no
+/// longer decided, ends only against `baseline`, the previous current
+/// heartbeat's queue: a queue no larger than it. `tamper` false ends
 /// nothing, whether or not the host still requires Tamper Protection: a
 /// host reconfigured from `tamper = true` to false keeps an open live
 /// Tamper Protection off window until its deadline. Considered and kept:
@@ -1344,14 +1374,14 @@ fn key_severity(what: &What) -> Severity {
 pub(crate) fn recovered(
     sample: &Sample,
     findings: &[StateFinding],
-    has_queue_baseline: bool,
+    baseline: Option<u64>,
 ) -> Vec<What> {
     let live = |rule| What::State { rule, live: true };
     let mut out: Vec<What> = STATE_RULES
         .iter()
         .copied()
         .filter(|rule| !rule.per_resource())
-        .filter(|rule| rule.is_recovered(sample, findings, has_queue_baseline))
+        .filter(|rule| rule.is_recovered(sample, findings, baseline))
         .map(live)
         .collect();
     let held = |resource: &str, rules: &[StateRule]| {
@@ -1985,6 +2015,155 @@ mod tests {
         assert_eq!(counted.disposition(), Disposition::Count);
     }
 
+    // kvakk#24: Lync and UcMapi rules re-added on an Office update.
+    const INTEGRATOR: &str =
+        "C:\\Program Files\\Microsoft Office\\root\\Integration\\Integrator.exe";
+    const LYNC: &str = "C:\\Program Files\\Microsoft Office\\root\\Office16\\Lync.exe";
+    const X86_INTEGRATOR: &str =
+        "C:\\Program Files (x86)\\Microsoft Office\\root\\Integration\\Integrator.exe";
+    const X86_LYNC: &str = "C:\\Program Files (x86)\\Microsoft Office\\root\\Office16\\Lync.exe";
+
+    /// The kind of a firewall event `id` with `fields`, on a host with no
+    /// site rules.
+    fn firewall_kind(id: u64, fields: &[(&str, &str)]) -> Kind {
+        classify(
+            FIREWALL_CHANNEL,
+            FIREWALL_PROVIDER,
+            id,
+            fields,
+            &HostRules::default(),
+        )
+        .0
+    }
+
+    /// An Office rule event as SYSTEM by `writer`, naming `program`.
+    fn office_event(
+        writer: &'static str,
+        program: Option<&'static str>,
+    ) -> Vec<(&'static str, &'static str)> {
+        let mut f = vec![
+            ("RuleId", "{LYNC-1}"),
+            ("RuleName", "Microsoft Lync"),
+            ("LocalPorts", "*"),
+            ("RemoteAddresses", "*"),
+            ("ModifyingUser", "S-1-5-18"),
+            ("ModifyingApplication", writer),
+        ];
+        if let Some(p) = program {
+            f.push(("ApplicationPath", p));
+        }
+        f
+    }
+
+    #[test]
+    fn office_integrator_writing_a_rule_for_an_office_program_is_counted() {
+        let kind = firewall_kind;
+        let rule = office_event;
+        let counted = Kind::OfficeRule;
+        // Adds and changes, from either root for its own programs.
+        for id in [2004, 2071, 2097, 2005, 2073, 2099] {
+            assert_eq!(kind(id, &rule(INTEGRATOR, Some(LYNC))), counted, "{id}");
+            assert_eq!(
+                kind(id, &rule(X86_INTEGRATOR, Some(X86_LYNC))),
+                counted,
+                "{id}"
+            );
+        }
+        for program in [
+            "C:\\Program Files\\Microsoft Office\\root\\Office16\\UcMapi.exe",
+            "c:\\program files\\microsoft office\\ROOT\\office16\\lync.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\Integration\\Integrator.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\x.exe",
+        ] {
+            assert_eq!(
+                kind(2097, &rule(INTEGRATOR, Some(program))),
+                counted,
+                "{program}"
+            );
+        }
+        assert_eq!(
+            kind(
+                2097,
+                &rule(
+                    "c:\\PROGRAM FILES\\microsoft office\\root\\integration\\INTEGRATOR.EXE",
+                    Some(LYNC)
+                )
+            ),
+            counted
+        );
+        assert_eq!(counted.disposition(), Disposition::Count);
+    }
+
+    #[test]
+    fn office_integrator_writing_anything_else_still_warns() {
+        let kind = firewall_kind;
+        let rule = office_event;
+        let fw = Kind::FirewallChanged;
+        // Never a delete, which names no program, nor a profile event.
+        for id in [2006, 2052] {
+            assert_eq!(kind(id, &rule(INTEGRATOR, None)), fw, "{id}");
+            assert_eq!(kind(id, &rule(INTEGRATOR, Some(LYNC))), fw, "{id}");
+        }
+        assert_eq!(kind(2003, &rule(INTEGRATOR, Some(LYNC))), fw);
+        // A program outside the writer's own root, or no Office program.
+        for program in [
+            X86_LYNC,
+            "C:\\Program Files\\Microsoft Office\\root",
+            "C:\\Program Files\\Microsoft Office\\root\\",
+            "C:\\Program Files\\Microsoft Office\\Office16\\Lync.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\..\\x.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\Office16/../../x.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\Office16\\NUL.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\Office16\\x.exe:ads",
+            "C:\\Program Files\\Microsoft Office\\root\\Office16\\x.exe.",
+            "D:\\Program Files\\Microsoft Office\\root\\Office16\\Lync.exe",
+            "C:\\Windows\\System32\\svchost.exe",
+            "",
+        ] {
+            assert_eq!(
+                kind(2097, &rule(INTEGRATOR, Some(program))),
+                fw,
+                "{program}"
+            );
+        }
+        assert_eq!(kind(2097, &rule(X86_INTEGRATOR, Some(LYNC))), fw);
+        assert_eq!(kind(2097, &rule(INTEGRATOR, None)), fw);
+        let mut twice = rule(INTEGRATOR, Some(LYNC));
+        twice.push(("ApplicationPath", LYNC));
+        assert_eq!(kind(2097, &twice), fw);
+        // Any other writer, even for Office's own program.
+        for writer in [
+            "C:\\Program Files\\Microsoft Office\\root\\Integration\\Other.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\Integrator.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\Integration\\x\\Integrator.exe",
+            "C:\\Program Files\\Microsoft Office\\root\\Office16\\..\\Integration\\Integrator.exe",
+            "C:\\Program Files\\Microsoft Office\\Integration\\Integrator.exe",
+            "C:\\Program Files\\Common Files\\Microsoft Shared\\ClickToRun\\OfficeClickToRun.exe",
+            "C:\\Windows\\System32\\svchost.exe",
+            LYNC,
+        ] {
+            assert_eq!(kind(2097, &rule(writer, Some(LYNC))), fw, "{writer}");
+        }
+        let swap = |name: &str, value: &'static str| {
+            rule(INTEGRATOR, Some(LYNC))
+                .into_iter()
+                .map(|(n, v)| (n, if n == name { value } else { v }))
+                .collect::<Vec<_>>()
+        };
+        for (name, value) in [
+            ("ModifyingUser", "S-1-5-21-1-2-3-1001"),
+            ("ModifyingUser", "S-1-5-19"),
+            ("RuleId", ""),
+        ] {
+            assert_eq!(kind(2097, &swap(name, value)), fw, "{name} {value}");
+        }
+        // The WinDefend and Emerging Threats guards are judged first.
+        let mut windefend = rule(INTEGRATOR, Some(LYNC));
+        windefend.push(("ServiceName", "WinDefend"));
+        assert_eq!(kind(2097, &windefend), fw);
+        assert_eq!(kind(2097, &swap("RuleName", "IPBan_EmergingThreats_1")), fw);
+    }
+
     #[test]
     fn a_4719_only_adding_auditing_is_counted_and_anything_else_stays_critical() {
         let logins = HostRules::default();
@@ -2543,7 +2722,7 @@ mod tests {
         );
         assert!(state(&with(Some(contract::Mail::Ok)), none, 0).is_empty());
         assert!(state(&with(None), none, 0).is_empty());
-        let ended = |mail| recovered(&with(mail), &state(&with(mail), none, 0), true);
+        let ended = |mail| recovered(&with(mail), &state(&with(mail), none, 0), Some(0));
         let both = [
             live(StateRule::MailCheckFailed),
             live(StateRule::MailSendFailed),
@@ -2601,11 +2780,38 @@ mod tests {
         );
         let s = with(None, true, true);
         let found = state(&s, none, 0);
-        let ended = recovered(&s, &found, true);
+        let ended = recovered(&s, &found, Some(0));
         assert!(!ended.contains(&live(StateRule::MailCheckReported)));
         assert!(!ended.contains(&live(StateRule::MailSendReported)));
         assert!(!StateRule::MailCheckReported.recovers());
         assert_eq!(StateRule::MailSendReported.severity(), Severity::Critical);
+    }
+
+    #[test]
+    fn a_backlog_ends_only_on_an_empty_queue_and_a_growth_only_on_no_growth() {
+        let at = |queue| Sample {
+            queue,
+            ..sample(true, 0)
+        };
+        let ended = |queue, baseline| recovered(&at(queue), &[], baseline);
+        let backlog = live(StateRule::QueueBacklog);
+        let growing = live(StateRule::QueueGrowing);
+        // Kvakk#25: an empty queue ends a backlog, with a baseline or not.
+        assert!(ended(Some(0), None).contains(&backlog));
+        assert!(ended(Some(0), Some(5)).contains(&backlog));
+        // A shrinking backlog is still one.
+        assert!(!ended(Some(3), Some(5)).contains(&backlog));
+        assert!(!ended(None, Some(5)).contains(&backlog));
+        // A growth stored before ends where the queue did not grow, which
+        // needs both readings.
+        assert!(ended(Some(3), Some(5)).contains(&growing));
+        assert!(ended(Some(5), Some(5)).contains(&growing));
+        assert!(!ended(Some(6), Some(5)).contains(&growing));
+        assert!(!ended(Some(0), None).contains(&growing));
+        assert!(!ended(None, Some(5)).contains(&growing));
+        assert_eq!(StateRule::QueueBacklog.severity(), Severity::Warning);
+        assert!(StateRule::QueueBacklog.recovers());
+        assert!(!StateRule::QueueBacklog.per_resource());
     }
 
     #[test]

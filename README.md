@@ -77,7 +77,7 @@ receiver: missing heartbeats, which alert.
     5013 and Security 4719 are critical, except a 4719 that only adds
     auditing, which the digest lists. Windows Firewall profile and rule
     changes are warnings, with exceptions for routine service, updater,
-    app package and IPBan rule activity. The protocol describes which changes count in the digest
+    Office, app package and IPBan rule activity. The protocol describes which changes count in the digest
     or are stored only.
   - Interactive logons (4624 types 2, 10, 11) and session reconnects (4778)
     notify. Built-in Windows identities (by SID) and configured exclusions
@@ -88,7 +88,9 @@ receiver: missing heartbeats, which alert.
 - **Heartbeat state rules.** Alert when real-time protection or behaviour
   monitoring is off, Tamper Protection is off on a host that requires it,
   signatures are older than the configured age (3 days by default),
-  active threats are above zero, or the sender's queue is growing. On a
+  active threats are above zero, or the sender's queue held posts at two
+  current heartbeats running; a queue back at zero by the next current
+  heartbeat counts in the digest. On a
   Linux host, when a ZFS pool is not `ONLINE` or a pool or filesystem
   fills past the `[storage]` thresholds, once per level, until it clears.
 - **Dedup.** One alert per host, event ID and threat within a configured

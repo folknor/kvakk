@@ -86,7 +86,8 @@
 //! Episodes, like windows, are keyed by host name and outlive a host's
 //! removal from the config: a name enrolled again is the same name to the
 //! owner, and its first current heartbeat that shows the condition gone
-//! (queue growth needs a second, for a baseline) reports the old alert
+//! (a queue growth stored before kvakk#25 needs a second, for a baseline)
+//! reports the old alert
 //! cleared. A rule a config change stops finding (Tamper Protection no
 //! longer required) keeps its episode, since nothing showed the condition
 //! gone; there are at most a host's recoverable rules of them per host.
@@ -1307,6 +1308,7 @@ mod tests {
                         .any(|m| matches!(m.key.what(), What::State { live: false, .. })),
                     queue: None,
                     findings,
+                    drained: None,
                 },
             },
             body: vec![],

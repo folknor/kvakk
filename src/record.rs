@@ -553,6 +553,11 @@ pub(crate) struct HostDigest {
     pub(crate) audits: Vec<AuditRow>,
     /// Audit policy additions in the window beyond those listed.
     pub(crate) more_audits: u32,
+    /// Current heartbeats in the window that found the queue back at zero
+    /// after one current heartbeat with posts in it, no queue warning owed
+    /// (kvakk#25, [`Detail::Heartbeat`]'s `drained`). A digest with any is
+    /// stored under [`RecordTag::DigestDrains`].
+    pub(crate) drains: u32,
 }
 
 /// One audit policy addition in a digest window: its arrival and the
@@ -813,6 +818,13 @@ pub(crate) enum Detail {
         queue: Option<u64>,
         /// R3's findings, decided at commit.
         findings: Vec<StateFinding>,
+        /// A current heartbeat finding the queue empty where the current
+        /// heartbeat before it, which carried no queue finding, held these
+        /// posts, with no queue warning owed (kvakk#25): a queue back at
+        /// zero by the next current heartbeat, counted in the digest.
+        /// Decided at commit; stored under [`DetailTag::HeartbeatDrained`]
+        /// exactly when present, and always positive.
+        drained: Option<u64>,
     },
 }
 
@@ -964,6 +976,10 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// [`RecordTag::DigestRises`] layout, each host followed by its audit
     /// rows and the count beyond them.
     DigestAudits = 24,
+    /// A digest counting a queue back at zero: the
+    /// [`RecordTag::DigestAudits`] layout, each host followed by its drain
+    /// count.
+    DigestDrains = 25,
 }
 }
 
@@ -976,15 +992,18 @@ struct DigestLayout {
     versions: bool,
     rises: bool,
     audits: bool,
+    drains: bool,
 }
 
 impl DigestLayout {
     /// The one layout `hosts` is stored under. A decoded digest must have
     /// been stored under exactly this, so every digest has one encoding.
     fn needed_for(hosts: &[HostDigest]) -> Self {
-        let audits = hosts
-            .iter()
-            .any(|h| !h.audits.is_empty() || h.more_audits > 0);
+        let drains = hosts.iter().any(|h| h.drains > 0);
+        let audits = drains
+            || hosts
+                .iter()
+                .any(|h| !h.audits.is_empty() || h.more_audits > 0);
         let rises = audits || hosts.iter().any(|h| h.rises > 0);
         let versions = rises || hosts.iter().any(|h| !h.lag.is_empty());
         let classes = versions
@@ -1000,11 +1019,39 @@ impl DigestLayout {
             versions,
             rises,
             audits,
+            drains,
         }
     }
 
+    /// The layout a digest tag stores: each tag carries every section of
+    /// the tags before it, in this order. None for a tag that is no digest.
+    const fn of(tag: RecordTag) -> Option<Self> {
+        let depth = match tag {
+            RecordTag::Digest => 0,
+            RecordTag::DigestUpdates => 1,
+            RecordTag::DigestGaps => 2,
+            RecordTag::DigestClasses => 3,
+            RecordTag::DigestVersions => 4,
+            RecordTag::DigestRises => 5,
+            RecordTag::DigestAudits => 6,
+            RecordTag::DigestDrains => 7,
+            _ => return None,
+        };
+        Some(Self {
+            updates: depth >= 1,
+            gaps: depth >= 2,
+            classes: depth >= 3,
+            versions: depth >= 4,
+            rises: depth >= 5,
+            audits: depth >= 6,
+            drains: depth >= 7,
+        })
+    }
+
     const fn tag(self) -> RecordTag {
-        if self.audits {
+        if self.drains {
+            RecordTag::DigestDrains
+        } else if self.audits {
             RecordTag::DigestAudits
         } else if self.rises {
             RecordTag::DigestRises
@@ -1046,6 +1093,10 @@ stored_codes! {
 enum DetailTag: u8, inventory DETAIL_TAGS {
     Events = 1,
     Heartbeat = 2,
+    /// A heartbeat with a drain: the [`DetailTag::Heartbeat`] layout, then
+    /// the posts the queue held. Only a fresh, current heartbeat reporting
+    /// an empty queue has one.
+    HeartbeatDrained = 3,
 }
 }
 
@@ -1417,46 +1468,14 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
             Record::Summaries((0..n).map(|_| d.window()).collect::<Option<_>>()?)
         }
         RecordTag::Identity => Record::Identity(d.take(16)?.try_into().ok()?),
-        RecordTag::Digest => Record::Digest(d.digest(DigestLayout::default())?),
-        RecordTag::DigestUpdates => Record::Digest(d.digest(DigestLayout {
-            updates: true,
-            ..DigestLayout::default()
-        })?),
-        RecordTag::DigestGaps => Record::Digest(d.digest(DigestLayout {
-            updates: true,
-            gaps: true,
-            ..DigestLayout::default()
-        })?),
-        RecordTag::DigestClasses => Record::Digest(d.digest(DigestLayout {
-            updates: true,
-            gaps: true,
-            classes: true,
-            ..DigestLayout::default()
-        })?),
-        RecordTag::DigestVersions => Record::Digest(d.digest(DigestLayout {
-            updates: true,
-            gaps: true,
-            classes: true,
-            versions: true,
-            rises: false,
-            audits: false,
-        })?),
-        RecordTag::DigestRises => Record::Digest(d.digest(DigestLayout {
-            updates: true,
-            gaps: true,
-            classes: true,
-            versions: true,
-            rises: true,
-            audits: false,
-        })?),
-        RecordTag::DigestAudits => Record::Digest(d.digest(DigestLayout {
-            updates: true,
-            gaps: true,
-            classes: true,
-            versions: true,
-            rises: true,
-            audits: true,
-        })?),
+        RecordTag::Digest
+        | RecordTag::DigestUpdates
+        | RecordTag::DigestGaps
+        | RecordTag::DigestClasses
+        | RecordTag::DigestVersions
+        | RecordTag::DigestRises
+        | RecordTag::DigestAudits
+        | RecordTag::DigestDrains => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
             let pages: Vec<Page> = (0..n)
@@ -1551,8 +1570,12 @@ fn encode_detail(e: &mut Enc, detail: &Detail) {
             current,
             queue,
             findings,
+            drained,
         } => {
-            e.u8(DetailTag::Heartbeat.code());
+            e.u8(match drained {
+                Some(_) => DetailTag::HeartbeatDrained.code(),
+                None => DetailTag::Heartbeat.code(),
+            });
             e.u8(u8::from(*fresh));
             e.i64(*sent);
             e.u8(u8::from(*back));
@@ -1568,6 +1591,9 @@ fn encode_detail(e: &mut Enc, detail: &Detail) {
             for f in findings {
                 encode_state(e, f);
             }
+            if let Some(n) = drained {
+                e.u64(*n);
+            }
         }
     }
 }
@@ -1577,7 +1603,7 @@ fn encode_state(e: &mut Enc, f: &StateFinding) {
     match f {
         StateFinding::Threats(n) | StateFinding::Rejected(n) => e.u64(*n),
         StateFinding::SignaturesStale(t) | StateFinding::SignaturesFuture(t) => e.i64(*t),
-        StateFinding::QueueGrowing { from, to } => {
+        StateFinding::QueueGrowing { from, to } | StateFinding::QueueBacklog { from, to } => {
             e.u64(*from);
             e.u64(*to);
         }
@@ -1622,6 +1648,10 @@ fn decode_state(d: &mut Dec<'_>) -> Option<StateFinding> {
         StateRule::SignaturesFuture => StateFinding::SignaturesFuture(d.i64()?),
         StateRule::Rejected => StateFinding::Rejected(d.u64()?),
         StateRule::QueueGrowing => StateFinding::QueueGrowing {
+            from: d.u64()?,
+            to: d.u64()?,
+        },
+        StateRule::QueueBacklog => StateFinding::QueueBacklog {
             from: d.u64()?,
             to: d.u64()?,
         },
@@ -1717,7 +1747,7 @@ fn decode_detail(d: &mut Dec<'_>) -> Option<Detail> {
                 .collect::<Option<_>>()?;
             Some(Detail::Events(verdicts))
         }
-        DetailTag::Heartbeat => {
+        tag @ (DetailTag::Heartbeat | DetailTag::HeartbeatDrained) => {
             let fresh = d.flag()?;
             let sent = d.i64()?;
             let back = d.flag()?;
@@ -1729,6 +1759,16 @@ fn decode_detail(d: &mut Dec<'_>) -> Option<Detail> {
             };
             let n = d.u32()?;
             let findings = (0..n).map(|_| decode_state(d)).collect::<Option<_>>()?;
+            // One encoding: a drain is only ever stored positive, on a
+            // fresh current heartbeat that found the queue empty.
+            let drained = match tag {
+                DetailTag::HeartbeatDrained => {
+                    let n = d.u64()?;
+                    (n > 0 && fresh && current && queue == Some(0)).then_some(())?;
+                    Some(n)
+                }
+                _ => None,
+            };
             Some(Detail::Heartbeat {
                 fresh,
                 sent,
@@ -1736,6 +1776,7 @@ fn decode_detail(d: &mut Dec<'_>) -> Option<Detail> {
                 current,
                 queue,
                 findings,
+                drained,
             })
         }
     }
@@ -1971,6 +2012,7 @@ impl Enc {
             versions,
             rises,
             audits,
+            drains,
         } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
@@ -2047,6 +2089,9 @@ impl Enc {
             }
             if audits {
                 self.audits(h);
+            }
+            if drains {
+                self.u32(h.drains);
             }
         }
     }
@@ -2380,6 +2425,9 @@ impl<'a> Dec<'a> {
                         .collect::<Option<_>>()?;
                     h.more_audits = self.u32()?;
                 }
+                if layout.drains {
+                    h.drains = self.u32()?;
+                }
                 Some(h)
             })
             .collect::<Option<_>>()?;
@@ -2504,6 +2552,7 @@ impl<'a> Dec<'a> {
             rises: 0,
             audits: Vec::new(),
             more_audits: 0,
+            drains: 0,
             class,
             quieted,
             openings,
@@ -2683,6 +2732,7 @@ mod tests {
             }
             Record::Watch(hosts) if hosts.iter().any(|h| h.class == Class::Client) => 14,
             Record::Watch(_) => 4,
+            Record::Digest(d) if d.hosts.iter().any(|h| h.drains > 0) => 25,
             Record::Digest(d)
                 if d.hosts
                     .iter()
@@ -2804,6 +2854,7 @@ mod tests {
             Kind::BrowserUpdaterRule,
             Kind::AuditPolicyAdded,
             Kind::PackageRule,
+            Kind::OfficeRule,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -2858,6 +2909,7 @@ mod tests {
             rises: 0,
             audits: Vec::new(),
             more_audits: 0,
+            drains: 0,
         };
         let row = GapRow {
             channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
@@ -3018,6 +3070,7 @@ mod tests {
                     rises: 0,
                     audits: Vec::new(),
                     more_audits: 0,
+                    drains: 0,
                 },
                 HostDigest {
                     class: Class::Server,
@@ -3139,6 +3192,7 @@ mod tests {
                         StateFinding::SignaturesFuture(9),
                         StateFinding::Rejected(1),
                         StateFinding::QueueGrowing { from: 1, to: 4 },
+                        StateFinding::QueueBacklog { from: 2, to: 1 },
                         StateFinding::MailCheckFailed,
                         StateFinding::MailSendFailed,
                         StateFinding::MailCheckReported,
@@ -3149,6 +3203,7 @@ mod tests {
                         filesystem_fill(Level::Warning),
                         filesystem_fill(Level::Critical),
                     ],
+                    drained: None,
                 },
             },
             body: b"{}".to_vec(),
@@ -3208,6 +3263,7 @@ mod tests {
             rises: 0,
             audits: Vec::new(),
             more_audits: 0,
+            drains: 0,
         };
         // A client, or client counts on a host now a server: the class
         // layout, with empty updates and gaps.
@@ -3227,6 +3283,69 @@ mod tests {
                 hosts: vec![h],
             }));
         }
+    }
+
+    #[test]
+    fn drains_take_their_own_layout_with_one_encoding() {
+        let digest = |drains| Digest {
+            slot: 1,
+            skipped: 0,
+            unauthorized: 0,
+            unauthorized_since: 0,
+            hosts: vec![
+                quiet_host("a"),
+                HostDigest {
+                    drains,
+                    ..quiet_host("b")
+                },
+            ],
+        };
+        round_trip(Record::Digest(digest(3)));
+        let frame = |record| Frame {
+            seq: 1,
+            arrival: 1,
+            record,
+            dedup: Dedup::default(),
+        };
+        let encoded = |d: Digest| {
+            frame(Record::Digest(d))
+                .encode(usize::MAX)
+                .expect("encodes")
+        };
+        assert_eq!(encoded(digest(1))[17], RecordTag::DigestDrains.code());
+        // No drain keeps the earlier layout; the drains layout counting
+        // none is refused for its layout, not for running short.
+        let mut bytes = encoded(digest(0));
+        assert_ne!(bytes[17], RecordTag::DigestDrains.code());
+        bytes[17] = RecordTag::DigestDrains.code();
+        assert_eq!(Frame::decode(&bytes), None);
+        let all = DigestLayout {
+            updates: true,
+            gaps: true,
+            classes: true,
+            versions: true,
+            rises: true,
+            audits: true,
+            drains: true,
+        };
+        let mut e = Enc::new(usize::MAX);
+        e.digest(&digest(0), all);
+        let payload = e.finish().expect("encodes");
+        let mut d = Dec(&payload);
+        assert_eq!(d.digest(all), None);
+        let mut e = Enc::new(usize::MAX);
+        e.digest(&digest(2), all);
+        let payload = e.finish().expect("encodes");
+        let mut d = Dec(&payload);
+        assert_eq!(d.digest(all), Some(digest(2)));
+        assert!(d.0.is_empty());
+        // Every digest tag's layout stores under that tag again.
+        let digests = RECORD_TAGS
+            .iter()
+            .filter_map(|&t| DigestLayout::of(t).map(|l| (t, l)))
+            .inspect(|(t, l)| assert_eq!(l.tag(), *t))
+            .count();
+        assert_eq!(digests, 8);
     }
 
     #[test]
@@ -3284,6 +3403,7 @@ mod tests {
             versions: true,
             rises: true,
             audits: true,
+            drains: false,
         };
         let empty = digest(Vec::new(), 0);
         let mut e = Enc::new(usize::MAX);
@@ -3431,10 +3551,11 @@ mod tests {
                 RecordTag::EnrollingPost.code(),
                 RecordTag::DigestRises.code(),
                 RecordTag::DigestAudits.code(),
+                RecordTag::DigestDrains.code(),
             ],
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24
+                24, 25
             ]
         );
         assert_eq!(
@@ -3491,6 +3612,7 @@ mod tests {
                         current: true,
                         queue: Some(0),
                         findings: Vec::new(),
+                        drained: Some(1),
                     },
                 },
                 body: b"{}".to_vec(),
@@ -3588,6 +3710,7 @@ mod tests {
             rises: 0,
             audits: Vec::new(),
             more_audits: 0,
+            drains: 0,
         }
     }
 
@@ -3672,8 +3795,12 @@ mod tests {
             [1, 2]
         );
         assert_eq!(
-            [DetailTag::Events.code(), DetailTag::Heartbeat.code()],
-            [1, 2]
+            [
+                DetailTag::Events.code(),
+                DetailTag::Heartbeat.code(),
+                DetailTag::HeartbeatDrained.code()
+            ],
+            [1, 2, 3]
         );
         assert_eq!(
             [
@@ -3748,9 +3875,10 @@ mod tests {
                 StateRule::PoolFillCritical.code(),
                 StateRule::FilesystemFillWarning.code(),
                 StateRule::FilesystemFillCritical.code(),
+                StateRule::QueueBacklog.code(),
             ],
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
             ]
         );
     }
@@ -3835,12 +3963,13 @@ mod tests {
             Kind::BrowserUpdaterRule,
             Kind::AuditPolicyAdded,
             Kind::PackageRule,
+            Kind::OfficeRule,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);
@@ -3926,7 +4055,7 @@ mod tests {
 
     #[test]
     fn state_code_bytes_are_golden() {
-        let findings: [(StateFinding, u8); 19] = [
+        let findings: [(StateFinding, u8); 20] = [
             (StateFinding::MailSendReported, 14),
             (StateFinding::MailCheckReported, 13),
             (StateFinding::MailCheckFailed, 11),
@@ -3946,6 +4075,7 @@ mod tests {
             (pool_fill(Level::Critical), 17),
             (filesystem_fill(Level::Warning), 18),
             (filesystem_fill(Level::Critical), 19),
+            (StateFinding::QueueBacklog { from: 1, to: 2 }, 20),
         ];
         for (finding, code) in findings {
             let mut encoded = Enc::new(usize::MAX);
@@ -3991,9 +4121,55 @@ mod tests {
                 current: false,
                 queue: None,
                 findings: Vec::new(),
+                drained: None,
             },
         );
         assert_eq!(heartbeat.finish().expect("encode")[0], 2);
+    }
+
+    #[test]
+    fn a_drain_takes_its_own_detail_tag_with_one_encoding() {
+        let detail = |fresh, current, queue, drained| Detail::Heartbeat {
+            fresh,
+            sent: 4,
+            back: false,
+            current,
+            queue,
+            findings: Vec::new(),
+            drained,
+        };
+        let encoded = |d: &Detail| {
+            let mut e = Enc::new(usize::MAX);
+            encode_detail(&mut e, d);
+            e.finish().expect("encodes")
+        };
+        let decoded = |bytes: &[u8]| {
+            let mut d = Dec(bytes);
+            decode_detail(&mut d).filter(|_| d.0.is_empty())
+        };
+        let drained = detail(true, true, Some(0), Some(2));
+        let bytes = encoded(&drained);
+        assert_eq!(bytes[0], DetailTag::HeartbeatDrained.code());
+        assert_eq!(decoded(&bytes), Some(drained));
+        // No drain: the heartbeat layout, byte for byte as before.
+        let plain = detail(true, true, Some(0), None);
+        let mut bytes = encoded(&plain);
+        assert_eq!(bytes[0], DetailTag::Heartbeat.code());
+        assert_eq!(decoded(&bytes), Some(plain));
+        // The drained tag without its count runs short.
+        bytes[0] = DetailTag::HeartbeatDrained.code();
+        assert_eq!(decoded(&bytes), None);
+        // A drain of none, or on a heartbeat not fresh, not current or
+        // with posts queued, is refused.
+        for bad in [
+            detail(true, true, Some(0), Some(0)),
+            detail(false, true, Some(0), Some(2)),
+            detail(true, false, Some(0), Some(2)),
+            detail(true, true, Some(1), Some(2)),
+            detail(true, true, None, Some(2)),
+        ] {
+            assert_eq!(decoded(&encoded(&bad)), None, "{bad:?}");
+        }
     }
 
     #[test]

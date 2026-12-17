@@ -753,6 +753,7 @@ kvakk decides:
 | Firewall rule events, a Windows Firewall service rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, Edge's installer adding Edge's mDNS rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a browser's updater rewriting that browser's own rule (below) | counted, not alerted | none (no R5 key) | nothing |
+| Firewall rule events, Office's Integrator writing a rule for an Office program (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a system service adding a rule for an app package's program (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, IPBan's other rules, a property hash already stored for that rule (below) | stored only | none (no R5 key) | nothing |
 | Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | one line (below): `RuleName` (or `rule <RuleId>` where the name is missing, empty or repeated), `program <ApplicationPath>`, `ports <LocalPorts>`, `remote <RemoteAddresses>`, `by <ModifyingApplication>`, `as <ModifyingUser>` |
@@ -887,11 +888,41 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   an event the match misses warns, its `by` naming the path to add. No
   Firefox updater has been seen writing a rule, so none is listed.
   Warnings stored before keep their decision. Since kvakk#21 no path
-  component here, nor in the Edge rule above or the package rule below,
-  may hold a `/`, which Windows also reads as a separator; such an event
-  does not qualify for those three rules, and the order above decides
-  what it is (the Windows Firewall service rule, which reads no path, can
-  still count it).
+  component here, nor in the Edge rule above or the Office and package
+  rules below, may hold a `/`, which Windows also reads as a separator;
+  such an event does not qualify for those rules, and the order above
+  decides what it is (the Windows Firewall service rule, which reads no
+  path, can still count it).
+- **Office's Integrator writing a rule for an Office program**
+  (kvakk#24): on every Office update, Microsoft 365 Apps' Integrator
+  re-registers the firewall rules of Office's own programs (Lync and
+  UcMapi, seen twice each on each RDP server). Judged after the rules
+  above: an add or a change (2004, 2071, 2097, 2005, 2073, 2099; never a
+  delete, which names no program) whose `ModifyingUser`, present once, is
+  exactly `S-1-5-18`; whose `RuleId` is present once and non-empty; whose
+  `ModifyingApplication`, present once, is exactly
+  `<root>\Integration\Integrator.exe`; and whose `ApplicationPath`,
+  present once, is at least one level below that same root, each
+  component below it an ordinary Windows name as for app packages (next
+  rule). The roots:
+
+  | Office | Root |
+  |---|---|
+  | 64-bit | `C:\Program Files\Microsoft Office\root` |
+  | 32-bit on 64-bit Windows | `C:\Program Files (x86)\Microsoft Office\root` |
+
+  Only the 64-bit root was seen; the 32-bit one has the same layout below
+  it. A writer below one root for a program below the other does not
+  qualify. Path components are compared ASCII case-insensitively, none
+  empty, `.` or `..`. Ports, remote addresses, direction and action are
+  not checked: Office's own programs are the boundary, by the owner's
+  ruling, as for browsers, so any program below the root qualifies,
+  Integrator itself included. A change is judged by the rule it leaves:
+  the event does not say what the rule allowed before, so Integrator
+  repointing a rule at an Office program counts too. A delete, another
+  writer or user, or a program outside the writer's root does not
+  qualify and is judged by the other rules, which warn unless one of them
+  counts it. Warnings stored before keep their decision.
 - **A system service adding a rule for an app package's program**: Teams,
   a packaged app, has `svchost.exe` add eight rules on every update, on
   every RDP server. Judged after the rules above: an add (2004, 2071,
@@ -1226,11 +1257,31 @@ rightly: it was built by a running sender within those two minutes.
   live alert (a mail one included) while the sender still reports the
   condition, with no guaranteed time until the alert reopens. A heartbeat whose content does not conform
   is stored and alerted (see "The answers") but never fresh, so it never
-  becomes current state nor the baseline for "queue growing". It is
-  what the digest shows, and "queue growing" (R3) compares the `queue` of
+  becomes current state nor the baseline for the queue (below). It is
+  what the digest shows, and the queue rule compares the `queue` of
   successive current heartbeats. A host removed from the config loses its
   current state at the next start, so if it is enrolled again it has none,
-  and no baseline for "queue growing", until its first fresh heartbeat.
+  and no baseline for the queue, until its first fresh heartbeat.
+- **The queue** (kvakk#25). The sender sends its heartbeat before it
+  drains its queue, so a post that failed once and goes on the next run
+  shows in at most one heartbeat's `queue` (an event-triggered run between
+  can send it before any heartbeat counts it). A current heartbeat whose `queue`
+  is above 0, where the current heartbeat before it also had one above 0,
+  warns that the queue held posts at two current heartbeats running,
+  with both counts, whether the queue grew, held or shrank; each such
+  heartbeat repeats it, counted by R5 as for every rule. Only a current
+  heartbeat with `queue` 0 ends it, whatever came before. A current
+  heartbeat with `queue` 0 after one current heartbeat above 0 that
+  carried no queue finding, with no queue warning owed (an episode open,
+  or on a client a quiet opening, whatever the host's class now), is
+  stored as a queue back at zero by the next current heartbeat and
+  counted in the digest. The two current heartbeats can be any distance
+  apart, with heartbeats that did not become current between them, and a
+  `queue` of 0 says nothing of `rejected`, which has its own rule. Until
+  kvakk#25 a current heartbeat whose `queue` was above the one before it
+  warned that the queue grew; heartbeats stored before keep that finding,
+  and its episode still ends at a current heartbeat whose `queue` is no
+  higher than the one before it.
 - **State rules (R3)** run on every heartbeat stored, fresh or not, in
   arrival order, so a "protection off" sample that sat in the queue behind
   a later "on" still alerts. Besides R3's rules, these alert: `defender`
@@ -1266,8 +1317,9 @@ rightly: it was built by a running sender within those two minutes.
   the condition gone still reports the rule cleared, with no count. A
   host removed from the config and enrolled again under the same name
   keeps what it was owed, so its first current heartbeat that shows a
-  condition gone (for a growing queue, its second, which has a baseline)
-  clears the old alert. A rule the config stops checking (Tamper
+  condition gone clears the old alert (a queue growth stored before
+  kvakk#25 needs a baseline, so no earlier than its second current
+  heartbeat). A rule the config stops checking (Tamper
   Protection no longer required) is never reported cleared.
 - **Linux storage.** Pool health and filesystem fill are state rules
   like the rest, one per resource: a pool's by its `guid`, a
@@ -1300,7 +1352,8 @@ rightly: it was built by a running sender within those two minutes.
   `mail_failed` (the watcher's mail is the only path that reports the
   receiver itself failing, and a short failure may have hidden an outage), alert at
   critical; stale or future
-  signatures, `rejected` above 0, a growing queue and fill at the
+  signatures, `rejected` above 0, a queue holding posts at two current
+  heartbeats running and fill at the
   warning level at warning. Linux events are under "`POST linux`". Among
   events, Defender 1121 (an ASR block), a SQL Server stop (see
   "Sysmon and services"), a firewall change and a 5007 that weakens nothing
@@ -1310,7 +1363,8 @@ rightly: it was built by a running sender within those two minutes.
   (see "Logons"), a known process (see "Sysmon and services"), an IPBan
   block rule event, a Windows Firewall service rule event, Edge's
   installer adding its mDNS rule, a browser's updater rewriting that
-  browser's own rule, svchost as SYSTEM adding a rule for an app
+  browser's own rule, Office's Integrator writing a rule for an Office
+  program, svchost as SYSTEM adding a rule for an app
   package's program, a 4719 only adding auditing, Defender's engine
   rewriting its rules,
   a Defender bookkeeping update, a Defender platform update and

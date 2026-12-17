@@ -435,6 +435,13 @@ A host whose class rose in the window (`requirements.md` point 16) reads
 "class rose (N times), now server". It does not break "all quiet". A
 digest naming one is stored in a layout of its own.
 
+A host whose current heartbeats found the sender's queue back at zero
+after one current heartbeat with posts in it, with no queue warning owed
+(`protocol.md`, "`POST heartbeat`", the queue), reads "sender queue back at zero by the next
+current heartbeat (N times)", counted by the arrival of the heartbeat that
+found it empty. It does not break "all quiet". A digest counting one is
+stored in a layout of its own.
+
 Seeing the digest arrive is the owner's proof that the whole chain works;
 kvakk's health cannot vouch for the phone.
 

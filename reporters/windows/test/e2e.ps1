@@ -34,25 +34,28 @@ $TaskLimit = [TimeSpan]::FromMinutes(5)
 # report.
 $WaitLimit = [TimeSpan]::FromMinutes(2)
 
+# A run's end is Task Scheduler's own record of it, event 201 (action
+# completed, with the exit code) in its Operational log: LastRunTime was
+# seen not to change for a second run, even seconds apart.
+$TaskLog = 'Microsoft-Windows-TaskScheduler/Operational'
+
 function Invoke-Task([string]$mode) {
     $name = "kvakk-e2e-$mode"
-    $before = (Get-ScheduledTaskInfo -TaskName $name).LastRunTime
-    # LastRunTime has whole seconds: a run started in the same second as the
-    # last one would look like no run at all.
-    while (((Get-Date) - $before).TotalSeconds -lt 1.5) { Start-Sleep -Milliseconds 200 }
+    $since = Get-Date
     Start-ScheduledTask -TaskName $name
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         Start-Sleep -Milliseconds 500
-        $info = Get-ScheduledTaskInfo -TaskName $name
-        $done = $info.LastRunTime -ne $before -and (Get-ScheduledTask -TaskName $name).State -eq 'Ready'
+        $done = @(Get-WinEvent -FilterHashtable @{ LogName = $TaskLog; Id = 201; StartTime = $since } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Properties[0].Value -ceq "\$name" })
         if ($done) { break }
         if ($sw.Elapsed -gt $WaitLimit) {
             $alive = @(Get-Process -Name 'kvakk-sender' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) since $($_.StartTime.ToString('o'))" })
-            throw "$name did not finish in $WaitLimit; before $($before.ToString('o')), last run $($info.LastRunTime.ToString('o')), state $((Get-ScheduledTask -TaskName $name).State), result $($info.LastTaskResult), processes: $($alive -join ', ')"
+            throw "$name did not finish in $WaitLimit; state $((Get-ScheduledTask -TaskName $name).State), processes: $($alive -join ', ')"
         }
     }
-    if ($info.LastTaskResult -ne 0) { throw "$name exited $($info.LastTaskResult)" }
+    $code = $done[0].Properties[3].Value
+    if ($code -ne 0) { throw "$name exited $code" }
     "ran $mode in $([int]$sw.Elapsed.TotalSeconds) s"
 }
 
@@ -62,6 +65,8 @@ function Get-Post([string]$endpoint) {
 }
 
 $null = New-Item -ItemType Directory -Force -Path $LogDirectory, $Received, $State
+& "$env:SystemRoot\System32\wevtutil.exe" set-log $TaskLog /enabled:true
+if ($LASTEXITCODE -ne 0) { throw "wevtutil exited $LASTEXITCODE" }
 $receiver = $null
 try {
     $receiver = Start-Process -FilePath 'python' -ArgumentList (Join-Path $PSScriptRoot 'e2e_receiver.py'), $Received -PassThru -NoNewWindow

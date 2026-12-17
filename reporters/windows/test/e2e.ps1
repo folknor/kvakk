@@ -30,6 +30,9 @@ $State = Join-Path $env:ProgramData 'kvakk'
 $Received = Join-Path $LogDirectory 'received'
 $HostName = 'e2e-01'
 $TaskLimit = [TimeSpan]::FromMinutes(5)
+# A run here takes seconds; waiting the task's whole limit only delays the
+# report.
+$WaitLimit = [TimeSpan]::FromMinutes(2)
 
 function Invoke-Task([string]$mode) {
     $name = "kvakk-e2e-$mode"
@@ -44,7 +47,10 @@ function Invoke-Task([string]$mode) {
         $info = Get-ScheduledTaskInfo -TaskName $name
         $done = $info.LastRunTime -ne $before -and (Get-ScheduledTask -TaskName $name).State -eq 'Ready'
         if ($done) { break }
-        if ($sw.Elapsed -gt $TaskLimit) { throw "$name did not finish in $TaskLimit" }
+        if ($sw.Elapsed -gt $WaitLimit) {
+            $alive = @(Get-Process -Name 'kvakk-sender' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) since $($_.StartTime.ToString('o'))" })
+            throw "$name did not finish in $WaitLimit; before $($before.ToString('o')), last run $($info.LastRunTime.ToString('o')), state $((Get-ScheduledTask -TaskName $name).State), result $($info.LastTaskResult), processes: $($alive -join ', ')"
+        }
     }
     if ($info.LastTaskResult -ne 0) { throw "$name exited $($info.LastTaskResult)" }
     "ran $mode in $([int]$sw.Elapsed.TotalSeconds) s"

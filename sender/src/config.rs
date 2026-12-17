@@ -14,6 +14,12 @@
 //! sender posts to kvakk's tailnet listener: `url` must then be
 //! `http://<kvakk's tailnet address>:<port>/v1/`, and `host` may be left out
 //! ([`crate::tailnet`]).
+//!
+//! `file_activity` (optional) sets the file activity reports (contract
+//! "File activity reports"): `{"files": 500, "notes": 20, "minutes": 10}`,
+//! each optional and a whole JSON number, `files` 1 to 100000, `notes` 1 to
+//! 10000, `minutes` 1 to 1440; a value present but null, of another type
+//! or out of range fails the config.
 
 use std::{fmt, path::Path, time::Duration};
 
@@ -26,10 +32,18 @@ use serde_json::Value;
 use crate::{
     error::{Error, Result},
     files,
+    state::Settings,
 };
 
 /// The longest run budget, and the default: the task's limit is 5 minutes.
 const BUDGET_MAX_SECONDS: u64 = 240;
+
+/// Each `file_activity` setting: its name, default and range.
+const FILE_ACTIVITY: [(&str, u64, u64); 3] = [
+    ("files", 500, 100_000),
+    ("notes", 20, 10_000),
+    ("minutes", 10, 1_440),
+];
 
 pub(crate) struct Config {
     pub(crate) url: String,
@@ -37,6 +51,35 @@ pub(crate) struct Config {
     pub(crate) channels: Vec<(String, Vec<u32>)>,
     pub(crate) budget: Duration,
     pub(crate) tailnet: bool,
+    pub(crate) activity: Settings,
+}
+
+/// `file_activity` from the config document: absent gives the defaults.
+fn file_activity(doc: &serde_json::Map<String, Value>) -> Result<Settings> {
+    let set = match doc.get("file_activity") {
+        None => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return Err(Error::new("file_activity must be an object")),
+    };
+    let mut v = [0_u64; 3];
+    for (slot, (name, default, max)) in v.iter_mut().zip(FILE_ACTIVITY) {
+        *slot = match set.and_then(|m| m.get(name)) {
+            None => default,
+            Some(x) => x
+                .as_u64()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(|| {
+                    Error::new(format!(
+                        "file_activity {name} must be a whole number from 1 to {max}"
+                    ))
+                })?,
+        };
+    }
+    Ok(Settings {
+        files: v[0],
+        notes: v[1],
+        minutes: v[2],
+    })
 }
 
 #[derive(Deserialize)]
@@ -77,8 +120,12 @@ impl<'de> Visitor<'de> for ChannelsVisitor {
 
 impl Config {
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        let raw: Raw = serde_json::from_str(&files::read_text(path)?)
-            .map_err(|e| Error::new(format!("config.json: {e}")))?;
+        let text = files::read_text(path)?;
+        let raw: Raw =
+            serde_json::from_str(&text).map_err(|e| Error::new(format!("config.json: {e}")))?;
+        let doc: serde_json::Map<String, Value> =
+            serde_json::from_str(&text).map_err(|e| Error::new(format!("config.json: {e}")))?;
+        let activity = file_activity(&doc)?;
         let budget = match raw.run_budget_seconds {
             None => BUDGET_MAX_SECONDS,
             Some(v) => v
@@ -116,6 +163,7 @@ impl Config {
             channels: raw.channels.map(|c| c.0).unwrap_or_default(),
             budget: Duration::from_secs(budget),
             tailnet,
+            activity,
         })
     }
 }

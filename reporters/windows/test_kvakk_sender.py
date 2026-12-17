@@ -57,7 +57,7 @@ SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.5.0"
+PS_VERSION = "3.6.0"
 EXE = "--exe" in sys.argv[1:]
 SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
 
@@ -640,8 +640,153 @@ class Sysmon(Base):
                          [(1, 2), (1, 3), (11, 5)])
         report, = [e for e in got if e["channel"] == "kvakk-sender"]
         self.assertEqual(report["id"], 3)
-        self.assertEqual(dict(report["fields"])["count"], "500")
-        self.assertEqual(self.read_state()["counts"][guid]["files"], 500)
+        fields = dict(report["fields"])
+        self.assertEqual((fields["count"], fields["threshold"], fields["minutes"]), ("500", "500", "10"))
+        # The first record has no UtcTime: its record time, 4 s later, is
+        # within the tolerance and counted at the process's latest.
+        self.assertEqual(fields["first"], "2025-01-01T00:00:01.000Z")
+        activity = self.read_state()["activity"]
+        self.assertEqual(len(activity["processes"][guid]["files"]), 500)
+        self.assertEqual(activity["processes"][guid]["burst"]["count"], 500)
+
+    # kvakk#26: counted per process within a sliding window.
+
+    def file(self, record, guid, at, target=None, image="C:\\x\\w.exe"):
+        """A Sysmon 11 by process `guid` at `at` seconds past 2025-01-01."""
+        t = datetime.datetime(2025, 1, 1) + datetime.timedelta(seconds=at)
+        utc = t.strftime("%Y-%m-%d %H:%M:%S.") + f"{t.microsecond // 1000:03d}"
+        return event(SYSMON, record, 11, [("ProcessGuid", "{%s}" % guid), ("Image", image), ("UtcTime", utc),
+                                          ("TargetFilename", target or f"C:\\d\\f{record}.txt")])
+
+    def capture(self, batches):
+        """Each batch of records appended to the channel and captured by its
+        own run; the file activity reports, as (reason, count, guid, first,
+        record)."""
+        recs = [event(SYSMON, 1, 5)]
+        self.records(SYSMON, recs)
+        self.run_sender("events")
+        for batch in batches:
+            recs = recs + batch
+            self.records(SYSMON, recs)
+            self.run_sender("events")
+        out = []
+        for e in self.rx.events():
+            if e["channel"] == "kvakk-sender" and e["id"] == 3:
+                f = dict(e["fields"])
+                out.append((f["reason"], int(f["count"]), f["ProcessGuid"].strip("{}")[:1], f["first"], int(f["record"])))
+        return out
+
+    def test_a_steady_writer_never_reports_and_a_burst_does(self):
+        self.config(file_activity={"files": 3, "minutes": 10})
+        steady = [self.file(r, "a" * 8 + "-1111-2222-3333-444444444444", (r - 2) * 300) for r in range(2, 12)]
+        burst = [self.file(r, "b" * 8 + "-1111-2222-3333-444444444444", 3000 + r) for r in range(12, 15)]
+        self.assertEqual(self.capture([steady + burst]),
+                         [("files", 3, "b", "2025-01-01T00:50:12.000Z", 14)])
+
+    def test_the_same_stream_reports_alike_however_it_is_sliced(self):
+        self.config(file_activity={"files": 2, "minutes": 10})
+        a = "a" * 8 + "-1111-2222-3333-444444444444"
+        b = "b" * 8 + "-1111-2222-3333-444444444444"
+        c = "c" * 8 + "-1111-2222-3333-444444444444"
+        # A and B each have one file; C moves the watermark to 70 s. A file
+        # exactly the tolerance behind it is counted (A reports); one a
+        # millisecond more clears everything and starts afresh (B's 9.999),
+        # so B reports only with its next file and A's later one is alone.
+        first = [self.file(2, a, 0), self.file(3, b, 0), self.file(4, c, 70)]
+        second = [self.file(5, a, 10), self.file(6, b, 9.999), self.file(7, b, 10), self.file(8, a, 10.5)]
+        want = [("files", 2, "a", "2025-01-01T00:00:00.000Z", 5),
+                ("files", 2, "b", "2025-01-01T00:00:09.999Z", 7)]
+        self.assertEqual(self.capture([first, second]), want)
+        self.tearDown()
+        self.setUp()
+        self.config(file_activity={"files": 2, "minutes": 10})
+        self.assertEqual(self.capture([first + second]), want)
+        self.tearDown()
+        self.setUp()
+        self.config(file_activity={"files": 2, "minutes": 10})
+        self.assertEqual(self.capture([[r] for r in first + second]), want)
+
+    def test_a_burst_escalates_tenfold_and_notes_count_folders(self):
+        self.config(file_activity={"files": 2, "notes": 2, "minutes": 10})
+        g = "d" * 8 + "-1111-2222-3333-444444444444"
+        recs = [self.file(r, g, r) for r in range(2, 22)]
+        recs += [self.file(22, g, 30, "C:\\Users\\a\\README.md"), self.file(23, g, 31, "C:\\Users\\a\\README.md"),
+                 self.file(24, g, 32, "C:\\Users\\b\\readme.MD")]
+        self.assertEqual(self.capture([recs]),
+                         [("files", 2, "d", "2025-01-01T00:00:02.000Z", 3),
+                          ("files", 20, "d", "2025-01-01T00:00:02.000Z", 21),
+                          ("notes", 2, "d", "2025-01-01T00:00:31.000Z", 24)])
+
+    def test_changed_settings_and_old_counts_start_the_detector_afresh(self):
+        g = "e" * 8 + "-1111-2222-3333-444444444444"
+        self.config(file_activity={"files": 2})
+        self.records(SYSMON, [event(SYSMON, 1, 5)])
+        self.run_sender("events")
+        st = self.read_state()
+        st["counts"] = {"{%s}" % g: {"files": 499, "notes": [], "first": rtime(1), "last": rtime(1)}}
+        self.write_state(st)
+        self.records(SYSMON, [event(SYSMON, 1, 5), self.file(2, g, 0)])
+        self.run_sender("events")
+        self.assertNotIn("counts", self.read_state())
+        self.config(file_activity={"files": 3})
+        self.records(SYSMON, [event(SYSMON, 1, 5), self.file(2, g, 0), self.file(3, g, 1), self.file(4, g, 2)])
+        self.run_sender("events")
+        self.assertEqual([e for e in self.rx.events() if e["channel"] == "kvakk-sender"], [])
+        self.assertEqual(self.read_state()["activity"]["settings"], {"files": 3, "notes": 20, "minutes": 10})
+
+    def test_settings_changed_back_do_not_revive_the_old_window(self):
+        g = "1" * 8 + "-1111-2222-3333-444444444444"
+        self.config(file_activity={"files": 2})
+        self.assertEqual(self.capture([[self.file(2, g, 0)]]), [])
+        self.config(file_activity={"files": 3})
+        self.run_sender("events")
+        self.assertNotIn("activity", self.read_state())
+        self.config(file_activity={"files": 2})
+        self.records(SYSMON, [event(SYSMON, 1, 5), self.file(2, g, 0), self.file(3, g, 1)])
+        self.run_sender("events")
+        self.assertEqual([e for e in self.rx.events() if e["channel"] == "kvakk-sender"], [])
+
+    def test_both_senders_read_times_and_process_keys_alike(self):
+        self.config(file_activity={"files": 2})
+        upper = "ABCDEF12-1111-2222-3333-444444444444"
+        recs = [self.file(2, upper, 0), self.file(3, upper.lower(), 0)]
+        # A nine-digit fraction is truncated to the millisecond.
+        recs.append(event(SYSMON, 4, 11, [("ProcessGuid", "{%s}" % upper), ("Image", "C:\\x\\w.exe"),
+                                          ("UtcTime", "2025-01-01 00:00:00.123999999"),
+                                          ("TargetFilename", "C:\\d\\x.txt")]))
+        self.assertEqual(self.capture([recs]), [("files", 2, "A", "2025-01-01T00:00:00.000Z", 4)])
+        self.assertEqual(sorted(self.read_state()["activity"]["processes"]), ["{%s}" % upper, "{%s}" % upper.lower()])
+        self.assertEqual(self.read_state()["activity"]["processes"]["{%s}" % upper]["files"][-1][1], 1735689600123)
+
+    def test_either_sender_carries_on_the_other_ones_open_window(self):
+        # Both senders are at hand only on the --exe pass, which builds one.
+        if not EXE:
+            self.skipTest("the compiled sender is built on the --exe pass")
+        ps = [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        exe = [SENDER_EXE, "events"]
+        g = "f" * 8 + "-1111-2222-3333-444444444444"
+        for first_cmd, second_cmd in ((ps, exe), (exe, ps)):
+            self.config(file_activity={"files": 3})
+            recs = [event(SYSMON, 1, 5)]
+            for cmd, batch in ((first_cmd, []), (first_cmd, [self.file(2, g, 0), self.file(3, g, 1)]),
+                               (second_cmd, [self.file(4, g, 2)])):
+                recs = recs + batch
+                self.records(SYSMON, recs)
+                p = subprocess.run(cmd, env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=180)
+                self.assertEqual(p.returncode, 0, f"{p.stdout!r} {p.stderr!r} {self.log()!r}")
+            reports = [dict(e["fields"]) for e in self.rx.events() if e["channel"] == "kvakk-sender"]
+            self.assertEqual([(r["count"], r["first"], r["record"]) for r in reports],
+                             [("3", "2025-01-01T00:00:00.000Z", "4")], first_cmd[0])
+            self.tearDown()
+            self.setUp()
+
+    def test_file_activity_settings_must_be_whole_numbers_in_range(self):
+        for bad in ({"files": 0}, {"notes": 10001}, {"minutes": 1441}, {"files": 500.0}, {"minutes": None},
+                    {"files": "500"}, []):
+            self.config(file_activity=bad)
+            self.run_sender("events", code=1)
+            self.assertIn("file_activity", self.log(), bad)
 
 
 class Queue(Base):

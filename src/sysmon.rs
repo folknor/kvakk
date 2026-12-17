@@ -122,42 +122,119 @@ pub(crate) fn service_threat(fields: Fields<'_>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The first milestone of each report reason; later ones are ten times the
-/// one before (`reference/protocol.md`, "Sysmon and services"). The sender
-/// computes the same sequence; the contract is the only shared source.
+/// The first milestone of each report reason from a sender before
+/// kvakk#26, which counted over a process's lifetime; later ones are ten
+/// times the one before (`reference/protocol.md`, "File activity reports").
 const FILES: u64 = 500;
 const NOTES: u64 = 20;
 
-/// A `kvakk-sender` 3 report: `"<reason> <milestone> <guid>"`, so each
-/// milestone of each process alerts once. A report kvakk cannot read gets
+/// The largest `threshold` a windowed report may carry, per reason, and the
+/// largest `minutes`: the senders' configuration bounds.
+const FILES_MAX: u64 = 100_000;
+const NOTES_MAX: u64 = 10_000;
+const MINUTES_MAX: u64 = 1_440;
+
+/// A `kvakk-sender` 3 report as kvakk read it.
+struct Burst {
+    reason: &'static str,
+    count: u64,
+    guid: String,
+    /// The threshold and minutes of a windowed report (kvakk#26); none for
+    /// a report counted over a process's lifetime.
+    window: Option<(u64, u64)>,
+}
+
+/// A `kvakk-sender` 3 report: `"<reason> <count> <guid>"`, so each count of
+/// each process alerts once. A report kvakk cannot read gets
 /// `burst <field> missing|repeated|invalid` instead, still critical.
 pub(crate) fn burst_threat(fields: Fields<'_>) -> String {
     match burst(fields) {
-        Ok(t) => t,
+        Ok(b) => format!("{} {} {}", b.reason, b.count, b.guid),
         Err(why) => why.to_string(),
     }
 }
 
-fn burst(fields: Fields<'_>) -> Result<String, Defect> {
+/// What a readable report says, after its headline and ahead of its
+/// fields: how many files or folders, and within what window.
+pub(crate) fn burst_text(fields: Fields<'_>) -> Option<String> {
+    let b = burst(fields).ok()?;
+    let what = |n: u64| match b.reason {
+        "files" if n == 1 => "1 file".to_owned(),
+        "files" => format!("{n} files"),
+        _ if n == 1 => "README.md in 1 folder".to_owned(),
+        _ => format!("README.md in {n} folders"),
+    };
+    let minutes = |m: u64| {
+        if m == 1 {
+            "1 minute".to_owned()
+        } else {
+            format!("{m} minutes")
+        }
+    };
+    Some(match b.window {
+        None => what(b.count),
+        Some((threshold, m)) if b.count == threshold => {
+            format!("{} within {}", what(b.count), minutes(m))
+        }
+        Some((threshold, m)) => format!(
+            "{} in this burst, opened at {} within {}",
+            what(b.count),
+            threshold,
+            minutes(m)
+        ),
+    })
+}
+
+fn burst(fields: Fields<'_>) -> Result<Burst, Defect> {
     let one = |name: &'static str| {
         fields
             .one(name)
             .map_err(|reason| Defect::burst(name, reason))
     };
     let invalid = |name: &'static str| Defect::burst(name, DefectReason::Invalid);
-    let reason = one("reason")?;
-    let base = match reason {
-        "files" => FILES,
-        "notes" => NOTES,
+    let reason = match one("reason")? {
+        "files" => "files",
+        "notes" => "notes",
         _ => return Err(invalid("reason")),
     };
     let guid = guid(one("ProcessGuid")?).ok_or_else(|| invalid("ProcessGuid"))?;
-    let count = numbers::windows_decimal(one("count")?)
-        .filter(|c| milestone(base, *c))
-        .ok_or_else(|| invalid("count"))?;
+    let count = numbers::windows_decimal(one("count")?).ok_or_else(|| invalid("count"))?;
     numbers::windows_decimal(one("record")?).ok_or_else(|| invalid("record"))?;
     time::parse(one("first")?).ok_or_else(|| invalid("first"))?;
-    Ok(format!("{reason} {count} {guid}"))
+    let window = match (fields.one("threshold"), fields.one("minutes")) {
+        (Err(DefectReason::Missing), Err(DefectReason::Missing)) => None,
+        _ => {
+            let max = if reason == "files" {
+                FILES_MAX
+            } else {
+                NOTES_MAX
+            };
+            let threshold = numbers::windows_decimal(one("threshold")?)
+                .filter(|t| (1..=max).contains(t))
+                .ok_or_else(|| invalid("threshold"))?;
+            let minutes = numbers::windows_decimal(one("minutes")?)
+                .filter(|m| (1..=MINUTES_MAX).contains(m))
+                .ok_or_else(|| invalid("minutes"))?;
+            Some((threshold, minutes))
+        }
+    };
+    // A legacy report counts a lifetime's milestones; a windowed one opens
+    // at its threshold, and a files burst escalates tenfold from there.
+    let files = reason == "files";
+    let counted = match window {
+        None => milestone(if files { FILES } else { NOTES }, count),
+        Some((threshold, _)) if files => milestone(threshold, count),
+        Some((threshold, _)) => count == threshold,
+    };
+    if !counted {
+        return Err(invalid("count"));
+    }
+    Ok(Burst {
+        reason,
+        count,
+        guid,
+        window,
+    })
 }
 
 fn milestone(base: u64, count: u64) -> bool {
@@ -287,5 +364,97 @@ mod tests {
             burst_threat(Fields(&report("files", "500")[1..])),
             "burst reason missing"
         );
+        assert_eq!(
+            burst_text(Fields(&report("files", "5000"))).as_deref(),
+            Some("5000 files")
+        );
+        assert_eq!(
+            burst_text(Fields(&report("notes", "20"))).as_deref(),
+            Some("README.md in 20 folders")
+        );
+    }
+
+    /// A windowed report (kvakk#26): `report` with its threshold and
+    /// minutes.
+    fn windowed<'a>(
+        reason: &'a str,
+        count: &'a str,
+        threshold: &'a str,
+        minutes: &'a str,
+    ) -> Vec<(&'a str, &'a str)> {
+        let mut f = report(reason, count);
+        f.push(("threshold", threshold));
+        f.push(("minutes", minutes));
+        f
+    }
+
+    #[test]
+    fn windowed_reports_carry_their_threshold_and_window() {
+        let g = "1a2b3c4d-0000-1111-2222-33334444aaaa";
+        let threat = |f: Vec<(&str, &str)>| burst_threat(Fields(&f));
+        let text = |f: Vec<(&str, &str)>| burst_text(Fields(&f));
+        // Any threshold in range; files escalate tenfold, notes open only.
+        assert_eq!(
+            threat(windowed("files", "300", "300", "5")),
+            format!("files 300 {g}")
+        );
+        assert_eq!(
+            threat(windowed("files", "30000", "300", "5")),
+            format!("files 30000 {g}")
+        );
+        assert_eq!(
+            threat(windowed("notes", "7", "7", "10")),
+            format!("notes 7 {g}")
+        );
+        assert_eq!(
+            text(windowed("files", "300", "300", "5")).as_deref(),
+            Some("300 files within 5 minutes")
+        );
+        assert_eq!(
+            text(windowed("files", "3000", "300", "1")).as_deref(),
+            Some("3000 files in this burst, opened at 300 within 1 minute")
+        );
+        assert_eq!(
+            text(windowed("notes", "1", "1", "10")).as_deref(),
+            Some("README.md in 1 folder within 10 minutes")
+        );
+        for (f, why) in [
+            (windowed("files", "500", "300", "5"), "burst count invalid"),
+            (windowed("notes", "70", "7", "5"), "burst count invalid"),
+            (windowed("files", "0", "0", "5"), "burst threshold invalid"),
+            (
+                windowed("files", "200000", "200000", "5"),
+                "burst threshold invalid",
+            ),
+            (
+                windowed("notes", "20000", "20000", "5"),
+                "burst threshold invalid",
+            ),
+            (
+                windowed("files", "500", "500", "0"),
+                "burst minutes invalid",
+            ),
+            (
+                windowed("files", "500", "500", "1441"),
+                "burst minutes invalid",
+            ),
+            (
+                windowed("files", "500", "0500", "10"),
+                "burst threshold invalid",
+            ),
+        ] {
+            assert_eq!(threat(f.clone()), why, "{f:?}");
+            assert_eq!(text(f), None);
+        }
+        // One without the other, or either twice.
+        let mut f = report("files", "500");
+        f.push(("minutes", "10"));
+        assert_eq!(threat(f), "burst threshold missing");
+        let mut f = report("files", "500");
+        f.push(("threshold", "500"));
+        assert_eq!(threat(f), "burst minutes missing");
+        let mut f = windowed("files", "500", "500", "10");
+        f.push(("minutes", "10"));
+        assert_eq!(threat(f), "burst minutes repeated");
     }
 }

@@ -24,7 +24,7 @@ use crate::{
     run::Run,
     select,
     state::{Anchor, State},
-    sysmon, time,
+    time,
     wire::channels::{SYSMON_CHANNEL, SYSTEM},
 };
 
@@ -78,6 +78,7 @@ pub(crate) fn capture(run: &Run, wait: Duration) -> Result<Vec<PathBuf>> {
         state: State::load(&run.root.state())?,
         paths: Vec::new(),
     };
+    c.state.settle_activity(run.config.activity);
     for (ch, ids) in &run.config.channels {
         if run.over_budget() {
             log!("run budget spent; capture continues next run");
@@ -96,7 +97,7 @@ pub(crate) fn capture(run: &Run, wait: Duration) -> Result<Vec<PathBuf>> {
                     vec![pair("channel", ch.as_str()), pair("error", e.to_string())],
                 );
                 c.queue(vec![gap])?;
-                c.state.counts.clear();
+                c.state.reset_activity();
                 c.save()?;
             }
         }
@@ -212,10 +213,12 @@ impl Capture<'_> {
                     pair("newest", id(&newest)),
                 ],
             );
-            // Durable before the anchor changes; the counts empty with the
-            // next anchor change.
+            // Durable before the anchor changes. The reset is saved at once,
+            // so a recovery that stops short cannot leave the activity from
+            // before the gap for the next run to count on.
             self.queue(vec![gap])?;
-            self.state.counts.clear();
+            self.state.reset_activity();
+            self.save()?;
         }
         let (Some(oldest), Some(_)) = (&oldest, &newest) else {
             // Truly empty only if both samples say so; if they disagree the
@@ -245,14 +248,11 @@ impl Capture<'_> {
 
     /// Queues the selected events of a verified slice (and for Sysmon the
     /// file activity reports it reaches), then moves the anchor and the
-    /// counts together to its last record.
+    /// activity together to its last record.
     fn complete(&mut self, ch: &str, ids: &[u32], records: &[Record]) -> Result<()> {
         let sysmon = ch == SYSMON_CHANNEL;
-        let now_ticks = time::now();
-        let now = time::format_utc(now_ticks);
-        // A copy, committed only with the anchor. Processes not counted for
-        // 24 h are forgotten first, so their next record starts a new count.
-        let mut counts = sysmon::live(&self.state.counts, now_ticks);
+        // A copy, committed only with the anchor.
+        let mut activity = self.state.activity_for(self.run.config.activity);
         let mut out = Vec::new();
         for r in records {
             let wanted = ids.contains(&r.event_id);
@@ -262,7 +262,7 @@ impl Capture<'_> {
             }
             let p = Parsed::new(&r.xml()?)?;
             let reports = if counted && select::provider_ok(ch, 11, &p) {
-                sysmon::count(&mut counts, &p, &now)
+                activity.count(&p)
             } else {
                 Vec::new()
             };
@@ -291,7 +291,8 @@ impl Capture<'_> {
             };
             self.state.anchors.insert(ch.to_owned(), anchor);
             if sysmon {
-                self.state.counts = counts;
+                activity.prune();
+                self.state.activity = Some(activity);
             }
             self.save()?;
         }

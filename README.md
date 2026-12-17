@@ -66,7 +66,8 @@ receiver: missing heartbeats, which alert.
   - Log cleared (Security 1102, System 104) is always critical.
   - Sysmon and service events: a shell or `MSBuild.exe` started by IIS's
     `w3wp.exe`, `MSBuild.exe` started at all, `*.sorry` files, and one
-    process writing many files or ransom notes are critical. A SQL Server
+    process writing many files or ransom notes within minutes are
+    critical. A SQL Server
     stop is a warning. A service change the sender cannot distinguish
     from a SQL Server stop is critical. Known processes configured for a
     host are counted in the digest.

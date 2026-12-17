@@ -1,55 +1,68 @@
-//! File activity reports (contract "Sysmon and services", sender event 3):
-//! every Sysmon 11 a process makes is counted per `ProcessGuid`; a report
-//! goes out when its file count reaches 500, 5,000, 50,000 and so on, and
-//! when the folders it wrote a README.md into reach 20, 200, 2,000. A
-//! process not counted for 24 hours is forgotten; a gap forgets them all.
-
-use std::collections::BTreeMap;
+//! File activity reports (contract "File activity reports", sender event
+//! 3, kvakk#26): every Sysmon 11 is counted per `ProcessGuid` over a
+//! sliding window of the configured minutes. `files` files within it open a
+//! burst, reported at once and again when the burst reaches 10, 100, ...
+//! times that; `notes` distinct folders a README.md was written into
+//! within it open a notes burst, reported once. A burst ends once a whole
+//! window passes with no record at which its window held. Every rule reads
+//! only the stream of counted records, so how reads are sliced into runs
+//! changes when a report goes out, never whether.
 
 use crate::{
     event::{Parsed, WireEvent, pair},
     select::{ascii_lower, final_name},
-    state::Count,
+    state::{Activity, Burst, NotesBurst, Process},
     time,
 };
 
-const FILES_BASE: u64 = 500;
-const NOTES_BASE: u64 = 20;
+/// Ticks of 100 ns in one millisecond.
+const TICKS_PER_MS: i64 = 10_000;
 
-/// Forget a process not counted for this long.
-pub(crate) const FORGET_AFTER: i64 = time::hours(24);
+/// How far a record's time may run behind the latest counted before it is
+/// a clock discontinuity, and how far behind its own process's latest it
+/// is counted at that latest.
+pub(crate) const TOLERANCE_MS: i64 = 60_000;
 
-/// Is `n` a milestone: `base`, 10 times it, 100 times it, ...?
-fn milestone(n: u64, base: u64) -> bool {
-    let mut m = base;
-    while m < n {
-        match m.checked_mul(10) {
-            Some(next) => m = next,
-            None => return false,
-        }
-    }
-    m == n
+/// The largest count kept: JSON integers both senders read exactly.
+const COUNT_MAX: u64 = (1 << 53) - 1;
+
+/// Milliseconds since 1970 of an RFC 3339 time, truncated.
+fn millis(s: &str) -> Option<i64> {
+    time::parse_rfc3339(s).map(|t| t.div_euclid(TICKS_PER_MS))
 }
 
-/// The counts still live at `now`: those counted within [`FORGET_AFTER`].
-pub(crate) fn live(counts: &BTreeMap<String, Count>, now: i64) -> BTreeMap<String, Count> {
-    counts
-        .iter()
-        .filter(|(_, c)| time::parse_rfc3339(&c.last).is_some_and(|t| t >= now - FORGET_AFTER))
-        .map(|(k, c)| (k.clone(), c.clone()))
-        .collect()
+/// `yyyy-MM-ddTHH:mm:ss.fffZ` of a time in milliseconds.
+pub(crate) fn format_millis(ms: i64) -> String {
+    let s = time::format_utc(ms.saturating_mul(TICKS_PER_MS));
+    // format_utc writes seven fractional digits; keep three.
+    format!("{}Z", &s[..23])
+}
+
+/// Is `n` `base` times a power of ten, the power at least one?
+fn escalation(n: u64, base: u64) -> bool {
+    let mut m = base;
+    loop {
+        match m.checked_mul(10) {
+            Some(next) if next <= n => m = next,
+            _ => return m == n && m != base,
+        }
+    }
 }
 
 struct Report<'a> {
     reason: &'static str,
     guid: &'a str,
     count: u64,
-    first: &'a str,
+    first: i64,
     time: &'a str,
 }
 
-fn report(p: &Parsed, r: &Report<'_>) -> WireEvent {
+fn report(p: &Parsed, a: &Activity, r: &Report<'_>) -> WireEvent {
     let f = |name| p.first(name).unwrap_or_default().to_owned();
+    let threshold = match r.reason {
+        "files" => a.settings.files,
+        _ => a.settings.notes,
+    };
     WireEvent::sender(
         3,
         r.time.to_owned(),
@@ -60,62 +73,184 @@ fn report(p: &Parsed, r: &Report<'_>) -> WireEvent {
             pair("User", f("User")),
             pair("count", r.count.to_string()),
             pair("record", p.record.to_string()),
-            pair("first", r.first),
+            pair("first", format_millis(r.first)),
             pair("target", f("TargetFilename")),
+            pair("threshold", threshold.to_string()),
+            pair("minutes", a.settings.minutes.to_string()),
         ],
     )
 }
 
-/// Counts one Sysmon 11 into `counts` and returns the reports it makes.
-/// `now` is the run's time, kept as `last`. The record's own time stands
-/// in for Sysmon's `UtcTime` when that is missing or malformed.
-pub(crate) fn count(counts: &mut BTreeMap<String, Count>, p: &Parsed, now: &str) -> Vec<WireEvent> {
-    let Some(guid) = p.first("ProcessGuid").filter(|g| !g.is_empty()) else {
-        return Vec::new();
-    };
-    let utc = p
-        .first("UtcTime")
-        .and_then(time::sysmon_time)
-        .or_else(|| p.time.clone())
-        .unwrap_or_default();
-    let c = counts.entry(guid.to_owned()).or_insert_with(|| Count {
-        files: 0,
-        notes: Vec::new(),
-        first: utc.clone(),
-        last: now.to_owned(),
-    });
-    now.clone_into(&mut c.last);
-    c.files += 1;
-    let mut out = Vec::new();
-    if milestone(c.files, FILES_BASE) {
-        let r = Report {
-            reason: "files",
+impl Activity {
+    fn window_ms(&self) -> i64 {
+        i64::try_from(self.settings.minutes)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(60_000)
+    }
+
+    /// Whether `p` expired: the latest counted time has run a window and
+    /// the tolerance past its own latest.
+    fn expired(&self, p: &Process) -> bool {
+        self.watermark.is_some_and(|w| {
+            w.saturating_sub(p.newest) >= self.window_ms().saturating_add(TOLERANCE_MS)
+        })
+    }
+
+    /// Drops every expired process: equivalent to forgetting each at the
+    /// record that expired it, since the watermark only rises between
+    /// resets.
+    pub(crate) fn prune(&mut self) {
+        let expired: Vec<String> = self
+            .processes
+            .iter()
+            .filter(|(_, p)| self.expired(p))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            self.processes.remove(&k);
+        }
+    }
+
+    /// Counts one Sysmon 11 and returns the reports it makes. A record with
+    /// no `ProcessGuid`, or no time in Sysmon's `UtcTime` or the record's
+    /// own, is not counted.
+    pub(crate) fn count(&mut self, p: &Parsed) -> Vec<WireEvent> {
+        let Some(guid) = p.first("ProcessGuid").filter(|g| !g.is_empty()) else {
+            return Vec::new();
+        };
+        let utc = p
+            .first("UtcTime")
+            .and_then(time::sysmon_time)
+            .or_else(|| p.time.clone())
+            .unwrap_or_default();
+        let Some(t) = millis(&utc) else {
+            return Vec::new();
+        };
+        // A clock discontinuity, or a record later than the tolerance:
+        // everything starts afresh, this record first.
+        match self.watermark {
+            Some(w) if t < w.saturating_sub(TOLERANCE_MS) => {
+                self.processes.clear();
+                self.watermark = Some(t);
+            }
+            Some(w) => self.watermark = Some(w.max(t)),
+            None => self.watermark = Some(t),
+        }
+        if self.processes.get(guid).is_some_and(|p| self.expired(p)) {
+            self.processes.remove(guid);
+        }
+        let window = self.window_ms();
+        let settings = self.settings;
+        let fresh = !self.processes.contains_key(guid);
+        let proc = self.processes.entry(guid.to_owned()).or_default();
+        // Within the tolerance of its own latest: counted at that latest.
+        let e = if fresh { t } else { t.max(proc.newest) };
+        proc.newest = e;
+        // Notes past the window go with any file, so none is kept stale.
+        let stale = excess(&proc.notes, |x| x.1, e.saturating_sub(window), usize::MAX);
+        proc.notes.drain(..stale);
+        let reported = |reason, (count, first)| Report {
+            reason,
             guid,
-            count: c.files,
-            first: &c.first,
+            count,
+            first,
             time: &utc,
         };
-        out.push(report(p, &r));
+        let mut reports = Vec::new();
+        if let Some(r) = proc.file(e, t, settings.files, window) {
+            reports.push(reported("files", r));
+        }
+        let target = p.first("TargetFilename").unwrap_or_default();
+        if final_name(Some(target)) == "readme.md" {
+            let dir = ascii_lower(target.rfind('\\').map_or("", |i| &target[..i]));
+            if let Some(r) = proc.note(dir, (e, t), settings.notes, window) {
+                reports.push(reported("notes", r));
+            }
+        }
+        reports.iter().map(|r| report(p, self, r)).collect()
     }
-    let target = p.first("TargetFilename").unwrap_or_default();
-    if final_name(Some(target)) == "readme.md" {
-        let dir = ascii_lower(target.rfind('\\').map_or("", |i| &target[..i]));
-        if !c.notes.contains(&dir) {
-            c.notes.push(dir);
-            let n = u64::try_from(c.notes.len()).unwrap_or(u64::MAX);
-            if milestone(n, NOTES_BASE) {
-                let r = Report {
-                    reason: "notes",
-                    guid,
+}
+
+/// How many of `times`, oldest first, to drop from the front: those at or
+/// before `cut`, and any beyond the newest `keep`.
+fn excess<T>(times: &[T], at: impl Fn(&T) -> i64, cut: i64, keep: usize) -> usize {
+    times
+        .iter()
+        .take_while(|x| at(x) <= cut)
+        .count()
+        .max(times.len().saturating_sub(keep))
+}
+
+impl Process {
+    /// Counts one file at effective time `e`, real time `t`, under a
+    /// threshold of `n` files within `window` ms. The report it makes, if
+    /// any, as its count and first time.
+    fn file(&mut self, e: i64, t: i64, n: u64, window: i64) -> Option<(u64, i64)> {
+        // A whole window with no record at which the window held ends the
+        // burst, before this record counts.
+        if self
+            .burst
+            .as_ref()
+            .is_some_and(|b| e.saturating_sub(b.last_hit) >= window)
+        {
+            self.burst = None;
+        }
+        self.files.push((e, t));
+        let keep = usize::try_from(n).unwrap_or(usize::MAX);
+        let drop = excess(&self.files, |x| x.0, e.saturating_sub(window), keep);
+        self.files.drain(..drop);
+        let holds = self.files.len() == keep;
+        match &mut self.burst {
+            None if holds => {
+                let first = self.files.iter().map(|x| x.1).min().unwrap_or(t);
+                self.burst = Some(Burst {
                     count: n,
-                    first: &c.first,
-                    time: &utc,
-                };
-                out.push(report(p, &r));
+                    first,
+                    last_hit: e,
+                });
+                Some((n, first))
+            }
+            None => None,
+            Some(b) => {
+                if holds {
+                    b.last_hit = e;
+                }
+                if b.count >= COUNT_MAX {
+                    return None;
+                }
+                b.count += 1;
+                escalation(b.count, n).then_some((b.count, b.first))
             }
         }
     }
-    out
+
+    /// Counts one README.md written into `dir`, at effective and real
+    /// times `at`, under a threshold of `n` folders within `window` ms.
+    fn note(&mut self, dir: String, at: (i64, i64), n: u64, window: i64) -> Option<(u64, i64)> {
+        let (e, t) = at;
+        if self
+            .notes_burst
+            .as_ref()
+            .is_some_and(|b| e.saturating_sub(b.last_hit) >= window)
+        {
+            self.notes_burst = None;
+        }
+        self.notes.retain(|x| x.0 != dir);
+        self.notes.push((dir, e, t));
+        let keep = usize::try_from(n).unwrap_or(usize::MAX);
+        let drop = excess(&self.notes, |x| x.1, e.saturating_sub(window), keep);
+        self.notes.drain(..drop);
+        if self.notes.len() != keep {
+            return None;
+        }
+        if let Some(b) = &mut self.notes_burst {
+            b.last_hit = e;
+            return None;
+        }
+        let first = self.notes.iter().map(|x| x.2).min().unwrap_or(t);
+        self.notes_burst = Some(NotesBurst { last_hit: e });
+        Some((n, first))
+    }
 }
 
 #[cfg(test)]
@@ -123,9 +258,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn milestones() {
-        let hits: Vec<u64> = (1..=60_000).filter(|n| milestone(*n, 500)).collect();
-        assert_eq!(hits, [500, 5_000, 50_000]);
-        assert!(milestone(20, 20) && milestone(200, 20) && !milestone(40, 20));
+    fn escalations() {
+        let hits: Vec<u64> = (1..=60_000).filter(|n| escalation(*n, 500)).collect();
+        assert_eq!(hits, [5_000, 50_000]);
+        assert!(escalation(20, 2) && escalation(200, 2) && !escalation(2, 2));
+        assert!(!escalation(u64::MAX, 7));
+    }
+
+    const MIN: i64 = 60_000;
+
+    /// The reports of files at these minutes, as (count, first minute).
+    fn files(n: u64, at: &[f64]) -> Vec<(u64, f64)> {
+        let mut p = Process::default();
+        #[expect(clippy::cast_possible_truncation, reason = "test minutes are small")]
+        let ms = |m: f64| (m * 60_000.0) as i64;
+        at.iter()
+            .filter_map(|&m| p.file(ms(m), ms(m), n, 10 * MIN))
+            .map(|(c, f)| {
+                #[expect(clippy::cast_precision_loss, reason = "test times are small")]
+                let f = f as f64 / 60_000.0;
+                (c, f)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn n_files_within_the_window_open_a_burst() {
+        // Three within ten minutes, the window's edge excluded.
+        assert_eq!(files(3, &[0.0, 1.0, 9.9]), [(3, 0.0)]);
+        assert_eq!(files(3, &[0.0, 1.0, 10.0]), []);
+        // A steady writer under the threshold never reports.
+        let steady: Vec<f64> = (0..1000).map(|i| f64::from(i) * 5.0).collect();
+        assert_eq!(files(3, &steady), []);
+        // A hover at the threshold keeps one burst; the counter runs on.
+        let hover: Vec<f64> = (0..40).map(|i| f64::from(i) * 4.9).collect();
+        assert_eq!(files(3, &hover), [(3, 0.0), (30, 0.0)]);
+        // A whole window with no record at which it held rearms.
+        assert_eq!(files(1, &[0.0, 10.0]), [(1, 0.0), (1, 10.0)]);
+        assert_eq!(files(1, &[0.0, 9.0, 18.5]), [(1, 0.0)]);
+        // A file can count in two successive bursts' windows.
+        assert_eq!(
+            files(3, &[0.0, 1.0, 2.0, 11.5, 12.1, 12.2]),
+            [(3, 0.0), (3, 11.5)]
+        );
+    }
+
+    #[test]
+    fn a_burst_escalates_tenfold() {
+        let fast: Vec<f64> = (0..5_001).map(|i| f64::from(i) * 0.001).collect();
+        assert_eq!(files(50, &fast), [(50, 0.0), (500, 0.0), (5_000, 0.0)]);
+    }
+
+    #[test]
+    fn notes_count_distinct_folders_within_the_window_once() {
+        let mut p = Process::default();
+        let note = |p: &mut Process, dir: &str, m: i64| {
+            p.note(dir.to_owned(), (m * MIN, m * MIN), 3, 10 * MIN)
+        };
+        assert_eq!(note(&mut p, "c:\\a", 0), None);
+        assert_eq!(note(&mut p, "c:\\a", 1), None, "the same folder again");
+        assert_eq!(note(&mut p, "c:\\b", 2), None);
+        assert_eq!(note(&mut p, "c:\\c", 3), Some((3, MIN)));
+        // Held: no second report while the window keeps holding.
+        assert_eq!(note(&mut p, "c:\\d", 4), None);
+        assert_eq!(p.notes.len(), 3, "capped at the threshold");
+        // A folder leaving the window and coming back counts again.
+        assert_eq!(note(&mut p, "c:\\a", 20), None);
+        assert_eq!(note(&mut p, "c:\\b", 21), None);
+        assert_eq!(note(&mut p, "c:\\c", 22), Some((3, 20 * MIN)));
+    }
+
+    #[test]
+    fn millisecond_times() {
+        assert_eq!(
+            millis("2025-01-01T00:00:01.2345678Z"),
+            Some(1_735_689_601_234)
+        );
+        assert_eq!(format_millis(1_735_689_601_234), "2025-01-01T00:00:01.234Z");
+        assert_eq!(millis("not a time"), None);
     }
 }

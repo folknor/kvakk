@@ -21,7 +21,11 @@
 //! tooling, not part of this reporter.
 //!
 //! File activity counting needs Sysmon to log the file creations it counts:
-//! the host's Sysmon configuration must include `*.sorry` and `README.md`.
+//! the host's Sysmon configuration must include `*.sorry` and `README.md`,
+//! and every file creation for the mass file activity count to see an
+//! unknown extension. The count is per process within a sliding window
+//! (config.json `file_activity`, [`config`]), so a service writing steadily
+//! is not a burst.
 
 mod capture;
 mod child;

@@ -95,6 +95,19 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- Mass file activity is counted per process within a sliding window, not
+  over the process's life (kvakk#26), so a service writing steadily for
+  weeks no longer pages as ransomware once Sysmon logs every file
+  creation. kvakk-sender 3.6.0 (PowerShell) and 4.1.0 (compiled) report
+  a burst when a process writes `files` files within `minutes`, then at
+  10, 100, ... times that while the burst lasts, and a notes burst once
+  when it writes README.md into `notes` folders within `minutes`; config.json
+  `file_activity` sets them (default 500, 20 and 10). Reports carry the new
+  `threshold` and `minutes` fields, and kvakk's alert leads with what was
+  counted ("500 files within 10 minutes"). kvakk still accepts reports from
+  older senders. The detector's state is the new `activity` in
+  `state.json`; a cutover between the old and new senders, either way,
+  starts it afresh and keeps the anchors and the queue.
 - One request per connection: every answer but a WebSocket upgrade closes
   its connection. An idle kept-alive proxy connection no longer ends as a
   header timeout every minute, so a header timeout in the log now means

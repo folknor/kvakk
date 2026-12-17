@@ -890,6 +890,12 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
             | Kind::FirewallChanged
             | Kind::IpBanRuleChanged
     );
+    // A readable report leads with what it counted and within what window.
+    if kind == Kind::FileBurst
+        && let Some(what) = crate::sysmon::burst_text(fields)
+    {
+        text.push_str(&format!(", {what}"));
+    }
     let names: &[&str] = if matches!(kind, Kind::FirewallChanged | Kind::IpBanRuleChanged) {
         match FirewallOperation::from_id(facts.id) {
             Some(FirewallOperation::Profile) => &[

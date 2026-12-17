@@ -623,21 +623,65 @@ day plays no part. The sender sends it as any Sysmon 1. Like every
 classification, the match is decided when the event is stored: a config
 edit changes only what arrives afterwards.
 
-**File activity reports.** Pattern rules miss the next family, so the
-sender also counts, from the same unfiltered read, every Sysmon 11 per
-`ProcessGuid`, in record order:
+### File activity reports
 
-- `files`: the Sysmon 11 records of that process (creates and overwrites;
-  not distinct files);
-- `notes`: the distinct directories, as logged (`TargetFilename` up to its
-  last `\`, ASCII lowercased), in which that process created or overwrote
-  a file whose final component is `README.md`, case-insensitively.
+Pattern rules miss the next family, so the sender also counts, from the
+same unfiltered read, every Sysmon 11 per `ProcessGuid`, in record order,
+over a sliding window (kvakk#26). A count over a process's whole life
+paged on every service that writes steadily, once Sysmon logs every file
+creation; a window tells a burst of thousands in minutes from weeks of
+steady writing. The settings are the sender's config (`file_activity`,
+each optional, a whole JSON number; present but null, of another type or
+out of range fails the config):
 
-When a count reaches a milestone (`files`: 500, 5000, 50000 and every
-further tenfold; `notes`: 20, 200, 2000 and so on), the sender queues one
-event with `channel` and `provider` `kvakk-sender`, `id` 3, `record` 0,
-`level` 1, `time` the `UtcTime` of the record that reached it as an RFC
-3339 time, and these `fields`, each exactly once:
+| Setting | Default | Range | Meaning |
+|---|---|---|---|
+| `files` | 500 | 1 to 100000 | files that open a burst |
+| `notes` | 20 | 1 to 10000 | distinct README.md folders that open a notes burst |
+| `minutes` | 10 | 1 to 1440 | the window |
+
+**Times.** A record's time `t` is its `UtcTime` (Sysmon's `2025-01-01
+20:14:03.123`), else its `System/TimeCreated/@SystemTime`, in milliseconds
+since 1970 UTC, truncated; a record with neither, or no `ProcessGuid`, is
+not counted. The tolerance `T` is 1 minute. The watermark `w` is the latest
+`t` counted since the last reset. A record with `t` earlier than `w - T` is
+a clock discontinuity, a clock set back or a record that late, which the
+sender cannot tell apart: everything below is forgotten, `w` becomes `t`,
+and the record counts as the first of a fresh state. Otherwise `w` becomes
+the later of `w` and `t`. A process is forgotten once `w` is a window and
+`T` past its latest effective time, and its next record starts it afresh.
+Within a process, the effective time `e` of a record is `t`, or the
+process's latest `e` where `t` is earlier: a record up to `T` early counts
+at that latest. So "within M minutes" below is on effective times, which
+can make a burst up to `T` denser than the files' own times.
+
+**Files.** A burst opens at a record at which the process's last `files`
+files, this one included, lie within the window: the earliest of them at an
+`e` less than `minutes` before this record's. The sender reports it, with `count`
+the threshold. While a burst is open every file of the process counts on
+in it, the opening ones included, and the sender reports again when that
+count reaches 10, 100, 1000 and so on times the threshold (the count stops
+at 2^53 - 1). A burst ends once a whole window passes with no record of the
+process at which its last `files` files lay within the window; that is
+judged before a record counts, so the record that follows such a lull can
+open a new burst at once. Rearming keeps the window: a file can be one of
+the opening files of two successive bursts. A process that never puts
+`files` files within the window is never reported, however long it
+writes.
+
+**Notes.** For a file whose final component is `README.md`,
+case-insensitively, its folder (`TargetFilename` up to its last `\`, ASCII
+lowercased) is the process's note at `e`. A notes burst opens at a record
+at which the process wrote README.md into `notes` distinct folders within
+the window (each folder at its latest write), and the sender reports it,
+with `count` the threshold; it is reported once, with no tenfold reports.
+It ends as a files burst does, judged on README.md records only. Notes
+past the window are dropped with any file of the process.
+
+Each report is one event with `channel` and `provider` `kvakk-sender`,
+`id` 3, `record` 0, `level` 1, `time` the reaching record's `t` source as
+an RFC 3339 time (its `UtcTime`, else its record time), and these
+`fields`, each exactly once:
 
 | Field | Value |
 |---|---|
@@ -645,29 +689,52 @@ event with `channel` and `provider` `kvakk-sender`, `id` 3, `record` 0,
 | `ProcessGuid` | as Sysmon wrote it |
 | `Image` | the reaching record's |
 | `User` | the reaching record's |
-| `count` | the milestone, a plain decimal |
+| `count` | the threshold, or for a files burst its count at 10, 100, ... times it, a plain decimal |
 | `record` | the reaching record's `EventRecordID`, a plain decimal |
-| `first` | the `UtcTime` of the first record counted for this process, as an RFC 3339 time |
+| `first` | the earliest real `t` among the opening files or folders, as `yyyy-MM-ddTHH:mm:ss.fffZ` |
 | `target` | the reaching record's `TargetFilename` |
+| `threshold` | the `files` or `notes` setting in force, a plain decimal |
+| `minutes` | the `minutes` setting in force, a plain decimal |
 
-The counts are state the sender keeps. The anchor, the counts and the
+The detector is state the sender keeps (`activity` in `state.json`, in
+one shape both senders read and write). The anchor, the activity and the
 reports a read queues are written together, under the capture lock, once
 the read's checks hold; a read whose checks fail contributes nothing to
-the counts. A gap (see "Collection gaps") empties all counts. A process
-not counted in any committed read for 24 hours of the sender's own run
-clock is forgotten. Counts therefore run since the sender's state for that
-process began, and a process that keeps writing after it is forgotten, or
-after a gap, can report a milestone again. A report, once queued, is
-resent as written like any post.
+it. A gap (see "Collection gaps"), or a channel read that fails, starts
+the detector afresh, saved at once, as does a change of its settings:
+activity kept under other settings is dropped when a capture starts.
+Activity a sender cannot read as that shape, a negative count or
+processes with no watermark among them, is dropped too. `ProcessGuid`
+keys and folders are compared byte for byte. Every rule above
+reads only the stream of counted records, so how reads are sliced into
+runs changes when a report goes out, never whether, for the same stream
+and the same resets. A report, once queued, is resent as written like any
+post. Senders before kvakk#26 kept lifetime counts (`counts` in
+`state.json`, milestones 500, 5000, ... and 20, 200, ...) and sent neither
+`threshold` nor `minutes`; neither form reads the other's state, so a
+cutover between them, either way, starts the detector afresh and keeps the
+anchors and the queue.
 
 kvakk takes the R5 threat of a report as `<reason> <count> <guid>`, the
-GUID without braces and lowercased, so each milestone of each process
-alerts on its own and shows its count: an encryption run of 46,000 files
-pages at 500 and at 5000. A report whose `reason`, `ProcessGuid` (a GUID,
-braces optional, not all zeros), `count` (a milestone of its reason),
-`record` (plain decimal) or `first` (a time) is missing, repeated or
-invalid is still critical, with the threat `burst <field> missing`,
-`repeated` or `invalid` for the first such field.
+GUID without braces and lowercased, so each count of each process alerts
+on its own: an encryption run of 46,000 files within minutes pages at 500
+and at 5000. A second burst of the same process at the same count shares
+the first one's key, and R5 folds it as a repeat within its window. The
+alert names what was counted right after its headline, ahead of the
+report's fields: `500 files within 10 minutes`, `5000
+files in this burst, opened at 500 within 10 minutes`, `README.md in 20
+folders within 10 minutes`, or, for a report without `threshold` and
+`minutes`, `5000 files`. kvakk reads `reason`, `ProcessGuid` (a GUID,
+braces optional, not all zeros), `count` (a plain decimal), `record`
+(plain decimal), `first` (a time), then `threshold` and `minutes`: both
+absent is a report counted over a lifetime, whose `count` must be a
+milestone of its reason as above; otherwise each must be present once, a
+plain decimal within the range of its setting (`threshold` that of
+`files` or `notes` by `reason`), and `count` the threshold times a power of
+ten for `files`, the threshold itself for `notes`. A report that fails is
+still critical, with the threat `burst <field> missing`, `repeated` or
+`invalid` for the first such field in that order, `count` last when only
+its ladder fails.
 
 Reports are made on whatever run reads the records, so a file storm is
 reported within one periodic run (5 minutes). A shown field that appears

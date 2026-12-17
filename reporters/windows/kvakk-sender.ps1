@@ -22,23 +22,27 @@ tooling, not part of this reporter.
 State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only):
   config.json    {"url": "https://<kvakk domain>/v1/", "host": "<host name in
                   kvakk>", "channels": {"<channel>": [event ids]},
-                  "run_budget_seconds": 240}; config.example.json is the
+                  "run_budget_seconds": 240, "file_activity": {"files": 500,
+                  "notes": 20, "minutes": 10}}; config.example.json is the
                   full selection. The IDs pre-select, then the contract's
                   own predicates apply (Select-Event). run_budget_seconds
                   (optional, 1 to 240, default 240) is a soft cutoff for
                   starting more work; reads, lock waits and requests
-                  already under way can overrun it
+                  already under way can overrun it. file_activity (optional,
+                  each a whole number: files 1 to 100000, notes 1 to 10000,
+                  minutes 1 to 1440) sets the file activity reports
                  With "tailnet": true it posts to kvakk's tailnet listener
                   instead (below); "host" may then be left out
   token          bearer token; none = queue only. Never read on the tailnet
   tailnet-host.json  {"name": "<host>", "confirmed": bool}: the automatic
                   tailnet name (below)
   state.json     {"anchors": per channel {"record": n, "time": "<SystemTime as
-                  in the XML>"}, "counts": Sysmon 11 per ProcessGuid, "read":
-                  per channel the time (sender clock) its last capture
-                  finished without a read error}: written in one piece, so
-                  anchors and counts move together (contract "File activity
-                  reports"). Heartbeats carry "read" (contract "Collection gaps")
+                  in the XML>"}, "activity": the file activity detector
+                  (New-Activity), "read": per channel the time (sender
+                  clock) its last capture finished without a read error}:
+                  written in one piece, so anchors and activity move
+                  together (contract "File activity reports"). Heartbeats
+                  carry "read" (contract "Collection gaps")
   queue\         <counter>-<kind>-<id>.json, sent oldest first, byte for byte
   rejected\      posts kvakk refused with its own 400/413 refusal body
   capture.lock   held while reading channels and moving anchors; never across
@@ -56,7 +60,10 @@ out; every selected record up to it is durably queued before it moves
 (contract "Cursor", "Queue before cursor").
 
 File activity counting needs Sysmon to log the file creations it counts:
-the host's Sysmon configuration must include *.sorry and README.md.
+the host's Sysmon configuration must include *.sorry and README.md, and
+every file creation for the mass file activity count to see an unknown
+extension. The count is per process within a sliding window (kvakk#26), so
+a service writing steadily is not a burst.
 
 The heartbeat's version names this reporter and, where Tailscale is
 installed under %ProgramFiles%\Tailscale, its version (contract "POST
@@ -91,10 +98,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.5.0'
+$ReporterVersion = '3.6.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
-$CountForgetAfter = [TimeSpan]::FromHours(24)    # contract: forget a process not counted for 24 h
+$ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
+$CountMax = 9007199254740991                     # 2^53 - 1: JSON integers both senders read exactly
 if (-not $env:ProgramData) { throw 'ProgramData is not set' }
 $Root = Join-Path $env:ProgramData 'kvakk'
 $QueueDir = Join-Path $Root 'queue'
@@ -522,12 +530,38 @@ function Select-Event([string]$ch, [int]$id, [object[]]$fields, [Xml.XmlDocument
 
 # ---- file activity reports (contract "Sysmon and services")
 
-# Is $n a milestone: $base, 10 * $base, 100 * $base, ...?
-function Test-Milestone([long]$n, [long]$base) {
+# Is $n 10 * $base, 100 * $base, ...? (Counts stay below 2^53, so no overflow.)
+function Test-Escalation([long]$n, [long]$base) {
     $m = $base
-    while ($m -lt $n) { $m *= 10 }
-    $m -eq $n
+    while ($m * 10 -le $n) { $m *= 10 }
+    ($m -eq $n) -and ($m -ne $base)
 }
+
+# An RFC 3339 time (zero to nine fractional digits, Z or an hh:mm offset)
+# as milliseconds since 1970, truncated, as the compiled sender reads it;
+# $null if not one.
+function ConvertTo-Millis([string]$s) {
+    if ($s -cnotmatch '^(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$') { return $null }
+    $d = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact("$($Matches[1]) $($Matches[2])", 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { return $null }
+    $ms = [long]([DateTimeOffset]::new($d, [TimeSpan]::Zero).ToUnixTimeSeconds()) * 1000
+    if ($Matches[3]) { $ms += [long]($Matches[3] + '00').Substring(0, 3) }
+    if (-not $Matches[4]) {
+        $off = ([long]$Matches[6] * 60 + [long]$Matches[7]) * 60000
+        $ms -= $(if ($Matches[5] -ceq '-') { - $off } else { $off })
+    }
+    $ms
+}
+
+# A ProcessGuid map: keys compared ordinally, as the compiled sender does.
+function New-ProcessMap { [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal) }
+
+function Format-Millis([long]$ms) {
+    [DateTimeOffset]::FromUnixTimeMilliseconds($ms).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Test-Whole($v) { $v -is [long] -or $v -is [int] }
 
 # Sysmon's UtcTime ("2025-01-01 20:14:03.123") as RFC 3339 UTC; $null if not one.
 function ConvertFrom-SysmonTime([string]$t) {
@@ -537,7 +571,8 @@ function ConvertFrom-SysmonTime([string]$t) {
     "$($Matches[1])T$($Matches[2])$($Matches[3])Z"
 }
 
-function New-FileReport([string]$reason, [string]$guid, [object[]]$fields, [long]$count, [long]$record, [string]$first, [string]$time) {
+function New-FileReport([string]$reason, [string]$guid, [object[]]$fields, [long]$count, [long]$record, [long]$first, [string]$time, [Collections.IDictionary]$settings) {
+    $threshold = if ($reason -ceq 'files') { $settings['files'] } else { $settings['notes'] }
     [ordered]@{ channel = 'kvakk-sender'; provider = 'kvakk-sender'; id = 3; record = 0; time = $time; level = 1
         fields = @(
             , [string[]]@('reason', $reason)
@@ -546,35 +581,173 @@ function New-FileReport([string]$reason, [string]$guid, [object[]]$fields, [long
             , [string[]]@('User', [string](Get-FirstField $fields 'User'))
             , [string[]]@('count', [string]$count)
             , [string[]]@('record', [string]$record)
-            , [string[]]@('first', $first)
-            , [string[]]@('target', [string](Get-FirstField $fields 'TargetFilename'))) }
+            , [string[]]@('first', (Format-Millis $first))
+            , [string[]]@('target', [string](Get-FirstField $fields 'TargetFilename'))
+            , [string[]]@('threshold', [string]$threshold)
+            , [string[]]@('minutes', [string]$settings['minutes'])) }
 }
 
-# Count one Sysmon 11 into $counts (a hashtable keyed by ProcessGuid);
-# returns the reports it makes. $now is the run's UTC time, kept as 'last'.
-# $recordTime is the record's System/TimeCreated, used only if Sysmon's
-# UtcTime is missing or malformed (a record time all the same).
-function Add-FileCount([Collections.IDictionary]$counts, [object[]]$fields, [long]$record, [string]$now, [string]$recordTime) {
+# The file activity detector (contract "File activity reports", kvakk#26),
+# kept in state.json as `activity` in the compiled sender's shape: times in
+# milliseconds since 1970, per ProcessGuid its newest effective time, its
+# files within the window as [effective, real] (at most the threshold), an
+# open burst, its README.md folders as [folder, effective, real] by latest
+# write (at most the notes threshold) and an open notes burst.
+function New-Activity([Collections.IDictionary]$settings) {
+    [ordered]@{ version = 1; settings = [ordered]@{ files = [long]$settings['files']; notes = [long]$settings['notes']; minutes = [long]$settings['minutes'] }
+        watermark = $null; processes = (New-ProcessMap) }
+}
+
+# Activity as read from JSON, in that shape with lists to grow, or $null if
+# it is not one (dropped, as the compiled sender drops it).
+function ConvertFrom-Activity($a) {
+    try {
+        if (-not ($a -is [Collections.IDictionary]) -or -not (Test-Whole $a['version']) -or $a['version'] -ne 1) { return $null }
+        $s = $a['settings']
+        if (-not ($s -is [Collections.IDictionary])) { return $null }
+        foreach ($k in 'files', 'notes', 'minutes') { if (-not (Test-Whole $s[$k])) { return $null } }
+        $out = New-Activity $s
+        $w = $a['watermark']
+        if ($null -ne $w) { if (-not (Test-Whole $w)) { return $null }; $out['watermark'] = [long]$w }
+        $ps = $a['processes']
+        if (-not ($ps -is [Collections.IDictionary])) { return $null }
+        foreach ($g in $ps.Keys) {
+            $p = $ps[$g]
+            if (-not ($p -is [Collections.IDictionary]) -or -not (Test-Whole $p['newest'])) { return $null }
+            $files = [Collections.Generic.List[object]]::new()
+            foreach ($f in @($p['files'])) {
+                if (@($f).Count -ne 2 -or -not (Test-Whole $f[0]) -or -not (Test-Whole $f[1])) { return $null }
+                $files.Add([long[]]@($f[0], $f[1]))
+            }
+            $notes = [Collections.Generic.List[object]]::new()
+            foreach ($n in @($p['notes'])) {
+                if (@($n).Count -ne 3 -or -not ($n[0] -is [string]) -or -not (Test-Whole $n[1]) -or -not (Test-Whole $n[2])) { return $null }
+                $notes.Add([object[]]@($n[0], [long]$n[1], [long]$n[2]))
+            }
+            $b = $p['burst']; $burst = $null
+            if ($null -ne $b) {
+                if (-not ($b -is [Collections.IDictionary])) { return $null }
+                foreach ($k in 'count', 'first', 'last_hit') { if (-not (Test-Whole $b[$k])) { return $null } }
+                if ($b['count'] -lt 0) { return $null }
+                $burst = [ordered]@{ count = [long]$b['count']; first = [long]$b['first']; last_hit = [long]$b['last_hit'] }
+            }
+            $nb = $p['notes_burst']; $notesBurst = $null
+            if ($null -ne $nb) {
+                if (-not ($nb -is [Collections.IDictionary]) -or -not (Test-Whole $nb['last_hit'])) { return $null }
+                $notesBurst = [ordered]@{ last_hit = [long]$nb['last_hit'] }
+            }
+            $out['processes'][[string]$g] = [ordered]@{ newest = [long]$p['newest']; files = $files; burst = $burst; notes = $notes; notes_burst = $notesBurst }
+        }
+        # Processes are counted against a watermark: none without one.
+        if ($null -eq $out['watermark'] -and $out['processes'].Count) { return $null }
+        foreach ($k in 'files', 'notes', 'minutes') { if ($out['settings'][$k] -lt 0) { return $null } }
+        $out
+    } catch { $null }
+}
+
+# How many entries of $list, oldest first, to drop from the front: those
+# whose time at $at is at or before $cut, and any beyond the newest $keep.
+function Get-Excess($list, [int]$at, [long]$cut, [long]$keep) {
+    $drop = 0
+    while ($drop -lt $list.Count -and $list[$drop][$at] -le $cut) { $drop++ }
+    [math]::Max([long]$drop, [long]$list.Count - $keep)
+}
+
+# Count one Sysmon 11 into $act; returns the reports it makes. Every rule
+# reads only the stream of counted records, so how reads are sliced into
+# runs changes when a report goes out, never whether. $recordTime is the
+# record's System/TimeCreated, used only if Sysmon's UtcTime is missing or
+# malformed; a record with neither time, or no ProcessGuid, is not counted.
+function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [long]$record, [string]$recordTime) {
     $guid = [string](Get-FirstField $fields 'ProcessGuid')
     if (-not $guid) { return @() }
     $utc = ConvertFrom-SysmonTime ([string](Get-FirstField $fields 'UtcTime'))
     if (-not $utc) { $utc = $recordTime }
-    if (-not $counts.Contains($guid)) { $counts[$guid] = [ordered]@{ files = 0; notes = @(); first = $utc; last = $now } }
-    $c = $counts[$guid]
-    $c.last = $now
+    $t = ConvertTo-Millis $utc
+    if ($null -eq $t) { return @() }
+    $settings = $act['settings']
+    $window = [long]$settings['minutes'] * 60000
+    # A clock discontinuity, or a record later than the tolerance: everything
+    # starts afresh, this record first.
+    $w = $act['watermark']
+    if ($null -ne $w -and $t -lt $w - $ToleranceMs) { $act['processes'] = New-ProcessMap; $act['watermark'] = $t }
+    elseif ($null -eq $w -or $t -gt $w) { $act['watermark'] = $t }
+    $procs = $act['processes']
+    $p = if ($procs.Contains($guid)) { $procs[$guid] } else { $null }
+    if ($p -and $act['watermark'] - $p['newest'] -ge $window + $ToleranceMs) { $procs.Remove($guid); $p = $null }
+    if ($p) {
+        $e = [math]::Max($t, [long]$p['newest'])                # within the tolerance: at its latest
+    } else {
+        $e = $t
+        $p = [ordered]@{ newest = $t; files = [Collections.Generic.List[object]]::new(); burst = $null; notes = [Collections.Generic.List[object]]::new(); notes_burst = $null }
+        $procs[$guid] = $p
+    }
+    $p['newest'] = $e
+    $cut = $e - $window
     $reports = @()
-    $c.files = [long]$c.files + 1
-    if (Test-Milestone $c.files 500) { $reports += New-FileReport 'files' $guid $fields $c.files $record $c.first $utc }
+    # Notes past the window go with any file, so none is kept stale.
+    $stale = Get-Excess $p['notes'] 1 $cut ([long]::MaxValue)
+    if ($stale -gt 0) { $p['notes'].RemoveRange(0, [int]$stale) }
+
+    # Files: a whole window with no record at which the window held ends the
+    # burst, before this record counts.
+    if ($p['burst'] -and $e - $p['burst']['last_hit'] -ge $window) { $p['burst'] = $null }
+    $files = $p['files']
+    $files.Add([long[]]@($e, $t))
+    $n = [long]$settings['files']
+    $drop = Get-Excess $files 0 $cut $n
+    if ($drop -gt 0) { $files.RemoveRange(0, [int]$drop) }
+    $holds = $files.Count -eq $n
+    if (-not $p['burst']) {
+        if ($holds) {
+            $first = ($files | ForEach-Object { $_[1] } | Measure-Object -Minimum).Minimum
+            $p['burst'] = [ordered]@{ count = $n; first = [long]$first; last_hit = $e }
+            $reports += New-FileReport 'files' $guid $fields $n $record $first $utc $settings
+        }
+    } else {
+        $b = $p['burst']
+        if ($holds) { $b['last_hit'] = $e }
+        if ($b['count'] -lt $CountMax) {
+            $b['count'] = [long]$b['count'] + 1
+            if (Test-Escalation $b['count'] $n) { $reports += New-FileReport 'files' $guid $fields $b['count'] $record $b['first'] $utc $settings }
+        }
+    }
+
+    # Notes: distinct folders a README.md was written into, within the window.
     $tf = [string](Get-FirstField $fields 'TargetFilename')
     if ((Get-FinalName $tf) -ceq 'readme.md') {
+        if ($p['notes_burst'] -and $e - $p['notes_burst']['last_hit'] -ge $window) { $p['notes_burst'] = $null }
         $i = $tf.LastIndexOf('\')
         $dir = ConvertTo-AsciiLower $(if ($i -ge 0) { $tf.Substring(0, $i) } else { '' })
-        if ($dir -cnotin @($c.notes)) {
-            $c.notes = @($c.notes) + $dir
-            if (Test-Milestone $c.notes.Count 20) { $reports += New-FileReport 'notes' $guid $fields $c.notes.Count $record $c.first $utc }
+        $notes = $p['notes']
+        $at = -1
+        for ($k = 0; $k -lt $notes.Count; $k++) { if ([string]::Equals($notes[$k][0], $dir, [StringComparison]::Ordinal)) { $at = $k; break } }
+        if ($at -ge 0) { $notes.RemoveAt($at) }
+        $notes.Add([object[]]@($dir, $e, $t))
+        $n = [long]$settings['notes']
+        $drop = Get-Excess $notes 1 $cut $n
+        if ($drop -gt 0) { $notes.RemoveRange(0, [int]$drop) }
+        if ($notes.Count -eq $n) {
+            if ($p['notes_burst']) { $p['notes_burst']['last_hit'] = $e }
+            else {
+                $first = ($notes | ForEach-Object { $_[2] } | Measure-Object -Minimum).Minimum
+                $p['notes_burst'] = [ordered]@{ last_hit = $e }
+                $reports += New-FileReport 'notes' $guid $fields $n $record $first $utc $settings
+            }
         }
     }
     $reports
+}
+
+# Drops every process the watermark has run a window and the tolerance past:
+# the same as forgetting each at the record that expired it, since the
+# watermark only rises between resets.
+function Remove-ExpiredActivity([Collections.IDictionary]$act) {
+    $window = [long]$act['settings']['minutes'] * 60000
+    $procs = $act['processes']
+    foreach ($g in @($procs.Keys)) {
+        if ($act['watermark'] - $procs[$g]['newest'] -ge $window + $ToleranceMs) { $procs.Remove($g) }
+    }
 }
 
 function ConvertTo-EventRecord($e, [Xml.XmlDocument]$doc, [object[]]$fields) {
@@ -657,9 +830,14 @@ function Read-From([string]$ch, [long]$from) {
     @{ ok = $true; records = $evs }
 }
 
-# Anchors, counts and read times in one file, so they move together.
+# Anchors, file activity and read times in one file, so they move together.
+# The lifetime `counts` of senders before kvakk#26 are neither read nor
+# written: a cutover between the two forms starts the detector afresh.
 function Save-State {
-    Write-Durable (Join-Path $Root 'state.json') (ConvertTo-Byte ([ordered]@{ anchors = $script:Anchors; counts = $script:Counts; read = $script:ReadTimes }))
+    $s = [ordered]@{ anchors = $script:Anchors }
+    if ($script:ActivityState) { $s.activity = $script:ActivityState }
+    $s.read = $script:ReadTimes
+    Write-Durable (Join-Path $Root 'state.json') (ConvertTo-Byte $s)
 }
 
 function Read-State {
@@ -667,10 +845,10 @@ function Read-State {
     if (Test-Path -LiteralPath $sp) {
         $s = Read-JsonText ([IO.File]::ReadAllText($sp))
         $script:Anchors = if ($s['anchors']) { $s['anchors'] } else { [ordered]@{} }
-        $script:Counts = if ($s['counts']) { $s['counts'] } else { [ordered]@{} }
+        $script:ActivityState = ConvertFrom-Activity $s['activity']
         $script:ReadTimes = if ($s['read'] -is [Collections.IDictionary]) { $s['read'] } else { [ordered]@{} }
     } else {
-        $script:Anchors = [ordered]@{}; $script:Counts = [ordered]@{}; $script:ReadTimes = [ordered]@{}
+        $script:Anchors = [ordered]@{}; $script:ActivityState = $null; $script:ReadTimes = [ordered]@{}
     }
 }
 
@@ -708,26 +886,27 @@ function Test-UtcString([string]$s) {
         [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)
 }
 
-# A gap empties all counts (contract "File activity reports").
-function Clear-Count { $script:Counts = [ordered]@{} }
+# A gap or a failed read: the detector starts afresh (contract "File
+# activity reports").
+function Clear-Count { if ($script:ActivityState) { $script:ActivityState = New-Activity $script:ActivityState['settings'] } }
+
+# The activity to count into: a deep copy of the saved one if it was kept
+# under the configured settings, else a fresh one.
+function Get-ActivityCopy {
+    $a = $script:ActivityState
+    $same = $a -and @('files', 'notes', 'minutes' | Where-Object { $a['settings'][$_] -ne $script:FileActivity[$_] }).Count -eq 0
+    if (-not $same) { return New-Activity $script:FileActivity }
+    ConvertFrom-Activity (Read-JsonText ($a | ConvertTo-Json -Depth 12 -Compress))
+}
 
 # Queue the selected events of a verified read (and, for Sysmon, the file
-# activity reports it reaches), then move the anchor and the counts together
-# to its last record. Returns the queue paths.
+# activity reports it reaches), then move the anchor and the activity
+# together to its last record. Returns the queue paths.
 function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
     $paths = @()
     $count = $ch -ceq $SysmonChannel
-    $now = Get-UtcString (Get-Date)
-    # A deep copy, committed only with the anchor. Processes not counted for
-    # 24 h are forgotten first, so their next record starts a new count.
-    $counts = [ordered]@{}
-    $cut = (Get-Date).ToUniversalTime() - $CountForgetAfter
-    foreach ($k in $script:Counts.Keys) {
-        $o = $script:Counts[$k]
-        $seen = [datetime]::Parse([string]$o['last'], [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal')
-        if ($seen -lt $cut) { continue }
-        $counts[$k] = [ordered]@{ files = [long]$o['files']; notes = @($o['notes']); first = [string]$o['first']; last = [string]$o['last'] }
-    }
+    # A copy, committed only with the anchor.
+    $act = if ($count) { Get-ActivityCopy } else { $null }
     $out = [Collections.Generic.List[object]]::new()
     foreach ($e in $records) {
         $wanted = $e.Id -in $ids
@@ -741,14 +920,14 @@ function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
         }
         if ($count -and $e.Id -eq 11 -and (Test-Provider $ch 11 $doc)) {
             $rt = $doc.SelectSingleNode('/e:Event/e:System/e:TimeCreated/@SystemTime', $script:Ns).Value
-            foreach ($r in @(Add-FileCount $counts $fields ([long]$e.RecordId) $now $rt)) { $out.Add($r) }
+            foreach ($r in @(Add-FileActivity $act $fields ([long]$e.RecordId) $rt)) { $out.Add($r) }
         }
     }
     if ($out.Count) { $paths += Add-EventPost $out.ToArray(); Write-SenderLog "$ch : $($out.Count) event(s) queued" }
     if ($records.Count) {
         $last = $records[-1]
         $script:Anchors[$ch] = [ordered]@{ record = [long]$last.RecordId; time = Get-RecordTime $last }   # after the posts are durable
-        if ($count) { $script:Counts = $counts }
+        if ($count) { Remove-ExpiredActivity $act; $script:ActivityState = $act }
         Save-State
     }
     $paths
@@ -798,7 +977,7 @@ function Invoke-CaptureChannel([string]$ch, [int[]]$ids) {
         $g = New-GapEvent 1 @(@('channel', $ch), @('anchor record', [string]$ar), @('anchor time', $at),
             @('oldest', $(if ($oldest) { [string]$oldest.RecordId } else { '' })), @('newest', $(if ($newest) { [string]$newest.RecordId } else { '' })))
         $paths += Add-EventPost @($g)                    # durable before the anchor changes
-        Clear-Count                                      # saved with the next anchor change
+        Clear-Count; Save-State                          # saved at once: a recovery that stops short keeps the reset
     }
     if (-not $oldest -or -not $newest) {
         # Truly empty only if both samples say so; if they disagree the log is
@@ -824,6 +1003,10 @@ function Invoke-Capture([int]$waitSec) {
     $paths = @()
     try {
         Read-State
+        # Activity kept under other settings is dropped now, so the next save
+        # of any channel removes it and settings changed back cannot revive it.
+        $a = $script:ActivityState
+        if ($a -and @('files', 'notes', 'minutes' | Where-Object { $a['settings'][$_] -ne $script:FileActivity[$_] }).Count) { $script:ActivityState = $null }
         foreach ($ch in $script:Cfg.channels.Keys) {
             if ($Clock.Elapsed -gt $RunBudget) { Write-SenderLog 'run budget spent; capture continues next run'; break }
             try {
@@ -1034,6 +1217,18 @@ try {
     if ($script:Cfg.Contains('tailnet')) {
         if (-not ($script:Cfg.tailnet -is [bool])) { throw 'tailnet must be true or false' }
         $script:Tailnet = $script:Cfg.tailnet
+    }
+    $script:FileActivity = [ordered]@{ files = [long]500; notes = [long]20; minutes = [long]10 }
+    if ($script:Cfg.Contains('file_activity')) {
+        $fa = $script:Cfg.file_activity
+        if (-not ($fa -is [Collections.IDictionary])) { throw 'file_activity must be an object' }
+        foreach ($s in @(@('files', 100000), @('notes', 10000), @('minutes', 1440))) {
+            $name = $s[0]; $max = $s[1]
+            if (-not $fa.Contains($name)) { continue }
+            $v = $fa[$name]
+            if (-not (Test-Whole $v) -or $v -lt 1 -or $v -gt $max) { throw "file_activity $name must be a whole number from 1 to $max" }
+            $script:FileActivity[$name] = [long]$v
+        }
     }
     # CreateDirectory succeeds if the folder exists (parallel runs may create
     # it at the same moment) and fails on a file in the way.

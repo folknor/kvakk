@@ -336,12 +336,14 @@ Requirements, not design; how it's built is this project's business.
     enables this collection (a web server, a database server), alert at
     critical on a shell or `MSBuild.exe` started by IIS's `w3wp.exe`, on
     `MSBuild.exe` started at all, on files created as `*.sorry`, and on
-    one process creating hundreds of files or `README.md` notes in many
-    directories; at warning on SQL Server stopping, default or named
+    one process creating hundreds of files, or `README.md` notes in many
+    directories, within minutes (a sliding window, so a service writing
+    steadily for weeks is no burst); at warning on SQL Server stopping, default or named
     instance, with no maintenance window; at critical when the sender
     cannot tell whether a service change was SQL Server stopping. The
     sender selects these from Sysmon and the System log and counts the
-    file activity (`protocol.md`, "Sysmon and services"). The receiver
+    file activity (`protocol.md`, "Sysmon and services" and "File activity
+    reports"). The receiver
     classifies what arrives; it has no per-host switch for this. Processes
     the config lists as known on a host are counted, not alerted, matched
     exactly as `protocol.md` "Sysmon and services" states under **Known processes**

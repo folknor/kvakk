@@ -19,11 +19,6 @@ pub(crate) fn now() -> i64 {
     i64::try_from(ticks).unwrap_or(i64::MAX)
 }
 
-/// Ticks from a whole number of hours.
-pub(crate) const fn hours(n: i64) -> i64 {
-    n * 3_600 * TICKS_PER_SECOND
-}
-
 /// Days since 1970-01-01 of a proleptic Gregorian date.
 const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };

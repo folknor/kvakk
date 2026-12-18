@@ -69,7 +69,9 @@ kvakk: a log archiver has no token and no path (see "Log-cleared events").
 
 The ntfy subscriber's read-only token (R1, R6) is the only other kind; it
 is no part of this contract and is refused on every path here. Its paths
-are `delivery.md`'s; a host token on them is refused the same way.
+are `delivery.md`'s; a host token on them is refused the same way. An
+agent posts no token: it is a tailnet node with one path of its own
+("Agents and notes").
 
 A host name is a configured kvakk identifier, a DNS label: 1 to 63 ASCII
 letters, digits and hyphens, not starting or ending with a hyphen. The
@@ -1762,8 +1764,9 @@ What the receiver does with them is `requirements.md` points 14 to 19.
 Beside the public URL, kvakk listens on the receiver host's tailnet
 address at `http://<tailnet address>:<port>/v1/` (`[tailnet] listen`),
 plain HTTP: WireGuard encrypts and authenticates the path. It serves
-`POST events`, `POST heartbeat` and `POST linux` for hosts, and nothing
-else: no ntfy path, no second readable surface. The other rules of
+`POST events`, `POST heartbeat` and `POST linux` for hosts and `POST
+note` for agents ("Agents and notes"), and nothing else: no ntfy path,
+no second readable surface. The other rules of
 "Transport" (body size, client and kvakk bounds) hold as they stand.
 While the address is absent kvakk retries the bind every 10 seconds and
 reports the listener unbound in its health; the public listener is
@@ -1781,7 +1784,9 @@ A request there is handled as under "The answers", with step 1 replaced:
    `/128`) among the node's own addresses counts. The lookup is made
    for every request, a request carrying `Authorization` included, and
    is never cached. A request carrying `Authorization` is
-   refused: tokens belong to the HTTPS endpoint. A node WhoIs does not
+   refused: tokens belong to the HTTPS endpoint. A node an `[[agent]]`
+   pins is that agent from here on, whatever the rest of this step says
+   of hosts ("Agents and notes"). A node WhoIs does not
    know, a request with `Authorization`, a node with no qualifying class
    (`requirements.md` point 15), a node listed in `[tailnet] forget`, and
    a node that may not take the name it would enroll under (**Binding**)
@@ -1792,7 +1797,8 @@ A request there is handled as under "The answers", with step 1 replaced:
    connected. A watched host's node with no class is grouped under a key
    of its own, which the drop's alert opened (**Class at each post**).
    Every other answer of this step, and the class observation it stores,
-   is decided by kvakk's one writer in store order, as a post is. A
+   is decided by kvakk's one writer in store order, as a post is, but an
+   agent's, which its pin in the config alone decides. A
    lookup that times out (5 seconds), is refused by
    the socket, answers something unusable or finds no daemon gets 503,
    is not stored (the client keeps the post queued, as for any 5xx), and
@@ -1846,6 +1852,8 @@ dropped and any silence it owed settled under its old class first. A
 `[[host]]` gaining its first `node` keeps the history it had. An
 enrolled name follows the host-name grammar of "Authentication".
 
+`forget` retires a node as a host: an `[[agent]]` pin on a forgotten
+node still makes it that agent ("Agents and notes").
 A node in `[tailnet] forget` is refused and left out of the watch; its
 binding stays, so its name stays reserved to it. Listed no longer, its
 next new stored post enrolls it again under that name ("enrolled
@@ -1979,3 +1987,107 @@ a start with the host back as a client stores the watch again so the
 episode reads as an absence once more. The absence alert reads "absent:"
 with its age in days; the digest marks a client `client` and an open
 absence `ABSENT` where a server's silence reads `SILENT`.
+
+## Agents and notes
+
+An agent is a program the owner runs on a tailnet machine that tells the
+owner's phone what it is doing about an alert: "On it!", then a verdict
+such as "This is spam, fixing it now" or "We're under attack" (R20). It
+posts notes; kvakk stores each and publishes it to the phone.
+
+### Config
+
+```toml
+[[agent]]
+name = "ops"                # a host-name label; what the phone shows
+node = "nXXXXXXXXXXXX"      # the stable ID of the node it posts from
+```
+
+An agent needs the `[tailnet]` table. Its `node` is its only credential:
+the owner issues and revokes it by hand, as a token. Agent names are a
+namespace of their own, compared ASCII case-insensitively: an agent may
+share a host's name, never another agent's. A node is one principal: a
+`node` that a `[[host]]` or another `[[agent]]` pins is a config error,
+and kvakk refuses to start while an agent's node is bound in the store
+to a host whose node `[tailnet] forget` does not list, naming both;
+forgetting the host is how a host's machine becomes an agent's. An
+agent pin overrides `forget`, which retires a node as a host only.
+Removing the pin revokes the agent; the node is then judged as any
+other node.
+
+### The path
+
+An agent posts `POST note` on the tailnet listener, with no
+`Authorization`, as a sender on the tailnet does. Step 1 ("The tailnet
+listener") identifies the node, and a node an agent pins is that agent
+before any host rule applies: it is never admitted, observed, enrolled
+or watched. Any other path from an agent, and `POST note` from a host or
+the ntfy token, is refused at step 2 (403, alerts, grouped under R5 by
+the principal, here the agent). The public listener has no agent and
+serves no `note`.
+
+The body, at most 1 MiB, is a JSON object:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string, as the envelope's | The note's identity, chosen by the agent. Never reused for another note |
+| `sent` | time | When the agent built the note, by its own clock. Checked, not used |
+| `sender` | string | The agent's name and version. Stored, never interpreted |
+| `message` | string, 1 to 4096 UTF-8 bytes, not blank, no control or line-separating character but newline and tab | What the phone shows, as written |
+| `title` | string, 1 to 256 UTF-8 bytes, not blank, no control or line-separating character, optional | Shown after the agent's name in the title |
+| `priority` | integer 1 to 5, optional, default 3 | ntfy's priority: 5 interrupts as a critical alert does, 4 as a warning |
+
+There is no `host`: the note is the authenticated agent's. Unknown fields
+are stored with the body and otherwise ignored.
+
+### The answers
+
+A note is a request to publish one exact message, so kvakk publishes it
+whole or not at all, and the agent reads the answer:
+
+| Answer | Meaning |
+|---|---|
+| 200 `{"ok": true, "id": <id>}` | Stored and published, now or by an earlier copy of the same bytes |
+| 400 with kvakk's refusal body | Not a JSON object as "The answers" step 3 reads one, which the body says; or not a note, and the body names every field that is wrong. Nothing stored, nothing alerts |
+| 409 with kvakk's refusal body | The agent stored this `id` with another body. Nothing stored or published |
+| 413 | Over 1 MiB, or with kvakk's refusal body too large to store |
+| 429 with kvakk's refusal body | The budget below is spent. Nothing stored; send it later |
+| 403, 503, a timeout, a dropped connection | As for a post: not known to be stored. Resend the same bytes |
+
+A refused note is no post of R7's: it was never accepted, so it is not
+stored, and steps 5 to 7 do not apply to it.
+
+**Retries.** A note is recognised by (agent, `id`), the agent by its
+name's key. A body byte-identical to the one stored under that key is a
+retry: answered 200 again, nothing stored or published again. A rename
+starts a new namespace, so a note resent under the new name after the
+rename can publish twice; a new node given an old agent name takes its
+namespace over.
+
+**Budget.** A new note is refused 429 while the agent's 100th latest
+stored note, in store order, arrived within the 24 hours before kvakk's
+clock now, or after it (a clock since set back). The check is made in
+store order after the retry lookup, so an exact retry never costs one,
+and the budget is rebuilt from the stored notes at start; replay refuses
+a store holding a second note under one agent's `id` or a note past its
+budget, as it refuses any decision the writer would not have made. At a steady
+clock an agent holds at most 700 notes of a week's replay window; the
+owner sizes `[outbox] cap` (`delivery.md`) with that in mind for every
+agent configured, since a clock stepped forward can let an agent's notes
+count against it for less than their time in the window.
+
+### What the phone shows
+
+A stored note is one publication of its own, never grouped with kvakk's
+alerts, its id derived as every publication's is (`delivery.md`). Its
+title is `note from <name>`, or `note from <name>: <title>`, where the
+name is the agent's as configured when the note was stored; kvakk's own
+titles begin with a host's name, which holds no space, or a refused
+principal's (`agent <name>: critical` for a refusal of the agent's own),
+so a note never passes for one of them. The message is the note's as
+written, so it is published whole: what the message may hold is what the
+phone shows unescaped, and 4096 bytes is far within a message's 16 KiB
+cut. The ntfy tag is `robot` and the priority the note's. The name, title,
+message and priority are stored with the note, so a later config or
+kvakk shows it as it was published. A note opens no R5 window, counts in
+no digest and is about no host.

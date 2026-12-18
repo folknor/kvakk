@@ -217,9 +217,9 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// protocol.md "The envelope": `id` is 1 to 64 base64url characters. The
-/// bound has this one consumer, so it stays here rather than in contract.rs.
-fn valid_id(s: &str) -> bool {
+/// protocol.md "The envelope": `id` is 1 to 64 base64url characters. Its
+/// consumers are the envelope's readers, here and in [`crate::note`].
+pub(crate) fn valid_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(contract::is_base64url_byte)
 }
 

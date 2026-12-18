@@ -107,6 +107,14 @@ event names its channel and number). A line starts with its severity
 (`critical: `) only in a message that mixes severities. A post that is
 refused or breaks the contract still names its route (`/v1/events: ...`).
 
+An agent's note (`protocol.md`, "Agents and notes") is a message of its
+own too, never grouped: titled `note from <name>` or `note from <name>:
+<title>`, its message the note's as written, with `robot` and the
+priority the note asked for, all four as stored with the note. Its id is
+derived as below, with the agent in place of the host, in a namespace no
+group shares. Notes
+count against the retention's message limit like any other message.
+
 A collection gap that pages after its grace includes the opening report's
 error when present, escaped and cut like other alert values. Previously
 stored pages without an error keep their original wording on replay.
@@ -241,7 +249,8 @@ is kept in three places, each with its own readers:
   by id, priority, record sequence number and part only, enough to find it
   in the store. Stream lifecycle lines carry route, stream id and
   positions. A collision line names both messages' subjects, which are
-  host names (and, for a logon, the event's place in its post), not alert
+  host names, agent names, `ntfy`, or a refused node's ID or peer's
+  address (and, for a logon, the event's place in its post), not alert
   text.
 
 ## Watched hosts

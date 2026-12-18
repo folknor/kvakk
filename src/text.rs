@@ -300,6 +300,8 @@ fn path_refusal_text(who: &Principal) -> &'static str {
         Principal::Ntfy => "the ntfy token was used on a path it may not use",
         // A host's token, or its pinned node on the tailnet listener.
         Principal::Host(_) => "it requested a path it may not use",
+        // An agent's node on any path but its note path.
+        Principal::Agent(_) => "the agent requested a path it may not use",
         // Never stored: a path refusal's principal is authenticated.
         Principal::Node(_) | Principal::Address(_) => "a path it may not use",
     }
@@ -1422,7 +1424,41 @@ pub(crate) fn who(subject: &Principal, name: &impl Fn(&str) -> String) -> String
         // A stable ID is checked to be plain ASCII when read.
         Principal::Node(id) => format!("tailnet node {id}"),
         Principal::Address(ip) => format!("tailnet peer {ip}"),
+        // An agent key follows the host-name grammar when read.
+        Principal::Agent(key) => format!("agent {key}"),
     }
+}
+
+/// A note's title: the agent's name behind `note from`, so no note can
+/// pass for one of kvakk's own titles, which begin with a host's name (a
+/// label, never with a space) or a refused principal's (`agent <name>:
+/// critical` for an agent's own path refusal); then the note's own title.
+/// Ingest takes no character in it that [`unquoted`] would escape; it is
+/// escaped all the same.
+pub(crate) fn note_title(name: &str, title: Option<&str>) -> String {
+    match title {
+        Some(t) => format!(
+            "note from {name}: {}",
+            t.chars().map(unquoted).collect::<String>()
+        ),
+        None => format!("note from {name}"),
+    }
+}
+
+/// A note's message as the agent wrote it: ingest takes no character
+/// [`unquoted`] would escape but a newline or a tab, which are kept, so it
+/// is published as received; any other is escaped all the same.
+pub(crate) fn note_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\t') {
+                c.to_string()
+            } else {
+                unquoted(c)
+            }
+        })
+        .collect()
 }
 
 /// The title of a group of alerts about `who`, by its worst severity.

@@ -460,6 +460,23 @@ pub(crate) enum Record {
     /// Collection-gap holds whose grace ended: each pages at critical and
     /// opens its R5 window and episode in this frame.
     GapPages(Vec<Page>),
+    /// A note an agent published ([`crate::note`]).
+    Note(Note),
+}
+
+/// A committed note: who published it, under what name, and what the
+/// phone is shown, all decided at commit, so a later config or parser
+/// never reads it differently; then the body as received.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Note {
+    /// The agent's key: its name, lowercased.
+    pub(crate) agent: String,
+    /// The agent's name as configured when the note was committed.
+    pub(crate) name: String,
+    /// SHA-256 of `body`, which retries compare.
+    pub(crate) digest: [u8; 32],
+    pub(crate) note: crate::note::Note,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Record {
@@ -477,6 +494,7 @@ impl Record {
             Self::Identity(_) => "identity",
             Self::Digest(_) => "digest",
             Self::GapPages(_) => "gap pages",
+            Self::Note(_) => "note",
         }
     }
 }
@@ -655,6 +673,8 @@ pub(crate) enum Principal {
     Node(String),
     /// A refused tailnet peer that is no node, by its canonical address.
     Address(std::net::IpAddr),
+    /// An agent's key: its configured name, lowercased.
+    Agent(String),
 }
 
 impl Principal {
@@ -744,7 +764,8 @@ impl Record {
             | Self::Summaries(_)
             | Self::Identity(_)
             | Self::Digest(_)
-            | Self::Silence(_) => Vec::new(),
+            | Self::Silence(_)
+            | Self::Note(_) => Vec::new(),
         }
     }
 }
@@ -980,6 +1001,9 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// [`RecordTag::DigestAudits`] layout, each host followed by its drain
     /// count.
     DigestDrains = 25,
+    /// An agent's note: agent key, name, body digest, `id`, optional
+    /// title, message, priority, then the body.
+    Note = 26,
 }
 }
 
@@ -1118,6 +1142,8 @@ enum PrincipalTag: u8, inventory PRINCIPAL_TAGS {
     Ipv4 = 4,
     /// An IPv6 address: sixteen bytes.
     Ipv6 = 5,
+    /// An agent's key, as a string.
+    Agent = 6,
 }
 }
 
@@ -1210,6 +1236,18 @@ impl Frame {
                 }
             }
             Record::Watch(hosts) => e.watch(hosts),
+            Record::Note(n) => {
+                e.u8(RecordTag::Note.code());
+                e.str(&n.agent);
+                e.str(&n.name);
+                e.bytes(&n.digest);
+                e.str(&n.note.id);
+                e.opt_str(n.note.title.as_deref());
+                e.str(&n.note.message);
+                e.u8(n.note.priority);
+                e.len(n.body.len());
+                e.bytes(&n.body);
+            }
             Record::Silence(s) => {
                 let tag = match s.class {
                     Class::Server => RecordTag::Silence,
@@ -1468,6 +1506,7 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
             Record::Summaries((0..n).map(|_| d.window()).collect::<Option<_>>()?)
         }
         RecordTag::Identity => Record::Identity(d.take(16)?.try_into().ok()?),
+        RecordTag::Note => Record::Note(decode_note(d)?),
         RecordTag::Digest
         | RecordTag::DigestUpdates
         | RecordTag::DigestGaps
@@ -1506,6 +1545,47 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
                 other: d.u32()?,
             },
         }),
+    })
+}
+
+/// A note as [`RecordTag::Note`] stores it, held to what ingest accepts.
+fn decode_note(d: &mut Dec<'_>) -> Option<Note> {
+    let agent = d.str().filter(|a| crate::note::is_agent_key(a))?;
+    let name = d.str().filter(|n| n.eq_ignore_ascii_case(&agent))?;
+    let digest: [u8; 32] = d.take(32)?.try_into().ok()?;
+    let id = d.str().filter(|id| crate::content::valid_id(id))?;
+    let title = d.opt_str()?;
+    if title.as_deref().is_some_and(|t| !crate::note::title_ok(t)) {
+        return None;
+    }
+    let message = d.str().filter(|m| crate::note::message_ok(m))?;
+    let priority = d.u8().filter(|p| (1..=5).contains(p))?;
+    let n = d.u32()?;
+    let body = d.take(usize::try_from(n).ok()?)?.to_vec();
+    if crate::content::digest(&body) != digest {
+        return None;
+    }
+    // The body is the note ingest read: under the body limit, a note, and
+    // the very fields stored beside it.
+    let read = (body.len() <= crate::contract::BODY_MAX)
+        .then(|| crate::json::parse_object(&body).ok())
+        .flatten()
+        .and_then(|map| crate::note::read(&map).ok())?;
+    if read.id != id || read.title != title || read.message != message || read.priority != priority
+    {
+        return None;
+    }
+    Some(Note {
+        agent,
+        name,
+        digest,
+        note: crate::note::Note {
+            id,
+            title,
+            message,
+            priority,
+        },
+        body,
     })
 }
 
@@ -1897,6 +1977,10 @@ impl Enc {
                 self.u8(PrincipalTag::Ipv6.code());
                 self.bytes(&a.octets());
             }
+            Principal::Agent(key) => {
+                self.u8(PrincipalTag::Agent.code());
+                self.str(key);
+            }
         }
     }
     fn key(&mut self, k: &Key) {
@@ -2274,6 +2358,9 @@ impl<'a> Dec<'a> {
                 // Addresses are stored canonical: a mapped IPv4 is IPv4.
                 (crate::tailnet::canonical(ip) == ip).then_some(Principal::Address(ip))
             }
+            PrincipalTag::Agent => Some(Principal::Agent(
+                self.str().filter(|k| crate::note::is_agent_key(k))?,
+            )),
         }
     }
     /// An authenticated principal: never a refused peer.
@@ -2325,6 +2412,10 @@ impl<'a> Dec<'a> {
         if subject.is_peer() != peer_what
             || (what == What::Unclassed && !matches!(subject, Principal::Node(_)))
         {
+            return None;
+        }
+        // An agent's only alert is a path refusal.
+        if matches!(subject, Principal::Agent(_)) && what != What::PathRefused {
             return None;
         }
         Some(Key::new(subject, what))
@@ -2700,6 +2791,10 @@ mod tests {
             Principal::Address("fd7a::7".parse().expect("ip")),
             What::PeerRefused,
         ));
+        keys.push(Key::new(
+            Principal::Agent("ops".to_owned()),
+            What::PathRefused,
+        ));
         keys
     }
 
@@ -2763,6 +2858,7 @@ mod tests {
             Record::Digest(d) if d.hosts.iter().any(|h| !h.updates.is_empty()) => 9,
             Record::Digest(_) => 8,
             Record::GapPages(_) => 11,
+            Record::Note(_) => 26,
         }
     }
 
@@ -2887,6 +2983,89 @@ mod tests {
             Principal::Ntfy,
             Some("/other%20topic".to_owned()),
         ));
+        round_trip(Record::PathRefused(
+            Principal::Agent("ops".to_owned()),
+            Some("/v1/heartbeat".to_owned()),
+        ));
+    }
+
+    fn note(title: Option<&str>) -> Note {
+        let titled = title.map_or_else(String::new, |t| format!(r#","title":"{t}""#));
+        let body = format!(
+            r#"{{"id":"n-1","sent":"2026-12-18T10:00:00Z","sender":"ops 1","message":"This is spam,\nfixing it now","priority":4{titled}}}"#
+        )
+        .into_bytes();
+        Note {
+            agent: "ops".to_owned(),
+            name: "Ops".to_owned(),
+            digest: crate::content::digest(&body),
+            note: crate::note::Note {
+                id: "n-1".to_owned(),
+                title: title.map(str::to_owned),
+                message: "This is spam,\nfixing it now".to_owned(),
+                priority: 4,
+            },
+            body,
+        }
+    }
+
+    #[test]
+    fn notes_round_trip_and_decode_only_as_ingest_makes_them() {
+        round_trip(Record::Note(note(None)));
+        round_trip(Record::Note(note(Some("verdict"))));
+        let encoded = |n: Note| {
+            Frame {
+                seq: 1,
+                arrival: 2,
+                record: Record::Note(n),
+                dedup: Dedup::default(),
+            }
+            .encode(usize::MAX)
+            .expect("encode")
+        };
+        let mut bad = note(None);
+        bad.note.priority = 6;
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.name = "other".to_owned();
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.note.message = "x".repeat(crate::note::MESSAGE_MAX + 1);
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.note.id = "not an id".to_owned();
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.digest = [6; 32];
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.agent = "Ops".to_owned();
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.note.title = Some(" ".to_owned());
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        // The stored fields are the body's own.
+        let mut bad = note(None);
+        bad.note.message = "fine".to_owned();
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.note.title = Some("verdict".to_owned());
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.body = b"{}".to_vec();
+        bad.digest = crate::content::digest(&bad.body);
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        let mut bad = note(None);
+        bad.note.message = "a\u{0}b".to_owned();
+        assert_eq!(Frame::decode(&encoded(bad)), None);
+        // An agent's only stored key is its path refusal.
+        let mut key = Enc::new(usize::MAX);
+        key.principal(&Principal::Agent("ops".to_owned()));
+        key.u8(KeyTag::State.code());
+        key.u8(StateRule::QueueGrowing.code());
+        key.u8(1);
+        let bytes = key.finish().expect("encode");
+        assert_eq!(Dec(&bytes).key(), None);
     }
 
     #[test]
@@ -4099,15 +4278,16 @@ mod tests {
                     Principal::Node(id) => 5 + id.len(),
                     Principal::Address(std::net::IpAddr::V4(_)) => 5,
                     Principal::Address(std::net::IpAddr::V6(_)) => 17,
+                    Principal::Agent(key) => 5 + key.len(),
                 };
                 bytes[at]
             })
             .collect();
-        assert_eq!(key_tags.as_slice(), &[1, 2, 3, 4, 5, 5, 6, 4, 7, 7, 7]);
+        assert_eq!(key_tags.as_slice(), &[1, 2, 3, 4, 5, 5, 6, 4, 7, 7, 7, 4]);
         let principal_tags: Vec<u8> = keys.iter().map(|key| key_bytes(key)[0]).collect();
         assert_eq!(
             principal_tags.as_slice(),
-            &[1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5]
+            &[1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5, 6]
         );
     }
 

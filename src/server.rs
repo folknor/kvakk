@@ -904,6 +904,12 @@ mod tests {
 
     impl TailnetFixture {
         async fn new(name: &str) -> Self {
+            Self::with(name, false).await
+        }
+
+        /// With `agent`, node `nTest1` is agent `ops` and host `h0` posts
+        /// only with its token.
+        async fn with(name: &str, agent: bool) -> Self {
             use crate::{
                 auth::Auth,
                 ingest::{
@@ -918,12 +924,17 @@ mod tests {
             let socket = dir.join("whois.sock");
             let whois = tokio::net::UnixListener::bind(&socket).expect("bind WhoIs");
             let path = dir.join("config.toml");
+            let (pin, agents) = if agent {
+                ("", "[[agent]]\nname = \"Ops\"\nnode = \"nTest1\"\n")
+            } else {
+                ("node = \"nTest1\"\n", "")
+            };
             std::fs::write(
                 &path,
                 format!(
                     "[tailnet]\nlisten = \"100.64.0.1:8443\"\nsocket = \"{}\"\n\
-                 [[host]]\nname = \"h0\"\nnode = \"nTest1\"\ndefender = false\ntoken = \"{}\"\n\
-                 [ntfy]\ntoken = \"{}\"\n",
+                 [[host]]\nname = \"h0\"\n{pin}defender = false\ntoken = \"{}\"\n\
+                 {agents}[ntfy]\ntoken = \"{}\"\n",
                     socket.display(),
                     token(0),
                     ntfy_token()
@@ -953,12 +964,20 @@ mod tests {
                     rules: crate::site::SiteRules::default(),
                     tailnet: Some(Tailnet {
                         config: config.tailnet().expect("tailnet").clone(),
-                        pins: [(
-                            "nTest1".to_owned(),
-                            ("h0".to_owned(), crate::rules::Class::Server),
-                        )]
-                        .into_iter()
-                        .collect(),
+                        pins: config
+                            .hosts()
+                            .iter()
+                            .filter_map(|h| {
+                                h.node().map(|n| {
+                                    (n.to_owned(), (h.key().as_str().to_owned(), h.class()))
+                                })
+                            })
+                            .collect(),
+                        agents: config
+                            .agents()
+                            .iter()
+                            .map(|a| (a.node.clone(), a.clone()))
+                            .collect(),
                         health: Arc::clone(&health),
                         failing: log::Throttle::new(LOG_EVERY),
                     }),
@@ -1096,6 +1115,81 @@ mod tests {
             .await
             .expect("write post");
         stream
+    }
+
+    /// Posts `body` to `path` on the tailnet listener; the whole answer.
+    async fn tailnet_post(address: SocketAddr, path: &str, body: &str) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: kvakk\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write post");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read answer");
+        response
+    }
+
+    #[tokio::test]
+    async fn an_agent_publishes_notes_and_may_use_no_other_path() {
+        let fixture = TailnetFixture::with("server-tailnet-agent", true).await;
+        let socket = test_socket().await;
+        let address = socket.local_addr().expect("address");
+        drop(socket);
+        let tail = fixture.serve(address, BIND_RETRY);
+        wait_for_unbound(&fixture.health, false).await;
+        let ask = |path: &'static str, body: String| {
+            let whois = &fixture.whois;
+            async move {
+                let (answer, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(tailnet_post(address, path, &body), answer_whois(whois))
+                })
+                .await
+                .expect("answered");
+                answer
+            }
+        };
+        let note = format!(
+            r#"{{"id":"n1","sent":"{}","sender":"ops 1","message":"On it!"}}"#,
+            crate::time::rfc3339(crate::time::now())
+        );
+        let answer = ask("/v1/note", note.clone()).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let (_, payload) = answer.split_once("\r\n\r\n").expect("HTTP body");
+        let json: serde_json::Value = serde_json::from_str(payload).expect("note answer");
+        assert_eq!(json, serde_json::json!({"ok": true, "id": "n1"}));
+        let answer = ask("/v1/note", note).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let answer = ask("/v1/note", r#"{"id":"n2"}"#.to_owned()).await;
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert!(answer.contains("the note is invalid"), "{answer}");
+        let answer = ask("/v1/heartbeat", heartbeat_body()).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        let frames = fixture.finish(tail).await;
+        let notes = frames
+            .iter()
+            .filter(|f| matches!(f.record, crate::record::Record::Note(_)))
+            .count();
+        assert_eq!(notes, 1);
+        assert!(frames.iter().any(|f| f.record
+            == crate::record::Record::PathRefused(
+                crate::record::Principal::Agent("ops".to_owned()),
+                Some("/v1/heartbeat".to_owned())
+            )));
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f.record, crate::record::Record::Post(_)))
+        );
     }
 
     async fn heartbeat(address: SocketAddr, body: &str) -> String {

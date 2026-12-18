@@ -49,6 +49,8 @@ pub(crate) const PATH: &str = "config.toml";
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     host: Vec<RawHost>,
+    #[serde(default)]
+    agent: Vec<RawAgent>,
     ntfy: RawToken,
     #[serde(default)]
     logins: RawLogins,
@@ -122,6 +124,17 @@ struct RawHost {
     /// ([`crate::sysmon::KnownProcess`]).
     #[serde(default)]
     known_process: Vec<RawKnownProcess>,
+}
+
+/// An agent that publishes notes to the owner's phone
+/// (`reference/protocol.md`, "Agents and notes").
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAgent {
+    name: String,
+    /// The stable ID of the tailnet node it posts from: its only
+    /// credential.
+    node: String,
 }
 
 #[derive(Deserialize)]
@@ -287,10 +300,22 @@ impl Host {
     }
 }
 
+/// A configured agent: no host, a tailnet node that may publish notes.
+#[derive(Debug, Clone)]
+pub(crate) struct Agent {
+    /// As the config spells it; what the phone shows.
+    pub(crate) name: String,
+    /// Its name in ASCII lowercase: its retry namespace and R5 principal.
+    pub(crate) key: String,
+    /// The stable ID of its tailnet node.
+    pub(crate) node: String,
+}
+
 /// The validated receiver configuration.
 #[derive(Debug)]
 pub(crate) struct Config {
     hosts: Vec<Host>,
+    agents: Vec<Agent>,
     ntfy: Token,
     rules: SiteRules,
     timing: Timing,
@@ -327,6 +352,30 @@ impl RawClass {
 
 /// tailscaled's local API socket where Linux packages put it.
 const SOCKET_DEFAULT: &str = "/var/run/tailscale/tailscaled.sock";
+
+impl RawAgent {
+    /// Checked on its own; `tailnet` says whether the config has the
+    /// listener an agent posts on.
+    fn validate(self, tailnet: bool) -> Result<Agent, String> {
+        check_host_name(&self.name).map_err(|e| format!("name {e}"))?;
+        if !crate::tailnet::is_stable_id(&self.node) {
+            return Err(format!(
+                "node must be a stable node ID: 1 to {} ASCII letters, digits, hyphens or underscores",
+                crate::tailnet::STABLE_ID_MAX
+            ));
+        }
+        if !tailnet {
+            return Err(
+                "an agent posts on the tailnet listener, which needs a [tailnet] table".to_owned(),
+            );
+        }
+        Ok(Agent {
+            key: self.name.to_ascii_lowercase(),
+            name: self.name,
+            node: self.node,
+        })
+    }
+}
 
 impl RawTailnet {
     fn validate(self) -> Result<Tailnet, String> {
@@ -413,6 +462,11 @@ impl Config {
         &self.hosts
     }
 
+    /// The configured agents.
+    pub(crate) fn agents(&self) -> &[Agent] {
+        &self.agents
+    }
+
     /// The ntfy subscriber's read-only token.
     pub(crate) const fn ntfy(&self) -> &Token {
         &self.ntfy
@@ -483,6 +537,15 @@ impl Config {
                 class: h.class.class(),
             });
         }
+        let agents = raw
+            .agent
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                a.validate(tailnet.is_some())
+                    .map_err(|e| format!("agent {}: {e}", i + 1))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let logins =
             LoginRules::new(&raw.logins.exclude, &staff).map_err(|e| format!("logins: {e}"))?;
         let ntfy = Token::parse(raw.ntfy.token).map_err(|e| format!("ntfy: token {e}"))?;
@@ -494,6 +557,7 @@ impl Config {
             .map_err(|e| format!("storage: {e}"))?;
         let config = Self {
             hosts,
+            agents,
             ntfy,
             rules: SiteRules::new(logins, sites),
             timing,
@@ -529,6 +593,20 @@ impl Config {
             {
                 return Err(format!(
                     "host {}: node is listed in [tailnet] forget; a pinned node cannot be forgotten",
+                    i + 1
+                ));
+            }
+        }
+        // Agents are a namespace of their own: an agent and a host may share
+        // a name, but a node is one principal, never an agent and a host.
+        let mut agents = HashSet::new();
+        for (i, agent) in self.agents.iter().enumerate() {
+            if !agents.insert(agent.key.as_str()) {
+                return Err(format!("agent {}: name configured twice", i + 1));
+            }
+            if !nodes.insert(agent.node.as_str()) {
+                return Err(format!(
+                    "agent {}: node pinned to another host or agent",
                     i + 1
                 ));
             }
@@ -940,6 +1018,58 @@ mod tests {
         assert_eq!(
             e,
             "host 1: node is listed in [tailnet] forget; a pinned node cannot be forgotten"
+        );
+    }
+
+    #[test]
+    fn an_agent_is_a_tailnet_node_of_its_own() {
+        const TAILNET: &str = "[tailnet]\nlisten = \"100.64.0.1:8443\"\nforget = [\"nOld\"]\n";
+        let qa = format!("[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\nnode = \"nQa\"\n");
+        let with = |tailnet: &str, agents: &str| {
+            Config::parse(&format!("{tailnet}{qa}{agents}[ntfy]\ntoken = \"{T3}\"\n"))
+        };
+        let c = with(
+            TAILNET,
+            "[[agent]]\nname = \"Ops\"\nnode = \"nAg1\"\n\
+             [[agent]]\nname = \"qa\"\nnode = \"nOld\"\n",
+        )
+        .expect("valid");
+        assert_eq!(c.agents().len(), 2);
+        assert_eq!(c.agents()[0].name, "Ops");
+        assert_eq!(c.agents()[0].key, "ops");
+        assert_eq!(c.agents()[0].node, "nAg1");
+        assert!(with(TAILNET, "").expect("none").agents().is_empty());
+        let e = Config::parse(&format!(
+            "[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n\
+             [[agent]]\nname = \"ops\"\nnode = \"nAg1\"\n[ntfy]\ntoken = \"{T3}\"\n"
+        ))
+        .expect_err("no table");
+        assert_eq!(
+            e,
+            "agent 1: an agent posts on the tailnet listener, which needs a [tailnet] table"
+        );
+        let e = with(TAILNET, "[[agent]]\nname = \"ops\"\nnode = \"nQa\"\n").expect_err("host");
+        assert_eq!(e, "agent 1: node pinned to another host or agent");
+        let e = with(
+            TAILNET,
+            "[[agent]]\nname = \"ops\"\nnode = \"nA\"\n[[agent]]\nname = \"OPS\"\nnode = \"nB\"\n",
+        )
+        .expect_err("twice");
+        assert_eq!(e, "agent 2: name configured twice");
+        let e = with(TAILNET, "[[agent]]\nname = \"o.ps\"\nnode = \"nA\"\n").expect_err("name");
+        assert!(e.starts_with("agent 1: name must be"), "{e}");
+        let e = with(TAILNET, "[[agent]]\nname = \"ops\"\nnode = \"n A\"\n").expect_err("id");
+        assert!(
+            e.starts_with("agent 1: node must be a stable node ID"),
+            "{e}"
+        );
+        assert!(with(TAILNET, "[[agent]]\nname = \"ops\"\n").is_err());
+        assert!(
+            with(
+                TAILNET,
+                &format!("[[agent]]\nname = \"ops\"\nnode = \"nA\"\ntoken = \"{T2}\"\n")
+            )
+            .is_err()
         );
     }
 

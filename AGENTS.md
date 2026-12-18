@@ -42,6 +42,7 @@ src/
   wire.rs                                            # wire values the compiled sender shares, by path
   auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
   tailnet.rs                                         # WhoIs of tailnet peers over tailscaled's socket
+  note.rs                                            # an agent's note: its body, bounds and budget
   identity.rs                                        # tailnet node classes, bindings and names
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
@@ -117,6 +118,10 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
   tailnet node becomes a new host only by its stable ID, with a class
   from the owner's pin, tags or devices, under a name with no past, and
   that enrollment alerts once; a name never attaches a node.
+- An agent's note is the one post bound to no host: it comes only from
+  the tailnet node an `[[agent]]` pins by stable ID, and only on `POST
+  note`. It is stored before it is published, and one that does not
+  conform is refused unstored.
 - Every accepted post is stored append-only before anything acts on it.
 - The only other API reachable from outside is the ntfy subscription the
   owner's phone reads, behind its own read-only token.

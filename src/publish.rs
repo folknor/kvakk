@@ -266,6 +266,10 @@ pub(crate) enum Presentation {
         priority: u8,
     },
     Digest,
+    /// An agent's note, at the priority it asked for.
+    Note {
+        priority: u8,
+    },
 }
 
 impl Presentation {
@@ -301,6 +305,7 @@ impl Presentation {
                 },
             ),
             Self::Digest => (3, "calendar"),
+            Self::Note { priority } => (priority, "robot"),
         }
     }
 }
@@ -473,6 +478,28 @@ pub(crate) fn render(
         .collect()
 }
 
+/// A note's one publication: a message of its own, worded and titled only
+/// from what its record stored, never grouped with kvakk's alerts, under a
+/// subject no group or digest takes.
+fn note_draft(frame: &Frame, n: &crate::record::Note) -> Draft {
+    Draft {
+        p: Publication {
+            id: (),
+            time: unix_seconds(frame.arrival),
+            title: text::note_title(&n.name, n.note.title.as_deref()),
+            message: capped(text::note_message(&n.note.message)),
+            presentation: Presentation::Note {
+                priority: n.note.priority,
+            },
+            origin: Origin {
+                seq: frame.seq,
+                subject: format!("note {}", n.agent),
+                chunk: 0,
+            },
+        },
+    }
+}
+
 /// A frame's publications without their ids.
 pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft> {
     let time = unix_seconds(frame.arrival);
@@ -507,6 +534,9 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
         }
         return out;
     }
+    if let Record::Note(n) = &frame.record {
+        return vec![note_draft(frame, n)];
+    }
     let mut groups: Vec<(String, Vec<text::Alert>)> = Vec::new();
     let mut out = Vec::new();
     for a in text::alerts(frame) {
@@ -515,6 +545,7 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
             Principal::Ntfy => "ntfy".to_owned(),
             Principal::Node(id) => format!("node {id}"),
             Principal::Address(ip) => format!("peer {ip}"),
+            Principal::Agent(key) => format!("agent {key}"),
         };
         // A logon is a message of its own (the owner's ruling: every logon
         // notifies), under a subject no group or digest can take, so its id

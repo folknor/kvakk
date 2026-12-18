@@ -121,6 +121,17 @@ fn hold_host_slot(
 /// holds a space.
 const PROVISIONAL: &str = "node ";
 
+/// The body gate key prefix of an agent, which may share a host's name.
+const AGENT: &str = "agent ";
+
+/// The note path, `POST /v1/note`, an agent's only one.
+pub(crate) fn is_note(method: &Method, path: &str) -> bool {
+    method == Method::POST && path.strip_prefix(API_PREFIX) == Some(NOTE)
+}
+
+/// The note path's name under the API prefix.
+pub(crate) const NOTE: &str = "note";
+
 /// The maximum wait for a buffering permit or writer queue space, subject
 /// to the request deadline.
 const ADMIT: Duration = Duration::from_secs(10);
@@ -187,6 +198,8 @@ pub(crate) struct Tailnet {
     pub(crate) config: crate::config::Tailnet,
     /// Pinned nodes: stable ID to the pinning host's key and class.
     pub(crate) pins: HashMap<String, (String, crate::rules::Class)>,
+    /// Agents by the stable ID of their node.
+    pub(crate) agents: HashMap<String, crate::config::Agent>,
     pub(crate) health: Arc<tailnet::Health>,
     /// At most one failed-lookup line a minute.
     pub(crate) failing: crate::log::Throttle,
@@ -265,6 +278,16 @@ impl Ingest {
             }
             return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
         }
+        // An agent has one path, and only an agent has it.
+        if let Principal::Agent(_) = &who {
+            if is_note(req.method(), req.uri().path())
+                && let Via::Node(node) = &via
+                && let Some(agent) = self.tailnet.as_ref().and_then(|t| t.agents.get(node))
+            {
+                return self.note(agent.clone(), req, deadline).await;
+            }
+            return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
+        }
         let endpoint = route(req.method(), req.uri().path());
         let (host, endpoint) = match (who, endpoint) {
             (Principal::Host(h), Some(e)) => (h, e),
@@ -336,6 +359,82 @@ impl Ingest {
             Ok(Err(_)) | Err(_) => Answer::Unavailable,
         };
         Ok(self.render(endpoint, answer))
+    }
+
+    /// `POST /v1/note` from an agent (`reference/protocol.md`, "Agents and
+    /// notes"): the body is admitted and read as a post's is, then checked
+    /// whole; one that does not conform is refused with a 400 and stored
+    /// nowhere. A conforming note goes to the writer, which stores and
+    /// publishes it, or answers a retry, a conflict or a spent budget.
+    async fn note(
+        &self,
+        agent: crate::config::Agent,
+        req: Request<Incoming>,
+        deadline: Instant,
+    ) -> Reply {
+        let declared = req
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > crate::contract::BODY_MAX as u64) {
+            return Ok(too_large());
+        }
+        let admission = deadline.min(Instant::now() + ADMIT);
+        let gate = self.host_body_gate(&format!("{AGENT}{}", agent.key)).await;
+        let Some((host_permit, permit)) =
+            acquire_body_slots(Arc::clone(&self.bodies), gate, admission).await
+        else {
+            return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+        };
+        let Some(body) = read(req.into_body(), deadline).await? else {
+            return Ok(too_large());
+        };
+        let map = match crate::json::parse_object(&body) {
+            Ok(m) => m,
+            Err(why) => return Ok(refusal(StatusCode::BAD_REQUEST, why)),
+        };
+        let note = match crate::note::read(&map) {
+            Ok(note) => note,
+            Err(why) => return Ok(refusal(StatusCode::BAD_REQUEST, &why)),
+        };
+        drop(map);
+        let (writer_reply, answer) = hold_host_slot(host_permit);
+        let cmd = Command::Note {
+            agent,
+            body,
+            note,
+            permit,
+            reply: writer_reply,
+        };
+        if !matches!(
+            timeout_at(deadline.min(Instant::now() + ADMIT), self.writer.send(cmd)).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        let answer = match timeout_at(deadline, answer).await {
+            Ok(Ok(a)) => a,
+            Ok(Err(_)) | Err(_) => Answer::Unavailable,
+        };
+        Ok(match answer {
+            Answer::Stored { id, .. } => respond(StatusCode::OK, &json!({"ok": true, "id": id})),
+            Answer::Conflict => refusal(
+                StatusCode::CONFLICT,
+                "this id was stored with a different note",
+            ),
+            Answer::Busy => refusal(
+                StatusCode::TOO_MANY_REQUESTS,
+                "the agent has published its 100 notes for the last 24 hours",
+            ),
+            Answer::TooLarge => refusal(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the note is too large to store",
+            ),
+            Answer::Refused(_) | Answer::Forbidden(_) | Answer::Unavailable => {
+                status(StatusCode::SERVICE_UNAVAILABLE)
+            }
+        })
     }
 
     /// Step 1 on either listener. A node admitted to enroll is no host
@@ -449,6 +548,14 @@ impl Ingest {
             } => {
                 if authorization {
                     (Principal::Node(stable_id), PeerRefusal::Authorization, name)
+                } else if let Some(agent) = t.agents.get(&stable_id) {
+                    // An agent before any host rule: `forget` retires a
+                    // node as a host, and an agent is never one.
+                    return Ok(Caller {
+                        who: Principal::Agent(agent.key.clone()),
+                        via: Via::Node(stable_id),
+                        names: Vec::new(),
+                    });
                 } else if t.config.forget.contains(&stable_id) {
                     (Principal::Node(stable_id), PeerRefusal::Forgotten, name)
                 } else {
@@ -578,7 +685,10 @@ impl Ingest {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "the post is too large to store with its decisions",
             ),
-            Answer::Unavailable => status(StatusCode::SERVICE_UNAVAILABLE),
+            // A note's answers; a post never gets one.
+            Answer::Unavailable | Answer::Conflict | Answer::Busy => {
+                status(StatusCode::SERVICE_UNAVAILABLE)
+            }
             Answer::Forbidden(recorded) => {
                 if !recorded {
                     self.lost_refusal.store(true, Ordering::Relaxed);
@@ -1139,6 +1249,7 @@ pub(crate) mod tests {
                     )]
                     .into_iter()
                     .collect(),
+                    agents: HashMap::new(),
                     health: Arc::clone(&health),
                     failing: crate::log::Throttle::new(Duration::from_secs(60)),
                 }),

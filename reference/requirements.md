@@ -220,7 +220,8 @@ Requirements, not design; how it's built is this project's business.
    only other API reachable from outside is the ntfy subscription the
    owner's phone reads alerts through (point 6), behind its own token,
    which can read and nothing else. (On the tailnet a node's identity
-   takes a token's place, point 14.)
+   takes a token's place, point 14, and an agent's node may publish
+   notes, point 20.)
 2. **Alert at once** on the events the senders send. Severity at least
    two levels: critical (1006, 1015, 1116-1119, protection disabled, log
    cleared, point 12's process and file events, a service change the
@@ -294,7 +295,8 @@ Requirements, not design; how it's built is this project's business.
    connection to each server it subscribes to, so no push relay is
    involved.
 7. **Storage**: every post kept (append-only) for later reading; it is a
-   second, independent record next to any log archive. Retention at least
+   second, independent record next to any log archive. An agent's note
+   is kept once it conforms; one refused before that is not (point 20). Retention at least
    as long as the archive's interval plus margin.
 8. **Log-cleared events**: every 1102 and 104 is critical, without
    exception, and alerts as point 5 has every event alert. kvakk makes no
@@ -541,6 +543,24 @@ that report to it.
     watched hosts that are neither silent nor long absent, compared when
     it is committed (`protocol.md`, "Heartbeat additions"); a lag never
     pages and never denies "all quiet".
+
+20. **Agent notes.** An agent the owner runs on a tailnet machine (to
+    say "On it!" when it takes up an alert, then its verdict) publishes
+    notes to the owner's phone through kvakk. An agent is a
+    `[[agent]]` in the config, pinned by its node's stable ID, which is
+    its only credential, and is no host: nothing of it is watched,
+    classed, enrolled or counted in the digest. It posts on the tailnet
+    listener only, so R1's public surface is unchanged, and it may use
+    `POST note` and nothing else; any other path from it, and that path
+    from any other principal that authenticates, is a path refusal that
+    alerts. A conforming note is
+    stored (R7) and published as a message of its own, titled with the
+    agent's name so it never reads as kvakk's own alert, at the ntfy
+    priority the agent gives, up to 5: an agent may interrupt the owner as
+    a critical alert does. A note that does not conform is refused and
+    not stored. An agent has a budget of 100 notes in 24 hours, so it
+    cannot crowd the phone's replay window. `protocol.md` "Agents and
+    notes" is the contract.
 
 The watcher (point 9) needs no change: it stays a pinned server
 (`[[host]]` with its token and `defender = false`) posting to the public

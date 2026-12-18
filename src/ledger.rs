@@ -129,6 +129,12 @@ pub(crate) enum Answer {
     /// A tailnet post refused at commit for its node's identity: 403,
     /// the refusal recorded (true) or known unrecorded (false).
     Forbidden(bool),
+    /// A note whose `id` its agent already stored with another body: 409,
+    /// nothing stored or published.
+    Conflict,
+    /// A new note past its agent's budget ([`crate::note::BUDGET`]): 429,
+    /// nothing stored.
+    Busy,
 }
 
 /// Which listener's identity a post came with.
@@ -250,6 +256,15 @@ pub(crate) enum Command {
         permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<Answer>,
     },
+    /// An agent's note, read and conforming ([`crate::note`]).
+    Note {
+        agent: crate::config::Agent,
+        body: Vec<u8>,
+        note: crate::note::Note,
+        /// As for a post: released once the writer is done with the bytes.
+        permit: OwnedSemaphorePermit,
+        reply: oneshot::Sender<Answer>,
+    },
     /// The tailnet listener's step 1 for a node: its class observation is
     /// stored if it changed, and the writer says who it is.
     Admit {
@@ -356,6 +371,12 @@ pub(crate) struct Index {
     /// client, so a count is once per opening within one continuous client
     /// period.
     quiet: HashMap<String, Vec<What>>,
+    /// Every stored note's body digest by (agent key, `id`): a resend with
+    /// the same digest is a retry, with another a conflict.
+    notes: HashMap<(String, String), [u8; 32]>,
+    /// Per agent key, the arrivals of its latest [`crate::note::BUDGET`]
+    /// notes in store order, oldest first: its budget.
+    note_arrivals: HashMap<String, std::collections::VecDeque<Ticks>>,
 }
 
 /// What the queue rule compares, and the state a digest shows.
@@ -426,7 +447,21 @@ impl Index {
             identity: None,
             recent: Recent::new(timing.digest_at),
             quiet: HashMap::new(),
+            notes: HashMap::new(),
+            note_arrivals: HashMap::new(),
         }
+    }
+
+    /// Whether `agent` has spent its budget at `now`: its
+    /// [`crate::note::BUDGET`]th latest note, by store order, arrived within
+    /// [`crate::note::BUDGET_WINDOW`] before `now`, or after it (kvakk's
+    /// clock since set back).
+    fn note_budget_spent(&self, agent: &str, now: Ticks) -> bool {
+        self.note_arrivals.get(agent).is_some_and(|a| {
+            a.len() >= crate::note::BUDGET
+                && a.front()
+                    .is_some_and(|&first| now.saturating_sub(first) < crate::note::BUDGET_WINDOW)
+        })
     }
 
     /// Folds one committed frame in: [`Self::check`], then [`Self::fold`].
@@ -442,8 +477,28 @@ impl Index {
     /// so the one check decides both. Only the dedup decisions can fail it.
     fn check(&self, frame: &Frame) -> Result<Delta, ReplayError> {
         self.check_class(frame)
+            .and_then(|()| self.check_note(frame))
             .map_err(|reason| ReplayError::for_frame(frame, None, reason))?;
         self.windows.transition(frame)
+    }
+
+    /// A note is stored only as the writer stores one: never a second
+    /// under an agent's `id`, never one past the agent's budget at its
+    /// arrival.
+    fn check_note(&self, frame: &Frame) -> Result<(), &'static str> {
+        let Record::Note(n) = &frame.record else {
+            return Ok(());
+        };
+        if self
+            .notes
+            .contains_key(&(n.agent.clone(), n.note.id.clone()))
+        {
+            return Err("note id stored twice");
+        }
+        if self.note_budget_spent(&n.agent, frame.arrival) {
+            return Err("note past its agent's budget");
+        }
+        Ok(())
     }
 
     /// A post is judged by the class the committed watch holds for its
@@ -534,6 +589,17 @@ impl Index {
             }
             Record::Identity(id) => {
                 self.identity.get_or_insert(*id);
+                return;
+            }
+            Record::Note(n) => {
+                self.notes
+                    .entry((n.agent.clone(), n.note.id.clone()))
+                    .or_insert(n.digest);
+                let arrivals = self.note_arrivals.entry(n.agent.clone()).or_default();
+                arrivals.push_back(frame.arrival);
+                while arrivals.len() > crate::note::BUDGET {
+                    arrivals.pop_front();
+                }
                 return;
             }
             Record::Silence(_)
@@ -1349,6 +1415,8 @@ pub(crate) struct Writer {
     /// The latest evidence admitted for each node not watched, by stable
     /// ID, in writer order: what its enrollment takes.
     pending: HashMap<String, Pending>,
+    /// Stable IDs `[[agent]]` pins: never a host while pinned.
+    agents: HashSet<String>,
 }
 
 /// What the writer shares with the rest of kvakk.
@@ -1403,6 +1471,7 @@ impl Writer {
             settling_as: None,
             forget: HashSet::new(),
             pending: HashMap::new(),
+            agents: HashSet::new(),
         }
     }
 
@@ -1410,6 +1479,59 @@ impl Writer {
     pub(crate) fn forgetting(mut self, forget: HashSet<String>) -> Self {
         self.forget = forget;
         self
+    }
+
+    /// The stable IDs `[[agent]]` pins.
+    pub(crate) fn with_agents(mut self, agents: HashSet<String>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    /// Commits a conforming note, or says why not: an exact resend gets
+    /// the answer its original got, an `id` the agent stored with another
+    /// body is a conflict, and a new note past the agent's budget is
+    /// refused. Nothing but the note is decided: it opens no R5 window
+    /// and is about no host.
+    fn note(
+        &mut self,
+        agent: &crate::config::Agent,
+        body: Vec<u8>,
+        note: crate::note::Note,
+    ) -> Answer {
+        let digest = content::digest(&body);
+        let stored = Answer::Stored {
+            id: note.id.clone(),
+            counts: None,
+            mail_open: Vec::new(),
+        };
+        if let Some(earlier) = self.index.notes.get(&(agent.key.clone(), note.id.clone())) {
+            return if *earlier == digest {
+                stored
+            } else {
+                Answer::Conflict
+            };
+        }
+        let Some(arrival) = self.settle() else {
+            return Answer::Unavailable;
+        };
+        if self.index.note_budget_spent(&agent.key, arrival) {
+            return Answer::Busy;
+        }
+        let record = Record::Note(crate::record::Note {
+            agent: agent.key.clone(),
+            name: agent.name.clone(),
+            digest,
+            note,
+            body,
+        });
+        match self.commit(record, arrival, &[]) {
+            Ok(frame) => {
+                self.publish(&frame);
+                stored
+            }
+            Err(CommitError::TooLarge) => Answer::TooLarge,
+            Err(CommitError::Full | CommitError::Unavailable) => Answer::Unavailable,
+        }
     }
 
     /// Serves commands until every sender is gone or a stop arrives. Takes
@@ -1431,6 +1553,17 @@ impl Writer {
                     let answer = self.post(host, endpoint, body, prepared, &via);
                     drop(permit);
                     // A client that went away still had its post committed.
+                    notify(reply, answer);
+                }
+                Command::Note {
+                    agent,
+                    body,
+                    note,
+                    permit,
+                    reply,
+                } => {
+                    let answer = self.note(&agent, body, note);
+                    drop(permit);
                     notify(reply, answer);
                 }
                 Command::Admit { admission, reply } => {
@@ -1562,6 +1695,20 @@ impl Writer {
     /// only an explicit pin gives a node's name to another.
     fn watch_entries(&self) -> Result<Vec<Watched>, String> {
         let ids = &self.index.roster.nodes;
+        // A node is one principal: an agent pin on a node the store holds
+        // as a host needs that host forgotten first.
+        let mut agents: Vec<&String> = self.agents.iter().collect();
+        agents.sort();
+        for id in agents {
+            if let Some(n) = ids.node(id)
+                && !self.forget.contains(id)
+            {
+                return Err(format!(
+                    "agent node {id} is bound to host {}; list it in [tailnet] forget or remove the agent",
+                    n.key
+                ));
+            }
+        }
         let mut out = Vec::new();
         for (key, h) in &self.hosts {
             if h.node.is_none()
@@ -4291,6 +4438,149 @@ mod tests {
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].p, first[0].p);
         assert_eq!(again[0].line, first[0].line);
+    }
+
+    fn ops() -> crate::config::Agent {
+        crate::config::Agent {
+            name: "Ops".to_owned(),
+            key: "ops".to_owned(),
+            node: "nAg1".to_owned(),
+        }
+    }
+
+    fn note_body(id: &str, message: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","sent":"2026-12-14T12:00:00Z","sender":"ops 1","message":"{message}","priority":5}}"#
+        )
+    }
+
+    fn send_note(w: &mut Writer, body: &str) -> Answer {
+        let note =
+            crate::note::read(&parse_object(body.as_bytes()).expect("object")).expect("note");
+        w.note(&ops(), body.as_bytes().to_vec(), note)
+    }
+
+    #[test]
+    fn a_note_is_stored_once_published_alone_and_a_reused_id_conflicts() {
+        let (mut w, d) = writer("ledger-note");
+        w.start(|| Ok([1; 16])).expect("start");
+        let first = note_body("n1", "On it!");
+        assert_eq!(send_note(&mut w, &first), stored("n1", None));
+        assert_eq!(send_note(&mut w, &first), stored("n1", None));
+        assert_eq!(
+            send_note(&mut w, &note_body("n1", "something else")),
+            Answer::Conflict
+        );
+        let published = w.outbox.poll(&publish::Since::All);
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].p.title, "note from Ops");
+        assert_eq!(published[0].p.message, "On it!");
+        assert_eq!(published[0].p.presentation.ntfy(), (5, "robot"));
+        drop(w);
+        let notes: Vec<_> = frames(&d)
+            .into_iter()
+            .filter_map(|f| match f.record {
+                Record::Note(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, first.as_bytes());
+        assert_eq!(notes[0].name, "Ops");
+        // Replay rebuilds the retry index.
+        let mut w = reopen(&d);
+        assert_eq!(send_note(&mut w, &first), stored("n1", None));
+        assert_eq!(
+            send_note(&mut w, &note_body("n1", "something else")),
+            Answer::Conflict
+        );
+    }
+
+    #[test]
+    fn an_agent_budget_counts_its_latest_notes_across_restarts() {
+        let d = dir("ledger-note-budget");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        for i in 0..crate::note::BUDGET {
+            let id = format!("n{i}");
+            assert_eq!(send_note(&mut w, &note_body(&id, "m")), stored(&id, None));
+        }
+        assert_eq!(send_note(&mut w, &note_body("over", "m")), Answer::Busy);
+        // An exact retry costs nothing.
+        assert_eq!(send_note(&mut w, &note_body("n0", "m")), stored("n0", None));
+        drop(w);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        assert_eq!(send_note(&mut w, &note_body("over", "m")), Answer::Busy);
+        // A clock set back still counts them.
+        clock.store(noon() - TICKS_PER_DAY, Ordering::Relaxed);
+        assert_eq!(send_note(&mut w, &note_body("over", "m")), Answer::Busy);
+        clock.store(noon() + TICKS_PER_DAY - 1, Ordering::Relaxed);
+        assert_eq!(send_note(&mut w, &note_body("over", "m")), Answer::Busy);
+        clock.store(noon() + TICKS_PER_DAY, Ordering::Relaxed);
+        assert_eq!(
+            send_note(&mut w, &note_body("over", "m")),
+            stored("over", None)
+        );
+        // The 100th latest is now one of the first day's, aged out too.
+        assert_eq!(
+            send_note(&mut w, &note_body("next", "m")),
+            stored("next", None)
+        );
+    }
+
+    #[test]
+    fn replay_refuses_a_note_id_stored_twice() {
+        let d = dir("ledger-note-twice");
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let mut journal = Journal::open(&store, |_| Ok(())).expect("open");
+        for message in ["one", "two"] {
+            let body = note_body("n1", message).into_bytes();
+            let frame = Frame {
+                seq: journal.next_seq(),
+                arrival: noon(),
+                record: Record::Note(crate::record::Note {
+                    agent: "ops".to_owned(),
+                    name: "Ops".to_owned(),
+                    digest: content::digest(&body),
+                    note: crate::note::read(&parse_object(&body).expect("object")).expect("note"),
+                    body,
+                }),
+                dedup: Dedup::default(),
+            };
+            journal.append(&frame).expect("append");
+        }
+        drop(journal);
+        let mut index = Index::default();
+        let Err(error) = Journal::open(&store, |f| index.apply(&f)) else {
+            panic!("replay accepted a note id stored twice");
+        };
+        assert!(error.contains("note id stored twice"), "{error}");
+    }
+
+    #[test]
+    fn an_agent_node_bound_to_a_host_must_be_forgotten_first() {
+        let d = dir("ledger-agent-host");
+        let mut w = tailnet_writer(&d, None);
+        assert!(matches!(
+            w.admit(&node("nAg1", "box", saw(Some(Class::Server)))),
+            Admitted::Provisional { .. }
+        ));
+        assert!(matches!(
+            post_as(&mut w, "box", "e1", &Via::Provisional("nAg1".to_owned())),
+            Answer::Stored { .. }
+        ));
+        drop(w);
+        let agents = || HashSet::from(["nAg1".to_owned()]);
+        let mut w = reopen(&d).with_agents(agents());
+        let e = w.start(|| Ok([1; 16])).expect_err("bound");
+        assert_eq!(
+            e,
+            "agent node nAg1 is bound to host box; list it in [tailnet] forget or remove the agent"
+        );
+        drop(w);
+        let mut w = reopen(&d).with_agents(agents()).forgetting(agents());
+        w.start(|| Ok([1; 16])).expect("forgotten");
     }
 
     #[test]

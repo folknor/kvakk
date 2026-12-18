@@ -48,6 +48,7 @@ mod ledger;
 mod linux;
 mod log;
 mod logins;
+mod note;
 mod numbers;
 mod publish;
 mod record;
@@ -318,6 +319,11 @@ fn tailnet_parts(config: &config::Config) -> Option<(ingest::Tailnet, server::Ta
         ingest::Tailnet {
             config: t.clone(),
             pins,
+            agents: config
+                .agents()
+                .iter()
+                .map(|a| (a.node.clone(), a.clone()))
+                .collect(),
             health: Arc::clone(&health),
             failing: log::Throttle::new(TAILNET_LOG_EVERY),
         },
@@ -326,6 +332,15 @@ fn tailnet_parts(config: &config::Config) -> Option<(ingest::Tailnet, server::Ta
             health,
         },
     ))
+}
+
+/// The writer told which nodes `[tailnet] forget` lists and which an
+/// `[[agent]]` pins.
+fn writer_nodes(writer: ledger::Writer, config: &config::Config) -> ledger::Writer {
+    let forget = config.tailnet().map(|t| t.forget.clone());
+    writer
+        .forgetting(forget.unwrap_or_default())
+        .with_agents(config.agents().iter().map(|a| a.node.clone()).collect())
 }
 
 /// Starts the receiver and serves until told to stop.
@@ -365,9 +380,8 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
         outbox: Arc::clone(&outbox),
         unauthorized: Arc::clone(&unauthorized),
     };
-    let forget = config.tailnet().map(|t| t.forget.clone());
-    let writer = ledger::Writer::new(journal, index, links, hosts, retained)
-        .forgetting(forget.unwrap_or_default());
+    let writer = ledger::Writer::new(journal, index, links, hosts, retained);
+    let writer = writer_nodes(writer, config);
     let (gone_tx, gone) = tokio::sync::oneshot::channel::<()>();
     let mut gone_tx = Some(gone_tx);
     let mut spawned = false;

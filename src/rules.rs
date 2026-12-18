@@ -1204,9 +1204,12 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
         },
         // A digest is published on its own terms (crate::text), not as an
         // alert.
-        Record::Watch(_) | Record::Summaries(_) | Record::Identity(_) | Record::Digest(_) => {
-            Vec::new()
-        }
+        // A note is published by its own rendering ([`crate::publish`]).
+        Record::Watch(_)
+        | Record::Summaries(_)
+        | Record::Identity(_)
+        | Record::Digest(_)
+        | Record::Note(_) => Vec::new(),
         // A client's long absence warns (requirements, point 17); a
         // server's silence, or an absence escalated by a promotion, is
         // critical.

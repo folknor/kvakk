@@ -276,7 +276,11 @@ Requirements, not design; how it's built is this project's business.
    than the opening alert. Logons (point 11)
    are the exception: every one notifies (on a client each is counted
    instead, point 17). Events counted without alerting
-   never open a window.
+   never open a window. A state rule (point 3) that stays the same pages
+   once, when it begins, and again only when a current heartbeat shows it
+   cleared and it then returns: in between its repeats, including those
+   from heartbeats that did not become current, are neither paged nor
+   summarised, and the digest's current state carries it (kvakk#28).
 6. **Delivery** to the owner's phone for alerts, and a **daily digest**
    (per host: last fresh heartbeat, current state, and counts of new events
    with an alerting or counted kind by arrival in the 24 h before the
@@ -381,7 +385,9 @@ Requirements, not design; how it's built is this project's business.
     by the other rules),
     svchost as SYSTEM adding a rule for a program inside a listed
     app package (Teams; a change, a delete or another writer is judged by
-    the other rules),
+    the other rules), and deleting a rule whose ID kvakk stored only such
+    adds for (`protocol.md`, a system service deleting a rule only a
+    package add made),
     Defender writing its own
     housekeeping values (its configuration hash, toast flag, diagnostics,
     feature controls, cloud-pushed configuration, install and data

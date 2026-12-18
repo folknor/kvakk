@@ -58,6 +58,7 @@ use crate::{
     auth::Unauthorized,
     config::Defender,
     content::{self, Accepted, Endpoint, EventFacts, Identity, Prepared},
+    contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER},
     deadman::Deadman,
     dedup::{Delta, ReplayError, Windows},
     digest::{Look, Recent},
@@ -70,7 +71,8 @@ use crate::{
         Post, Principal, Record, Seen, Verdict, Watched, What, unreadable_report,
     },
     roster::Roster,
-    rules::{self, Class, Kind, StateFinding, StateRule},
+    rules::{self, Class, Fields, Kind, StateFinding, StateRule},
+    settings::{self, FirewallOperation, RuleEvidence},
     storage::Storage,
     time::Ticks,
     timing::Timing,
@@ -304,6 +306,15 @@ pub(crate) struct Index {
     /// one whose threat is here is a rewrite seen before (owner's ruling,
     /// 2026-12-15). It grows with distinct rules and hashes, like `events`.
     ipban: HashMap<String, HashSet<String>>,
+    /// Per host, each firewall `RuleId` a stored new rule event named
+    /// (kvakk#27), true while every add or change of it stored was a
+    /// package add ([`crate::settings::package_rule`]), false once any other
+    /// add or change named it, which stays false. Read from the stored
+    /// bodies, whatever kind each event was stored as, so an add stored
+    /// before package adds were counted is evidence too. Order-free: the
+    /// result depends only on which events were stored. It grows with
+    /// distinct rule IDs, like `ipban`.
+    package_rules: HashMap<String, HashMap<String, bool>>,
     /// Per host, each stored new platform update
     /// ([`Kind::DefenderPlatformUpdate`]) as (its frame's arrival, its
     /// sender `time` from the stored body), oldest first, kept for
@@ -406,6 +417,7 @@ impl Index {
             ids: HashSet::new(),
             events: HashMap::new(),
             ipban: HashMap::new(),
+            package_rules: HashMap::new(),
             updates: HashMap::new(),
             unreadable: HashMap::new(),
             current: HashMap::new(),
@@ -558,6 +570,10 @@ impl Index {
                                 ipban.insert(threat.to_owned());
                             }
                         }
+                        let owned = self.package_rules.entry(p.host.clone()).or_default();
+                        for e in rule_evidence(verdicts, &p.body) {
+                            fold_rule(owned, e.rule, e.evidence);
+                        }
                         self.fold_updates(&p.host, frame.arrival, verdicts, &p.body);
                         for (channel, at) in unreadable_reports(verdicts, &p.body) {
                             let latest = self
@@ -631,7 +647,8 @@ impl Index {
 
     /// Drops everything kept under host `key` outside the roster, which
     /// dropped its liveness itself: retries, event identities, IPBan
-    /// threats, platform update evidence, failure times, current state,
+    /// threats, package rule evidence, platform update evidence, failure
+    /// times, current state,
     /// quiet episodes, digest history and every R5 window, episode and
     /// hold. Run after the roster folded the watch, so it must not touch
     /// the liveness the new watch just started.
@@ -640,6 +657,7 @@ impl Index {
         self.ids.retain(|(host, _, _)| host != key);
         self.events.remove(key);
         self.ipban.remove(key);
+        self.package_rules.remove(key);
         self.updates.remove(key);
         self.unreadable.retain(|(host, _), _| host != key);
         self.current.remove(key);
@@ -1013,7 +1031,111 @@ impl Index {
                 }
             })
             .collect();
-        Detail::Events(verdicts)
+        Detail::Events(self.package_deletes(host, verdicts, body))
+    }
+
+    /// Counts the deletes of a package's own rules (kvakk#27): a new delete
+    /// stored as [`Kind::FirewallChanged`], by `svchost.exe` as SYSTEM,
+    /// becomes [`Kind::PackageRuleDeleted`] when its `RuleId` is the
+    /// package's, by the stored evidence or a package add in this post
+    /// with a lower event log `record` (the same channel, so the add came
+    /// first), and no add or change in this post names that ID otherwise.
+    /// A delete carries no program path, so the rule ID is the only link to
+    /// the package. Evidence that arrives after the delete cannot reach
+    /// back: a later retarget warns on its own.
+    fn package_deletes(&self, host: &str, mut verdicts: Vec<Verdict>, body: &[u8]) -> Vec<Verdict> {
+        let evidence = rule_evidence(&verdicts, body);
+        if !evidence.iter().any(|e| e.evidence == RuleEvidence::Delete) {
+            return verdicts;
+        }
+        let tainted: HashSet<&str> = evidence
+            .iter()
+            .filter(|e| e.evidence == RuleEvidence::Taint)
+            .map(|e| e.rule.as_str())
+            .collect();
+        let owned = self.package_rules.get(host);
+        let added_before = |rule: &str, record: u64| {
+            evidence
+                .iter()
+                .any(|e| e.evidence == RuleEvidence::Package && e.rule == rule && e.record < record)
+        };
+        let counted: Vec<usize> = evidence
+            .iter()
+            .filter(|e| e.evidence == RuleEvidence::Delete)
+            .filter(|e| {
+                let known = owned.and_then(|o| o.get(e.rule.as_str())).copied();
+                !tainted.contains(e.rule.as_str())
+                    && known != Some(false)
+                    && (known == Some(true) || added_before(&e.rule, e.record))
+            })
+            .map(|e| e.at)
+            .collect();
+        for i in counted {
+            if let Some(Verdict::New(f)) = verdicts.get_mut(i)
+                && f.kind == Kind::FirewallChanged
+            {
+                f.kind = Kind::PackageRuleDeleted;
+            }
+        }
+        verdicts
+    }
+}
+
+/// Each new firewall rule event's evidence about which rule IDs a package
+/// owns (kvakk#27), read from the post's body. The body is parsed only
+/// when the post holds a new firewall rule event.
+fn rule_evidence(verdicts: &[Verdict], body: &[u8]) -> Vec<Evidence> {
+    let at: Vec<(usize, FirewallOperation)> = verdicts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| match v {
+            Verdict::New(f) if f.channel == FIREWALL_CHANNEL && f.provider == FIREWALL_PROVIDER => {
+                Some((i, FirewallOperation::from_id(f.id)?))
+            }
+            _ => None,
+        })
+        .collect();
+    if at.is_empty() {
+        return Vec::new();
+    }
+    let events = crate::rules::event_list(body);
+    at.into_iter()
+        .filter_map(|(i, operation)| {
+            let event = events.get(i)?;
+            let pairs: Vec<(&str, &str)> = crate::rules::event_fields(event).collect();
+            let (rule, evidence) = settings::package_evidence(operation, Fields(&pairs))?;
+            let record = event.get("record").and_then(serde_json::Value::as_u64)?;
+            Some(Evidence {
+                at: i,
+                record,
+                rule: rule.to_owned(),
+                evidence,
+            })
+        })
+        .collect()
+}
+
+/// One new firewall rule event's [`RuleEvidence`], with its event log
+/// `record`, which content checked at commit, and its index in the post.
+struct Evidence {
+    at: usize,
+    record: u64,
+    rule: String,
+    evidence: RuleEvidence,
+}
+
+/// Folds one event's [`RuleEvidence`] into a host's package rule IDs: a
+/// package add claims an ID nothing else named, anything else that adds
+/// or changes it taints it for good, and a delete changes nothing.
+fn fold_rule(owned: &mut HashMap<String, bool>, rule: String, evidence: RuleEvidence) {
+    match evidence {
+        RuleEvidence::Package => {
+            owned.entry(rule).or_insert(true);
+        }
+        RuleEvidence::Taint => {
+            owned.insert(rule, false);
+        }
+        RuleEvidence::Delete => {}
     }
 }
 
@@ -2904,6 +3026,113 @@ mod tests {
     }
 
     #[test]
+    fn svchost_deleting_a_rule_only_teams_added_is_counted() {
+        use crate::contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER};
+        const TEAMS: &str = "C:\\Program Files\\WindowsApps\\MSTeams_25290.205.3863.3390_x64__8wekyb3d8bbwe\\ms-teams.exe";
+        const OTHER: &str = "C:\\Program Files\\Other\\other.exe";
+        const SVCHOST: &str = "C:\\Windows\\System32\\svchost.exe";
+        let event = |id: u32, record: u32, rule: &str, path: Option<&str>, writer: &str| {
+            let mut fields = vec![
+                serde_json::json!(["RuleId", rule]),
+                serde_json::json!(["RuleName", "Microsoft Teams"]),
+                serde_json::json!(["ModifyingUser", "S-1-5-18"]),
+                serde_json::json!(["ModifyingApplication", writer]),
+            ];
+            if let Some(p) = path {
+                fields.push(serde_json::json!(["ApplicationPath", p]));
+            }
+            serde_json::json!({
+                "channel": FIREWALL_CHANNEL, "provider": FIREWALL_PROVIDER,
+                "id": id, "record": record, "time": "2026-12-18T07:11:50Z",
+                "level": 4, "fields": fields,
+            })
+        };
+        let post = |id: &str, events: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "id": id, "host": "qa", "sent": "2026-12-18T07:11:55Z", "sender": "s",
+                "events": events,
+            })
+            .to_string()
+        };
+        let add = |r, rule, path| event(2097, r, rule, Some(path), SVCHOST);
+        let delete = |r, rule| event(2052, r, rule, None, SVCHOST);
+        let (mut w, d) = writer("ledger-package-delete");
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post("a", vec![add(1, "{T1}", TEAMS), add(2, "{X}", OTHER)]),
+        );
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post(
+                "b",
+                vec![
+                    delete(3, "{T1}"),
+                    delete(4, "{X}"),
+                    delete(5, "{U}"),
+                    event(2052, 6, "{T1}", None, "C:\\Windows\\System32\\netsh.exe"),
+                    event(2006, 7, "{T1}", None, SVCHOST),
+                ],
+            ),
+        );
+        drop(w);
+        // The evidence is rebuilt by replay.
+        let mut w = reopen(&d);
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post(
+                "c",
+                vec![
+                    delete(8, "{T1}"),
+                    // Added earlier in the same post: counted.
+                    add(9, "{T2}", TEAMS),
+                    delete(10, "{T2}"),
+                    // Added only after the delete: warns.
+                    delete(11, "{T3}"),
+                    add(12, "{T3}", TEAMS),
+                    // Changed anywhere in the post: warns.
+                    add(13, "{T4}", TEAMS),
+                    delete(14, "{T4}"),
+                    event(2099, 15, "{T4}", Some(TEAMS), SVCHOST),
+                ],
+            ),
+        );
+        // Once changed, never the package's again. An add listed first but
+        // logged after the delete does not vouch for it.
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post(
+                "d",
+                vec![
+                    add(16, "{T4}", TEAMS),
+                    delete(17, "{T4}"),
+                    add(19, "{T5}", TEAMS),
+                    delete(18, "{T5}"),
+                ],
+            ),
+        );
+        drop(w);
+        let f = frames(&d);
+        let posts: Vec<Vec<Kind>> = f.iter().map(new_kinds).filter(|k| !k.is_empty()).collect();
+        let fw = Kind::FirewallChanged;
+        let gone = Kind::PackageRuleDeleted;
+        let pkg = Kind::PackageRule;
+        assert_eq!(
+            posts,
+            vec![
+                vec![pkg, fw],
+                vec![gone, fw, fw, fw, gone],
+                vec![gone, pkg, gone, fw, pkg, pkg, fw, fw],
+                vec![pkg, fw, pkg, fw],
+            ]
+        );
+        assert_eq!(gone.disposition(), rules::Disposition::Count);
+    }
+
+    #[test]
     fn staff_logons_are_stored_under_their_entry_and_never_notify() {
         let event = |id: u32, record: u32, fields: serde_json::Value| {
             serde_json::json!({
@@ -3253,11 +3482,14 @@ mod tests {
         let counts: Vec<usize> = f.iter().map(rejected).collect();
         assert_eq!(counts, vec![1, 0, 0, 1]);
         assert_eq!(f[2].dedup.cleared.len(), 1);
+        // kvakk#28: the repeat was absorbed by the episode, not counted.
+        assert_eq!(
+            (f[1].dedup.marks[0].opened, f[1].dedup.marks[0].counted),
+            (None, 0)
+        );
         let report = crate::text::alerts(&f[2]);
         assert!(
-            report
-                .iter()
-                .any(|a| a.text.contains("1 more observations")),
+            report.iter().all(|a| !a.text.contains("more observations")),
             "{report:?}"
         );
     }
@@ -3489,7 +3721,7 @@ mod tests {
                 vec![],
                 vec![
                     "info: cleared in current state: filesystem /srv is past the warning fill level".to_owned(),
-                    "info: cleared in current state: filesystem /srv reached the critical fill level (2 more observations in this window)".to_owned(),
+                    "info: cleared in current state: filesystem /srv reached the critical fill level".to_owned(),
                 ],
                 vec!["warning: filesystem /srv is 85% full, past the warning level".to_owned()],
             ]

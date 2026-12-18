@@ -34,11 +34,18 @@
 //! episode outlives its R5 window: if the window is still open it closes
 //! with the clearing, which reports its pending count, and a relapse alerts
 //! at once; if it lapsed or was summarised first, the clearing carries no
-//! window. A rule that has not cleared alerts again only through R5 (a
-//! fresh window after a lapse), within the same episode. Windows of samples
-//! that did not become current (queued, out of order) have no episode and
-//! are never closed by recovery, so an old sample can neither hide nor be
-//! hidden by a live relapse.
+//! window. A state that stays the same pages once (kvakk#28): while the
+//! episode is open, every later occurrence of its key, and of the same
+//! host, rule and resource from a sample that did not become current, is
+//! absorbed, a mark with no opening and no count, so it neither alerts nor
+//! is counted, and no summary follows. The current state is the digest's.
+//! An absorbed sample is kept in its stored post only; it gets no
+//! publication of its own. A live window that counted repeats before this
+//! rule is summarised once at its deadline, with no successor. Windows of
+//! samples that did not become current (queued, out of order) have no
+//! episode and are never closed by recovery, so an old sample cannot hide
+//! a live relapse: a live occurrence while only such a window is open
+//! still alerts and opens the episode.
 //!
 //! One event key has an episode too: `kvakk-sender` 2, the sender's report
 //! that it could not read a named channel. It ends when a fresh heartbeat
@@ -373,6 +380,33 @@ fn episodic(key: &Key) -> bool {
             if rule.recovers()
     ) || key.what().unreadable_channel().is_some()
         || *key.what() == What::Unclassed
+}
+
+/// The live key whose open episode absorbs an occurrence of `key`
+/// (kvakk#28): for a heartbeat state rule that recovers, live or from a
+/// sample that did not become current, the live key of the same host,
+/// rule and resource. None for every other key, collection gaps and
+/// unclassed nodes included: their episodes absorb nothing.
+fn absorber(key: &Key) -> Option<Key> {
+    let what = match key.what() {
+        What::State { rule, .. } if rule.recovers() => What::State {
+            rule: *rule,
+            live: true,
+        },
+        What::Resource { rule, resource, .. } if rule.recovers() => What::Resource {
+            rule: *rule,
+            resource: resource.clone(),
+            live: true,
+        },
+        _ => return None,
+    };
+    Some(Key::new(key.subject().clone(), what))
+}
+
+/// Whether `key` is itself a live state key that begins an episode, so a
+/// repeat of it in the frame that opens it is absorbed, not counted.
+fn live_state(key: &Key) -> bool {
+    absorber(key).is_some_and(|live| key_bytes(&live) == key_bytes(key))
 }
 
 /// A frame's arrival and checked edits: each key it touches, with the
@@ -971,6 +1005,20 @@ impl Windows {
                         count: m.counted,
                     }
                 }
+                // Absorbed by the open episode of its live state key
+                // (kvakk#28): no alert, no count, the window untouched.
+                None if m.counted == 0 => {
+                    let open =
+                        absorber(&m.key).is_some_and(|live| delta.episode(self, key_bytes(&live)));
+                    if !open {
+                        return Err(ReplayError::for_frame(
+                            frame,
+                            Some(At::Mark(i)),
+                            "dedup mark absorbed without an open episode",
+                        ));
+                    }
+                    continue;
+                }
                 None => {
                     let mut open = previous
                         .filter(|o| o.holds(at) && m.counted > 0)
@@ -1061,18 +1109,40 @@ impl Windows {
             });
             gone.insert(bytes.to_vec());
         }
+        // A state that stays the same pages once, when its episode begins
+        // (kvakk#28): an occurrence of a state key whose live key's episode
+        // is open, and not ended by this frame, is absorbed into it. A
+        // relapse after a clearing alerts afresh.
+        let absorbed = |key: &Key| {
+            absorber(key).is_some_and(|live| {
+                let bytes = key_bytes(&live);
+                self.episodes.contains(bytes) && !gone.contains(bytes)
+            })
+        };
         let mut positions: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         let mut marks: Vec<Mark> = Vec::new();
         for key in keys {
             match positions.entry(key_bytes(key).to_vec()) {
                 Entry::Occupied(position) => {
-                    let count = &mut marks[*position.get()].counted;
-                    *count = count.saturating_add(1);
+                    let mark = &mut marks[*position.get()];
+                    // Absorbed, or a live state opening its episode here.
+                    if (mark.opened.is_none() && mark.counted == 0) || live_state(key) {
+                        continue;
+                    }
+                    mark.counted = mark.counted.saturating_add(1);
                 }
                 Entry::Vacant(position) => {
-                    let bytes = position.key();
-                    let open = self.open.get(bytes).is_some_and(|(_, o)| o.holds(at));
                     position.insert(marks.len());
+                    if absorbed(key) {
+                        marks.push(Mark {
+                            key: key.clone(),
+                            opened: None,
+                            counted: 0,
+                        });
+                        continue;
+                    }
+                    let bytes = key_bytes(key);
+                    let open = self.open.get(bytes).is_some_and(|(_, o)| o.holds(at));
                     marks.push(Mark {
                         key: key.clone(),
                         opened: (!open).then(|| at.saturating_add(self.window)),
@@ -1194,7 +1264,12 @@ impl Windows {
         let mut out = Vec::new();
         let mut size = 0;
         for (_, key, o) in due {
-            let next = o.deadline.checked_add(self.window);
+            // A live state's window counted before kvakk#28 ends here: its
+            // episode absorbs every later repeat, so no successor.
+            let next = o
+                .deadline
+                .checked_add(self.window)
+                .filter(|_| !live_state(key));
             // Keep the successor through its deadline; if downtime passed
             // it, no successor remains open.
             let w = Window {
@@ -1326,7 +1401,7 @@ mod tests {
     #[test]
     fn a_storm_is_one_alert_then_a_summary_per_window() {
         let mut w = Windows::default();
-        let k = key(1);
+        let k = queued(1);
         let d = post(&mut w, 0, &[k.clone(), k.clone(), k.clone()], &[]);
         assert_eq!(d.marks[0].opened, Some(WINDOW));
         assert_eq!(d.marks[0].counted, 2);
@@ -1365,7 +1440,7 @@ mod tests {
     fn a_committed_arrival_forgets_elapsed_empty_windows() {
         let mut live = Windows::default();
         let mut replay = Windows::default();
-        let k = key(1);
+        let k = queued(1);
         let d = live.decide(std::slice::from_ref(&k), &[], 0);
         let first = commit(&mut live, 0, heartbeat(&d), d);
         replay.apply(&first).expect("opening replays");
@@ -1395,7 +1470,7 @@ mod tests {
     #[test]
     fn replay_handles_decoded_windows_spanning_the_tick_range() {
         let mut w = Windows::default();
-        let k = key(1);
+        let k = queued(1);
         let dedup = Dedup {
             marks: vec![Mark {
                 key: k.clone(),
@@ -1413,7 +1488,7 @@ mod tests {
     #[test]
     fn a_due_window_can_end_without_a_representable_successor() {
         let mut w = Windows::default();
-        let k = key(1);
+        let k = queued(1);
         post(&mut w, Ticks::MAX - WINDOW - 1, &[k.clone(), k], &[]);
         let due = w.due(Ticks::MAX);
         assert_eq!(due.len(), 1);
@@ -1425,7 +1500,7 @@ mod tests {
     #[test]
     fn a_window_from_a_clock_far_ahead_ends_without_a_successor() {
         let mut w = Windows::default();
-        let k = key(1);
+        let k = queued(1);
         let ahead = 1_000 * WINDOW;
         post(&mut w, ahead, &[k.clone(), k.clone()], &[]);
         // Set back by less than the window: still inside.
@@ -1443,7 +1518,7 @@ mod tests {
     #[test]
     fn replay_refuses_a_successor_for_a_window_ended_backwards() {
         let mut w = Windows::default();
-        let k = key(1);
+        let k = queued(1);
         post(&mut w, WINDOW * 10, &[k.clone(), k], &[]);
         let mut due = w.due(0);
         due[0].next = Some(WINDOW);
@@ -1458,12 +1533,133 @@ mod tests {
         );
     }
 
+    /// The same rule as [`key`], from a sample that did not become current.
+    fn queued(code: u8) -> Key {
+        Key::new(
+            Principal::Host("qa".to_owned()),
+            What::State {
+                rule: StateRule::from_code(code).expect("a state rule code"),
+                live: false,
+            },
+        )
+    }
+
+    #[test]
+    fn an_unchanged_state_pages_once_until_it_clears() {
+        // kvakk#28: Tamper Protection off on every heartbeat.
+        let mut w = Windows::default();
+        let k = key(3);
+        let d = post(&mut w, 0, &[k.clone(), k.clone()], &[]);
+        assert_eq!(d.marks[0].opened, Some(WINDOW));
+        assert_eq!(d.marks[0].counted, 0);
+        // A queued sample of the same state, flushed by a reinstalled
+        // sender: absorbed, not paged.
+        let d = post(&mut w, M, std::slice::from_ref(&queued(3)), &[]);
+        assert_eq!((d.marks[0].opened, d.marks[0].counted), (None, 0));
+        assert_eq!(shown(&d, &[Some(&queued(3))]), vec![false]);
+        for i in 1..30 {
+            let d = post(&mut w, i * 5 * M, std::slice::from_ref(&k), &[]);
+            assert_eq!((d.marks[0].opened, d.marks[0].counted), (None, 0), "{i}");
+            assert!(w.due(i * 5 * M + 1).is_empty(), "{i}");
+        }
+        // Past any window: still absorbed, never a summary.
+        let d = post(&mut w, 10 * WINDOW, std::slice::from_ref(&k), &[]);
+        assert_eq!((d.marks[0].opened, d.marks[0].counted), (None, 0));
+        assert!(w.due(20 * WINDOW).is_empty());
+        // Cleared once, then a relapse pages again.
+        let d = post(&mut w, 11 * WINDOW, &[], std::slice::from_ref(&k));
+        assert_eq!(d.cleared.len(), 1);
+        let d = post(&mut w, 12 * WINDOW, std::slice::from_ref(&k), &[]);
+        assert!(d.marks[0].opened.is_some());
+        // Another rule's episode absorbs nothing of this one.
+        let d = post(&mut w, 12 * WINDOW + M, std::slice::from_ref(&key(1)), &[]);
+        assert!(d.marks[0].opened.is_some());
+    }
+
+    #[test]
+    fn a_queued_sample_alone_keeps_its_own_window_and_a_live_one_still_pages() {
+        let mut w = Windows::default();
+        let d = post(&mut w, 0, std::slice::from_ref(&queued(3)), &[]);
+        assert!(d.marks[0].opened.is_some());
+        let d = post(&mut w, M, std::slice::from_ref(&queued(3)), &[]);
+        assert_eq!((d.marks[0].opened, d.marks[0].counted), (None, 1));
+        // The live state begins its episode even with the queued window open.
+        let d = post(&mut w, 2 * M, std::slice::from_ref(&key(3)), &[]);
+        assert!(d.marks[0].opened.is_some());
+    }
+
+    #[test]
+    fn replay_refuses_an_absorbed_mark_without_an_open_episode() {
+        for k in [key(3), queued(3)] {
+            let mut w = Windows::default();
+            let dedup = Dedup {
+                marks: vec![Mark {
+                    key: k.clone(),
+                    opened: None,
+                    counted: 0,
+                }],
+                ..Dedup::default()
+            };
+            let frame = Frame {
+                seq: 0,
+                arrival: 0,
+                record: heartbeat(&dedup),
+                dedup,
+            };
+            assert!(w.apply(&frame).is_err(), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_live_window_counted_before_absorption_ends_without_a_successor() {
+        let mut w = Windows::default();
+        let k = key(3);
+        // As stored before kvakk#28: an opening, then a count.
+        let opening = Dedup {
+            marks: vec![Mark {
+                key: k.clone(),
+                opened: Some(WINDOW),
+                counted: 0,
+            }],
+            ..Dedup::default()
+        };
+        commit(&mut w, 0, heartbeat(&opening), opening);
+        let count = Dedup {
+            marks: vec![Mark {
+                key: k.clone(),
+                opened: None,
+                counted: 1,
+            }],
+            ..Dedup::default()
+        };
+        commit(&mut w, M, heartbeat(&count), count);
+        let due = w.due(WINDOW + 1);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].next, None);
+        commit(&mut w, WINDOW + 1, Record::Summaries(due), Dedup::default());
+        let d = post(&mut w, WINDOW + 2, &[k], &[]);
+        assert_eq!((d.marks[0].opened, d.marks[0].counted), (None, 0));
+    }
+
+    /// Commits a live state's opening at `at` with `counted` repeats, as
+    /// stored before kvakk#28 absorbed them.
+    fn legacy(w: &mut Windows, at: Ticks, k: &Key, counted: u32) {
+        let d = Dedup {
+            marks: vec![Mark {
+                key: k.clone(),
+                opened: Some(at + WINDOW),
+                counted,
+            }],
+            ..Dedup::default()
+        };
+        commit(w, at, heartbeat(&d), d);
+    }
+
     #[test]
     fn recovery_closes_and_a_relapse_alerts() {
         let mut w = Windows::default();
         let k = key(1);
-        post(&mut w, 0, std::slice::from_ref(&k), &[]);
-        post(&mut w, 5 * M, std::slice::from_ref(&k), &[]);
+        legacy(&mut w, 0, &k, 1);
         let d = post(&mut w, 10 * M, &[], std::slice::from_ref(&k));
         assert_eq!(d.cleared.len(), 1);
         assert_eq!(d.cleared[0].held.map(|h| h.count), Some(1));
@@ -1492,7 +1688,7 @@ mod tests {
         );
 
         // A summarised window: the clearing follows the summary.
-        post(&mut w, 10 * WINDOW, &[k.clone(), k.clone()], &[]);
+        legacy(&mut w, 10 * WINDOW, &k, 1);
         let due = w.due(13 * WINDOW);
         assert_eq!(due[0].next, None);
         commit(
@@ -1510,7 +1706,7 @@ mod tests {
     fn replay_refuses_a_clearing_that_skips_a_summary_or_has_no_episode() {
         let mut w = Windows::default();
         let k = key(1);
-        post(&mut w, 0, &[k.clone(), k.clone()], &[]);
+        legacy(&mut w, 0, &k, 1);
         let skip = Dedup {
             marks: Vec::new(),
             cleared: vec![Clearing {
@@ -1544,9 +1740,8 @@ mod tests {
     #[test]
     fn inconsistent_close_and_summary_counts_are_rejected() {
         let k = key(1);
-        let keys = [k.clone(), k.clone()];
         let mut w = Windows::default();
-        post(&mut w, 0, &keys, &[]);
+        legacy(&mut w, 0, &k, 1);
         let mut closing = w.decide(&[], std::slice::from_ref(&k), M);
         if let Some(h) = &mut closing.cleared[0].held {
             h.count += 1;
@@ -1562,7 +1757,7 @@ mod tests {
         );
 
         let mut w = Windows::default();
-        post(&mut w, 0, &keys, &[]);
+        legacy(&mut w, 0, &k, 1);
         let at = WINDOW + 1;
         let mut due = w.due(at);
         due[0].count += 1;

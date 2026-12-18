@@ -1022,8 +1022,29 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   among them warns as those rules say. A change or a delete, another
   writer or user, another architecture, or a path the match misses does
   not qualify and is judged by the other rules; by svchost as SYSTEM no
-  other rule counts it, so it warns. Warnings stored before keep their
-  decision.
+  other rule counts it, so it warns, but for the delete below. Warnings
+  stored before keep their decision.
+- **A system service deleting a rule only a package add made**
+  (kvakk#27): the same Teams update deletes the old version's rules,
+  each by `svchost.exe` as SYSTEM. A delete (2006, 2052) names no
+  program, only the rule, so the link to the package is the rule's ID,
+  from what kvakk stored before. Per host, kvakk reads every new rule
+  event it stores whose `RuleId` is present once and non-empty, from the
+  stored body whatever kind it was stored as: an add that meets the
+  package rule above marks the ID the package's, unless anything else
+  ever named it; any other add, and any change, of the ID marks it never
+  the package's, for good. A delete that would otherwise warn, whose
+  `ModifyingApplication` is exactly `C:\Windows\System32\svchost.exe` and
+  `ModifyingUser` exactly `S-1-5-18`, each present once, is counted when
+  its ID is the package's by the posts stored before it or by a package
+  add earlier in its own post, and no other add or change in its post,
+  before or after it, names that ID. The marking depends only on which
+  events were stored, not their order, so a late older add cannot restore
+  an ID a change took away. An add stored before kvakk#21 as a warning is
+  evidence too. A delete of an ID whose add kvakk never stored, or whose
+  add is later in the same post, warns; and evidence stored after a
+  delete does not reach back to it: a change that arrives later warns on
+  its own. Warnings stored before keep their decision.
 - **A 4719 only adding auditing** (kvakk#20): what an attacker does to
   audit policy is turn it off, so a change that only adds auditing makes
   the host more visible, and paging it would teach the owner to dismiss
@@ -1336,7 +1357,8 @@ rightly: it was built by a running sender within those two minutes.
   is above 0, where the current heartbeat before it also had one above 0,
   warns that the queue held posts at two current heartbeats running,
   with both counts, whether the queue grew, held or shrank; each such
-  heartbeat repeats it, counted by R5 as for every rule. Only a current
+  heartbeat repeats it, absorbed by its episode as for every state rule
+  (below). Only a current
   heartbeat with `queue` 0 ends it, whatever came before. A current
   heartbeat with `queue` 0 after one current heartbeat above 0 that
   carried no queue finding, with no queue warning owed (an episode open,
@@ -1375,13 +1397,22 @@ rightly: it was built by a running sender within those two minutes.
   hide `rejected`), but a `defender` object that does not conform is
   judged as a whole and yields only its content alert. Each heartbeat is
   judged once, at arrival, under the config kvakk had then. A rule that
-  keeps firing alerts once and is then counted (R5); a heartbeat that
-  becomes current state and shows the condition gone ends that count, so
-  a relapse alerts at once, and kvakk says the rule cleared, at the
-  priority of the "back" message, with any repeats the ending window
-  counted. The clearing is owed from the alert on, not from the window:
-  if the window ran out or was summarised first, the heartbeat that shows
-  the condition gone still reports the rule cleared, with no count. A
+  keeps firing alerts once; alerted from a heartbeat that became current,
+  it opens an episode, and until the episode ends, every repeat of it, and of
+  the same rule and resource from a heartbeat that did not become
+  current, is absorbed (kvakk#28): stored, neither alerted nor counted,
+  never summarised, the digest's current state carrying the condition.
+  A heartbeat that becomes current state and shows the condition gone
+  ends the episode, so a relapse alerts at once, and kvakk says the rule
+  cleared, at the priority of the "back" message. A sample that did not
+  become current, with no episode of its rule open, keeps its own R5
+  window as before, and never opens or ends an episode. Repeats counted
+  before kvakk#28 stay in their window: a clearing while it is open
+  reports them, and a window that ends first is summarised once, with no
+  window after it. The clearing is owed from the alert on, not from the
+  window: if the window ran out or was summarised first, the heartbeat
+  that shows the condition gone still reports the rule cleared, with no
+  count. A
   host removed from the config and enrolled again under the same name
   keeps what it was owed, so its first current heartbeat that shows a
   condition gone clears the old alert (a queue growth stored before
@@ -1400,8 +1431,8 @@ rightly: it was built by a running sender within those two minutes.
   critical alerts at critical, even while the warning alert's window is
   open. Each level pages once per episode: a current reading back at
   warning while the resource's critical alert is uncleared is held at
-  critical, counted in its window and never pages; R5's reminders after
-  a window that lapsed still apply, as for every rule. A current
+  critical, absorbed by that episode and never pages, and a level that
+  stays reached pages no reminder, as for every state rule. A current
   heartbeat whose conforming array lists the resource below
   `warn_percent` clears it, each alerted level reported cleared; one
   showing the pool `ONLINE` clears its health. A resource the array

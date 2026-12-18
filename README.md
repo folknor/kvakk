@@ -94,6 +94,8 @@ receiver: missing heartbeats, which alert.
   heartbeat counts in the digest. On a
   Linux host, when a ZFS pool is not `ONLINE` or a pool or filesystem
   fills past the `[storage]` thresholds, once per level, until it clears.
+  A state that stays the same pages once, when it begins, and again only
+  after it has cleared; in between the digest carries it.
 - **Dedup.** One alert per host, event ID and threat within a configured
   window (one hour by default). A storm becomes one alert plus a summary.
   Logons classified for notification are sent individually.

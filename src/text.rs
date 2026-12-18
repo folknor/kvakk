@@ -611,6 +611,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::BrowserUpdaterRule => "browser firewall rules rewritten by their updaters",
         Kind::AuditPolicyAdded => "audit policy additions",
         Kind::PackageRule => "app package firewall rules added by a system service",
+        Kind::PackageRuleDeleted => "app package firewall rules deleted by a system service",
         Kind::OfficeRule => "Office firewall rules written by its Integrator",
         Kind::StaffLogon => "staff logons and reconnects",
         Kind::KnownProcess => "known process starts",
@@ -660,6 +661,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::BrowserUpdaterRule => "browser firewall rule rewritten by its updater",
         Kind::AuditPolicyAdded => "audit policy addition",
         Kind::PackageRule => "app package firewall rule added by a system service",
+        Kind::PackageRuleDeleted => "app package firewall rule deleted by a system service",
         Kind::OfficeRule => "Office firewall rule written by its Integrator",
         Kind::StaffLogon => "staff logon or reconnect",
         Kind::KnownProcess => "known process start",
@@ -749,6 +751,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::BrowserUpdaterRule
         | Kind::AuditPolicyAdded
         | Kind::PackageRule
+        | Kind::PackageRuleDeleted
         | Kind::OfficeRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
@@ -1193,6 +1196,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::BrowserUpdaterRule
         | Kind::AuditPolicyAdded
         | Kind::PackageRule
+        | Kind::PackageRuleDeleted
         | Kind::OfficeRule
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag

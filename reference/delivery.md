@@ -229,6 +229,9 @@ is kept in three places, each with its own readers:
   append is still in flight. It checks frames as recovery does but not
   the stored decisions' consistency, which only startup checks. A
   failed run can leave a valid prefix of its output and exits nonzero.
+  A repeat of a state rule absorbed by its open episode
+  (`requirements.md`, point 5) renders no message here either: it is
+  kept only in its stored post.
 - The retained log above holds the last 7 days of messages, at most
   10,000, by default; anyone holding the ntfy token can read all of it
   with `since=all`. The phone's app keeps what it received for as long as

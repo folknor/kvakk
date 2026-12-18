@@ -242,6 +242,12 @@ enum Kind: u8, inventory KINDS {
     /// alerted. A delete by it still warns. Such warnings stored before
     /// keep their decision.
     OfficeRule = 43,
+    /// `svchost.exe` as SYSTEM deleting a rule whose ID only ever named a
+    /// [`Kind::PackageRule`] add, Teams removing the old version's rules on
+    /// an update (kvakk#27): counted, never alerted. Decided by the ledger
+    /// from the stored adds, since a delete names no program. Such warnings
+    /// stored before keep their decision.
+    PackageRuleDeleted = 44,
 }
 }
 
@@ -299,6 +305,7 @@ impl Kind {
             | Self::BrowserUpdaterRule
             | Self::AuditPolicyAdded
             | Self::PackageRule
+            | Self::PackageRuleDeleted
             | Self::OfficeRule
             | Self::ZfsRoutine
             | Self::SmartTest => Disposition::Count,

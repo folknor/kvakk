@@ -1271,6 +1271,45 @@ pub(crate) fn office_rule(operation: FirewallOperation, fields: Fields<'_>) -> b
     })
 }
 
+/// What one firewall rule event says about whether a rule ID is a
+/// [`PACKAGES`] package's own (kvakk#27). A delete names no program, so
+/// the ledger links it to the package by its `RuleId` alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleEvidence {
+    /// A [`package_rule`] add: the ID is the package's, unless something
+    /// else ever named it.
+    Package,
+    /// Any other add, and any change: the ID is never the package's again.
+    Taint,
+    /// A delete by `svchost.exe` as SYSTEM: counted when the ID is the
+    /// package's.
+    Delete,
+}
+
+/// A rule event's [`RuleEvidence`] and the `RuleId` it is about, which must
+/// be present once and non-empty. A delete by any other writer or user,
+/// a profile change, and an event without one `RuleId` give none.
+pub(crate) fn package_evidence(
+    operation: FirewallOperation,
+    fields: Fields<'_>,
+) -> Option<(&str, RuleEvidence)> {
+    let rule = fields.one("RuleId").ok().filter(|r| !r.is_empty())?;
+    let evidence = match operation {
+        FirewallOperation::Added if package_rule(operation, fields) => RuleEvidence::Package,
+        FirewallOperation::Added | FirewallOperation::Changed => RuleEvidence::Taint,
+        FirewallOperation::Deleted
+            if fields
+                .one("ModifyingApplication")
+                .is_ok_and(|a| a == SVCHOST)
+                && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID) =>
+        {
+            RuleEvidence::Delete
+        }
+        FirewallOperation::Deleted | FirewallOperation::Profile => return None,
+    };
+    Some((rule, evidence))
+}
+
 /// The operation reported by a recognised Windows Firewall event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FirewallOperation {

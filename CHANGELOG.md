@@ -159,6 +159,19 @@ All notable changes to kvakk are recorded here. The format follows
   its own root, as it does on every Office update, is counted in the
   digest instead of warning; a delete, another writer or a program
   outside that root is judged by the other rules. New stored kind 43.
+- svchost as SYSTEM deleting a firewall rule whose ID kvakk stored only
+  Teams package adds for, as Teams does to the old version's rules on
+  every update (kvakk#27), is counted in the digest instead of warning.
+  kvakk learns the IDs from every stored add and change, those stored
+  before kvakk#21 included; an ID anything else ever added or changed,
+  or that kvakk never saw added, still warns. New stored kind 44.
+- A state rule that stays the same pages once, when it begins (kvakk#28):
+  until a current heartbeat shows it cleared, its repeats, and those from
+  heartbeats that did not become current, are neither paged nor
+  summarised hourly, and the digest's current state carries it, so a
+  clearing reports no count of repeats. Repeats counted before the
+  upgrade are reported by a clearing while their window is open, or
+  summarised once when it ends, with no window after it.
 - The sender's queue warns only when two current heartbeats running both
   report posts in it, whether it grew, held or shrank, and the warning
   ends only when a current heartbeat reports it empty. A queue back at

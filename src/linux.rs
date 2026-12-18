@@ -104,10 +104,12 @@ fn zed(e: &Map<String, Value>, time: time::Ticks) -> Result<EventFacts, Problem>
     let guid = optional(e, "pool_guid")?;
     let vdev = optional(e, "vdev_path")?;
     let state = optional(e, "vdev_state")?;
-    // Duplicate when pool_guid, eid and time are equal.
+    // Duplicate when pool_guid, eid and time are equal; the GUID compared
+    // as a number where it reads as one (see `pool_guid`).
+    let guid = guid.map(pool_guid);
     let mut h = Sha256::new();
     h.update([2u8]);
-    put_optional(&mut h, guid);
+    put_optional(&mut h, guid.as_deref());
     h.update(eid.to_le_bytes());
     h.update(time.to_le_bytes());
     let kind = match class {
@@ -131,6 +133,25 @@ fn zed(e: &Map<String, Value>, time: time::Ticks) -> Result<EventFacts, Problem>
         provider: class.to_owned(),
         id: 0,
     })
+}
+
+/// A ZED event's `pool_guid` as its identity hashes it. A GUID in plain
+/// ASCII decimal (as `zpool list -Hp` prints it and reporters now send) or
+/// in `0x` hex of any case (as ZED exports it and older reporters sent)
+/// that fits 64 bits is spelled the way ZED spells it, `0x` and 16
+/// uppercase hex digits. Every stored ZED event was hashed from ZED's own
+/// spelling, so its identity is unchanged, and the same event posted in
+/// either spelling is one event. Any other string is hashed as given.
+fn pool_guid(s: &str) -> String {
+    let number = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            u64::from_str_radix(hex, 16).ok()
+        }
+        Some(_) => None,
+        None if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<u64>().ok(),
+        None => None,
+    };
+    number.map_or_else(|| s.to_owned(), |n| format!("0x{n:016X}"))
 }
 
 fn smartd(e: &Map<String, Value>, time: time::Ticks) -> Result<EventFacts, Problem> {
@@ -268,6 +289,52 @@ mod tests {
         assert_eq!(u1.identity, u2.identity);
         assert_eq!(u1.kind, Kind::LinuxUnrecognised);
         assert_ne!(u1.identity, a.identity);
+    }
+
+    #[test]
+    fn pool_guid_compared_as_a_number() {
+        // A real scrub_finish (ZFS 2.4.5): ZED exports the GUID as
+        // 0x%.16llX, zpool list -Hp prints it in decimal.
+        let scrub = |guid: &str| {
+            read(&format!(
+                r#"{{"source":"zed","time":"2026-12-18T11:57:37.4670561Z","eid":23,"class":"sysevent.fs.zfs.scrub_finish","pool":"Apps","pool_guid":"{guid}"}}"#
+            ))
+            .expect("conforms")
+        };
+        let hex = scrub("0xA7BE321F4F603BAF");
+        assert_eq!(hex.kind, Kind::ZfsRoutine);
+        assert_eq!(hex.threat.as_deref(), Some("pool Apps"));
+        // The identity a stored record made from ZED's spelling, hashed
+        // verbatim before GUIDs were compared as numbers.
+        let mut h = Sha256::new();
+        h.update([2u8]);
+        put_optional(&mut h, Some("0xA7BE321F4F603BAF"));
+        h.update(23u64.to_le_bytes());
+        let time = time::parse("2026-12-18T11:57:37.4670561Z").expect("time");
+        h.update(time.to_le_bytes());
+        let stored: [u8; 32] = h.finalize().into();
+        assert_eq!(hex.identity, stored);
+        for same in [
+            "12087153559966071727",
+            "0xa7be321f4f603baf",
+            "0Xa7be321f4f603baf",
+        ] {
+            assert_eq!(scrub(same).identity, stored, "{same}");
+        }
+        assert_eq!(pool_guid("0x1"), "0x0000000000000001");
+        // Not a 64-bit number: hashed as given.
+        for odd in [
+            "0x",
+            "0x1g",
+            "+1",
+            " 1",
+            "1_0",
+            "18446744073709551616",
+            "0x10000000000000000",
+        ] {
+            assert_eq!(pool_guid(odd), odd, "{odd}");
+        }
+        assert_ne!(scrub("0x1g").identity, scrub("0x1G").identity);
     }
 
     #[test]

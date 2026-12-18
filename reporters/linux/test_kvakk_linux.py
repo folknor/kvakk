@@ -128,7 +128,7 @@ ZED_ENV = {
     "ZEVENT_TIME_SECS": "1765400000",
     "ZEVENT_TIME_NSECS": "5",
     "ZEVENT_POOL": "tank",
-    "ZEVENT_POOL_GUID": "0x1234ABCD",
+    "ZEVENT_POOL_GUID": "0xA7BE321F4F603BAF",  # ZED's 0x%.16llX, from a real host
     "ZEVENT_VDEV_PATH": "/dev/disk/by-id/test-disk-1",
     "ZEVENT_VDEV_STATE_STR": "DEGRADED",
 }
@@ -232,8 +232,31 @@ class Events(unittest.TestCase):
         self.assertEqual(e, {
             "source": "zed", "time": "2025-12-10T20:53:20.000000005Z",
             "class": "resource.fs.zfs.statechange", "eid": 42, "pool": "tank",
-            "pool_guid": "0x1234ABCD", "vdev_path": "/dev/disk/by-id/test-disk-1",
+            "pool_guid": "12087153559966071727", "vdev_path": "/dev/disk/by-id/test-disk-1",
             "vdev_state": "DEGRADED",
+        })
+
+    def test_zed_pool_guid_decimal(self):
+        # zpool list -Hp prints this pool as 12087153559966071727 too.
+        self.assertEqual(kl.pool_guid("0xa7be321f4f603baf"), "12087153559966071727")
+        self.assertEqual(kl.pool_guid("0x0000000000000001"), "1")
+        with patch.object(kl, "warn") as warned:
+            for odd in ("0x", "0x1g", "123", "0x10000000000000000"):
+                self.assertEqual(kl.pool_guid(odd), odd, odd)
+            self.assertEqual(warned.call_count, 4)
+
+    def test_real_scrub_finish(self):
+        # A scrub_finish as ZED 2.4.5 exported it: no vdev fields.
+        e = kl.zed_event({
+            "ZEVENT_CLASS": "sysevent.fs.zfs.scrub_finish", "ZEVENT_EID": "23",
+            "ZEVENT_TIME_SECS": "1797595057", "ZEVENT_TIME_NSECS": "467056123",
+            "ZEVENT_POOL": "Apps", "ZEVENT_POOL_GUID": "0xA7BE321F4F603BAF",
+            "ZEVENT_POOL_STATE": "0", "ZEVENT_POOL_CONTEXT": "0",
+        })
+        self.assertEqual(e, {
+            "source": "zed", "time": "2026-12-18T11:57:37.467056123Z",
+            "class": "sysevent.fs.zfs.scrub_finish", "eid": 23, "pool": "Apps",
+            "pool_guid": "12087153559966071727",
         })
 
     def test_zed_classes_filtered(self):

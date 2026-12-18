@@ -1622,9 +1622,21 @@ event not conform.
 
 | `source` | Fields | Duplicate when equal | R5 threat |
 |---|---|---|---|
-| `zed` | `class` (`ZEVENT_CLASS`, required), `eid` (integer, required), `pool`, `pool_guid`, `vdev_path` and `vdev_state` (strings, where ZED gives them) | `pool_guid` (or its absence), `eid`, `time` | `class` and `vdev_path`, or `class` and `pool` without one |
+| `zed` | `class` (`ZEVENT_CLASS`, required), `eid` (integer, required), `pool`, `pool_guid`, `vdev_path` and `vdev_state` (strings, where ZED gives them; `pool_guid` see below) | `pool_guid` (or its absence, compared as a number, see below), `eid`, `time` | `class` and `vdev_path`, or `class` and `pool` without one |
 | `smartd` | `device` (`SMARTD_DEVICESTRING`, which keeps disks behind one controller apart, or `SMARTD_DEVICE` without it), `failtype` (`SMARTD_FAILTYPE`) and `message` (`SMARTD_MESSAGE`), all required strings | `device`, `failtype`, `message`, `time` | `device` and `failtype` |
 | anything else | none read | the whole entry, members in any order, numbers as kvakk's JSON parser reads them | the source |
+
+ZED exports the pool GUID in hex, `0x` and 16 uppercase digits
+(`ZEVENT_POOL_GUID=0xA7BE321F4F603BAF`), while `zpool list -Hp` prints
+the same number in decimal (`12087153559966071727`). The reporter sends
+`pool_guid` in plain decimal, the spelling of the heartbeat's pool
+`guid`, so one pool has one spelling; a value it cannot read as a 64-bit
+number it sends as ZED gave it. Older reporters sent ZED's hex. For the
+duplicate check kvakk reads a `pool_guid` of ASCII decimal digits, or
+`0x`/`0X` and hex digits, that fits 64 bits as a number, so the same
+event in either spelling is one event, and stored events, all hashed
+from ZED's spelling, keep their identity; any other string is compared
+as given.
 
 Duplicates are remembered for good, rebuilt from the store, as for
 Windows events, and kept apart from them. An unrecognised class or fail

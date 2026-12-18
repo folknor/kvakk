@@ -682,7 +682,23 @@ def zed_event(env):
         value = env.get(var, "")
         if value:
             e[field] = value
+    if "pool_guid" in e:
+        e["pool_guid"] = pool_guid(e["pool_guid"])
     return e
+
+
+def pool_guid(value):
+    """ZED's pool GUID (0x and 16 hex digits) in plain decimal, the spelling
+    zpool list -Hp gives the heartbeat's pools, so one pool has one spelling.
+    One that is not a 64-bit number goes as ZED gave it: the receiver hashes
+    it as given, so a replayed event stays one event."""
+    digits = value[2:] if value[:2] in ("0x", "0X") else None
+    if digits and all(c in "0123456789abcdefABCDEF" for c in digits):
+        number = int(digits, 16)
+        if number < 1 << 64:
+            return str(number)
+    warn(f"ZEVENT_POOL_GUID {value!r} not understood; sent as given")
+    return value
 
 
 def smartd_event(env):

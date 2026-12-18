@@ -21,7 +21,7 @@ Contract gap: the Linux reporter leaves `pools` out when `zpool` fails or times 
 
 ## HYGIENE-232 - The Linux hooks' daemon interfaces are unverified on a real host
 
-Verification: reporters/linux/kvakk_linux.py reads ZED's `ZEVENT_CLASS`, `ZEVENT_EID`, `ZEVENT_TIME_SECS`, `ZEVENT_TIME_NSECS`, `ZEVENT_POOL`, `ZEVENT_POOL_GUID`, `ZEVENT_VDEV_PATH`, `ZEVENT_VDEV_STATE_STR` and smartd's `SMARTD_DEVICESTRING`, `SMARTD_DEVICE`, `SMARTD_FAILTYPE`, `SMARTD_MESSAGE`, and parses `zpool list -Hp -o name,guid,health,capacity`. None of it was checked against installed zed or smartd (neither is on the build host). On a host with ZFS: capture a real zedlet environment for a statechange to ONLINE and to DEGRADED, a scrub_finish and an ereport, run `smartd -M test` with `-m <nomailer> -M exec`, and fix the hooks or the tests where they differ.
+Verification: checked on a ZFS 2.4.5 host (kvakk#30): `zpool list -Hp` output, a pool_import and scrub_finish in `zpool events -v`, and the smartd test message end to end. The GUID spelling difference (ZED hex, zpool decimal) is handled; the time and eid fields are decimal as read. Still unchecked: a zedlet environment for a vdev statechange (to DEGRADED and back to ONLINE) and for an ereport, i.e. `ZEVENT_VDEV_PATH` and `ZEVENT_VDEV_STATE_STR` as ZED fills them, and a heartbeat with a pool not ONLINE. Producing them means faulting a disk in a pool, e.g. a file-backed test pool.
 
 ## HYGIENE-282 - A pin that renames an enrolled host lets an old queued body be stored again
 

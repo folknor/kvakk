@@ -41,7 +41,15 @@ use crate::{
     time::Ticks,
 };
 
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
+
+/// The version before `check_streak`, still read; written back as
+/// [`VERSION`] by the save every start makes.
+const VERSION_NO_STREAK: u64 = 4;
+
+/// Login checks that must fail in a row before a failed check is held and
+/// counted.
+const CHECK_CONFIRM: u64 = 2;
 
 const TRUNCATED: &str = "...";
 
@@ -64,6 +72,11 @@ pub(crate) struct State {
     /// storing a heartbeat about ([`Tally`]).
     check_failures: Tally,
     send_failures: Tally,
+    /// Login checks failed in a row, up to [`CHECK_CONFIRM`]: below it a
+    /// failed check is not yet a failure ([`State::record_outcome`]).
+    /// Absent from version 4 files, which load as no streak.
+    #[serde(default)]
+    check_streak: u64,
     /// The head stays in the durable queue during SMTP. After a restart
     /// any unfinished attempt is eligible to retry.
     #[serde(skip)]
@@ -93,6 +106,7 @@ impl Default for State {
             fault: None,
             check_failures: Tally::default(),
             send_failures: Tally::default(),
+            check_streak: 0,
             head_in_flight: false,
             proved: None,
             receiver_send_open: false,
@@ -150,12 +164,13 @@ pub(crate) enum Fault {
 
 fn read_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     let version = u64::deserialize(d)?;
-    if version != VERSION {
+    if version != VERSION && version != VERSION_NO_STREAK {
         return Err(serde::de::Error::custom(format!(
             "unsupported watcher state version {version}, expected {VERSION}"
         )));
     }
-    Ok(version)
+    // Loaded is current: the next save writes this version.
+    Ok(VERSION)
 }
 
 /// A period without a healthy answer from the receiver.
@@ -357,13 +372,41 @@ impl State {
 
     /// Records a check's or a send's outcome. True if the state changed
     /// (the fault, or a failure counted), so the caller knows to save.
+    ///
+    /// A failed check is a failure only once the check fails twice running
+    /// (kvakk#29): one that passes on its retry, as at a boot whose network
+    /// was not up yet, is neither held nor counted. The streak is durable, so
+    /// a restart loop with a broken login still confirms it, and any success
+    /// ends it.
     pub(super) fn record_outcome(&mut self, op: Fault, ok: bool) -> bool {
-        if !ok {
-            let tally = match op {
-                Fault::Check => &mut self.check_failures,
-                Fault::Send => &mut self.send_failures,
-            };
-            tally.failed = tally.failed.saturating_add(1);
+        let streak = self.check_streak;
+        let confirmed = match (ok, op) {
+            (true, _) => {
+                self.check_streak = 0;
+                true
+            }
+            (false, Fault::Send) => {
+                self.send_failures.failed = self.send_failures.failed.saturating_add(1);
+                true
+            }
+            (false, Fault::Check) => {
+                self.check_streak = self.check_streak.saturating_add(1).min(CHECK_CONFIRM);
+                if self.check_streak < CHECK_CONFIRM {
+                    false
+                } else {
+                    // The confirming failure brings the one it confirms.
+                    let n = if streak < CHECK_CONFIRM {
+                        CHECK_CONFIRM
+                    } else {
+                        1
+                    };
+                    self.check_failures.failed = self.check_failures.failed.saturating_add(n);
+                    true
+                }
+            }
+        };
+        if !confirmed {
+            return true;
         }
         let next = match (ok, op, self.fault) {
             (true, Fault::Send, _) | (true, Fault::Check, Some(Fault::Check)) => None,
@@ -371,7 +414,7 @@ impl State {
             (false, Fault::Check, None) => Some(Fault::Check),
             (_, _, held) => held,
         };
-        let changed = !ok || next != self.fault;
+        let changed = !ok || next != self.fault || streak != self.check_streak;
         self.fault = next;
         if ok && self.proved != Some(Fault::Send) {
             self.proved = Some(op);
@@ -523,6 +566,9 @@ mod tests {
         assert!(!s.record_outcome(Fault::Check, true));
         // A passing check proves the login only.
         assert_eq!(s.mail_report(), Some(MailReport::CheckOk));
+        // One failed check is not yet a failure, but its streak is saved.
+        assert!(s.record_outcome(Fault::Check, false));
+        assert_eq!(s.fault(), None);
         assert!(s.record_outcome(Fault::Check, false));
         assert_eq!(s.fault(), Some(Fault::Check));
         assert_eq!(s.mail_report(), Some(MailReport::CheckFailed));
@@ -534,9 +580,13 @@ mod tests {
         assert_eq!(restored.mail_report(), Some(MailReport::SendFailed));
         assert!(s.record_outcome(Fault::Send, false));
         assert_eq!(s.fault(), Some(Fault::Send));
-        // A login that works says nothing about a refused send.
+        // A login that works says nothing about a refused send; only the
+        // ended check streak is saved.
+        assert!(s.record_outcome(Fault::Check, true));
+        assert_eq!(s.fault(), Some(Fault::Send));
         assert!(!s.record_outcome(Fault::Check, true));
         // Counted, so saved, though the fault held is unchanged.
+        assert!(s.record_outcome(Fault::Check, false));
         assert!(s.record_outcome(Fault::Check, false));
         assert_eq!(s.fault(), Some(Fault::Send));
         assert!(s.record_outcome(Fault::Send, true));
@@ -578,13 +628,25 @@ mod tests {
     fn a_failure_stays_reported_until_an_answer_covers_it() {
         let mut s = State::default();
         assert!(s.report().failed.is_empty());
+        // A failed check that passes on its retry is no failure at all.
+        assert!(s.record_outcome(Fault::Check, false));
+        assert_eq!(s.report().failed, []);
+        assert_eq!(s.report().mail, None);
+        assert!(s.record_outcome(Fault::Check, true));
+        assert_eq!(s.report().failed, []);
+        // A pass ended that streak: one more failure starts a new one.
         s.record_outcome(Fault::Check, false);
+        assert_eq!(s.report().failed, []);
+        s.record_outcome(Fault::Check, false);
+        assert_eq!(s.report().mail, Some(MailReport::CheckFailed));
+        assert_eq!(s.report().through, (2, 0));
         s.record_outcome(Fault::Check, true);
         // Cleared before any heartbeat: still owed to the receiver.
         let first = s.report();
         assert_eq!(first.mail, Some(MailReport::CheckOk));
         assert_eq!(first.failed, [MailReport::CheckFailed]);
         // Failures recorded while that heartbeat is in flight.
+        s.record_outcome(Fault::Check, false);
         s.record_outcome(Fault::Check, false);
         s.record_outcome(Fault::Send, false);
         assert!(s.acknowledge(&first));
@@ -644,6 +706,36 @@ mod tests {
     }
 
     #[test]
+    fn a_check_streak_survives_a_restart_and_a_pass_saved_ends_it() {
+        let root = root("watcher-streak");
+        let file = root.file(DataFile::WatcherState);
+        let temp = root.file(DataFile::WatcherTemp);
+        let mut s = State::default();
+        assert!(s.record_outcome(Fault::Check, false));
+        s.save_to(&temp, &file).expect("save");
+        // A restart loop with a broken login still confirms it.
+        let mut loaded = State::load_from(&file).expect("load");
+        assert!(loaded.record_outcome(Fault::Check, false));
+        assert_eq!(loaded.fault(), Some(Fault::Check));
+        // A pass changes only the streak, and asks to be saved, so a later
+        // lone failure after a restart is not paired with the old one.
+        let mut s = State::default();
+        s.record_outcome(Fault::Check, false);
+        assert!(s.record_outcome(Fault::Check, true));
+        s.save_to(&temp, &file).expect("save");
+        let mut loaded = State::load_from(&file).expect("load");
+        loaded.record_outcome(Fault::Check, false);
+        assert_eq!(loaded.fault(), None);
+        assert!(loaded.report().failed.is_empty());
+        // A send success ends a streak too.
+        let mut s = State::default();
+        s.record_outcome(Fault::Check, false);
+        assert!(s.record_outcome(Fault::Send, true));
+        s.record_outcome(Fault::Check, false);
+        assert_eq!(s.fault(), None);
+    }
+
+    #[test]
     fn state_requires_its_version_and_rejects_unknown_fields() {
         let state = concat!(
             r#"{"version":4,"incident":null,"outbox":[],"dropped":0,"fault":null,"#,
@@ -660,7 +752,16 @@ mod tests {
                 .map(|s| s.fault()),
             Some(Some(Fault::Send))
         );
+        let current = state.replace(r#""version":4"#, r#""version":5,"check_streak":1"#);
+        assert_eq!(
+            serde_json::from_str::<State>(&current).ok(),
+            Some(State {
+                check_streak: 1,
+                ..State::default()
+            })
+        );
         for invalid in [
+            state.replace(r#""version":4"#, r#""version":6"#),
             state.replace(r#""version":4,"#, ""),
             state.replace(r#""version":4"#, r#""version":3"#),
             state.replace(r#""incident":null,"#, ""),

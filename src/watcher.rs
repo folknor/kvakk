@@ -991,25 +991,44 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn a_check_failing_between_heartbeats_is_reported_until_stored() {
-            // The first probe goes unanswered, so only the third is stored.
+        async fn a_check_passing_on_its_retry_is_never_reported() {
+            // A boot whose network is not up yet (kvakk#29).
             let mut r = rig(
-                "watch-check-between",
+                "watch-check-retry",
                 vec![failed(), failed()],
                 vec![],
                 vec![err(), Ok(())],
             );
             r.run(391).await;
             assert_eq!(r.checks(), [0, 30]);
+            assert!(r.probes().iter().all(|(_, failing)| !*failing));
+            assert!(held(&r.probe.failed).iter().all(Vec::is_empty));
+            assert_eq!(saved(&r.watch.root).fault(), None);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_check_failing_between_heartbeats_is_reported_until_stored() {
+            // The first three probes go unanswered, so only the fourth is
+            // stored. The second check, after the probe at 30, confirms the
+            // failure.
+            let mut r = rig(
+                "watch-check-between",
+                vec![failed(), failed(), failed()],
+                vec![],
+                vec![err(), err(), Ok(())],
+            );
+            r.run(391).await;
+            assert_eq!(r.checks(), [0, 30, 90]);
             let times: Vec<u64> = r.probes().iter().map(|(t, _)| *t).collect();
-            assert_eq!(times[..4], [0, 30, 60, 180]);
+            assert_eq!(times[..5], [0, 30, 60, 90, 210]);
             let failed = held(&r.probe.failed).clone();
-            // Built before the check failed; then owed through every
-            // unanswered heartbeat, and the answered one, never after.
-            assert!(failed[0].is_empty());
-            assert_eq!(failed[1], [contract::Mail::CheckFailed]);
+            // Built before the check failure was confirmed; then owed
+            // through every unanswered heartbeat, and the answered one,
+            // never after.
+            assert!(failed[..2].iter().all(Vec::is_empty));
             assert_eq!(failed[2], [contract::Mail::CheckFailed]);
-            assert!(failed[3..].iter().all(Vec::is_empty));
+            assert_eq!(failed[3], [contract::Mail::CheckFailed]);
+            assert!(failed[4..].iter().all(Vec::is_empty));
             assert!(saved(&r.watch.root).report().failed.is_empty());
         }
 

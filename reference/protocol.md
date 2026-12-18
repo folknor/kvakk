@@ -1564,7 +1564,11 @@ Every send and every login check uses a fresh SMTP connection, so its
 success proves the login as it stands. The watcher checks the login
 (connect, TLS, authenticate, NOOP, no mail) at start and then daily while
 no mail is owed; owed mail goes first and, sent, counts as the check. A
-failed send or a failed check makes the mail path failing, held in the
+failed check counts only once it fails twice running: one that passes on
+its retry, as at a boot before the network is up, is neither held nor
+reported, and the run of failures is kept in the watcher's state, so a
+watcher restarting between them still counts both. A failed send, or a
+check failed twice running, makes the mail path failing, held in the
 watcher's state across restarts, and every heartbeat then carries
 `mail` `check-failed` or `send-failed`, by the failure held. A failed check is retried on the same 30 seconds to 30
 minutes backoff, on its own schedule, so it never delays owed mail. A

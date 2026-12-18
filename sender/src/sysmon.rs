@@ -140,7 +140,9 @@ impl Activity {
             self.processes.remove(guid);
         }
         let window = self.window_ms();
-        let settings = self.settings;
+        let (n_files, n_notes) = (self.settings.files, self.settings.notes);
+        let target = p.first("TargetFilename").unwrap_or_default();
+        let excluded = self.excluded(p.one("Image"), p.one("TargetFilename"));
         let fresh = !self.processes.contains_key(guid);
         let proc = self.processes.entry(guid.to_owned()).or_default();
         // Within the tolerance of its own latest: counted at that latest.
@@ -157,18 +159,42 @@ impl Activity {
             time: &utc,
         };
         let mut reports = Vec::new();
-        if let Some(r) = proc.file(e, t, settings.files, window) {
+        // An excluded file still moves the clock and its process's time
+        // above; it only stays out of the files burst.
+        if !excluded && let Some(r) = proc.file(e, t, n_files, window) {
             reports.push(reported("files", r));
         }
-        let target = p.first("TargetFilename").unwrap_or_default();
         if final_name(Some(target)) == "readme.md" {
-            let dir = ascii_lower(target.rfind('\\').map_or("", |i| &target[..i]));
-            if let Some(r) = proc.note(dir, (e, t), settings.notes, window) {
+            let dir = ascii_lower(folder(target));
+            if let Some(r) = proc.note(dir, (e, t), n_notes, window) {
                 reports.push(reported("notes", r));
             }
         }
         reports.iter().map(|r| report(p, self, r)).collect()
     }
+
+    /// Whether a file of `image` at `target` is excluded from files bursts
+    /// (kvakk#31): each field present exactly once, an exclusion's image and
+    /// folder, ASCII case-insensitively, with a nonempty name after the
+    /// folder.
+    fn excluded(&self, image: Option<&str>, target: Option<&str>) -> bool {
+        let (Some(image), Some(target)) = (image.filter(|i| !i.is_empty()), target) else {
+            return false;
+        };
+        let Some(i) = target.rfind('\\').filter(|&i| i + 1 < target.len()) else {
+            return false;
+        };
+        let dir = &target[..i];
+        self.settings
+            .exclude
+            .iter()
+            .any(|x| x.image.eq_ignore_ascii_case(image) && x.folder.eq_ignore_ascii_case(dir))
+    }
+}
+
+/// `path` up to its last `\`, or `""` without one.
+fn folder(path: &str) -> &str {
+    path.rfind('\\').map_or("", |i| &path[..i])
 }
 
 /// How many of `times`, oldest first, to drop from the front: those at or

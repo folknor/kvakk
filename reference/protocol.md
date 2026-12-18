@@ -631,14 +631,39 @@ over a sliding window (kvakk#26). A count over a process's whole life
 paged on every service that writes steadily, once Sysmon logs every file
 creation; a window tells a burst of thousands in minutes from weeks of
 steady writing. The settings are the sender's config (`file_activity`,
-each optional, a whole JSON number; present but null, of another type or
-out of range fails the config):
+each optional, the numbers whole JSON numbers; present but null, of
+another type or out of range fails the config):
 
 | Setting | Default | Range | Meaning |
 |---|---|---|---|
 | `files` | 500 | 1 to 100000 | files that open a burst |
 | `notes` | 20 | 1 to 10000 | distinct README.md folders that open a notes burst |
 | `minutes` | 10 | 1 to 1440 | the window |
+| `exclude` | none | an array | files kept out of files bursts (below) |
+
+**Exclusions.** An application may churn its own temporary files at
+rates that open a burst every day (kvakk#31): clients writing scratch
+files over SMB, which Sysmon has been seen to log with `Image` `System`;
+the rule matches the attribution Sysmon writes, whatever it is. Each
+`exclude` entry is an object with `image` and `folder`, both nonempty
+strings, `folder` not ending in `\`, other keys ignored; any other entry
+or a value that is not an array fails the config. A counted record is
+excluded when it has exactly one `Image` and exactly one
+`TargetFilename`, its `Image` equals an entry's `image`, and its
+`TargetFilename` up to its last `\` equals that entry's `folder`, both
+ASCII case-insensitively, with a nonempty name after that `\`. A
+subfolder is not the folder. An excluded record still moves the
+watermark, can still be a clock discontinuity, still sets its process's
+effective time and can still expire processes, as below, so it can end
+a burst the way any record's clock does; it never enters the files rule
+itself: it adds no file to the window and adds nothing to an open
+burst. The notes rule reads it as any record, and the selection of
+Sysmon 11 events above is unaffected. The settings keep the list ASCII
+lowercased, sorted by `image` then `folder` by their UTF-8 bytes, and
+deduplicated, and leave it out when empty; a list absent from saved
+settings is empty. The files rule cannot see an attacker's files among
+an excluded image's in that folder: name only a folder whose contents the
+owner has judged worthless.
 
 **Times.** A record's time `t` is its `UtcTime` (Sysmon's `2025-01-01
 20:14:03.123`), else its `System/TimeCreated/@SystemTime`, in milliseconds
@@ -655,7 +680,7 @@ process's latest `e` where `t` is earlier: a record up to `T` early counts
 at that latest. So "within M minutes" below is on effective times, which
 can make a burst up to `T` denser than the files' own times.
 
-**Files.** A burst opens at a record at which the process's last `files`
+**Files.** Over the records no exclusion matches, a burst opens at a record at which the process's last `files`
 files, this one included, lie within the window: the earliest of them at an
 `e` less than `minutes` before this record's. The sender reports it, with `count`
 the threshold. While a burst is open every file of the process counts on
@@ -703,7 +728,8 @@ the read's checks hold; a read whose checks fail contributes nothing to
 it. A gap (see "Collection gaps"), or a channel read that fails, starts
 the detector afresh, saved at once, as does a change of its settings:
 activity kept under other settings is dropped when a capture starts.
-Activity a sender cannot read as that shape, a negative count or
+A sender before kvakk#31 ignores `exclude` in saved settings and carries
+on with the window as kept, counting every file from then on. Activity a sender cannot read as that shape, a negative count or
 processes with no watermark among them, is dropped too. `ProcessGuid`
 keys and folders are compared byte for byte. Every rule above
 reads only the stream of counted records, so how reads are sliced into

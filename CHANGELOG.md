@@ -108,6 +108,16 @@ All notable changes to kvakk are recorded here. The format follows
   older senders. The detector's state is the new `activity` in
   `state.json`; a cutover between the old and new senders, either way,
   starts it afresh and keeps the anchors and the queue.
+- An application's own scratch-file churn no longer pages as mass file
+  activity (kvakk#31). kvakk-sender 3.7.0 (PowerShell) and 4.2.0
+  (compiled) take `file_activity.exclude`, a list of `{"image",
+  "folder"}`: a file that image creates directly in that folder counts
+  toward no files burst, while it still moves the detector's clock and
+  README.md there still counts as a note. Where Sysmon logs a scratch
+  folder's SMB writes with Image `System`, it is excluded as
+  `{"image": "System", "folder": "C:\\App\\Scratch"}`; System's writes
+  anywhere else still count. A change to the list starts the detector
+  afresh.
 - One request per connection: every answer but a WebSocket upgrade closes
   its connection. An idle kept-alive proxy connection no longer ends as a
   header timeout every minute, so a header timeout in the log now means

@@ -30,7 +30,10 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   starting more work; reads, lock waits and requests
                   already under way can overrun it. file_activity (optional,
                   each a whole number: files 1 to 100000, notes 1 to 10000,
-                  minutes 1 to 1440) sets the file activity reports
+                  minutes 1 to 1440) sets the file activity reports; its
+                  exclude, [{"image": "System", "folder": "C:\\App\\Scratch"}],
+                  keeps files an image creates directly in a folder out of
+                  files bursts (kvakk#31).
                  With "tailnet": true it posts to kvakk's tailnet listener
                   instead (below); "host" may then be left out
   token          bearer token; none = queue only. Never read on the tailnet
@@ -98,7 +101,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.6.0'
+$ReporterVersion = '3.7.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -422,6 +425,18 @@ function Get-FirstField([object[]]$fields, [string]$name) {
     $null
 }
 
+# The value of the field $name when it occurs exactly once, else $null.
+function Get-OneField([object[]]$fields, [string]$name) {
+    $found = $false; $v = $null
+    foreach ($f in $fields) {
+        if ([string]::Equals($f[0], $name, [StringComparison]::Ordinal)) {
+            if ($found) { return $null }
+            $found = $true; $v = $f[1]
+        }
+    }
+    $v
+}
+
 # Final path component (after the last \ or /), ASCII-lowercased; '' for $null.
 function Get-FinalName([string]$path) {
     if ($null -eq $path) { return '' }
@@ -594,8 +609,80 @@ function New-FileReport([string]$reason, [string]$guid, [object[]]$fields, [long
 # open burst, its README.md folders as [folder, effective, real] by latest
 # write (at most the notes threshold) and an open notes burst.
 function New-Activity([Collections.IDictionary]$settings) {
-    [ordered]@{ version = 1; settings = [ordered]@{ files = [long]$settings['files']; notes = [long]$settings['notes']; minutes = [long]$settings['minutes'] }
-        watermark = $null; processes = (New-ProcessMap) }
+    $s = [ordered]@{ files = [long]$settings['files']; notes = [long]$settings['notes']; minutes = [long]$settings['minutes'] }
+    # The exclusions (kvakk#31) are left out when there are none, as the
+    # compiled sender leaves them out.
+    $x = @(Get-Exclusions $settings)
+    if ($x.Count) { $s['exclude'] = $x }
+    [ordered]@{ version = 1; settings = $s; watermark = $null; processes = (New-ProcessMap) }
+}
+
+# The settings' exclusions, each an ordered image and folder, both
+# lowercased; none when absent.
+function Get-Exclusions([Collections.IDictionary]$settings) {
+    if (-not $settings.Contains('exclude') -or $null -eq $settings['exclude']) { return }
+    foreach ($x in @($settings['exclude'])) { [ordered]@{ image = [string]$x['image']; folder = [string]$x['folder'] } }
+}
+
+# Exclusions (kvakk#31) from config.json or state.json: each an object with
+# a nonempty string image and folder, the folder not ending in a backslash.
+# Canonical: ASCII lowercased, sorted ordinally by image then folder, and
+# deduplicated, as the compiled sender keeps them. $null if malformed.
+function ConvertTo-Exclusions($v) {
+    if ($null -eq $v -or $v -is [string] -or $v -is [Collections.IDictionary] -or -not ($v -is [Collections.IEnumerable])) { return $null }
+    $list = [Collections.Generic.List[object]]::new()
+    foreach ($x in $v) {
+        if (-not ($x -is [Collections.IDictionary])) { return $null }
+        $image = $x['image']; $folder = $x['folder']
+        if (-not ($image -is [string]) -or -not ($folder -is [string]) -or -not $image -or -not $folder -or $folder.EndsWith('\')) { return $null }
+        $list.Add([ordered]@{ image = (ConvertTo-AsciiLower $image); folder = (ConvertTo-AsciiLower $folder) })
+    }
+    $list.Sort([Comparison[object]] {
+            param($a, $b)
+            $c = Compare-Utf8 $a['image'] $b['image']
+            if ($c) { $c } else { Compare-Utf8 $a['folder'] $b['folder'] }
+        })
+    $out = [Collections.Generic.List[object]]::new()
+    foreach ($x in $list) {
+        $last = if ($out.Count) { $out[$out.Count - 1] } else { $null }
+        if (-not $last -or -not [string]::Equals($last['image'], $x['image'], [StringComparison]::Ordinal) -or -not [string]::Equals($last['folder'], $x['folder'], [StringComparison]::Ordinal)) { $out.Add($x) }
+    }
+    , $out.ToArray()
+}
+
+# Two strings compared by their UTF-8 bytes, the compiled sender's order;
+# UTF-16 ordinal order differs past U+FFFF.
+function Compare-Utf8([string]$a, [string]$b) {
+    $x = [Text.Encoding]::UTF8.GetBytes($a); $y = [Text.Encoding]::UTF8.GetBytes($b)
+    $n = [math]::Min($x.Length, $y.Length)
+    for ($i = 0; $i -lt $n; $i++) { if ($x[$i] -ne $y[$i]) { return [int]$x[$i] - [int]$y[$i] } }
+    $x.Length - $y.Length
+}
+
+# Whether two settings are the same: the three numbers and the exclusions.
+function Test-SameSettings([Collections.IDictionary]$a, [Collections.IDictionary]$b) {
+    foreach ($k in 'files', 'notes', 'minutes') { if ($a[$k] -ne $b[$k]) { return $false } }
+    $x = @(Get-Exclusions $a); $y = @(Get-Exclusions $b)
+    if ($x.Count -ne $y.Count) { return $false }
+    for ($i = 0; $i -lt $x.Count; $i++) {
+        foreach ($k in 'image', 'folder') { if (-not [string]::Equals($x[$i][$k], $y[$i][$k], [StringComparison]::Ordinal)) { return $false } }
+    }
+    $true
+}
+
+# Whether a file of $image at $target is excluded from files bursts
+# (kvakk#31): an exclusion's image and folder, ASCII case-insensitively,
+# with a nonempty name after the folder.
+function Test-Excluded([Collections.IDictionary]$settings, [string]$image, [string]$target) {
+    if (-not $image) { return $false }
+    $i = $target.LastIndexOf('\')
+    if ($i -lt 0 -or $i + 1 -ge $target.Length) { return $false }
+    $dir = ConvertTo-AsciiLower $target.Substring(0, $i)
+    $img = ConvertTo-AsciiLower $image
+    foreach ($x in @(Get-Exclusions $settings)) {
+        if ([string]::Equals($x['image'], $img, [StringComparison]::Ordinal) -and [string]::Equals($x['folder'], $dir, [StringComparison]::Ordinal)) { return $true }
+    }
+    $false
 }
 
 # Activity as read from JSON, in that shape with lists to grow, or $null if
@@ -606,6 +693,14 @@ function ConvertFrom-Activity($a) {
         $s = $a['settings']
         if (-not ($s -is [Collections.IDictionary])) { return $null }
         foreach ($k in 'files', 'notes', 'minutes') { if (-not (Test-Whole $s[$k])) { return $null } }
+        # Exclusions are read as written, each an image and a folder string,
+        # as the compiled sender reads them; the comparison with the config
+        # decides whether they still hold.
+        if ($s.Contains('exclude')) {
+            $ex = $s['exclude']
+            if ($null -eq $ex -or $ex -is [string] -or $ex -is [Collections.IDictionary] -or -not ($ex -is [Collections.IEnumerable])) { return $null }
+            foreach ($x in $ex) { if (-not ($x -is [Collections.IDictionary]) -or -not ($x['image'] -is [string]) -or -not ($x['folder'] -is [string])) { return $null } }
+        }
         $out = New-Activity $s
         $w = $a['watermark']
         if ($null -ne $w) { if (-not (Test-Whole $w)) { return $null }; $out['watermark'] = [long]$w }
@@ -689,32 +784,37 @@ function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [lon
     $stale = Get-Excess $p['notes'] 1 $cut ([long]::MaxValue)
     if ($stale -gt 0) { $p['notes'].RemoveRange(0, [int]$stale) }
 
-    # Files: a whole window with no record at which the window held ends the
-    # burst, before this record counts.
-    if ($p['burst'] -and $e - $p['burst']['last_hit'] -ge $window) { $p['burst'] = $null }
-    $files = $p['files']
-    $files.Add([long[]]@($e, $t))
-    $n = [long]$settings['files']
-    $drop = Get-Excess $files 0 $cut $n
-    if ($drop -gt 0) { $files.RemoveRange(0, [int]$drop) }
-    $holds = $files.Count -eq $n
-    if (-not $p['burst']) {
-        if ($holds) {
-            $first = ($files | ForEach-Object { $_[1] } | Measure-Object -Minimum).Minimum
-            $p['burst'] = [ordered]@{ count = $n; first = [long]$first; last_hit = $e }
-            $reports += New-FileReport 'files' $guid $fields $n $record $first $utc $settings
-        }
-    } else {
-        $b = $p['burst']
-        if ($holds) { $b['last_hit'] = $e }
-        if ($b['count'] -lt $CountMax) {
-            $b['count'] = [long]$b['count'] + 1
-            if (Test-Escalation $b['count'] $n) { $reports += New-FileReport 'files' $guid $fields $b['count'] $record $b['first'] $utc $settings }
+    # Files. An excluded file (kvakk#31) has moved the clock and its
+    # process's time above; it only stays out of the files burst.
+    $tf = [string](Get-FirstField $fields 'TargetFilename')
+    $excluded = Test-Excluded $settings ([string](Get-OneField $fields 'Image')) ([string](Get-OneField $fields 'TargetFilename'))
+    if (-not $excluded) {
+        # A whole window with no record at which the window held ends the
+        # burst, before this record counts.
+        if ($p['burst'] -and $e - $p['burst']['last_hit'] -ge $window) { $p['burst'] = $null }
+        $files = $p['files']
+        $files.Add([long[]]@($e, $t))
+        $n = [long]$settings['files']
+        $drop = Get-Excess $files 0 $cut $n
+        if ($drop -gt 0) { $files.RemoveRange(0, [int]$drop) }
+        $holds = $files.Count -eq $n
+        if (-not $p['burst']) {
+            if ($holds) {
+                $first = ($files | ForEach-Object { $_[1] } | Measure-Object -Minimum).Minimum
+                $p['burst'] = [ordered]@{ count = $n; first = [long]$first; last_hit = $e }
+                $reports += New-FileReport 'files' $guid $fields $n $record $first $utc $settings
+            }
+        } else {
+            $b = $p['burst']
+            if ($holds) { $b['last_hit'] = $e }
+            if ($b['count'] -lt $CountMax) {
+                $b['count'] = [long]$b['count'] + 1
+                if (Test-Escalation $b['count'] $n) { $reports += New-FileReport 'files' $guid $fields $b['count'] $record $b['first'] $utc $settings }
+            }
         }
     }
 
     # Notes: distinct folders a README.md was written into, within the window.
-    $tf = [string](Get-FirstField $fields 'TargetFilename')
     if ((Get-FinalName $tf) -ceq 'readme.md') {
         if ($p['notes_burst'] -and $e - $p['notes_burst']['last_hit'] -ge $window) { $p['notes_burst'] = $null }
         $i = $tf.LastIndexOf('\')
@@ -894,7 +994,7 @@ function Clear-Count { if ($script:ActivityState) { $script:ActivityState = New-
 # under the configured settings, else a fresh one.
 function Get-ActivityCopy {
     $a = $script:ActivityState
-    $same = $a -and @('files', 'notes', 'minutes' | Where-Object { $a['settings'][$_] -ne $script:FileActivity[$_] }).Count -eq 0
+    $same = $a -and (Test-SameSettings $a['settings'] $script:FileActivity)
     if (-not $same) { return New-Activity $script:FileActivity }
     ConvertFrom-Activity (Read-JsonText ($a | ConvertTo-Json -Depth 12 -Compress))
 }
@@ -1006,7 +1106,7 @@ function Invoke-Capture([int]$waitSec) {
         # Activity kept under other settings is dropped now, so the next save
         # of any channel removes it and settings changed back cannot revive it.
         $a = $script:ActivityState
-        if ($a -and @('files', 'notes', 'minutes' | Where-Object { $a['settings'][$_] -ne $script:FileActivity[$_] }).Count) { $script:ActivityState = $null }
+        if ($a -and -not (Test-SameSettings $a['settings'] $script:FileActivity)) { $script:ActivityState = $null }
         foreach ($ch in $script:Cfg.channels.Keys) {
             if ($Clock.Elapsed -gt $RunBudget) { Write-SenderLog 'run budget spent; capture continues next run'; break }
             try {
@@ -1228,6 +1328,11 @@ try {
             $v = $fa[$name]
             if (-not (Test-Whole $v) -or $v -lt 1 -or $v -gt $max) { throw "file_activity $name must be a whole number from 1 to $max" }
             $script:FileActivity[$name] = [long]$v
+        }
+        if ($fa.Contains('exclude')) {
+            $ex = ConvertTo-Exclusions $fa['exclude']
+            if ($null -eq $ex) { throw 'file_activity exclude must be an array of objects with a nonempty image and a nonempty folder not ending in a backslash' }
+            if ($ex.Count) { $script:FileActivity['exclude'] = $ex }
         }
     }
     # CreateDirectory succeeds if the folder exists (parallel runs may create

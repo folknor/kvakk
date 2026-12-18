@@ -57,7 +57,7 @@ SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.6.0"
+PS_VERSION = "3.7.0"
 EXE = "--exe" in sys.argv[1:]
 SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
 
@@ -778,6 +778,123 @@ class Sysmon(Base):
             reports = [dict(e["fields"]) for e in self.rx.events() if e["channel"] == "kvakk-sender"]
             self.assertEqual([(r["count"], r["first"], r["record"]) for r in reports],
                              [("3", "2025-01-01T00:00:00.000Z", "4")], first_cmd[0])
+            self.tearDown()
+            self.setUp()
+
+    # kvakk#31: an application's scratch folder written over SMB.
+
+    def test_an_excluded_folder_counts_toward_no_files_burst(self):
+        self.config(file_activity={"files": 2, "notes": 2, "minutes": 10,
+                                   "exclude": [{"image": "System", "folder": "C:\\App\\Scratch"},
+                                               {"image": "system", "folder": "c:\\app\\scratch"}]})
+        g = "4" * 8 + "-1111-2222-3333-444444444444"
+        scratch = [self.file(r, g, r, f"C:\\APP\\scratch\\u{r}.tdb", image="SYSTEM") for r in range(2, 12)]
+        # A subfolder is not excluded. A README.md in the folder counts as
+        # a note though not as a file.
+        other = [self.file(12, g, 20, "C:\\App\\Scratch\\sub\\x.tdb", image="System"),
+                 self.file(13, g, 21, "C:\\App\\Scratch\\README.md", image="System"),
+                 self.file(14, g, 22, "C:\\d\\README.md", image="System")]
+        self.assertEqual(self.capture([scratch + other]),
+                         [("files", 2, "4", "2025-01-01T00:00:20.000Z", 14),
+                          ("notes", 2, "4", "2025-01-01T00:00:21.000Z", 14)])
+        activity = self.read_state()["activity"]
+        self.assertEqual(activity["settings"]["exclude"], [{"image": "system", "folder": "c:\\app\\scratch"}])
+        self.assertEqual(len(activity["processes"]["{%s}" % g]["files"]), 2)
+
+    def test_another_image_in_an_excluded_folder_still_counts(self):
+        self.config(file_activity={"files": 2, "exclude": [{"image": "System", "folder": "C:\\s"}]})
+        g = "7" * 8 + "-1111-2222-3333-444444444444"
+        recs = [self.file(2, g, 0, "C:\\s\\a.tdb"), self.file(3, g, 1, "C:\\s\\b.tdb")]
+        self.assertEqual(self.capture([recs]), [("files", 2, "7", "2025-01-01T00:00:00.000Z", 3)])
+
+    def test_an_excluded_file_still_moves_the_clock(self):
+        # The excluded file at 200 s puts the watermark past the tolerance,
+        # so the counted one at 100 s is a clock discontinuity and the
+        # earlier files are forgotten: no burst.
+        self.config(file_activity={"files": 3, "exclude": [{"image": "System", "folder": "C:\\s"}]})
+        g = "5" * 8 + "-1111-2222-3333-444444444444"
+        recs = [self.file(2, g, 0), self.file(3, g, 1), self.file(4, g, 200, "C:\\s\\x.tdb", image="System"),
+                self.file(5, g, 100)]
+        self.assertEqual(self.capture([recs]), [])
+        st = self.read_state()
+        self.assertEqual(st["anchors"][SYSMON]["record"], 5)
+        activity = st["activity"]
+        self.assertEqual(activity["watermark"], 1735689600000 + 100_000)
+        self.assertEqual(activity["processes"]["{%s}" % g]["files"], [[1735689600000 + 100_000] * 2])
+
+    def test_a_repeated_field_grants_no_exclusion(self):
+        self.config(file_activity={"files": 2, "exclude": [{"image": "System", "folder": "C:\\s"}]})
+        g = "8" * 8 + "-1111-2222-3333-444444444444"
+        two_targets = event(SYSMON, 2, 11, [("ProcessGuid", "{%s}" % g), ("Image", "System"),
+                                            ("UtcTime", "2025-01-01 00:00:00.000"),
+                                            ("TargetFilename", "C:\\s\\a.tdb"), ("TargetFilename", "C:\\d\\a.txt")])
+        two_images = event(SYSMON, 3, 11, [("ProcessGuid", "{%s}" % g), ("Image", "System"), ("Image", "C:\\x\\w.exe"),
+                                           ("UtcTime", "2025-01-01 00:00:01.000"),
+                                           ("TargetFilename", "C:\\s\\b.tdb")])
+        self.assertEqual(self.capture([[two_targets, two_images]]),
+                         [("files", 2, "8", "2025-01-01T00:00:00.000Z", 3)])
+
+    def test_changed_exclusions_start_the_detector_afresh(self):
+        g = "6" * 8 + "-1111-2222-3333-444444444444"
+        self.config(file_activity={"files": 3})
+        self.assertEqual(self.capture([[self.file(2, g, 0), self.file(3, g, 1)]]), [])
+        self.config(file_activity={"files": 3, "exclude": [{"image": "System", "folder": "C:\\s"}]})
+        self.records(SYSMON, [event(SYSMON, 1, 5), self.file(2, g, 0), self.file(3, g, 1), self.file(4, g, 2)])
+        self.run_sender("events")
+        self.assertEqual([e for e in self.rx.events() if e["channel"] == "kvakk-sender"], [])
+        st = self.read_state()
+        self.assertEqual(st["anchors"][SYSMON]["record"], 4)
+        self.assertEqual(st["activity"]["settings"]["exclude"], [{"image": "system", "folder": "c:\\s"}])
+        self.assertEqual(len(st["activity"]["processes"]["{%s}" % g]["files"]), 1)
+
+    def test_an_empty_exclusion_list_is_no_list(self):
+        g = "9" * 8 + "-1111-2222-3333-444444444444"
+        self.config(file_activity={"files": 3})
+        self.assertEqual(self.capture([[self.file(2, g, 0), self.file(3, g, 1)]]), [])
+        self.config(file_activity={"files": 3, "exclude": []})
+        self.records(SYSMON, [event(SYSMON, 1, 5), self.file(2, g, 0), self.file(3, g, 1), self.file(4, g, 2)])
+        self.run_sender("events")
+        self.assertEqual(len([e for e in self.rx.events() if e["channel"] == "kvakk-sender"]), 1)
+        self.assertNotIn("exclude", self.read_state()["activity"]["settings"])
+
+    def test_file_activity_exclusions_must_be_well_formed(self):
+        for bad in ({}, [{"image": "System"}], [{"image": "", "folder": "C:\\s"}], [{"image": "System", "folder": "C:\\"}],
+                    [{"image": 1, "folder": "C:\\s"}], None, [None], "C:\\s"):
+            self.config(file_activity={"exclude": bad})
+            before = len(self.log())
+            self.run_sender("events", code=1)
+            self.assertIn("file_activity exclude", self.log()[before:], bad)
+
+    def test_either_sender_carries_on_the_other_ones_exclusions(self):
+        if not EXE:
+            self.skipTest("the compiled sender is built on the --exe pass")
+        ps = [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        exe = [SENDER_EXE, "events"]
+        g = "2" * 8 + "-1111-2222-3333-444444444444"
+        # One list, spelt two ways: its canonical order is UTF-8 byte order,
+        # which puts U+E000 ahead of U+10000 where UTF-16 would not.
+        one = [{"image": "System", "folder": "C:\\\U00010000"}, {"image": "SYSTEM", "folder": "C:\\\ue000"},
+               {"image": "System", "folder": "C:\\S"}]
+        two = [{"image": "system", "folder": "c:\\s"}, {"image": "system", "folder": "C:\\\ue000"},
+               {"image": "system", "folder": "c:\\\U00010000"}, {"image": "System", "folder": "c:\\S"}]
+        for first_cmd, second_cmd in ((ps, exe), (exe, ps)):
+            recs = [event(SYSMON, 1, 5)]
+            for cmd, cfg, batch in ((first_cmd, one, []),
+                                    (first_cmd, one, [self.file(2, g, 0), self.file(3, g, 1, "C:\\s\\a.tdb", image="System")]),
+                                    (second_cmd, two, [self.file(4, g, 2, "C:\\s\\b.tdb", image="System"),
+                                                       self.file(5, g, 3)])):
+                self.config(file_activity={"files": 2, "exclude": cfg})
+                recs = recs + batch
+                self.records(SYSMON, recs)
+                p = subprocess.run(cmd, env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=180)
+                self.assertEqual(p.returncode, 0, f"{p.stdout!r} {p.stderr!r} {self.log()!r}")
+            reports = [dict(e["fields"]) for e in self.rx.events() if e["channel"] == "kvakk-sender"]
+            self.assertEqual([(r["count"], r["first"], r["record"]) for r in reports],
+                             [("2", "2025-01-01T00:00:00.000Z", "5")], first_cmd[0])
+            self.assertEqual(self.read_state()["activity"]["settings"]["exclude"],
+                             [{"image": "system", "folder": "c:\\s"}, {"image": "system", "folder": "c:\\\ue000"},
+                              {"image": "system", "folder": "c:\\\U00010000"}])
             self.tearDown()
             self.setUp()
 

@@ -26,11 +26,25 @@ pub(crate) struct Anchor {
 
 /// The detector's settings (config.json `file_activity`). Activity saved
 /// under other settings is dropped at load.
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub(crate) struct Settings {
     pub(crate) files: u64,
     pub(crate) notes: u64,
     pub(crate) minutes: u64,
+    /// Files no files burst counts (kvakk#31), ASCII lowercased, sorted
+    /// and deduplicated, so equal configs compare equal. Left out when
+    /// empty, and read as empty when absent: a state from a sender before
+    /// kvakk#31 carries on unless the config names one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) exclude: Vec<Exclude>,
+}
+
+/// One `file_activity` exclusion: files created by `image` directly in
+/// `folder`, both ASCII lowercased, `folder` with no trailing `\`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct Exclude {
+    pub(crate) image: String,
+    pub(crate) folder: String,
 }
 
 /// The shape of [`Activity`] this sender writes; any other is dropped.
@@ -134,11 +148,11 @@ impl State {
 
     /// Drops activity kept under other settings, so the next save of any
     /// channel removes it and settings changed back cannot revive it.
-    pub(crate) fn settle_activity(&mut self, settings: Settings) {
+    pub(crate) fn settle_activity(&mut self, settings: &Settings) {
         if self
             .activity
             .as_ref()
-            .is_some_and(|a| a.settings != settings)
+            .is_some_and(|a| a.settings != *settings)
         {
             self.activity = None;
         }
@@ -146,17 +160,17 @@ impl State {
 
     /// The activity to count into under `settings`: the saved one if it was
     /// kept under the same settings, else a fresh one.
-    pub(crate) fn activity_for(&self, settings: Settings) -> Activity {
+    pub(crate) fn activity_for(&self, settings: &Settings) -> Activity {
         self.activity
             .clone()
-            .filter(|a| a.settings == settings)
-            .unwrap_or_else(|| Activity::new(settings))
+            .filter(|a| a.settings == *settings)
+            .unwrap_or_else(|| Activity::new(settings.clone()))
     }
 
     /// A gap or a failed read: the detector starts afresh.
     pub(crate) fn reset_activity(&mut self) {
         if let Some(a) = &mut self.activity {
-            *a = Activity::new(a.settings);
+            *a = Activity::new(a.settings.clone());
         }
     }
 

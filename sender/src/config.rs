@@ -19,7 +19,11 @@
 //! "File activity reports"): `{"files": 500, "notes": 20, "minutes": 10}`,
 //! each optional and a whole JSON number, `files` 1 to 100000, `notes` 1 to
 //! 10000, `minutes` 1 to 1440; a value present but null, of another type
-//! or out of range fails the config.
+//! or out of range fails the config. Its `exclude` (optional, kvakk#31)
+//! lists `{"image": "System", "folder": "C:\\App\\Scratch"}` pairs: a
+//! Sysmon 11 whose `Image` is `image` and whose `TargetFilename` lies
+//! directly in `folder`, both ASCII case-insensitively, counts toward no
+//! files burst.
 
 use std::{fmt, path::Path, time::Duration};
 
@@ -32,7 +36,8 @@ use serde_json::Value;
 use crate::{
     error::{Error, Result},
     files,
-    state::Settings,
+    select::ascii_lower,
+    state::{Exclude, Settings},
 };
 
 /// The longest run budget, and the default: the task's limit is 5 minutes.
@@ -79,7 +84,39 @@ fn file_activity(doc: &serde_json::Map<String, Value>) -> Result<Settings> {
         files: v[0],
         notes: v[1],
         minutes: v[2],
+        exclude: exclusions(set.and_then(|m| m.get("exclude")))?,
     })
+}
+
+/// `file_activity.exclude`: an array of `{"image": ..., "folder": ...}`,
+/// both nonempty strings, `folder` not ending in `\`. Canonical: ASCII
+/// lowercased, sorted, deduplicated.
+fn exclusions(v: Option<&Value>) -> Result<Vec<Exclude>> {
+    const SHAPE: &str = "file_activity exclude must be an array of objects with a nonempty \
+                         image and a nonempty folder not ending in a backslash";
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    let items = v.as_array().ok_or_else(|| Error::new(SHAPE))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let field = |name| {
+            item.get(name)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ascii_lower)
+        };
+        let (Some(image), Some(folder)) = (field("image"), field("folder")) else {
+            return Err(Error::new(SHAPE));
+        };
+        if folder.ends_with('\\') {
+            return Err(Error::new(SHAPE));
+        }
+        out.push(Exclude { image, folder });
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 #[derive(Deserialize)]

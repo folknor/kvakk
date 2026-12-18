@@ -124,6 +124,15 @@ impl Parsed {
             .map(|[_, v]| v.as_str())
     }
 
+    /// The value of the field named `name` when it occurs exactly once.
+    pub(crate) fn one(&self, name: &str) -> Option<&str> {
+        let mut it = self.fields.iter().filter(|[n, _]| n == name);
+        match (it.next(), it.next()) {
+            (Some([_, v]), None) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
     /// Into its wire form, with the message Windows rendered, if any.
     pub(crate) fn into_wire(self, message: Option<String>) -> WireEvent {
         WireEvent {

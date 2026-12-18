@@ -78,7 +78,7 @@ pub(crate) fn capture(run: &Run, wait: Duration) -> Result<Vec<PathBuf>> {
         state: State::load(&run.root.state())?,
         paths: Vec::new(),
     };
-    c.state.settle_activity(run.config.activity);
+    c.state.settle_activity(&run.config.activity);
     for (ch, ids) in &run.config.channels {
         if run.over_budget() {
             log!("run budget spent; capture continues next run");
@@ -252,7 +252,7 @@ impl Capture<'_> {
     fn complete(&mut self, ch: &str, ids: &[u32], records: &[Record]) -> Result<()> {
         let sysmon = ch == SYSMON_CHANNEL;
         // A copy, committed only with the anchor.
-        let mut activity = self.state.activity_for(self.run.config.activity);
+        let mut activity = self.state.activity_for(&self.run.config.activity);
         let mut out = Vec::new();
         for r in records {
             let wanted = ids.contains(&r.event_id);

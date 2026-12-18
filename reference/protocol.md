@@ -2076,6 +2076,37 @@ owner sizes `[outbox] cap` (`delivery.md`) with that in mind for every
 agent configured, since a clock stepped forward can let an agent's notes
 count against it for less than their time in the window.
 
+### The command
+
+`kvakk note --to http://HOST:PORT [--title TITLE] [--priority 1-5]
+[--] MESSAGE` posts a note from the agent's machine to the tailnet
+listener at that origin; MESSAGE `-` reads it from stdin, as written.
+It draws a new `id`, takes `sent` from its clock, sends `sender` as
+`kvakk-note <version>`, and refuses a note this section would refuse
+before it leaves. A transport failure, a timeout, a 503, or a 200 that
+is not `{"ok": true}` with this `id` is resent with the same bytes up to
+three times, 2, 5 and 10 s after the failure, each attempt bounded at
+15 s and on a connection of its own. Its exit status:
+
+| Exit | Meaning |
+|---|---|
+| 0 | Answered 200 with `ok` true and this `id` |
+| 1 | Refused by kvakk with its refusal body: 400, 409 or 413. Sending it again cannot help |
+| 2 | The command line or the note is wrong, or its input cannot be read; nothing was sent |
+| 74 | As 75, but the bytes could not be written to stdout: what stdout holds is no body to resend |
+| 75 | Not known to be stored, or refused for now (403, 429, an answer that is not kvakk's) |
+
+On 75, and only then, a fresh send writes the exact bytes it sent to
+stdout. `kvakk note --to ORIGIN --resend FILE` (`-` for stdin) sends a
+saved body again verbatim, after checking it is a note, with the same
+answers, and writes nothing to stdout. Its caller keeps the file until
+a resend exits 0 or 1, never redirects a resend's output onto it, and
+resends to the same receiver from the same agent, since a note is
+recognised by the agent's name and `id`. Running `kvakk note` again
+instead draws a new `id`, so a note whose 200 was lost publishes twice.
+A kill between the post and the exit can lose the bytes; an agent that
+needs more keeps its own queue.
+
 ### What the phone shows
 
 A stored note is one publication of its own, never grouped with kvakk's

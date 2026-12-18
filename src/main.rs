@@ -17,7 +17,8 @@
 //! The same binary is the watcher on another host (requirements R9) as `kvakk
 //! --watcher`, rooted in [`watcher::dir`] rather than the working directory
 //! ([`watcher`]); `kvakk deploy` restarts that watcher after the installer
-//! installs a new build ([`deploy`]). The command line names the role and
+//! installs a new build ([`deploy`]). `kvakk note` is an agent's way to
+//! post a note to the receiver from its own machine ([`send`]). The command line names the role and
 //! with it the root ([`data::Root`]); a config of the other role there is
 //! refused before anything is locked or opened.
 
@@ -54,6 +55,7 @@ mod publish;
 mod record;
 mod roster;
 mod rules;
+mod send;
 mod server;
 mod settings;
 mod shutdown;
@@ -98,6 +100,7 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => cli_error(&format!("kvakk deploy: {e}"), ExitCode::FAILURE),
         },
+        [a, rest @ ..] if a == "note" => send::run(rest),
         [a, rest @ ..] if a == "--history" && rest.len() <= 1 => {
             match history::since(rest.first().map(String::as_str)) {
                 Some(since) => match history::run(since) {
@@ -111,7 +114,7 @@ fn main() -> ExitCode {
             }
         }
         _ => cli_error(
-            "usage: kvakk [--watcher | --status [--watcher] | --history [SINCE] | --hosts | deploy]",
+            "usage: kvakk [--watcher | --status [--watcher] | --history [SINCE] | --hosts | deploy | note ...]",
             ExitCode::from(2),
         ),
     }

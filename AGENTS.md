@@ -43,6 +43,7 @@ src/
   auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
   tailnet.rs                                         # WhoIs of tailnet peers over tailscaled's socket
   note.rs                                            # an agent's note: its body, bounds and budget
+  send.rs                                            # kvakk note: an agent posts a note from its machine
   identity.rs                                        # tailnet node classes, bindings and names
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity

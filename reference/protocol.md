@@ -1576,7 +1576,9 @@ commit it; until restart), its configured tailnet listener is not bound
 failed ("kvakk cannot identify tailnet peers"; both under "The tailnet
 listener"), or
 it is not getting alerts to its subscribers (no subscription held for over
-15 minutes, a stream that stalled or fell behind, or two messages retained
+15 minutes, a priority 5 message published since kvakk started that no
+stream has taken for over 2 minutes,
+a stream that stalled or fell behind, or two messages retained
 together with the same id; see `delivery.md`). A queued refusal the store has not
 confirmed by the request's deadline is only logged: the store may still
 commit it. When a fatal store failure or writer panic ends kvakk (step 5),

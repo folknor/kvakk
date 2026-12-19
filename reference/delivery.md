@@ -467,9 +467,28 @@ works.
 The heartbeat answer (`protocol.md`) reports delivery as degraded when no
 subscription slot has been occupied for over 15 minutes (counted from kvakk's
 start after a restart, so a deploy gives the phone that long to
-reconnect), when a stream missed a 60-second handoff or WebSocket write
-deadline or fell behind the retained log in the last 15 minutes, or when
-two messages retained together got the same id. A missed pong and a JSON
+reconnect), when a priority 5 message published since kvakk started
+has not been handed to any stream for over 2 minutes, when a stream
+missed a 60-second handoff or WebSocket write deadline or fell behind the
+retained log in the last 15 minutes, or when two messages retained
+together got the same id.
+
+The priority 5 check does not wait for the 15 minutes without a
+subscriber: a critical alert, or a note sent at priority 5, waiting for
+the phone shows at the watcher's next probe after 2 minutes, which opens
+an incident mail unless one is already open; one taken before a probe
+sees it shows nowhere. It holds whether or
+not a subscription is held, since a stream that started after the
+message, or one stuck behind it, has not taken it either; it ends when
+some stream hands that exact message to its connection. Handed is not
+delivered: the line may still sit in a buffer on the way to the phone,
+and a stream that ends then leaves it to the phone's next replay.
+Polls do not count. Messages replayed at startup are not watched, since
+kvakk keeps no record of what streams took before it restarted. One
+that leaves the retained log before any stream took it counts as a
+stream that fell behind, with or without a subscription held, from when
+kvakk next appends or reports health; one that expires after its days
+of retention has long been reported as waiting by then. A missed pong and a JSON
 stream's lifetime end a stream but are not failures; a phone that stays
 away shows as no subscription once its last slot is given back. A digest
 too large to store (above) is reported in the same answer.

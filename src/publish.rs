@@ -34,7 +34,7 @@
 //! on a subscriber: each one reads the shared log at its own position.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -242,6 +242,16 @@ health_window!(
     15,
     "no ntfy subscription has been active for over "
 );
+health_window!(
+    /// How long a priority 5 publication pushed live may wait for a stream
+    /// to take it before that is a problem, whether or not any is held.
+    UNSENT,
+    UNSENT_PROBLEM,
+    2,
+    "a priority 5 message has not been handed to any ntfy stream for over "
+);
+/// The ntfy priority whose publications [`UNSENT`] watches.
+const URGENT: u8 = 5;
 /// Subscriptions at once.
 pub(crate) const SUBSCRIBERS: usize = 8;
 
@@ -803,9 +813,26 @@ struct Health {
     absent_since: Instant,
     /// When a subscriber last missed a deadline or fell behind the log.
     failed: Option<Instant>,
+    /// Positions of priority 5 publications pushed live that no stream has
+    /// taken yet, each with when it was pushed. Never filled by replay:
+    /// kvakk keeps no record of what streams took before a restart.
+    unsent: BTreeMap<u64, Instant>,
     collided: bool,
     pending_collisions: Vec<Collision>,
     skipped_collisions: usize,
+}
+
+impl Health {
+    /// Drops the unsent publications below `floor`, the log's: one that left
+    /// the log before any stream took it counts as a stream that fell behind.
+    /// A feed that read it just before can still hand it on afterwards; the
+    /// failure stands.
+    fn sweep(&mut self, floor: u64) {
+        let kept = self.unsent.split_off(&floor);
+        if !std::mem::replace(&mut self.unsent, kept).is_empty() {
+            self.failed = Some(Instant::now());
+        }
+    }
 }
 
 health_window!(
@@ -844,6 +871,7 @@ impl Outbox {
                 subscribers: VecDeque::new(),
                 absent_since: Instant::now(),
                 failed: None,
+                unsent: BTreeMap::new(),
                 collided: false,
                 pending_collisions: Vec::new(),
                 skipped_collisions: 0,
@@ -869,16 +897,18 @@ impl Outbox {
     /// wall clock is read: a clock step cannot expire what is in the log.
     pub(crate) fn push(&self, pubs: Vec<Publication>) {
         let deadline = Instant::now() + lock(&self.log).retention.elapsed();
-        self.append(pubs.into_iter().map(|p| (p, deadline)).collect());
+        self.append(pubs.into_iter().map(|p| (p, deadline)).collect(), true);
     }
 
     /// Appends what startup publishes again, with the deadlines
     /// [`Replay`] gave it.
     pub(crate) fn replay(&self, pubs: Vec<(Publication, Instant)>) {
-        self.append(pubs);
+        self.append(pubs, false);
     }
 
-    fn append(&self, pubs: Vec<(Publication, Instant)>) {
+    /// `live` registers its priority 5 publications as unsent while the log
+    /// lock is still held, so no stream can take one before it is waited on.
+    fn append(&self, pubs: Vec<(Publication, Instant)>, live: bool) {
         if pubs.is_empty() {
             return;
         }
@@ -893,8 +923,12 @@ impl Outbox {
         let mut collided = Vec::new();
         let mut log = lock(&self.log);
         let start = log.end();
+        let mut urgent = Vec::new();
         for e in entries {
             let pos = log.end();
+            if live && e.p.presentation.ntfy().0 == URGENT {
+                urgent.push(pos);
+            }
             if log
                 .entries
                 .back()
@@ -917,6 +951,17 @@ impl Outbox {
             {
                 collided.push((Arc::clone(&old.p), Arc::clone(&new.p)));
             }
+        }
+        {
+            // Lock order: log, then health. Nothing takes them the other way.
+            // Registered before the sweep, so one this append itself pruned
+            // is a failure too.
+            let mut health = lock(&self.health);
+            let now = Instant::now();
+            health
+                .unsent
+                .extend(urgent.into_iter().map(|pos| (pos, now)));
+            health.sweep(log.floor);
         }
         drop(log);
         if !collided.is_empty() {
@@ -1061,12 +1106,33 @@ impl Outbox {
         lock(&self.health).failed = Some(Instant::now());
     }
 
+    /// A stream handed the publication at `pos` to its connection.
+    pub(crate) fn handed(&self, pos: u64) {
+        let mut h = lock(&self.health);
+        if !h.unsent.is_empty() {
+            h.unsent.remove(&pos);
+        }
+    }
+
     /// What delivery knows it is failing at, for the heartbeat answer.
     pub(crate) fn problems(&self) -> Vec<&'static str> {
-        let h = lock(&self.health);
+        let floor = {
+            let mut log = lock(&self.log);
+            log.prune(Instant::now());
+            log.floor
+        };
+        let mut h = lock(&self.health);
+        h.sweep(floor);
         let mut p = Vec::new();
         if h.subscribers.is_empty() && h.absent_since.elapsed() > ABSENT {
             p.push(ABSENT_PROBLEM);
+        }
+        if h.unsent
+            .values()
+            .next()
+            .is_some_and(|t| t.elapsed() > UNSENT)
+        {
+            p.push(UNSENT_PROBLEM);
         }
         if h.failed.is_some_and(|t| t.elapsed() < FAILED_FOR) {
             p.push(FAILED_PROBLEM);
@@ -1318,6 +1384,14 @@ mod tests {
                 minutes(FAILED_FOR)
             ),
         );
+        states(
+            &d,
+            &format!(
+                "has not been handed to any stream for over {} minutes",
+                minutes(UNSENT)
+            ),
+        );
+        assert!(UNSENT_PROBLEM.ends_with(&format!(" {} minutes", minutes(UNSENT))));
         // The heartbeat's problem texts name the same windows.
         assert!(ABSENT_PROBLEM.ends_with(&format!(" {} minutes", minutes(ABSENT))));
         assert!(FAILED_PROBLEM.ends_with(&format!(" {} minutes", minutes(FAILED_FOR))));
@@ -1649,6 +1723,68 @@ mod tests {
         assert!(o.problems().is_empty());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(o.problems(), [ABSENT_PROBLEM]);
+    }
+
+    fn urgent(id: &str) -> Publication {
+        Publication {
+            presentation: Presentation::alert(Severity::Critical, false),
+            ..p(id, 1)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_priority_5_message_no_stream_took_is_a_problem_after_its_window() {
+        let o = Arc::new(Outbox::default());
+        let _slot = o.enter();
+        o.push(vec![p("quiet", 1), urgent("loud")]);
+        tokio::time::advance(UNSENT).await;
+        assert!(o.problems().is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // Reported with a subscriber held: that stream has not taken it.
+        assert_eq!(o.problems(), [UNSENT_PROBLEM]);
+        // Another position taken does not end it; its own does.
+        o.handed(0);
+        assert_eq!(o.problems(), [UNSENT_PROBLEM]);
+        o.handed(1);
+        assert!(o.problems().is_empty());
+        // A priority 4 summary of a critical is not watched.
+        o.push(vec![Publication {
+            presentation: Presentation::alert(Severity::Critical, true),
+            ..p("summary", 2)
+        }]);
+        tokio::time::advance(2 * UNSENT).await;
+        assert!(o.problems().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_priority_5_message_is_not_waited_on() {
+        let o = Arc::new(Outbox::default());
+        let _slot = o.enter();
+        o.replay(vec![(
+            urgent("old"),
+            Instant::now() + Duration::from_secs(SECONDS_PER_DAY.unsigned_abs()),
+        )]);
+        tokio::time::advance(2 * UNSENT).await;
+        assert!(o.problems().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_priority_5_message_evicted_untaken_is_a_stream_failure() {
+        let o = Arc::new(Outbox::new(Retention {
+            cap: CAP_MIN,
+            ..Retention::default()
+        }));
+        let _slot = o.enter();
+        o.push(vec![urgent("loud")]);
+        o.push((0..CAP_MIN).map(|n| p(&format!("q{n}"), 1)).collect());
+        assert_eq!(o.problems(), [FAILED_PROBLEM]);
+        tokio::time::advance(FAILED_FOR).await;
+        assert!(o.problems().is_empty());
+        // One pruned by the very append that brought it fails the same way.
+        let mut batch = vec![urgent("loud2")];
+        batch.extend((0..CAP_MIN).map(|n| p(&format!("r{n}"), 1)));
+        o.push(batch);
+        assert_eq!(o.problems(), [FAILED_PROBLEM]);
     }
 
     #[tokio::test(start_paused = true)]

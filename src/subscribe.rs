@@ -437,8 +437,9 @@ async fn feed(
             }
             continue;
         }
-        for e in batch {
+        for (at, e) in (next - batch.len() as u64..).zip(batch) {
             send(&outbox, &tx, &mut stop, e.line).await?;
+            outbox.handed(at);
         }
         pos = next;
         keepalive.as_mut().reset(Instant::now() + KEEPALIVE);

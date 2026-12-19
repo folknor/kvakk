@@ -348,6 +348,9 @@ fn problems(problems: &Value, tuning: Tuning) -> (String, String) {
                 health_problem::DIGEST => "the daily summary could not be stored",
                 health_problem::REFUSAL => "a refusal could not be stored",
                 crate::publish::ABSENT_PROBLEM => crate::publish::ABSENT_PROBLEM,
+                crate::publish::UNSENT_PROBLEM => {
+                    "a priority 5 message is waiting for the phone; check the alert stream"
+                }
                 crate::publish::FAILED_PROBLEM => {
                     "a notification stream stalled or fell behind recently"
                 }

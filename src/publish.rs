@@ -11,8 +11,9 @@
 //! ending in how many they are ([`merged`]); that changes no membership.
 //! Membership is fixed by counts, never by rendered length, so a later
 //! kvakk that words an alert differently still puts it under the same id.
-//! A digest is one publication per host plus one for kvakk itself, cut the
-//! same way.
+//! A digest renders as one publication per host plus one for kvakk itself,
+//! cut the same way, but only for `kvakk --history`: it never enters the
+//! outbox ([`render`]).
 //!
 //! An id is 12 base62 characters of SHA-256 over the store's identity
 //! ([`crate::record::Record::Identity`]), the frame's sequence number, the
@@ -420,7 +421,7 @@ impl Replay {
     /// the retention after its arrival, a future-dated one for all of it.
     pub(crate) fn frame(&mut self, frame: &Frame, name: &impl Fn(&str) -> String) {
         if let Some(deadline) = self.deadline(frame.arrival) {
-            self.keep(drafts(frame, name), deadline);
+            self.keep(phone_drafts(frame, name), deadline);
         }
     }
 
@@ -466,13 +467,25 @@ impl Replay {
     }
 }
 
-/// A frame's publications. `name` spells a host key as configured.
+/// What of a frame goes to the phone: its publications, except a digest's.
+/// The owner's ruling (kvakk#34): the daily digest is stored and read with
+/// `kvakk --history`, never pushed, so it takes no place in the outbox,
+/// live or replayed, and no subscriber is ever served it.
+fn phone_drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft> {
+    if matches!(frame.record, Record::Digest(_)) {
+        return Vec::new();
+    }
+    drafts(frame, name)
+}
+
+/// A frame's publications for the outbox ([`phone_drafts`]). `name` spells
+/// a host key as configured.
 pub(crate) fn render(
     frame: &Frame,
     identity: &[u8; 16],
     name: &impl Fn(&str) -> String,
 ) -> Vec<Publication> {
-    drafts(frame, name)
+    phone_drafts(frame, name)
         .into_iter()
         .map(|d| d.finish(identity))
         .collect()
@@ -500,7 +513,8 @@ fn note_draft(frame: &Frame, n: &crate::record::Note) -> Draft {
     }
 }
 
-/// A frame's publications without their ids.
+/// A frame's publications without their ids, a digest's included: what
+/// `kvakk --history` prints. The outbox takes [`phone_drafts`].
 pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft> {
     let time = unix_seconds(frame.arrival);
     let draft = |subject, chunk, title, message, presentation| Draft {

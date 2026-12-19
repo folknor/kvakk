@@ -288,7 +288,9 @@ Requirements, not design; how it's built is this project's business.
    digest slot, a configured time of day, 06:00 UTC by default).
    A non-silent host with healthy current state and no such events of an
    alerting kind shows "all quiet"; routine counted events keep their
-   counts beside it. The digest proves the whole chain works. kvakk is its own
+   counts beside it. The digest is stored and read with `kvakk --history`;
+   it is never pushed to the phone (kvakk#34), so nothing the phone
+   receives on a quiet day proves the whole chain works. kvakk is its own
    ntfy server: it serves the part of ntfy's subscription API the official
    ntfy app uses, so the app subscribes to kvakk directly and no other
    service carries the alerts. The ntfy app on Android holds its own

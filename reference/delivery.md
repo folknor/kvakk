@@ -1,7 +1,7 @@
 # Delivery: alerts and the daily digest
 
-How kvakk gets alerts and the daily digest to the owner's phone (R1, R6 in
-`requirements.md`). kvakk is its own ntfy server: the official ntfy app on
+How kvakk gets alerts to the owner's phone and keeps the daily digest for
+`kvakk --history` (R1, R6 in `requirements.md`). kvakk is its own ntfy server: the official ntfy app on
 Android subscribes to it directly, and no other service carries the alerts.
 `protocol.md` is the senders' contract; this is the subscriber's.
 
@@ -233,7 +233,8 @@ is kept in three places, each with its own readers:
   writing to it, alongside a running kvakk or without one. It is a
   rendering, not a delivery receipt: today's wording and host names
   under the ids the phone got, including records the phone never got
-  (aged out unread, or committed just before a crash) and a record whose
+  (every daily digest, which is never pushed; others aged out unread, or
+  committed just before a crash) and a record whose
   append is still in flight. It checks frames as recovery does but not
   the stored decisions' consistency, which only startup checks. A
   failed run can leave a valid prefix of its output and exits nonzero.
@@ -337,14 +338,17 @@ that the change removes can therefore appear in that startup digest.
 Committing the changed watch discards recent digest history for removed
 hosts. A host added back starts with empty digest history.
 
-The digest is one or more messages per watched host (the host's summary,
+The digest is never pushed to the phone (kvakk#34): it takes no place in
+the retained log, live or after a restart, and no subscription or poll
+is ever served it. `kvakk --history` renders it, as one or more messages
+per watched host (the host's summary,
 then its log clears, then its audit policy additions, eight lines to a
 message, the host's summary counting as one) and one for kvakk itself,
 all at priority 3 with `calendar`. Digest lines read like alert lines: one
 fact per line, a fragment with no full stop, and no host name, which the
 title carries. The host's summary holds several facts in that one line's
 place, so how a digest splits into messages, and so their ids, never depends on its
-wording; replay and `--history` show stored digests in this form.
+wording; `--history` shows every stored digest in this form.
 
 - per host: its last fresh heartbeat, whether it is silent, the state its
   current heartbeat showed, and the new events of an alerting or counted
@@ -454,8 +458,9 @@ current heartbeat (N times)", counted by the arrival of the heartbeat that
 found it empty. It does not break "all quiet". A digest counting one is
 stored in a layout of its own.
 
-Seeing the digest arrive is the owner's proof that the whole chain works;
-kvakk's health cannot vouch for the phone.
+kvakk's health cannot vouch for the phone, and with the digest no longer
+pushed nothing the phone receives on a quiet day proves the whole chain
+works.
 
 ## Health
 

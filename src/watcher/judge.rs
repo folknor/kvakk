@@ -16,7 +16,7 @@
 //! an absent subscriber clears when the receiver restarts, since the receiver
 //! gives the phone time to reconnect after a start; the close
 //! mail therefore says only that the receiver answers ok, never that alerts
-//! reach the phone. The daily digest is what proves that.
+//! reach the phone. Nothing the watcher sees can prove that.
 
 use std::time::{Duration, Instant};
 
@@ -194,8 +194,8 @@ fn back(i: &Incident, wall: Ticks, who: &Who) -> Draft {
             "The receiver at {} answered the watcher on {} with health ok on two \
              consecutive probes, confirmed at {}.\n\n\
              The incident began at {}. What the watcher saw:\n{}\n\
-             This vouches for the receiver's own side; the daily digest is what proves \
-             alerts reach the phone.\n",
+             This vouches for the receiver's own side, not that alerts reach the \
+             phone.\n",
             i.url,
             who.host,
             time::show(wall),

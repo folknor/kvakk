@@ -446,7 +446,7 @@ impl Recent {
     /// set back past it: a digest is due for the current slot at once,
     /// with none counted as skipped, and the stored slot then follows the
     /// clock. A date can so get a second digest; a missing one would be
-    /// worse, since the digest is the owner's proof the chain works. The
+    /// worse, leaving a day's counts in no digest of the history. The
     /// skipped count runs from the anchor, so after such a correction it can
     /// include dates an earlier digest already covered.
     pub(crate) fn due(&self, at: Ticks) -> Option<(Ticks, u32)> {

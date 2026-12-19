@@ -3,7 +3,7 @@
 //! receiver's root; [`crate::data::Root`]). It names the configured hosts,
 //! each with its token, its pinned tailnet node or both, the tailnet
 //! listener if there is one, and the token of the ntfy subscriber (the owner's
-//! phone, which reads alerts and the digest with it; `reference/delivery.md`).
+//! phone, which reads alerts with it; `reference/delivery.md`).
 //! A log archiver has no token and posts nothing to kvakk. Every log-cleared
 //! event alerts, a log archiver's clears included (`reference/requirements.md`,
 //! point 8). The config is read at startup. A change takes a restart.

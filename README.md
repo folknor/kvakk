@@ -10,7 +10,8 @@ It is one Linux binary with two roles:
 - the **receiver**, an HTTP service behind a TLS-terminating reverse proxy.
   Senders on the Windows servers post events and heartbeats to it. The
   receiver stores accepted posts, classifies their content, and serves
-  alerts and a daily digest directly to the official ntfy app.
+  alerts directly to the official ntfy app. It keeps a daily digest in
+  its store, read with `kvakk --history`.
 - the **watcher**, run on a second host as `kvakk --watcher`. It posts its
   own heartbeats to the receiver, reads the receiver's health from each
   answer, and mails the operator when the receiver stops answering or
@@ -110,7 +111,8 @@ receiver: missing heartbeats, which alert.
   host's entry shows its last fresh heartbeat, current state and counts of
   new alerting or counted events received in the preceding 24 hours. A
   healthy host that is still sending heartbeats and has nothing to report
-  shows "all quiet".
+  shows "all quiet". The digest is stored and printed by `kvakk --history`,
+  never pushed to the phone.
 - **Delivery.** kvakk serves the part of ntfy's subscription API the
   official ntfy app uses (`/alerts/json`, `/alerts/ws`, `/alerts/auth`) on
   one topic, `alerts`, behind a read-only token. Retained messages are

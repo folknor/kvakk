@@ -1549,8 +1549,9 @@ commit, so a writer that is alive but slow to answer gets posts 503 after
 a bounded wait. `problems` names each in words. Dropped and failed
 connections (header and body timeouts, resets, broken requests) are routine
 behind a public proxy and do not affect health; kvakk counts them in its
-own journal only. Health vouches for kvakk's side only; that the phone
-actually receives alerts is what the daily digest proves (R6). How
+own journal only. Health vouches for kvakk's side only; nothing here
+proves that the phone actually receives alerts, and since the daily
+digest is no longer pushed (R6) nothing on a quiet day does. How
 promptly kvakk notices each failure is kvakk's to decide.
 
 Only a 200 whose JSON body (no member named twice) has `ok` true, echoes
@@ -1571,8 +1572,8 @@ unanswered heartbeats are counted in memory, so a watcher restart starts
 them afresh, and repeated restarts can keep deferring the opening mail of
 an outage with no answer; a `degraded` answer still opens the incident at
 once. The closing mail
-confirms recovery on the receiver's side. The daily digest proves alerts reach
-the phone. The closing mail lists the incident's first ten distinct
+confirms recovery on the receiver's side, not that alerts reach the
+phone. The closing mail lists the incident's first ten distinct
 unhealthy observations, each at the time first seen, then only "and more"
 if there were others, with no count.
 Queued mails are sent in order and retried until the configured SMTP relay accepts them, with a

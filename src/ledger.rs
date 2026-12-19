@@ -2443,7 +2443,7 @@ impl Writer {
         self.hosts.get(key).map_or(key, |h| h.name.as_str())
     }
 
-    /// Publishes what a committed frame alerts on, or its digest, with each
+    /// Publishes what a committed frame alerts on (never a digest), with each
     /// host in its configured spelling (its stored key if no longer
     /// configured). Never waits on a subscriber. Before the identity is
     /// stored nothing is published; [`Self::start`] stores it before any
@@ -4870,6 +4870,16 @@ mod tests {
         );
         w.start(|| Ok([1; 16])).expect("start");
         w.settle();
+        // The digest is stored, never pushed (kvakk#34): the silence
+        // reaches the outbox, the digest does not.
+        let pushed = w.outbox.poll(&publish::Since::All);
+        assert!(!pushed.is_empty());
+        assert!(
+            pushed
+                .iter()
+                .all(|e| e.p.presentation != publish::Presentation::Digest),
+            "{pushed:?}"
+        );
         drop(w);
         let f = frames(&d);
         assert_eq!(f.len(), 5);
@@ -4880,9 +4890,24 @@ mod tests {
         assert_eq!(dg.hosts.len(), 1);
         assert_eq!(dg.hosts[0].host, "old");
         assert!(dg.hosts[0].silent);
-        let pubs = publish::render(&f[3], &[0; 16], &|k: &str| k.to_owned());
+        let name = |k: &str| k.to_owned();
+        assert!(publish::render(&f[3], &[0; 16], &name).is_empty());
+        // Nor does startup replay put it back in the outbox.
+        let mut kept = publish::Replay::at(
+            now,
+            tokio::time::Instant::now(),
+            publish::Retention::default(),
+        );
+        kept.frame(&f[3], &name);
+        assert_eq!(kept.finish().into_iter().count(), 0);
+        // kvakk --history still renders it.
+        let pubs: Vec<_> = publish::drafts(&f[3], &name)
+            .into_iter()
+            .map(|d| d.finish(&[0; 16]))
+            .collect();
         assert_eq!(pubs.len(), 2);
         assert!(pubs[0].title.ends_with(": old"), "{}", pubs[0].title);
+        assert_eq!(pubs[0].presentation, publish::Presentation::Digest);
         assert!(
             matches!(&f[4].record, Record::Watch(keys) if keys.len() == 1 && keys[0].key == "qa")
         );

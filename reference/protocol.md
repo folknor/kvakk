@@ -116,7 +116,19 @@ A request is handled in this order, and the first failing step answers:
 1. **Token.** None, or one kvakk does not know: 401. Logged and counted in
    the daily digest, not alerted: the receiver is on the internet,
    unauthenticated noise is constant, and an unauthenticated caller can
-   write any host name it likes.
+   write any host name it likes. Only the public listener answers this
+   way; the tailnet listener's refusals are 403s it stores and alerts
+   ("The tailnet listener"), though a tailnet machine using the public
+   name lands here.
+   The log line, at most one a minute and one more at shutdown, describes
+   its batch: the count, per address for the first four addresses and
+   together for the rest and for none, the `Authorization` scheme
+   presented (none, `Bearer`, `Basic` or other), and the method, path
+   without query, address and scheme of the latest refusal and of the
+   latest on a path a sender or agent posts to, whatever its method. The
+   address is the last element of the last `X-Forwarded-For` value: the
+   peer Caddy saw when Caddy is the edge, a clue and never an identity.
+   No 401 is written to the store one by one; only the digest's count is.
 2. **Path.** A known token on a path it may not use (the ntfy token on
    any path here, a host token on a path that does not exist, or with a
    method other than `POST`): 403, alerts. kvakk stores the URI path

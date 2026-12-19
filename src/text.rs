@@ -1493,7 +1493,7 @@ pub(crate) fn digest(
         time::show(d.slot)
     )];
     own.push(format!(
-        "{} without a known token since {}",
+        "{} without a known token on the public listener since {}",
         counted(d.unauthorized, "request", "requests"),
         time::show(d.unauthorized_since)
     ));

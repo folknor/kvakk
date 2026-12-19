@@ -393,8 +393,8 @@ wording; `--history` shows every stored digest in this form.
   changes in words, each value cut to 200 characters. A counted kind,
   they do not break "all quiet". A digest listing one, or counting one
   beyond the list, is stored in a layout of its own;
-- for kvakk: the window, the requests without a known token over the
-  interval this process counted them (the count lives in memory), and how
+- for kvakk: the window, the requests without a known token on the
+  public listener over the interval this process counted them (the count lives in memory), and how
   many earlier slots have no digest recorded (kvakk not running, a store
   it could not write, a clock step). After such a gap only the latest due
   slot gets a digest.

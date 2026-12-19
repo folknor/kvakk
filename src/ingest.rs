@@ -491,7 +491,8 @@ impl Ingest {
     /// request carries, else 401, counted, not alerted.
     fn token(&self, req: &Request<Incoming>) -> Result<Principal, Response<Body>> {
         self.auth.identify(req.headers()).ok_or_else(|| {
-            self.unauthorized.note();
+            self.unauthorized
+                .note(req.method(), req.uri().path(), req.headers());
             let mut res = status(StatusCode::UNAUTHORIZED);
             res.headers_mut().insert(
                 WWW_AUTHENTICATE,

@@ -101,7 +101,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.7.0'
+$ReporterVersion = '3.8.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -614,7 +614,10 @@ function New-Activity([Collections.IDictionary]$settings) {
     # compiled sender leaves them out.
     $x = @(Get-Exclusions $settings)
     if ($x.Count) { $s['exclude'] = $x }
-    [ordered]@{ version = 1; settings = $s; watermark = $null; processes = (New-ProcessMap) }
+    # Version 2 since kvakk#36 kept Edge's own update out of files bursts
+    # (Test-EdgeUpdate): activity of another version, kept under other
+    # rules, is dropped, as the compiled sender drops it.
+    [ordered]@{ version = 2; settings = $s; watermark = $null; processes = (New-ProcessMap) }
 }
 
 # The settings' exclusions, each an ordered image and folder, both
@@ -685,11 +688,34 @@ function Test-Excluded([Collections.IDictionary]$settings, [string]$image, [stri
     $false
 }
 
+# Whether a file is Edge installing a new version of itself (kvakk#36),
+# kept out of files bursts as an exclusion is: Image, User and
+# TargetFilename each exactly once (Get-OneField gives $null otherwise);
+# User NT AUTHORITY\SYSTEM; Image exactly Edge's installer,
+# EdgeUpdate\Install\{GUID}\EDGEMITMP_<name>.tmp\setup.exe; the target below
+# a version folder of EdgeCore or Edge\Application. ASCII case-insensitive,
+# on the path Sysmon reports; a / or an empty, . or .. component matches
+# nothing. The compiled sender's edge_update.
+function Test-EdgeUpdate($image, $user, $target) {
+    if (-not ($image -is [string]) -or -not ($user -is [string]) -or -not ($target -is [string])) { return $false }
+    if (-not [string]::Equals((ConvertTo-AsciiLower $user), 'nt authority\system', [StringComparison]::Ordinal)) { return $false }
+    $i = ConvertTo-AsciiLower $image; $t = ConvertTo-AsciiLower $target
+    if ($i.Contains('/') -or $t.Contains('/')) { return $false }
+    # Ordinal: -ceq is linguistic, and reads a soft hyphen as nothing.
+    foreach ($c in @($i.Split('\')) + @($t.Split('\'))) {
+        if ($c.Length -eq 0 -or [string]::Equals($c, '.', [StringComparison]::Ordinal) -or [string]::Equals($c, '..', [StringComparison]::Ordinal)) { return $false }
+    }
+    $hex = '[0-9a-f]'
+    $setup = "\Ac:\\program files \(x86\)\\microsoft\\edgeupdate\\install\\\{$hex{8}-$hex{4}-$hex{4}-$hex{4}-$hex{12}\}\\edgemitmp_[0-9a-z]+\.tmp\\setup\.exe\z"
+    $version = '\Ac:\\program files \(x86\)\\microsoft\\(edgecore|edge\\application)\\[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\\'
+    ($i -cmatch $setup) -and ($t -cmatch $version)
+}
+
 # Activity as read from JSON, in that shape with lists to grow, or $null if
 # it is not one (dropped, as the compiled sender drops it).
 function ConvertFrom-Activity($a) {
     try {
-        if (-not ($a -is [Collections.IDictionary]) -or -not (Test-Whole $a['version']) -or $a['version'] -ne 1) { return $null }
+        if (-not ($a -is [Collections.IDictionary]) -or -not (Test-Whole $a['version']) -or $a['version'] -ne 2) { return $null }
         $s = $a['settings']
         if (-not ($s -is [Collections.IDictionary])) { return $null }
         foreach ($k in 'files', 'notes', 'minutes') { if (-not (Test-Whole $s[$k])) { return $null } }
@@ -787,7 +813,8 @@ function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [lon
     # Files. An excluded file (kvakk#31) has moved the clock and its
     # process's time above; it only stays out of the files burst.
     $tf = [string](Get-FirstField $fields 'TargetFilename')
-    $excluded = Test-Excluded $settings ([string](Get-OneField $fields 'Image')) ([string](Get-OneField $fields 'TargetFilename'))
+    $excluded = (Test-Excluded $settings ([string](Get-OneField $fields 'Image')) ([string](Get-OneField $fields 'TargetFilename'))) -or
+        (Test-EdgeUpdate (Get-OneField $fields 'Image') (Get-OneField $fields 'User') (Get-OneField $fields 'TargetFilename'))
     if (-not $excluded) {
         # A whole window with no record at which the window held ends the
         # burst, before this record counts.

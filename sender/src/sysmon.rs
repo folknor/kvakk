@@ -142,7 +142,8 @@ impl Activity {
         let window = self.window_ms();
         let (n_files, n_notes) = (self.settings.files, self.settings.notes);
         let target = p.first("TargetFilename").unwrap_or_default();
-        let excluded = self.excluded(p.one("Image"), p.one("TargetFilename"));
+        let excluded = self.excluded(p.one("Image"), p.one("TargetFilename"))
+            || edge_update(p.one("Image"), p.one("User"), p.one("TargetFilename"));
         let fresh = !self.processes.contains_key(guid);
         let proc = self.processes.entry(guid.to_owned()).or_default();
         // Within the tolerance of its own latest: counted at that latest.
@@ -190,6 +191,118 @@ impl Activity {
             .iter()
             .any(|x| x.image.eq_ignore_ascii_case(image) && x.folder.eq_ignore_ascii_case(dir))
     }
+}
+
+/// Edge's installer folder, by component.
+const EDGE_INSTALL: [&str; 5] = [
+    "C:",
+    "Program Files (x86)",
+    "Microsoft",
+    "EdgeUpdate",
+    "Install",
+];
+
+/// The folders Edge's installer writes a new version into, by component;
+/// each is followed by the version's own folder.
+const EDGE_PROGRAMS: [&[&str]; 2] = [
+    &["C:", "Program Files (x86)", "Microsoft", "EdgeCore"],
+    &[
+        "C:",
+        "Program Files (x86)",
+        "Microsoft",
+        "Edge",
+        "Application",
+    ],
+];
+
+/// Whether a file is Edge installing a new version of itself (kvakk#36),
+/// kept out of files bursts as an exclusion is: `Image`, `User` and
+/// `TargetFilename` each exactly once; `User` `NT AUTHORITY\SYSTEM`;
+/// `Image` exactly `EDGE_INSTALL\{GUID}\EDGEMITMP_<name>.tmp\setup.exe`;
+/// and `TargetFilename` below an [`EDGE_PROGRAMS`] folder's version folder.
+/// Compared ASCII case-insensitively, component by component, on the path
+/// Sysmon reports; a `/` or an empty, `.` or `..` component matches
+/// nothing.
+fn edge_update(image: Option<&str>, user: Option<&str>, target: Option<&str>) -> bool {
+    let (Some(image), Some(user), Some(target)) = (image, user, target) else {
+        return false;
+    };
+    if !user.eq_ignore_ascii_case("NT AUTHORITY\\SYSTEM") {
+        return false;
+    }
+    let (Some(image), Some(target)) = (components(image), components(target)) else {
+        return false;
+    };
+    let installer = match image.as_slice() {
+        [head @ .., guid, tmp, exe] => {
+            prefix(head, &EDGE_INSTALL) == Some(0)
+                && is_braced_guid(guid)
+                && is_edge_temp(tmp)
+                && exe.eq_ignore_ascii_case("setup.exe")
+        }
+        _ => false,
+    };
+    installer
+        && EDGE_PROGRAMS.iter().any(|root| {
+            prefix(&target, root).is_some_and(|rest| rest >= 2) && is_version(target[root.len()])
+        })
+}
+
+/// A path's `\`-separated components, or none if it has a `/` or an
+/// empty, `.` or `..` component.
+fn components(path: &str) -> Option<Vec<&str>> {
+    if path.contains('/') {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('\\').collect();
+    parts
+        .iter()
+        .all(|c| !matches!(*c, "" | "." | ".."))
+        .then_some(parts)
+}
+
+/// How many components of `path` follow `root`, if it starts with it.
+fn prefix(path: &[&str], root: &[&str]) -> Option<usize> {
+    (path.len() >= root.len()
+        && path
+            .iter()
+            .zip(root)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    .then(|| path.len() - root.len())
+}
+
+/// `{` 8, 4, 4, 4 and 12 ASCII hex digits separated by `-`, `}`.
+fn is_braced_guid(s: &str) -> bool {
+    let Some(inner) = s.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    let groups: Vec<&str> = inner.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// `EDGEMITMP_`, one or more ASCII letters or digits, `.tmp`.
+fn is_edge_temp(s: &str) -> bool {
+    let b = s.as_bytes();
+    let (head, tail) = ("EDGEMITMP_".len(), ".tmp".len());
+    b.len() > head + tail
+        && b[..head].eq_ignore_ascii_case(b"EDGEMITMP_")
+        && b[b.len() - tail..].eq_ignore_ascii_case(b".tmp")
+        && b[head..b.len() - tail]
+            .iter()
+            .all(u8::is_ascii_alphanumeric)
+}
+
+/// Four `.`-separated groups of one or more ASCII digits.
+fn is_version(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('.').collect();
+    groups.len() == 4
+        && groups
+            .iter()
+            .all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `path` up to its last `\`, or `""` without one.
@@ -352,6 +465,52 @@ mod tests {
         assert_eq!(note(&mut p, "c:\\a", 20), None);
         assert_eq!(note(&mut p, "c:\\b", 21), None);
         assert_eq!(note(&mut p, "c:\\c", 22), Some((3, 20 * MIN)));
+    }
+
+    #[test]
+    fn only_edges_installer_writing_its_own_version_is_an_update() {
+        const SETUP: &str = "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\\
+            {D39C659C-EE4F-43CE-BCF3-3C5CE5822660}\\EDGEMITMP_EF8C9.tmp\\setup.exe";
+        const SYSTEM: &str = "NT AUTHORITY\\SYSTEM";
+        const CORE: &str = "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\159.0.4402.72\\\
+            VisualElements\\resources.officehub.pri";
+        fn ok(image: &str, user: &str, target: &str) -> bool {
+            edge_update(Some(image), Some(user), Some(target))
+        }
+        assert!(ok(SETUP, SYSTEM, CORE));
+        let lower = SETUP.to_ascii_lowercase();
+        assert!(ok(
+            &lower,
+            "nt authority\\system",
+            "c:\\program files (x86)\\microsoft\\edge\\application\\1.2.3.4\\msedge.dll"
+        ));
+        // Another account, a missing field, or a lookalike installer.
+        assert!(!ok(SETUP, "HOST\\admin", CORE));
+        assert!(!edge_update(None, Some(SYSTEM), Some(CORE)));
+        assert!(!edge_update(Some(SETUP), None, Some(CORE)));
+        for image in [
+            "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\staging\\worker.exe",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\{D39C659C-EE4F-43CE-BCF3-3C5CE5822660}\\EDGEMITMP_EF8C9.tmp\\other.exe",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\{D39C659C-EE4F-43CE-BCF3-3C5CE582266}\\EDGEMITMP_EF8C9.tmp\\setup.exe",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\{D39C659C-EE4F-43CE-BCF3-3C5CE5822660}\\EDGEMITMP_.tmp\\setup.exe",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\{D39C659C-EE4F-43CE-BCF3-3C5CE5822660}\\x\\EDGEMITMP_EF8C9.tmp\\setup.exe",
+            "C:\\Users\\x\\EdgeUpdate\\Install\\{D39C659C-EE4F-43CE-BCF3-3C5CE5822660}\\EDGEMITMP_EF8C9.tmp\\setup.exe",
+        ] {
+            assert!(!ok(image, SYSTEM, CORE), "{image}");
+        }
+        // Anywhere but below a version folder of Edge's own.
+        for target in [
+            "C:\\Users\\a\\Documents\\x.docx",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\159.0.4402.72",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\x.pri",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\159.0.4402\\x.pri",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\159.0.4402.72\\..\\..\\..\\..\\Users\\x.docx",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\159.0.4402.72\\a/../../x.docx",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\159.0.4402.72\\\\x.pri",
+            "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\1.2.3.4\\x.dll",
+        ] {
+            assert!(!ok(SETUP, SYSTEM, target), "{target}");
+        }
     }
 
     #[test]

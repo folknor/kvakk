@@ -679,6 +679,26 @@ settings is empty. The files rule cannot see an attacker's files among
 an excluded image's in that folder: name only a folder whose contents the
 owner has judged worthless.
 
+**Edge updates.** Edge's installer writes each new version, hundreds of
+files as SYSTEM, from a folder whose name changes with every update, so
+no `exclude` entry can name it (kvakk#36). Both senders exclude, built
+in and as an `exclude` entry would, a counted record with exactly one
+`Image`, one `User` and one `TargetFilename` where `User` is `NT
+AUTHORITY\SYSTEM`, `Image` is exactly `C:\Program Files
+(x86)\Microsoft\EdgeUpdate\Install\{GUID}\EDGEMITMP_X.tmp\setup.exe`
+(`GUID` braces around 8, 4, 4, 4 and 12 ASCII hex digits, `X` one or
+more ASCII letters or digits), and `TargetFilename` lies below a version
+folder (four `.`-separated groups of ASCII digits) directly in `C:\Program
+Files (x86)\Microsoft\EdgeCore` or `C:\Program Files
+(x86)\Microsoft\Edge\Application`, at least one component below it. All
+of it is compared ASCII case-insensitively, component by component, on
+the paths as Sysmon reports them; a `/`, or an empty, `.` or `..`
+component, in either path matches nothing. A file the installer writes
+anywhere else, and any other image's, account's or lookalike path's,
+stays under the files rule as before, configured exclusions included. Sysmon 11 names no signer, so a SYSTEM process placed
+at exactly that path, which takes an administrator, is trusted for
+writes into Edge's version folders; nothing more.
+
 **Times.** A record's time `t` is its `UtcTime` (Sysmon's `2025-01-01
 20:14:03.123`), else its `System/TimeCreated/@SystemTime`, in milliseconds
 since 1970 UTC, truncated; a record with neither, or no `ProcessGuid`, is
@@ -743,7 +763,12 @@ it. A gap (see "Collection gaps"), or a channel read that fails, starts
 the detector afresh, saved at once, as does a change of its settings:
 activity kept under other settings is dropped when a capture starts.
 A sender before kvakk#31 ignores `exclude` in saved settings and carries
-on with the window as kept, counting every file from then on. Activity a sender cannot read as that shape, a negative count or
+on with the window as kept, counting every file from then on. The
+activity's `version` names its shape and the built-in rules it was
+counted under; each sender reads only its own, 2 since kvakk#36's Edge
+rule (kvakk-sender 3.8.0, PowerShell, and 4.3.0, compiled), so a handoff
+either way across that change starts the detector afresh and keeps the
+anchors and the queue. Activity a sender cannot read as that shape, another version, a negative count or
 processes with no watermark among them, is dropped too. `ProcessGuid`
 keys and folders are compared byte for byte. Every rule above
 reads only the stream of counted records, so how reads are sliced into

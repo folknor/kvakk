@@ -47,8 +47,11 @@ pub(crate) struct Exclude {
     pub(crate) folder: String,
 }
 
-/// The shape of [`Activity`] this sender writes; any other is dropped.
-pub(crate) const ACTIVITY_VERSION: u64 = 1;
+/// The shape of [`Activity`] this sender writes, and the built-in rules it
+/// counts under; any other is dropped. 2 since kvakk#36 kept Edge's own
+/// update out of files bursts, so a handoff either way across that change
+/// starts the detector afresh.
+pub(crate) const ACTIVITY_VERSION: u64 = 2;
 
 /// The file activity detector (contract "File activity reports"). Times
 /// are milliseconds since 1970 UTC.

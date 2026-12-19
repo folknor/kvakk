@@ -57,7 +57,7 @@ SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.7.0"
+PS_VERSION = "3.8.0"
 EXE = "--exe" in sys.argv[1:]
 SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
 
@@ -897,6 +897,79 @@ class Sysmon(Base):
                               {"image": "system", "folder": "c:\\\U00010000"}])
             self.tearDown()
             self.setUp()
+
+    # kvakk#36: Edge installing a new version of itself, as SYSTEM.
+
+    EDGE_SETUP = ("C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\"
+                  "{D39C659C-EE4F-43CE-BCF3-3C5CE5822660}\\EDGEMITMP_EF8C9.tmp\\setup.exe")
+    EDGE_CORE = "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\159.0.4402.72\\"
+
+    def edge_file(self, record, guid, at, target, image=EDGE_SETUP, user="NT AUTHORITY\\SYSTEM", extra=()):
+        """A Sysmon 11 with a User, as Sysmon writes it, and `extra` fields."""
+        t = datetime.datetime(2025, 1, 1) + datetime.timedelta(seconds=at)
+        utc = t.strftime("%Y-%m-%d %H:%M:%S.") + f"{t.microsecond // 1000:03d}"
+        return event(SYSMON, record, 11, [("ProcessGuid", "{%s}" % guid), ("Image", image), ("UtcTime", utc),
+                                          ("TargetFilename", target), ("User", user), *extra])
+
+    def test_edge_installing_its_own_version_opens_no_files_burst(self):
+        self.config(file_activity={"files": 3})
+        g = "a1" * 4 + "-1111-2222-3333-444444444444"
+        own = [self.edge_file(r, g, r, f"{self.EDGE_CORE}VisualElements\\f{r}.pri") for r in range(2, 8)]
+        own += [self.edge_file(8, g, 8, "c:\\program files (x86)\\microsoft\\edge\\application\\1.2.3.4\\msedge.dll",
+                               image=self.EDGE_SETUP.lower(), user="nt authority\\system")]
+        # Odd but whole components, which both senders read alike: one that
+        # starts with a line feed, and soft hyphens, neither empty nor a dot.
+        own += [self.edge_file(9, g, 9, f"{self.EDGE_CORE}\nx.pri"),
+                self.edge_file(10, g, 10, f"{self.EDGE_CORE}\u00ad\\.\u00ad\\x.pri")]
+        self.assertEqual(self.capture([own]), [])
+        self.assertEqual(self.read_state()["activity"]["processes"]["{%s}" % g]["files"], [])
+
+    def test_a_repeated_field_is_no_edge_update(self):
+        self.config(file_activity={"files": 2})
+        g = "f6" * 4 + "-1111-2222-3333-444444444444"
+        two_users = self.edge_file(2, g, 0, self.EDGE_CORE + "a.pri", extra=[("User", "NT AUTHORITY\\SYSTEM")])
+        two_targets = self.edge_file(3, g, 1, self.EDGE_CORE + "b.pri",
+                                     extra=[("TargetFilename", self.EDGE_CORE + "c.pri")])
+        self.assertEqual(self.capture([[two_users, two_targets]]),
+                         [("files", 2, "f", "2025-01-01T00:00:00.000Z", 3)])
+
+    def test_edges_installer_writing_elsewhere_and_lookalikes_still_count(self):
+        self.config(file_activity={"files": 3})
+        g = "b2" * 4 + "-1111-2222-3333-444444444444"
+        h = "c3" * 4 + "-1111-2222-3333-444444444444"
+        k = "d4" * 4 + "-1111-2222-3333-444444444444"
+        lookalike = "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\Install\\staging\\worker.exe"
+        # The installer's own files count nothing; its writes elsewhere,
+        # a lookalike's or another account's into Edge's folder count.
+        recs = [self.edge_file(2, g, 0, self.EDGE_CORE + "a.pri"),
+                self.edge_file(3, g, 1, "C:\\Users\\a\\x.docx"),
+                self.edge_file(4, g, 2, self.EDGE_CORE + "..\\..\\..\\..\\Users\\a\\y.docx"),
+                self.edge_file(5, g, 3, "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\z.pri"),
+                self.edge_file(6, h, 4, self.EDGE_CORE + "a.pri", image=lookalike),
+                self.edge_file(7, h, 5, self.EDGE_CORE + "b.pri", image=lookalike),
+                self.edge_file(8, h, 6, self.EDGE_CORE + "c.pri", image=lookalike),
+                self.edge_file(9, k, 7, self.EDGE_CORE + "a.pri", user="HOST\\admin"),
+                self.edge_file(10, k, 8, self.EDGE_CORE + "b.pri", user="HOST\\admin"),
+                self.edge_file(11, k, 9, self.EDGE_CORE + "c.pri", user="HOST\\admin")]
+        self.assertEqual(self.capture([recs]),
+                         [("files", 3, "b", "2025-01-01T00:00:01.000Z", 5),
+                          ("files", 3, "c", "2025-01-01T00:00:04.000Z", 8),
+                          ("files", 3, "d", "2025-01-01T00:00:07.000Z", 11)])
+
+    def test_activity_kept_before_the_edge_rule_starts_afresh(self):
+        g = "e5" * 4 + "-1111-2222-3333-444444444444"
+        self.config(file_activity={"files": 3})
+        self.assertEqual(self.capture([[self.file(2, g, 0), self.file(3, g, 1)]]), [])
+        st = self.read_state()
+        self.assertEqual(st["activity"]["version"], 2)
+        st["activity"]["version"] = 1
+        self.write_state(st)
+        self.records(SYSMON, [event(SYSMON, 1, 5), self.file(2, g, 0), self.file(3, g, 1), self.file(4, g, 2)])
+        self.run_sender("events")
+        self.assertEqual([e for e in self.rx.events() if e["channel"] == "kvakk-sender"], [])
+        st = self.read_state()
+        self.assertEqual(st["anchors"][SYSMON]["record"], 4)
+        self.assertEqual((st["activity"]["version"], len(st["activity"]["processes"]["{%s}" % g]["files"])), (2, 1))
 
     def test_file_activity_settings_must_be_whole_numbers_in_range(self):
         for bad in ({"files": 0}, {"notes": 10001}, {"minutes": 1441}, {"files": 500.0}, {"minutes": None},

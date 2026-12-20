@@ -186,8 +186,11 @@ Triggers:
   `MSFT_MpThreat`) instead, in a child process the run kills at its
   deadline: under PowerShell 7 the cmdlets load through the Windows
   PowerShell compatibility layer, which floods the PowerShellCore log. A
-  failed, hung or malformed query is the heartbeat's `defender.error`,
-  never a lost heartbeat. Its version rides
+  failed, hung or malformed query is read once more after the sender's
+  `defender_retry_seconds` (default 15), and a retry that succeeds
+  replaces the first error, so Defender still starting after boot or a
+  resume pages only if it is not answering by then; one that fails twice
+  is the heartbeat's `defender.error`, never a lost heartbeat. Its version rides
   the envelope's `sender` text, never interpreted; the heartbeat's
   `version` field is what the digest compares (point 19).
 

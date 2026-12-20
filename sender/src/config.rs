@@ -10,7 +10,9 @@
 //! them in. Its event IDs pre-select; the contract's own predicates apply
 //! after ([`crate::select`]). `run_budget_seconds` (optional, 1 to 240,
 //! default 240) is a soft cutoff for starting more work: reads, lock waits
-//! and requests under way can overrun it. With `"tailnet": true` the
+//! and requests under way can overrun it. `defender_retry_seconds`
+//! (optional, 1 to 30, default 15) is how long a failed Defender read waits
+//! before it is read again (kvakk#40). With `"tailnet": true` the
 //! sender posts to kvakk's tailnet listener: `url` must then be
 //! `http://<kvakk's tailnet address>:<port>/v1/`, and `host` may be left out
 //! ([`crate::tailnet`]).
@@ -42,6 +44,11 @@ use crate::{
 
 /// The longest run budget, and the default: the task's limit is 5 minutes.
 const BUDGET_MAX_SECONDS: u64 = 240;
+/// `defender_retry_seconds`' default and longest value. Capped so that a
+/// read hanging twice leaves the periodic run time to capture
+/// ([`crate::defender::report`]).
+const DEFENDER_RETRY_DEFAULT_SECONDS: u64 = 15;
+const DEFENDER_RETRY_MAX_SECONDS: u64 = 30;
 
 /// Each `file_activity` setting: its name, default and range.
 const FILE_ACTIVITY: [(&str, u64, u64); 3] = [
@@ -55,6 +62,9 @@ pub(crate) struct Config {
     pub(crate) host: Option<String>,
     pub(crate) channels: Vec<(String, Vec<u32>)>,
     pub(crate) budget: Duration,
+    /// The wait before a failed Defender read is read again
+    /// ([`crate::defender::report`]).
+    pub(crate) defender_retry: Duration,
     pub(crate) tailnet: bool,
     pub(crate) activity: Settings,
 }
@@ -172,6 +182,16 @@ impl Config {
                     Error::new("run_budget_seconds must be a whole number from 1 to 240")
                 })?,
         };
+        // From the document, not `Raw`: a null there would read as absent.
+        let defender_retry = match doc.get("defender_retry_seconds") {
+            None => DEFENDER_RETRY_DEFAULT_SECONDS,
+            Some(v) => v
+                .as_u64()
+                .filter(|s| (1..=DEFENDER_RETRY_MAX_SECONDS).contains(s))
+                .ok_or_else(|| {
+                    Error::new("defender_retry_seconds must be a whole number from 1 to 30")
+                })?,
+        };
         let tailnet = match raw.tailnet {
             None => false,
             Some(v) => v
@@ -199,6 +219,7 @@ impl Config {
             host,
             channels: raw.channels.map(|c| c.0).unwrap_or_default(),
             budget: Duration::from_secs(budget),
+            defender_retry: Duration::from_secs(defender_retry),
             tailnet,
             activity,
         })

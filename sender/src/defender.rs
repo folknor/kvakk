@@ -10,7 +10,8 @@
 //! a stuck provider call cannot be stopped from inside. A failed or hung
 //! query, or a missing or malformed property, is the `error` the heartbeat
 //! carries instead, never a lost heartbeat. A missing value is always an
-//! error, never a silent false that would read as protection off.
+//! error, never a silent false that would read as protection off. A failed
+//! read is read once more before it becomes that `error` ([`report`]).
 
 use std::{io::Write, process::ExitCode, time::Duration};
 
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     child,
     error::{Error, Result},
-    time,
+    log, time,
 };
 
 #[cfg(not(windows))]
@@ -31,6 +32,8 @@ use crate::wmi as backend;
 pub(crate) const HELPER: &str = "defender-state";
 /// The parent's deadline for the whole query.
 const DEADLINE: Duration = Duration::from_secs(60);
+/// The deadline for the query read again after a failure ([`report`]).
+const RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// `MSFT_MpComputerStatus`'s properties the heartbeat reports, `None` when
 /// the provider gave no value.
@@ -125,8 +128,31 @@ pub(crate) fn helper() -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Defender's state for a heartbeat, from the helper.
-pub(crate) fn report() -> Report {
+/// Defender's state for a heartbeat. A failed read is read once more after
+/// `retry` (config `defender_retry_seconds`), and the heartbeat carries
+/// what that second read finds (kvakk#40): just after boot or a resume
+/// from sleep, Defender's service and WMI provider can take seconds to
+/// answer, and a first read that fails then paged critical for a Defender
+/// that was fine. A read that fails twice is the `error`, in the same run.
+/// The retry gets [`RETRY_DEADLINE`]: for a read hanging twice the two
+/// deadlines and `retry` add up to 120 seconds at most, plus child start
+/// and cleanup, leaving the periodic run time to capture.
+pub(crate) fn report(retry: Duration) -> Report {
+    match read(DEADLINE) {
+        Report::Error { error } => {
+            log::line(&format!(
+                "Defender state read failed, retrying in {} s: {error}",
+                retry.as_secs()
+            ));
+            std::thread::sleep(retry);
+            read(RETRY_DEADLINE)
+        }
+        state @ Report::State(_) => state,
+    }
+}
+
+/// One read of Defender's state, from the helper, killed at `deadline`.
+fn read(deadline: Duration) -> Report {
     let error = |e: String| Report::Error { error: e };
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -134,14 +160,14 @@ pub(crate) fn report() -> Report {
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(HELPER);
-    let done = match child::run(cmd, DEADLINE) {
+    let done = match child::run(cmd, deadline) {
         Ok(d) => d,
         Err(e) => return error(format!("the Defender state query did not start: {e}")),
     };
     let Some(status) = done.status else {
         return error(format!(
             "Defender state query timed out after {} s",
-            DEADLINE.as_secs()
+            deadline.as_secs()
         ));
     };
     if !status.success() {

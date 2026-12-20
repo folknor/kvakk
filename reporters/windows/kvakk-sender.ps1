@@ -28,7 +28,10 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   own predicates apply (Select-Event). run_budget_seconds
                   (optional, 1 to 240, default 240) is a soft cutoff for
                   starting more work; reads, lock waits and requests
-                  already under way can overrun it. file_activity (optional,
+                  already under way can overrun it.
+                  defender_retry_seconds (optional, 1 to 30, default 15)
+                  is how long a failed Defender read waits before it is
+                  read again (kvakk#40). file_activity (optional,
                   each a whole number: files 1 to 100000, notes 1 to 10000,
                   minutes 1 to 1440) sets the file activity reports; its
                   exclude, [{"image": "System", "folder": "C:\\App\\Scratch"}],
@@ -101,7 +104,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.8.0'
+$ReporterVersion = '3.9.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -117,6 +120,8 @@ $MaxEventsPerPost = 500                          # contract: at most 500
 $MaxPostBytes = 500KB                            # contract: keep posts to 512 KiB (whole body)
 $MaxReadPerChannel = 2000                        # records per read slice; the anchor is saved after each
 $CmdletTimeoutSec = 60
+$DefenderRetrySec = 15                           # wait before a failed Defender read is read again; config may set it
+$DefenderRetryTimeoutSec = 30                    # that second read's timeout
 $TailscaleTimeoutSec = 10
 
 # ---------------------------------------------------------------- primitives
@@ -1177,8 +1182,26 @@ function Invoke-Capture([int]$waitSec) {
 # ones, and no threats is an empty result rather than an error.
 # The query runs in a child pwsh that is killed after the timeout: a stuck
 # call in a thread job can't be stopped without waiting for it.
+# A failed read is read once more after $DefenderRetrySec, and the heartbeat
+# carries what that second read finds (kvakk#40): just after boot or a resume
+# from sleep, Defender's service and WMI provider can take seconds to answer,
+# and a first read that fails then paged critical for a Defender that was
+# fine. A read that fails twice is the error, in the same run. The retry gets
+# $DefenderRetryTimeoutSec, not the full timeout: for a read that hangs twice
+# the two deadlines and the wait add up to 60 + 30 + 30 s at most, plus child
+# start and cleanup, leaving the periodic run time to capture.
 function Get-DefenderState {
-    $out = Join-Path $Root "defender-$PID.json"
+    $d = Read-DefenderState $CmdletTimeoutSec 1
+    if (-not $d.Contains('error')) { return $d }
+    Write-SenderLog "Defender state read failed, retrying in $DefenderRetrySec s: $($d.error)"
+    Start-Sleep -Seconds $DefenderRetrySec
+    Read-DefenderState $DefenderRetryTimeoutSec 2
+}
+
+# One read in its own child, killed after $TimeoutSec; each attempt has its own
+# output files, so a killed child still holding them never meets the next one.
+function Read-DefenderState([int]$TimeoutSec, [int]$Attempt) {
+    $out = Join-Path $Root "defender-$PID-$Attempt.json"
     $cmd = @'
 $ErrorActionPreference = 'Stop'
 $ns = 'root/Microsoft/Windows/Defender'
@@ -1200,7 +1223,11 @@ foreach ($x in $t) { if ($x.IsActive -isnot [bool]) { throw "MSFT_MpThreat.IsAct
         # Launch inside the try: a failed launch is a defender.error, not a lost heartbeat.
         $p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $enc `
             -RedirectStandardOutput $out -RedirectStandardError "$out.err" -NoNewWindow -PassThru
-        if (-not $p.WaitForExit($CmdletTimeoutSec * 1000)) { $p.Kill($true); return [ordered]@{ error = "Defender state query timed out after $CmdletTimeoutSec s" } }
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            # Kill is asynchronous: give the child a moment to let go of its files.
+            $p.Kill($true); $null = $p.WaitForExit(5000)
+            return [ordered]@{ error = "Defender state query timed out after $TimeoutSec s" }
+        }
         if ($p.ExitCode -ne 0) { return [ordered]@{ error = ([IO.File]::ReadAllText("$out.err")).Trim() } }
         $d = Read-JsonText ([IO.File]::ReadAllText($out))
         if (-not ($d -is [Collections.IDictionary])) { return [ordered]@{ error = 'Defender state unreadable' } }
@@ -1316,14 +1343,17 @@ function Confirm-TailnetName([byte[]]$bytes) {
 }
 
 function New-Heartbeat {
+    # Defender and Tailscale first: a read and its retry can take minutes,
+    # and sent must still be within two minutes of arrival (contract "Fresh").
+    $defender = Get-DefenderState
+    $ts = Get-TailscaleVersion
     $hb = New-Envelope
     $hb.queue = @(Get-ChildItem -LiteralPath $QueueDir -Filter *.json).Count
     $hb.rejected = @(Get-ChildItem -LiteralPath $RejectDir -Filter *.json).Count
     $rt = Get-ReadTime
     if ($rt) { $hb.read = $rt }
-    $hb.defender = Get-DefenderState
+    $hb.defender = $defender
     $ver = [ordered]@{ reporter = [ordered]@{ name = $ReporterName; version = $ReporterVersion } }
-    $ts = Get-TailscaleVersion
     if ($ts) { $ver.tailscale = $ts }
     $hb.version = $ver
     $hb
@@ -1339,6 +1369,11 @@ try {
         $b = $script:Cfg.run_budget_seconds
         if (-not ($b -is [long] -or $b -is [int]) -or $b -lt 1 -or $b -gt 240) { throw 'run_budget_seconds must be a whole number from 1 to 240' }
         $RunBudget = [TimeSpan]::FromSeconds($b)
+    }
+    if ($script:Cfg.Contains('defender_retry_seconds')) {
+        $r = $script:Cfg.defender_retry_seconds
+        if (-not (Test-Whole $r) -or $r -lt 1 -or $r -gt 30) { throw 'defender_retry_seconds must be a whole number from 1 to 30' }
+        $DefenderRetrySec = [int]$r
     }
     $script:Tailnet = $false; $script:AutoName = $false; $script:NameConfirmed = $false
     if ($script:Cfg.Contains('tailnet')) {

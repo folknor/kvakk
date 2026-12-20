@@ -118,6 +118,16 @@ All notable changes to kvakk are recorded here. The format follows
   `{"image": "System", "folder": "C:\\App\\Scratch"}`; System's writes
   anywhere else still count. A change to the list starts the detector
   afresh.
+- A Defender read that fails only because Defender is still starting
+  after boot or a resume from sleep no longer pages critical when Defender
+  answers a retry in the same run (kvakk#40).
+  kvakk-sender 3.9.0 (PowerShell) and 4.4.0 (compiled) read a failed
+  read once more, after config.json `defender_retry_seconds` (1 to 30,
+  default 15) and within 30 seconds, and report what that second read
+  finds: a retry that succeeds replaces the first error, and one that
+  fails is still `defender.error` in the same heartbeat. They read
+  Defender and the Tailscale version before taking the heartbeat's
+  `sent`, so those reads do not age it.
 - One request per connection: every answer but a WebSocket upgrade closes
   its connection. An idle kept-alive proxy connection no longer ends as a
   header timeout every minute, so a header timeout in the log now means

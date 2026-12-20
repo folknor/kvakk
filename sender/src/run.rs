@@ -229,13 +229,17 @@ impl Run {
     }
 
     fn heartbeat(&self) -> Result<Heartbeat> {
+        // Defender and Tailscale first: a read and its retry can take
+        // minutes, and `sent` must still be within two minutes of arrival
+        // (contract "Fresh").
+        let defender = defender::report(self.config.defender_retry);
         let tailscale = tailnet::version();
         Ok(Heartbeat {
             envelope: Envelope::new(&self.host)?,
             queue: files::json_files(&self.root.queue())?.len(),
             rejected: files::json_files(&self.root.rejected())?.len(),
             read: self.read_times(),
-            defender: defender::report(),
+            defender,
             version: Version {
                 reporter: Reporter {
                     name: REPORTER,

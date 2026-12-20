@@ -57,7 +57,7 @@ SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.8.0"
+PS_VERSION = "3.9.0"
 EXE = "--exe" in sys.argv[1:]
 SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
 
@@ -240,8 +240,10 @@ class Base(unittest.TestCase):
         shutil.rmtree(self.root)
 
     def config(self, **extra):
+        """config.json, with a 1 second Defender retry (kvakk#40) unless
+        `extra` says otherwise, so a Defender error costs a case little."""
         cfg = {"url": f"http://127.0.0.1:{self.rx.port}/v1/", "host": "server-01",
-               "channels": self.channels}
+               "channels": self.channels, "defender_retry_seconds": 1}
         cfg.update(extra)
         with open(os.path.join(self.state, "config.json"), "w") as f:
             json.dump(cfg, f)
@@ -359,11 +361,19 @@ class Heartbeat(Base):
         self.assertEqual(self.queued(), [])
 
     def test_defender_errors_are_reported_alone(self):
+        # Each failure is read twice, the retry after defender_retry_seconds
+        # (kvakk#40).
+        self.config(defender_retry_seconds=2)
         self.scenario["defender"] = {"error": "Invalid namespace"}
         self.save()
         self.run_sender()
         self.assertEqual(set(self.rx.bodies("heartbeat")[0]["defender"]), {"error"})
         self.assertIn("Invalid namespace", self.rx.bodies("heartbeat")[0]["defender"]["error"])
+        status = [c for c in self.calls() if c["kind"] == "cim" and c["class"] == "MSFT_MpComputerStatus"]
+        self.assertEqual(len(status), 2)
+        self.assertNotEqual(status[0]["pid"], status[1]["pid"], "each read in a child of its own")
+        self.assertIn("Defender state read failed, retrying in 2 s:", self.log())
+        self.config()
         status = dict(DEFENDER_OK["status"])
         del status["IsTamperProtected"]
         self.scenario["defender"] = {"status": status, "threats": []}
@@ -374,6 +384,39 @@ class Heartbeat(Base):
         self.save()
         self.run_sender()
         self.assertIn("IsActive", self.rx.bodies("heartbeat")[2]["defender"]["error"])
+
+    def test_defender_read_failing_once_is_read_again(self):
+        # Just after a resume from sleep the first read fails and the next
+        # one works (kvakk#40): the heartbeat carries the state, not the
+        # error.
+        self.config(defender_retry_seconds=3)
+        self.scenario["defender"] = {"error": "Invalid namespace"}
+        self.save()
+        p = self.start()
+        deadline = time.monotonic() + 60
+        while "retrying in 3 s" not in self.log():
+            self.assertLess(time.monotonic(), deadline, "no retry logged")
+            time.sleep(0.05)
+        self.assertEqual(self.rx.bodies("heartbeat"), [], "the heartbeat waits for the retry")
+        retried = datetime.datetime.now(datetime.timezone.utc)
+        self.scenario["defender"] = json.loads(json.dumps(DEFENDER_OK))
+        self.save()
+        self.assertEqual(p.wait(timeout=120), 0)
+        hb, = self.rx.bodies("heartbeat")
+        self.assertEqual(hb["defender"], {"realtime": True, "behavior": True, "tamper": True,
+                                          "signatures": "2025-01-01T06:00:00.0000000Z", "threats": 1})
+        # sent is taken after the retry, so the heartbeat is still fresh.
+        sent = datetime.datetime.strptime(hb["sent"][:26], "%Y-%m-%dT%H:%M:%S.%f").replace(
+            tzinfo=datetime.timezone.utc)
+        self.assertGreaterEqual(sent, retried)
+
+    def test_defender_retry_must_be_a_whole_number_in_range(self):
+        for bad in (0, 31, None):
+            self.config(defender_retry_seconds=bad)
+            before = len(self.log())
+            self.run_sender(code=1)
+            self.assertIn("defender_retry_seconds must be a whole number from 1 to 30", self.log()[before:], bad)
+        self.assertEqual(self.rx.requests, [])
 
     def test_tailscale_left_out_unless_a_version(self):
         for output in (None, "1.80.3-t1234\n", "v1.80\n", "1.4294967296\n", ""):

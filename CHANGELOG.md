@@ -185,6 +185,13 @@ All notable changes to kvakk are recorded here. The format follows
   kvakk learns the IDs from every stored add and change, those stored
   before kvakk#21 included; an ID anything else ever added or changed,
   or that kvakk never saw added, still warns. New stored kind 44.
+- A Defender 5007 that only strengthens a setting (kvakk#43) is counted
+  and listed in the digest by setting instead of warning: an ASR rule
+  from off, audit or warn to block, network protection or Controlled
+  Folder Access from off or audit to block, Tamper Protection 0 to 5,
+  `DisableRealtimeMonitoring` 1 to 0, on exact paths, the same value on
+  both sides. Every other change keeps its decision, a weakening stays
+  critical. Receiver only. New stored kind 45 and digest record tag 27.
 - A state rule that stays the same pages once, when it begins (kvakk#28):
   until a current heartbeat shows it cleared, its repeats, and those from
   heartbeats that did not become current, are neither paged nor

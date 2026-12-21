@@ -614,6 +614,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::AuditPolicyAdded => "audit policy additions",
         Kind::PackageRule => "app package firewall rules added by a system service",
         Kind::PackageRuleDeleted => "app package firewall rules deleted by a system service",
+        Kind::DefenderStrengthened => "Defender settings strengthened",
         Kind::OfficeRule => "Office firewall rules written by its Integrator",
         Kind::StaffLogon => "staff logons and reconnects",
         Kind::KnownProcess => "known process starts",
@@ -664,6 +665,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::AuditPolicyAdded => "audit policy addition",
         Kind::PackageRule => "app package firewall rule added by a system service",
         Kind::PackageRuleDeleted => "app package firewall rule deleted by a system service",
+        Kind::DefenderStrengthened => "Defender setting strengthened",
         Kind::OfficeRule => "Office firewall rule written by its Integrator",
         Kind::StaffLogon => "staff logon or reconnect",
         Kind::KnownProcess => "known process start",
@@ -755,6 +757,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::PackageRule
         | Kind::PackageRuleDeleted
         | Kind::OfficeRule
+        | Kind::DefenderStrengthened
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
         | Kind::DefenderUpdateFlagHeld
@@ -1200,6 +1203,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::PackageRule
         | Kind::PackageRuleDeleted
         | Kind::OfficeRule
+        | Kind::DefenderStrengthened
         | Kind::DefenderFirewallRule
         | Kind::DefenderUpdateFlag
         | Kind::DefenderUpdateFlagHeld
@@ -1612,6 +1616,30 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
         lines.push(format!("and {more} cleared"));
     }
     lines.extend(audit_lines(h));
+    lines.extend(strengthened_lines(h));
+    lines
+}
+
+/// Each strengthened Defender setting the digest lists (kvakk#43), as an
+/// R5 summary names a 5007's, with how many events set it, then the count
+/// beyond them. What Defender logged, never a claim about effective policy.
+fn strengthened_lines(h: &HostDigest) -> Vec<String> {
+    let mut lines: Vec<String> = h
+        .strengthened
+        .iter()
+        .map(|s| {
+            let (scope, short) = settings::short_key(&s.setting);
+            format!(
+                "Defender setting strengthened ({}): {scope}{}",
+                counted(u64::from(s.count), "time", "times"),
+                plain(short)
+            )
+        })
+        .collect();
+    if h.more_strengthened > 0 {
+        let more = counted(u64::from(h.more_strengthened), "more event", "more events");
+        lines.push(format!("and {more} strengthening Defender settings"));
+    }
     lines
 }
 
@@ -2518,6 +2546,8 @@ mod tests {
             audits: Vec::new(),
             more_audits: 0,
             drains: 0,
+            strengthened: Vec::new(),
+            more_strengthened: 0,
         };
         // Defender's own firewall rule rewrites go with the update line.
         let lines = host_lines(&h, 0);
@@ -2609,6 +2639,8 @@ mod tests {
             audits: Vec::new(),
             more_audits: 0,
             drains: 0,
+            strengthened: Vec::new(),
+            more_strengthened: 0,
         };
         let lines = host_lines(&h, 0);
         assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
@@ -2803,6 +2835,8 @@ mod tests {
             audits: Vec::new(),
             more_audits: 0,
             drains: 2,
+            strengthened: Vec::new(),
+            more_strengthened: 0,
         };
         assert_eq!(
             host_lines(&h, 0),
@@ -2810,6 +2844,34 @@ mod tests {
                 "all quiet\nlast fresh heartbeat {}\nsender queue back at zero by the next current heartbeat (2 times)",
                 time::show(0)
             )]
+        );
+        // kvakk#43: strengthened settings are listed as a summary names a
+        // 5007's, policy ones as policy, then the events beyond them.
+        let strong = HostDigest {
+            events: vec![(Kind::DefenderStrengthened, 5)],
+            strengthened: vec![
+                crate::record::StrengthRow {
+                    setting: "hklm\\software\\microsoft\\windows defender\\windows defender exploit guard\\asr\\rules\\d4f940ab-401b-4efc-aadc-ad5f3c50688a = 1".to_owned(),
+                    count: 3,
+                },
+                crate::record::StrengthRow {
+                    setting: "hklm\\software\\policies\\microsoft\\windows defender\\features\\x = 5".to_owned(),
+                    count: 1,
+                },
+            ],
+            more_strengthened: 1,
+            drains: 0,
+            ..h.clone()
+        };
+        let lines = host_lines(&strong, 0);
+        assert!(lines[0].contains("received 5 Defender settings strengthened"));
+        assert_eq!(
+            lines[1..],
+            [
+                "Defender setting strengthened (3 times): ...indows defender exploit guard\\asr\\rules\\d4f940ab-401b-4efc-aadc-ad5f3c50688a = 1".to_owned(),
+                "Defender setting strengthened (1 time): policy features\\x = 5".to_owned(),
+                "and 1 more event strengthening Defender settings".to_owned(),
+            ]
         );
         // A backlog in current state is not quiet, and says how it stands.
         let backlog = HostDigest {

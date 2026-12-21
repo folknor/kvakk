@@ -39,6 +39,9 @@ use crate::{
 pub(crate) enum Change {
     /// An exclusion added or a protective setting weakened or removed.
     Weakened(String),
+    /// A table control moved along one of [`STRENGTHENINGS`]: counted,
+    /// never alerted.
+    Strengthened(String),
     /// Any other well-formed change.
     Changed(String),
     /// `Old Value` or `New Value` kvakk cannot read.
@@ -229,7 +232,8 @@ fn one<'a>(fields: Fields<'a>, name: &'static str, what: &'static str) -> Result
 
 /// A protective Defender setting kvakk knows the safe direction of. The
 /// table is the whole of what kvakk calls weakening; a value not in it
-/// changes at warning.
+/// changes at warning, and so does one in it unless the change is one of
+/// [`STRENGTHENINGS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
     /// Weak when nonzero.
@@ -612,6 +616,26 @@ fn changed(old: &Side<'_>, key: &str, data: &str, class: Class) -> Change {
         },
         Side::Empty => None,
     };
+    let strengthened = || {
+        let Side::Pair(old_key, old_data) = old else {
+            return false;
+        };
+        // The full side names the value; two `Default\` sides prove
+        // nothing about where it lives.
+        let full = match form(old_key, key) {
+            Form::Same | Form::OldDefault => key,
+            Form::NewDefault => old_key,
+            Form::Other => return false,
+        };
+        let (Some(rel), Some(from), Some(to)) = (
+            rooted(full),
+            numbers::registry_number(old_data),
+            numbers::registry_number(data),
+        ) else {
+            return false;
+        };
+        strengthening(rel, from, to)
+    };
     let weak = match class {
         // A rewrite of the same entry is assumed to leave its coverage as
         // it was: the entry is the key, the data carries no scope.
@@ -628,9 +652,68 @@ fn changed(old: &Side<'_>, key: &str, data: &str, class: Class) -> Change {
     };
     if weak {
         Change::Weakened(threat)
+    } else if matches!(class, Class::Control(_)) && strengthened() {
+        Change::Strengthened(threat)
     } else {
         Change::Changed(threat)
     }
+}
+
+/// A full key's path below Defender's own root, or below its policy root:
+/// what [`STRENGTHENINGS`] names. None for a `Default\` key or any other.
+fn rooted(key: &str) -> Option<(bool, &str)> {
+    match short_key(key) {
+        ("", rest) if rest.len() < key.len() => Some((false, rest)),
+        ("", _) => None,
+        (_, rest) => Some((true, rest)),
+    }
+}
+
+/// The parent of every ASR rule's mode value, below either root; the leaf
+/// must be a GUID.
+const ASR_RULES: &str = "windows defender exploit guard\\asr\\rules\\";
+
+/// The transitions kvakk counts as a logged change toward stronger
+/// protection (kvakk#43): the value's path below Defender's root (policy
+/// too, where the second field says so), the old data it may come from and
+/// the one new data it goes to. Each is a documented or observed mode,
+/// never the complement of the weakening table, whose other values (an
+/// unknown mode, a threat action that does not remediate) keep warning.
+const STRENGTHENINGS: [(&str, bool, &[u64], u64); 4] = [
+    // Off or audit to block.
+    (
+        "windows defender exploit guard\\network protection\\enablenetworkprotection",
+        true,
+        &[0, 2],
+        1,
+    ),
+    (
+        "windows defender exploit guard\\controlled folder access\\enablecontrolledfolderaccess",
+        true,
+        &[0, 2],
+        1,
+    ),
+    // Off to on, as seen on the hosts (2026-12-15); Defender's root only.
+    ("features\\tamperprotection", false, &[0], 5),
+    (
+        "real-time protection\\disablerealtimemonitoring",
+        true,
+        &[1],
+        0,
+    ),
+];
+
+/// Whether `from` to `to` on the value at `(policy, rel)` is one of
+/// [`STRENGTHENINGS`], or an ASR rule going from off (0), audit (2) or
+/// warn (6) to block (1).
+fn strengthening((policy, rel): (bool, &str), from: u64, to: u64) -> bool {
+    let rel = rel.to_ascii_lowercase();
+    if let Some(leaf) = rel.strip_prefix(ASR_RULES) {
+        return guid(leaf).is_some() && matches!(from, 0 | 2 | 6) && to == 1;
+    }
+    STRENGTHENINGS.iter().any(|&(path, policy_too, olds, new)| {
+        path == rel && (policy_too || !policy) && olds.contains(&from) && new == to
+    })
 }
 
 /// Defender 5013: the blocked value and, where present, how it was to
@@ -1689,8 +1772,118 @@ mod tests {
         // Seen on the hosts 2026-12-15: switching it on writes 0x0 to 0x5.
         let tp = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Features\\TamperProtection";
         let (off, on) = (format!("{tp} = 0x0"), format!("{tp} = 0x5"));
-        assert!(matches!(judge(&off, &on), Change::Changed(_)));
+        assert!(matches!(judge(&off, &on), Change::Strengthened(_)));
         assert!(matches!(judge(&on, &off), Change::Weakened(_)));
+    }
+
+    #[test]
+    fn strengthening_counts_only_known_transitions_on_exact_paths() {
+        const WD: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\";
+        const POL: &str = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\";
+        const RULE: &str =
+            "Windows Defender Exploit Guard\\ASR\\Rules\\d4f940ab-401b-4efc-aadc-ad5f3c50688a";
+        let kind = |old: &str, new: &str| match judge(old, new) {
+            Change::Strengthened(_) => "strong",
+            Change::Weakened(_) => "weak",
+            Change::Changed(_) => "changed",
+            _ => "other",
+        };
+        let pair = |root: &str, rel: &str, from: &str, to: &str| {
+            kind(
+                &format!("{root}{rel} = {from}"),
+                &format!("{root}{rel} = {to}"),
+            )
+        };
+        // As seen: an ASR rule from audit to block, on either root, and
+        // from off or warn.
+        assert_eq!(pair(WD, RULE, "0x2", "0x1"), "strong");
+        assert_eq!(pair(POL, RULE, "2", "1"), "strong");
+        assert_eq!(pair(WD, RULE, "0", "1"), "strong");
+        assert_eq!(pair(WD, RULE, "6", "1"), "strong");
+        // The threat is the one any 5007 gets.
+        assert_eq!(
+            judge(&format!("{WD}{RULE} = 2"), &format!("{WD}{RULE} = 0x1")),
+            Change::Strengthened(format!("{WD}{RULE} = 1").to_ascii_lowercase())
+        );
+        // An unknown old mode, a leaf that is no GUID, a lookalike parent.
+        assert_eq!(pair(WD, RULE, "7", "1"), "changed");
+        assert_eq!(
+            pair(
+                WD,
+                "Windows Defender Exploit Guard\\ASR\\Rules\\x",
+                "2",
+                "1"
+            ),
+            "changed"
+        );
+        assert_eq!(
+            pair(WD, &format!("Other\\{}", &RULE[31..]), "2", "1"),
+            "changed"
+        );
+        // The reverse still weakens, and audit to warn is no strengthening.
+        assert_eq!(pair(WD, RULE, "1", "2"), "weak");
+        assert_eq!(pair(WD, RULE, "2", "6"), "weak");
+        // Network protection and Controlled Folder Access, off or audit to
+        // block; CFA's other modes keep warning.
+        for rel in [
+            "Windows Defender Exploit Guard\\Network Protection\\EnableNetworkProtection",
+            "Windows Defender Exploit Guard\\Controlled Folder Access\\EnableControlledFolderAccess",
+        ] {
+            assert_eq!(pair(WD, rel, "2", "1"), "strong", "{rel}");
+            assert_eq!(pair(POL, rel, "0", "1"), "strong", "{rel}");
+            assert_eq!(pair(WD, rel, "3", "1"), "changed", "{rel}");
+        }
+        // The same leaf elsewhere is matched by name for weakening only.
+        assert_eq!(
+            pair(WD, "Other\\EnableNetworkProtection", "2", "1"),
+            "changed"
+        );
+        // Tamper Protection on, by Defender's own root only.
+        assert_eq!(pair(WD, "Features\\TamperProtection", "0", "5"), "strong");
+        assert_eq!(pair(WD, "Features\\TamperProtection", "4", "5"), "changed");
+        assert_eq!(pair(POL, "Features\\TamperProtection", "0", "5"), "changed");
+        // Real-time protection back on, either root.
+        let rt = "Real-Time Protection\\DisableRealtimeMonitoring";
+        assert_eq!(pair(POL, rt, "1", "0"), "strong");
+        assert_eq!(pair(WD, rt, "2", "0"), "changed");
+        // Other table controls keep warning in either direction they do
+        // not weaken: samples, cloud level, threat actions, other switches.
+        assert_eq!(
+            pair(WD, "SpyNet\\SubmitSamplesConsent", "0", "1"),
+            "changed"
+        );
+        assert_eq!(pair(WD, "MpEngine\\MpCloudBlockLevel", "0", "2"), "changed");
+        assert_eq!(
+            pair(WD, "Threats\\ThreatIdDefaultAction\\1", "6", "2"),
+            "changed"
+        );
+        assert_eq!(
+            pair(WD, "Real-Time Protection\\DisableIOAVProtection", "1", "0"),
+            "changed"
+        );
+        // A `Default\` side counts against the full key of its value; two
+        // `Default\` sides, another value, a creation or a removal do not.
+        let default = format!("Default\\{RULE}");
+        assert_eq!(
+            kind(&format!("{default} = 2"), &format!("{WD}{RULE} = 1")),
+            "strong"
+        );
+        assert_eq!(
+            kind(&format!("{WD}{RULE} = 2"), &format!("{default} = 1")),
+            "strong"
+        );
+        assert_eq!(
+            kind(&format!("{default} = 2"), &format!("{default} = 1")),
+            "changed"
+        );
+        assert_eq!(
+            kind(&format!("{POL}{RULE} = 2"), &format!("{WD}{RULE} = 1")),
+            "changed"
+        );
+        assert_eq!(kind("", &format!("{WD}{RULE} = 1")), "changed");
+        assert_eq!(kind(&format!("{WD}{RULE} = 2"), ""), "changed");
+        // Data that is no number keeps warning.
+        assert_eq!(pair(WD, RULE, "audit", "1"), "changed");
     }
 
     #[test]
@@ -1699,7 +1892,7 @@ mod tests {
         let off = format!("{RT} = 0x1");
         let key = RT.to_ascii_lowercase();
         assert_eq!(judge(&on, &off), Change::Weakened(format!("{key} = 1")));
-        assert_eq!(judge(&off, &on), Change::Changed(format!("{key} = 0")));
+        assert_eq!(judge(&off, &on), Change::Strengthened(format!("{key} = 0")));
         assert_eq!(judge(&on, ""), Change::Weakened(format!("removed {key}")));
         assert_eq!(judge(&off, ""), Change::Changed(format!("removed {key}")));
         let asr = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR\\Rules\\d4f940ab-401b-4efc-aadc-ad5f3c50688a";

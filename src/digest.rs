@@ -25,7 +25,7 @@ use crate::{
     record::What,
     record::{
         AuditRow, Clear, Detail, Effect, Frame, GapRow, HostDigest, Key, Outcome, Principal,
-        Record, StaffRow, Verdict, key_bytes,
+        Record, StaffRow, StrengthRow, Verdict, key_bytes,
     },
     rules::{self, Class, Disposition, Kind, StateFinding, StateRule},
     settings,
@@ -164,7 +164,17 @@ struct Window {
     /// Current heartbeats that found the queue back at zero, as the ledger
     /// decided and stored them (kvakk#25).
     drains: u64,
+    /// Strengthened Defender settings by stored threat (cut to [`KEPT`]):
+    /// how many events set each, at most [`STRENGTHENED_MAX`] settings;
+    /// the kind's count holds them all.
+    strengthened: BTreeMap<String, u64>,
 }
+
+/// How many strengthened Defender settings a digest lists per host, and
+/// across all hosts, in byte order of display name then key: a rollout
+/// touches a handful of settings on each host; the rest are counted.
+pub(crate) const STRENGTHENED_MAX: usize = 16;
+pub(crate) const STRENGTHENED_TOTAL: usize = 64;
 
 /// How many channels' brief collection gaps a digest lists per host. A
 /// sender reads a handful of channels; the rest are counted.
@@ -218,6 +228,43 @@ impl Window {
                 None => self.more_gaps = self.more_gaps.saturating_add(1),
             }
         }
+    }
+
+    /// One strengthened Defender setting, by its stored threat. A setting
+    /// beyond [`STRENGTHENED_MAX`] is in the kind's count only.
+    fn strengthen(&mut self, threat: &str) {
+        let setting: String = threat.chars().take(KEPT).collect();
+        let room = self.strengthened.len() < STRENGTHENED_MAX;
+        match self.strengthened.get_mut(&setting) {
+            Some(n) => *n = n.saturating_add(1),
+            None if room => {
+                self.strengthened.insert(setting, 1);
+            }
+            None => {}
+        }
+    }
+
+    /// The strengthened settings listed, at most `room`, in byte order,
+    /// and the events beyond them.
+    fn strengthened(&self, room: usize) -> (Vec<StrengthRow>, u32) {
+        let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let listed_rows = self.strengthened.iter().take(room);
+        // The rest from the counts as kept, before any is clamped.
+        let listed = listed_rows
+            .clone()
+            .fold(0u64, |sum, (_, &count)| sum.saturating_add(count));
+        let rows: Vec<StrengthRow> = listed_rows
+            .map(|(setting, &count)| StrengthRow {
+                setting: setting.clone(),
+                count: n(count),
+            })
+            .collect();
+        let total = self
+            .counts
+            .get(&Kind::DefenderStrengthened.code())
+            .copied()
+            .unwrap_or(0);
+        (rows, n(total.saturating_sub(listed)))
     }
 
     // Keep the earliest details, with commit order breaking arrival ties.
@@ -398,6 +445,11 @@ impl Recent {
                     {
                         window.updates.insert(version.chars().take(KEPT).collect());
                     }
+                    if e.kind == Kind::DefenderStrengthened
+                        && let Some(threat) = &e.threat
+                    {
+                        window.strengthen(threat);
+                    }
                     if e.kind == Kind::LogCleared {
                         window.keep_clear(at, || {
                             let list = listed.get_or_insert_with(|| rules::event_list(&p.body));
@@ -484,29 +536,34 @@ impl Recent {
         );
         let mut room = CLEARS_TOTAL;
         let mut audit_room = AUDITS_TOTAL;
+        let mut strength_room = STRENGTHENED_TOTAL;
         watched
             .into_iter()
             .zip(lags)
             .map(|((l, k), lag)| {
-                let mut host = self.host(k, slot, &l, room, audit_room);
+                let rooms = Rooms {
+                    clears: room,
+                    audits: audit_room,
+                    strengthened: strength_room,
+                };
+                let mut host = self.host(k, slot, &l, rooms);
                 room -= host.clears.len();
                 audit_room -= host.audits.len();
+                strength_room -= host.strengthened.len();
                 host.lag = lag;
                 host
             })
             .collect()
     }
 
-    /// One host's part of the digest for a scheduled `slot`. `clear_room`
-    /// and `audit_room` are the remaining allowances across the digest.
-    fn host(
-        &self,
-        host: &str,
-        slot: Ticks,
-        look: &Look,
-        clear_room: usize,
-        audit_room: usize,
-    ) -> HostDigest {
+    /// One host's part of the digest for a scheduled `slot`. `rooms` are
+    /// the remaining allowances across the digest.
+    fn host(&self, host: &str, slot: Ticks, look: &Look, rooms: Rooms) -> HostDigest {
+        let Rooms {
+            clears: clear_room,
+            audits: audit_room,
+            strengthened: strength_room,
+        } = rooms;
         let h = self.hosts.get(host);
         let window = h.and_then(|h| h.windows.get(&previous_slot(slot)));
         let counts = window
@@ -539,6 +596,8 @@ impl Recent {
             .copied()
             .unwrap_or(0);
         let more_audits = n(added.saturating_sub(u64::try_from(audits.len()).unwrap_or(u64::MAX)));
+        let (strengthened, more_strengthened) =
+            window.map_or((Vec::new(), 0), |w| w.strengthened(strength_room));
         let staff = window
             .into_iter()
             .flat_map(|w| &w.staff)
@@ -588,8 +647,18 @@ impl Recent {
             audits,
             more_audits,
             drains: n(window.map_or(0, |w| w.drains)),
+            strengthened,
+            more_strengthened,
         }
     }
+}
+
+/// What a host's digest may still list of the allowances across the digest.
+#[derive(Clone, Copy)]
+struct Rooms {
+    clears: usize,
+    audits: usize,
+    strengthened: usize,
 }
 
 /// The characters of a field a digest keeps. Bounds the digest record.
@@ -751,6 +820,93 @@ mod tests {
         assert_eq!(r.due(AT + DAY), Some((AT + DAY, 0)));
     }
 
+    fn rooms(clears: usize, audits: usize) -> Rooms {
+        Rooms {
+            clears,
+            audits,
+            strengthened: STRENGTHENED_TOTAL,
+        }
+    }
+
+    #[test]
+    fn strengthened_settings_are_counted_and_listed_by_setting() {
+        use crate::{
+            content::EventFacts,
+            record::{Dedup, Post},
+        };
+        let fact = |n: u8, threat: &str| {
+            Verdict::New(EventFacts {
+                identity: [n; 32],
+                kind: Kind::DefenderStrengthened,
+                threat: Some(threat.to_owned()),
+                channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
+                provider: "Microsoft-Windows-Windows Defender".to_owned(),
+                id: 5007,
+            })
+        };
+        let a = "hklm\\software\\microsoft\\windows defender\\a = 1";
+        let b = "hklm\\software\\microsoft\\windows defender\\b = 1";
+        let mut r = Recent::default();
+        r.apply(&Frame {
+            seq: 0,
+            arrival: 0,
+            record: Record::Watch(servers(&["qa"])),
+            dedup: Dedup::default(),
+        });
+        let mut verdicts = vec![fact(1, b), fact(2, a), fact(3, b)];
+        // More settings than a host lists: the rest are counted.
+        let others: Vec<String> = (0..STRENGTHENED_MAX)
+            .map(|i| format!("hklm\\software\\microsoft\\windows defender\\x{i:02} = 1"))
+            .collect();
+        for (i, t) in others.iter().enumerate() {
+            verdicts.push(fact(u8::try_from(10 + i).expect("small"), t));
+        }
+        r.apply(&Frame {
+            seq: 1,
+            arrival: H,
+            record: Record::Post(Post {
+                host: "qa".to_owned(),
+                endpoint: crate::content::Endpoint::Events,
+                digest: [0; 32],
+                outcome: Outcome::Accepted {
+                    id: "e".to_owned(),
+                    reused: false,
+                    findings: Vec::new(),
+                    detail: Detail::Events(verdicts),
+                },
+                body: b"{}".to_vec(),
+                client: None,
+                enrolled: None,
+            }),
+            dedup: Dedup::default(),
+        });
+        let report = r.host("qa", AT, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
+        let total = u32::try_from(3 + STRENGTHENED_MAX).expect("small");
+        assert_eq!(report.events, vec![(Kind::DefenderStrengthened, total)]);
+        assert_eq!(report.strengthened.len(), STRENGTHENED_MAX);
+        assert_eq!(
+            report.strengthened[..2],
+            [
+                StrengthRow {
+                    setting: a.to_owned(),
+                    count: 1
+                },
+                StrengthRow {
+                    setting: b.to_owned(),
+                    count: 2
+                },
+            ]
+        );
+        // Two settings found no room: their events are the rest.
+        assert_eq!(report.more_strengthened, 2);
+        // The cap across the digest cuts rows, and counts what it cut.
+        let mut cut = rooms(CLEARS_MAX, AUDITS_MAX);
+        cut.strengthened = 1;
+        let report = r.host("qa", AT, &look(), cut);
+        assert_eq!(report.strengthened.len(), 1);
+        assert_eq!(report.more_strengthened, total - 1);
+    }
+
     #[test]
     fn a_posted_audit_addition_is_counted_and_listed_from_its_body() {
         use crate::{
@@ -806,7 +962,7 @@ mod tests {
             }),
             dedup: Dedup::default(),
         });
-        let report = r.host("qa", AT, &look(), CLEARS_MAX, AUDITS_MAX);
+        let report = r.host("qa", AT, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
         assert_eq!(
             report.events,
             vec![(Kind::AuditPolicyChanged, 1), (Kind::AuditPolicyAdded, 1)]
@@ -884,7 +1040,7 @@ mod tests {
             }),
             dedup: Dedup::default(),
         });
-        let report = r.host("qa", AT, &look(), CLEARS_MAX, AUDITS_MAX);
+        let report = r.host("qa", AT, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
         assert_eq!(
             report.events,
             vec![
@@ -944,7 +1100,7 @@ mod tests {
             }),
             dedup: Dedup::default(),
         });
-        let report = r.host("srv002", AT, &look(), CLEARS_MAX, AUDITS_MAX);
+        let report = r.host("srv002", AT, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
         assert_eq!(report.events, vec![(Kind::StaffLogon, 4)]);
         let row = |account: &str, logons, reconnects| StaffRow {
             account: account.to_owned(),
@@ -1003,7 +1159,7 @@ mod tests {
         }
         let starts: Vec<Ticks> = r.hosts["qa"].windows.keys().copied().collect();
         assert_eq!(starts, vec![AT, AT + DAY, AT + 2 * DAY]);
-        let report = r.host("qa", AT + DAY, &look(), CLEARS_MAX, AUDITS_MAX);
+        let report = r.host("qa", AT + DAY, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
         assert_eq!(report.events, vec![(Kind::LogCleared, 1)]);
         assert_eq!(report.clears[0].arrival, 12 * H);
 
@@ -1064,13 +1220,17 @@ mod tests {
             u64::try_from(CLEARS_MAX - 2).expect("test ID")
         );
 
-        let report = r.host("qa", AT + DAY, &look(), 1, AUDITS_MAX);
+        let report = r.host("qa", AT + DAY, &look(), rooms(1, AUDITS_MAX));
         let total = u32::try_from(CLEARS_MAX + 2).expect("test count");
         assert!(report.events.contains(&(Kind::LogCleared, total)));
         assert!(report.events.contains(&(Kind::Logon, 1)));
         assert_eq!(report.clears.len(), 1);
         assert_eq!(report.more_clears, total - 1);
-        assert!(r.host("qa", AT, &look(), 1, AUDITS_MAX).events.is_empty());
+        assert!(
+            r.host("qa", AT, &look(), rooms(1, AUDITS_MAX))
+                .events
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1118,6 +1278,8 @@ mod tests {
                         audits: Vec::new(),
                         more_audits: 0,
                         drains: 0,
+                        strengthened: Vec::new(),
+                        more_strengthened: 0,
                     }],
                 }),
                 dedup: Dedup::default(),
@@ -1173,6 +1335,8 @@ mod tests {
                         // Keeps the audit layout for an empty list too.
                         more_audits: 1,
                         drains: 0,
+                        strengthened: Vec::new(),
+                        more_strengthened: 0,
                     }],
                 }),
                 dedup: Dedup::default(),
@@ -1208,12 +1372,12 @@ mod tests {
                 });
             }
         }
-        let a = r.host("a", AT + DAY, &look(), CLEARS_MAX, AUDITS_MAX);
+        let a = r.host("a", AT + DAY, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
         assert_eq!(a.audits.len(), AUDITS_MAX);
         assert_eq!(a.audits[0], row(0));
         assert_eq!(a.more_audits, 3);
         // The room left across the digest bounds the next host.
-        let b = r.host("b", AT + DAY, &look(), CLEARS_MAX, 1);
+        let b = r.host("b", AT + DAY, &look(), rooms(CLEARS_MAX, 1));
         assert_eq!(b.audits, vec![row(0)]);
         assert_eq!(b.more_audits, u32::try_from(AUDITS_MAX - 1).expect("small"));
         // The kind is counted with the rest.

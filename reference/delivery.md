@@ -342,7 +342,8 @@ The digest is never pushed to the phone (kvakk#34): it takes no place in
 the retained log, live or after a restart, and no subscription or poll
 is ever served it. `kvakk --history` renders it, as one or more messages
 per watched host (the host's summary,
-then its log clears, then its audit policy additions, eight lines to a
+then its log clears, then its audit policy additions, then its
+strengthened Defender settings, eight lines to a
 message, the host's summary counting as one) and one for kvakk itself,
 all at priority 3 with `calendar`. Digest lines read like alert lines: one
 fact per line, a fragment with no full stop, and no host name, which the
@@ -392,7 +393,17 @@ wording; `--history` shows every stored digest in this form.
   rest: each with its arrival, subject, subcategory and changes, then the
   changes in words, each value cut to 200 characters. A counted kind,
   they do not break "all quiet". A digest listing one, or counting one
-  beyond the list, is stored in a layout of its own;
+  beyond the list, is stored in a layout of its own. Strengthened
+  Defender settings (`protocol.md`, "Security settings"), every one
+  counted, are listed by their stored threat as written (so a new side
+  in its `Default\` form, or a GUID with braces, is a row of its own),
+  each with how many events in that window had it, shown as an R5
+  summary names a 5007's: at most 16 rows per host, the first 16 that
+  host's window met, in byte order of the threat (cut to 200 characters), and at most 64 across all hosts,
+  allocated in the same host order, with a count of the events beyond the
+  rows. What Defender logged, never a claim about effective policy. A
+  counted kind, they do not break "all quiet"; a digest listing one, or
+  counting one beyond the rows, is stored in a layout of its own;
 - for kvakk: the window, the requests without a known token on the
   public listener over the interval this process counted them (the count lives in memory), and how
   many earlier slots have no digest recorded (kvakk not running, a store

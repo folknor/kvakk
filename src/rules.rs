@@ -248,6 +248,12 @@ enum Kind: u8, inventory KINDS {
     /// from the stored adds, since a delete names no program. Such warnings
     /// stored before keep their decision.
     PackageRuleDeleted = 44,
+    /// A Defender 5007 moving a protective setting along one of the
+    /// transitions [`crate::settings`] knows to strengthen it, such as an
+    /// ASR rule from audit to block (kvakk#43): counted, never alerted;
+    /// the digest lists each setting. Such warnings stored before keep
+    /// their decision.
+    DefenderStrengthened = 45,
 }
 }
 
@@ -307,6 +313,7 @@ impl Kind {
             | Self::PackageRule
             | Self::PackageRuleDeleted
             | Self::OfficeRule
+            | Self::DefenderStrengthened
             | Self::ZfsRoutine
             | Self::SmartTest => Disposition::Count,
             Self::AsrBlock
@@ -451,6 +458,7 @@ fn classify_fields(
         return match settings::defender_change(fields) {
             Change::Weakened(t) => (Kind::DefenderWeakened, Some(t)),
             Change::Changed(t) => (Kind::DefenderChanged, Some(t)),
+            Change::Strengthened(t) => (Kind::DefenderStrengthened, Some(t)),
             Change::Unreadable(t) => (Kind::DefenderChangeUnreadable, Some(t)),
             Change::Bookkeeping(t) => (Kind::DefenderBookkeeping, Some(t)),
             Change::PlatformUpdate(v) => (Kind::DefenderPlatformUpdate, Some(v)),
@@ -2350,6 +2358,11 @@ mod tests {
             change(&format!("{rt} = 0x0"), &format!("{rt} = 0x1")),
             Kind::DefenderWeakened
         );
+        // Turning it back on is counted (kvakk#43), never alerted.
+        let back = change(&format!("{rt} = 0x1"), &format!("{rt} = 0x0"));
+        assert_eq!(back, Kind::DefenderStrengthened);
+        assert_eq!(back.disposition(), Disposition::Count);
+        assert!(crate::rules::AlertKind::new(back).is_none());
     }
 
     #[test]

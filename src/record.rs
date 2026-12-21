@@ -576,6 +576,23 @@ pub(crate) struct HostDigest {
     /// (kvakk#25, [`Detail::Heartbeat`]'s `drained`). A digest with any is
     /// stored under [`RecordTag::DigestDrains`].
     pub(crate) drains: u32,
+    /// Defender settings strengthened in the window (kvakk#43): each
+    /// setting's stored threat once, in byte order, with how many events
+    /// set it, as many as [`crate::digest`]'s caps allowed. A digest with
+    /// any, or any beyond them, is stored under
+    /// [`RecordTag::DigestStrengthened`].
+    pub(crate) strengthened: Vec<StrengthRow>,
+    /// Strengthening events in the window beyond the rows listed.
+    pub(crate) more_strengthened: u32,
+}
+
+/// One Defender setting strengthened in a digest window.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct StrengthRow {
+    /// The event's stored threat, `<key> = <data>`, cut to the digest's
+    /// kept length.
+    pub(crate) setting: String,
+    pub(crate) count: u32,
 }
 
 /// One audit policy addition in a digest window: its arrival and the
@@ -1001,6 +1018,10 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// [`RecordTag::DigestAudits`] layout, each host followed by its drain
     /// count.
     DigestDrains = 25,
+    /// A digest listing strengthened Defender settings: the
+    /// [`RecordTag::DigestDrains`] layout, each host followed by its rows
+    /// (setting, count) and the count beyond them.
+    DigestStrengthened = 27,
     /// An agent's note: agent key, name, body digest, `id`, optional
     /// title, message, priority, then the body.
     Note = 26,
@@ -1017,13 +1038,17 @@ struct DigestLayout {
     rises: bool,
     audits: bool,
     drains: bool,
+    strengthened: bool,
 }
 
 impl DigestLayout {
     /// The one layout `hosts` is stored under. A decoded digest must have
     /// been stored under exactly this, so every digest has one encoding.
     fn needed_for(hosts: &[HostDigest]) -> Self {
-        let drains = hosts.iter().any(|h| h.drains > 0);
+        let strengthened = hosts
+            .iter()
+            .any(|h| !h.strengthened.is_empty() || h.more_strengthened > 0);
+        let drains = strengthened || hosts.iter().any(|h| h.drains > 0);
         let audits = drains
             || hosts
                 .iter()
@@ -1044,6 +1069,7 @@ impl DigestLayout {
             rises,
             audits,
             drains,
+            strengthened,
         }
     }
 
@@ -1059,6 +1085,7 @@ impl DigestLayout {
             RecordTag::DigestRises => 5,
             RecordTag::DigestAudits => 6,
             RecordTag::DigestDrains => 7,
+            RecordTag::DigestStrengthened => 8,
             _ => return None,
         };
         Some(Self {
@@ -1069,11 +1096,14 @@ impl DigestLayout {
             rises: depth >= 5,
             audits: depth >= 6,
             drains: depth >= 7,
+            strengthened: depth >= 8,
         })
     }
 
     const fn tag(self) -> RecordTag {
-        if self.drains {
+        if self.strengthened {
+            RecordTag::DigestStrengthened
+        } else if self.drains {
             RecordTag::DigestDrains
         } else if self.audits {
             RecordTag::DigestAudits
@@ -1514,7 +1544,8 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         | RecordTag::DigestVersions
         | RecordTag::DigestRises
         | RecordTag::DigestAudits
-        | RecordTag::DigestDrains => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
+        | RecordTag::DigestDrains
+        | RecordTag::DigestStrengthened => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
             let pages: Vec<Page> = (0..n)
@@ -2097,6 +2128,7 @@ impl Enc {
             rises,
             audits,
             drains,
+            strengthened,
         } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
@@ -2176,6 +2208,14 @@ impl Enc {
             }
             if drains {
                 self.u32(h.drains);
+            }
+            if strengthened {
+                self.len(h.strengthened.len());
+                for s in &h.strengthened {
+                    self.str(&s.setting);
+                    self.u32(s.count);
+                }
+                self.u32(h.more_strengthened);
             }
         }
     }
@@ -2519,6 +2559,18 @@ impl<'a> Dec<'a> {
                 if layout.drains {
                     h.drains = self.u32()?;
                 }
+                if layout.strengthened {
+                    let n = self.u32()?;
+                    h.strengthened = (0..n)
+                        .map(|_| {
+                            Some(StrengthRow {
+                                setting: self.str()?,
+                                count: self.u32()?,
+                            })
+                        })
+                        .collect::<Option<_>>()?;
+                    h.more_strengthened = self.u32()?;
+                }
                 Some(h)
             })
             .collect::<Option<_>>()?;
@@ -2557,6 +2609,20 @@ impl<'a> Dec<'a> {
             own: self.str()?,
             newest: self.str()?,
         })
+    }
+    /// A host's gap rows and the count beyond them.
+    fn gap_rows(&mut self) -> Option<(Vec<GapRow>, u32)> {
+        let n = self.u32()?;
+        let rows = (0..n)
+            .map(|_| {
+                Some(GapRow {
+                    channel: self.str()?,
+                    count: self.u32()?,
+                    longest: self.i64()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some((rows, self.u32()?))
     }
     fn host_digest(&mut self, layout: DigestLayout) -> Option<HostDigest> {
         let DigestLayout {
@@ -2610,17 +2676,7 @@ impl<'a> Dec<'a> {
             Vec::new()
         };
         let (gaps, more_gaps) = if gaps {
-            let n = self.u32()?;
-            let rows = (0..n)
-                .map(|_| {
-                    Some(GapRow {
-                        channel: self.str()?,
-                        count: self.u32()?,
-                        longest: self.i64()?,
-                    })
-                })
-                .collect::<Option<_>>()?;
-            (rows, self.u32()?)
+            self.gap_rows()?
         } else {
             (Vec::new(), 0)
         };
@@ -2644,6 +2700,8 @@ impl<'a> Dec<'a> {
             audits: Vec::new(),
             more_audits: 0,
             drains: 0,
+            strengthened: Vec::new(),
+            more_strengthened: 0,
             class,
             quieted,
             openings,
@@ -2827,6 +2885,13 @@ mod tests {
             }
             Record::Watch(hosts) if hosts.iter().any(|h| h.class == Class::Client) => 14,
             Record::Watch(_) => 4,
+            Record::Digest(d)
+                if d.hosts
+                    .iter()
+                    .any(|h| !h.strengthened.is_empty() || h.more_strengthened > 0) =>
+            {
+                27
+            }
             Record::Digest(d) if d.hosts.iter().any(|h| h.drains > 0) => 25,
             Record::Digest(d)
                 if d.hosts
@@ -2952,6 +3017,7 @@ mod tests {
             Kind::PackageRule,
             Kind::OfficeRule,
             Kind::PackageRuleDeleted,
+            Kind::DefenderStrengthened,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -3090,6 +3156,8 @@ mod tests {
             audits: Vec::new(),
             more_audits: 0,
             drains: 0,
+            strengthened: Vec::new(),
+            more_strengthened: 0,
         };
         let row = GapRow {
             channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
@@ -3251,6 +3319,8 @@ mod tests {
                     audits: Vec::new(),
                     more_audits: 0,
                     drains: 0,
+                    strengthened: Vec::new(),
+                    more_strengthened: 0,
                 },
                 HostDigest {
                     class: Class::Server,
@@ -3444,6 +3514,8 @@ mod tests {
             audits: Vec::new(),
             more_audits: 0,
             drains: 0,
+            strengthened: Vec::new(),
+            more_strengthened: 0,
         };
         // A client, or client counts on a host now a server: the class
         // layout, with empty updates and gaps.
@@ -3507,6 +3579,7 @@ mod tests {
             rises: true,
             audits: true,
             drains: true,
+            strengthened: false,
         };
         let mut e = Enc::new(usize::MAX);
         e.digest(&digest(0), all);
@@ -3525,7 +3598,53 @@ mod tests {
             .filter_map(|&t| DigestLayout::of(t).map(|l| (t, l)))
             .inspect(|(t, l)| assert_eq!(l.tag(), *t))
             .count();
-        assert_eq!(digests, 8);
+        assert_eq!(digests, 9);
+    }
+
+    #[test]
+    fn strengthened_rows_take_their_own_layout_with_one_encoding() {
+        let digest = |strengthened: Vec<StrengthRow>, more_strengthened| Digest {
+            slot: 1,
+            skipped: 0,
+            unauthorized: 0,
+            unauthorized_since: 0,
+            hosts: vec![
+                quiet_host("a"),
+                HostDigest {
+                    strengthened,
+                    more_strengthened,
+                    ..quiet_host("b")
+                },
+            ],
+        };
+        let row = StrengthRow {
+            setting: "x = 1".to_owned(),
+            count: 3,
+        };
+        round_trip(Record::Digest(digest(vec![row.clone()], 0)));
+        round_trip(Record::Digest(digest(Vec::new(), 2)));
+        round_trip(Record::Digest(digest(vec![row], 7)));
+        let frame = |record| Frame {
+            seq: 1,
+            arrival: 1,
+            record,
+            dedup: Dedup::default(),
+        };
+        let encoded = |d: Digest| {
+            frame(Record::Digest(d))
+                .encode(usize::MAX)
+                .expect("encodes")
+        };
+        assert_eq!(
+            encoded(digest(Vec::new(), 1))[17],
+            RecordTag::DigestStrengthened.code()
+        );
+        // None keeps the earlier layout, and the strengthened layout
+        // listing none does not decode.
+        let mut bytes = encoded(digest(Vec::new(), 0));
+        assert_ne!(bytes[17], RecordTag::DigestStrengthened.code());
+        bytes[17] = RecordTag::DigestStrengthened.code();
+        assert_eq!(Frame::decode(&bytes), None);
     }
 
     #[test]
@@ -3584,6 +3703,7 @@ mod tests {
             rises: true,
             audits: true,
             drains: false,
+            strengthened: false,
         };
         let empty = digest(Vec::new(), 0);
         let mut e = Enc::new(usize::MAX);
@@ -3732,10 +3852,12 @@ mod tests {
                 RecordTag::DigestRises.code(),
                 RecordTag::DigestAudits.code(),
                 RecordTag::DigestDrains.code(),
+                RecordTag::Note.code(),
+                RecordTag::DigestStrengthened.code(),
             ],
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25
+                24, 25, 26, 27
             ]
         );
         assert_eq!(
@@ -3891,6 +4013,8 @@ mod tests {
             audits: Vec::new(),
             more_audits: 0,
             drains: 0,
+            strengthened: Vec::new(),
+            more_strengthened: 0,
         }
     }
 
@@ -4145,12 +4269,14 @@ mod tests {
             Kind::PackageRule,
             Kind::OfficeRule,
             Kind::PackageRuleDeleted,
+            Kind::DefenderStrengthened,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+                45
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);

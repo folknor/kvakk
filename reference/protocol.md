@@ -870,6 +870,7 @@ kvakk decides:
 | Event | Severity | R5 threat | Shown |
 |---|---|---|---|
 | 5007, weakening (below) | critical | the setting (below) | one line: the setting, its new value and what it was (below) |
+| 5007, strengthening (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing; the digest lists the setting |
 | 5007, Defender bookkeeping (below) | counted, not alerted | none (no R5 key) | nothing |
 | 5007, a Defender platform update (below) | counted, not alerted | none (no R5 key); the stored threat is the version | nothing; the digest names the version |
 | 5007, Defender's network sensor flag near a platform update (below) | counted, not alerted | none (no R5 key) | nothing; the digest counts it beside the version |
@@ -1308,8 +1309,36 @@ added. A key under the policy root is never the same value as a
 | an ASR rule: any value whose parent components are `ASR\Rules` | not 1 |
 | `LowThreatDefaultAction`, `ModerateThreatDefaultAction`, `HighThreatDefaultAction`, `SevereThreatDefaultAction`, or any value directly under `ThreatIdDefaultAction` or `ThreatSeverityDefaultAction` | 6, 8 or 9 |
 
-The exclusion rules and table define weakening. Other well-formed 5007
-events are warnings. The 5007 threat is the new side as `<key> = <data>`,
+The exclusion rules and table define weakening.
+
+- **Strengthened** (kvakk#43): a 5007 not weakened as above whose two
+  sides are the same value (the same key, or a `Default\` side and the
+  full key below Defender's root of its value; two `Default\` sides are
+  not), both data read as numbers, moving along one of the transitions
+  below. The path is matched exactly, ASCII case-insensitively, below
+  `HKLM\SOFTWARE\Microsoft\Windows Defender\` or, where the table says
+  so, its policy root `HKLM\SOFTWARE\Policies\Microsoft\Windows
+  Defender\`; for a `Default\` side, the full side's key is matched. It is
+  counted in its own kind and listed in the digest (`delivery.md`, "The
+  daily digest"), never alerted, and takes no R5 key, so it neither opens
+  nor counts in any window, and a weakening before, after or in the same
+  report is judged on its own as above. Each transition is a documented
+  or observed mode, never the complement of the table above: any other
+  data on either side, a creation, a removal, an exclusion removed or a
+  list shrunk, and every other table value (`SubmitSamplesConsent`,
+  `MpCloudBlockLevel`, the threat actions, the other switches) are judged
+  as they were, critical when weakened and a warning otherwise. Events
+  stored before keep their decision.
+
+| Value (path below the root) | Policy root too | From | To |
+|---|---|---|---|
+| `Windows Defender Exploit Guard\ASR\Rules\<GUID>`, the GUID with or without braces and not all zeros | yes | 0 (off), 2 (audit) or 6 (warn) | 1 (block) |
+| `Windows Defender Exploit Guard\Network Protection\EnableNetworkProtection` | yes | 0 (off) or 2 (audit) | 1 (block) |
+| `Windows Defender Exploit Guard\Controlled Folder Access\EnableControlledFolderAccess` | yes | 0 (off) or 2 (audit) | 1 (block) |
+| `Features\TamperProtection` | no | 0 | 5 (on, as seen on the hosts) |
+| `Real-Time Protection\DisableRealtimeMonitoring` | yes | 1 | 0 |
+
+Other well-formed 5007 events are warnings. The 5007 threat is the new side as `<key> = <data>`,
 the key lowercased and numeric data as plain decimal, with exclusion list
 data kept as written. When the new side is empty the threat is
 `removed <key>` with the key lowercased.

@@ -493,7 +493,7 @@ kvakk sorts each such event, once, when it is stored:
 
 - **A logon** (exactly one `LogonType`, written `2`, `10` or `11`) notifies
   the owner at its own priority below a warning, as a message of its own,
-  every one of them: R5 does not fold logons. On a client it is counted
+  every one of them: R5 does not fold logons, but for a program's (below). On a client it is counted
   in the digest instead (`requirements.md` point 17), as a reconnect is.
   The message shows every
   `TargetUserName` (the first three if the name repeats, and how many
@@ -502,6 +502,8 @@ kvakk sorts each such event, once, when it is stored:
   row's account in the digest, are written as Windows writes them: no
   quotes, backslashes single, control and line-separating characters
   escaped, each cut to its first 80 characters and `...`.
+- **A program's logon** (a type 2 a program asked for, "Program logons"
+  below) notifies as a logon does, but R5 folds its repeats.
 - **An excluded logon** is stored and neither alerts nor counts in the
   digest. Either of these conditions is sufficient:
   - Exactly one `TargetUserSid` identifies SYSTEM (`S-1-5-18`), LOCAL
@@ -554,11 +556,45 @@ The receiver checks the last 128 unmatched candidates for this host in
 store order. Each can match once. The two event times must be within one
 second and the two distinct, nonzero hexadecimal IDs (`0x` or `0X`,
 up to a u64) in `TargetLogonId` and `TargetLinkedLogonId` must be
-reciprocal. Both records must agree on staff or known logon status, `LogonType`, nonempty
+reciprocal. A program's logon pairs as any other that notifies. Both
+records must agree on staff or known logon status, `LogonType`, nonempty
 `TargetDomainName` and `TargetUserName`, and the values or absence of
 `TargetUserSid`, `IpAddress` and `WorkstationName`. These fields compare
 byte for byte. A repeated field in this check prevents pairing. An
 unmatched record keeps its own decision.
+
+**Program logons (kvakk#54).** A program can ask Windows for an
+interactive logon itself, as a service does to check a password it holds.
+Windows writes a 4624 of type 2 for it, as for a sign-in at the console,
+but with `LogonProcessName` `Advapi`, where its own sign-in writes
+`User32`. An alert for a 4624 with exactly one `LogonType`, `2`, and
+exactly one `LogonProcessName` that is `Advapi` (surrounding spaces
+ignored, ASCII case-insensitively) says "requested by a program", never
+"console", and also shows `ProcessName` (its last 80 characters),
+`SubjectDomainName` and `SubjectUserName`: the program, and the account it
+ran as. It does not say that nobody was at the screen: a person may have
+started the program or typed the password into it. Any other type 2 says
+"console", one by `runas` (logon process `seclogo`) included.
+
+Such a logon is a kind of its own (kind 50) when its `IpAddress` is
+exactly one `-`, and each of `TargetUserSid`, `TargetDomainName`,
+`TargetUserName`, `ProcessName`, `SubjectDomainName` and
+`SubjectUserName` is there once, is not blank or `-`, holds no control or
+line-separating character and, but for the SID, no `|` (nor, for a
+domain, a `\`). Exclusions and staff are judged first. It
+notifies as a message of its own at a logon's priority, but under R5: its
+threat is `DOMAIN\account|program|DOMAIN\caller`, compared as written, so
+the first notifies, and the same program, run as the same account, logging
+the same account on again within the window is counted in the window's
+summary. Another program, account or caller has a window of its own. The
+key is the names reported: a replaced executable at the same path, or a
+use of the same password by an intruder inside that program, counts as a
+repeat while windows with repeats follow one another, as for any alert. On
+a server it is not merely counted in the digest, since a program that
+suddenly holds an administrator's password matters; on a client it is, as
+any logon there. Where a field is in doubt, or the threat would be stored
+as a hash (above, the storage bound), the logon is an ordinary one and
+each notifies. One stored before this rule stays so.
 
 **Session reconnects.** Reconnecting to a disconnected session writes no
 4624 of a logon type that notifies (Windows writes one of `LogonType` 7,

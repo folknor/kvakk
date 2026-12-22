@@ -303,7 +303,8 @@ Requirements, not design; how it's built is this project's business.
    After a clock rollback, a counted repeat can have a timestamp earlier
    than the opening alert. Logons (point 11)
    are the exception: every one notifies (on a client each is counted
-   instead, point 17). Events counted without alerting
+   instead, point 17), but for one a program asked for, which is folded
+   per account, program and caller. Events counted without alerting
    never open a window. A state rule (point 3) that stays the same pages
    once, when it begins, and again only when a current heartbeat shows it
    cleared and it then returns: in between its repeats, including those
@@ -365,7 +366,11 @@ Requirements, not design; how it's built is this project's business.
     sender forwards all selected events with their raw `TargetUserSid`
     fields. Two reciprocally linked 4624 tokens for the same logon
     (as defined in `protocol.md`, "Logons") notify or count once, including
-    for staff and clients. Both records are kept. A reconnect to a disconnected session (Security 4778, which
+    for staff and clients. Both records are kept. A type 2 logon that a
+    program asked Windows for, such as a service checking a password
+    (kvakk#54), names the program instead of the console and alerts once
+    per account, program and caller within R5's window, with a count
+    (`protocol.md`, "Logons", under **Program logons**). A reconnect to a disconnected session (Security 4778, which
     writes only a 4624 of type 7) notifies the same way, its config exclusions
     matched on its `AccountName`. The config can also list, per host, an
     account with the one address it is expected from (kvakk#51): its RDP

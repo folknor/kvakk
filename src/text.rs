@@ -621,6 +621,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::KnownLogon => "known logons and reconnects",
         Kind::KnownUnlock => "known unlocks",
         Kind::Unlock => "unlocks",
+        Kind::ProgramLogon => "interactive logons requested by a program",
         Kind::KnownProcess => "known process starts",
         Kind::DefenderWeakened => "Defender settings weakened",
         Kind::DefenderChanged => "Defender settings changed",
@@ -676,6 +677,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::KnownLogon => "known logon or reconnect",
         Kind::KnownUnlock => "known unlock",
         Kind::Unlock => "unlock",
+        Kind::ProgramLogon => "interactive logon requested by a program",
         Kind::KnownProcess => "known process start",
         Kind::DefenderWeakened => "Defender setting weakened",
         Kind::DefenderChanged => "Defender setting changed",
@@ -695,6 +697,17 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::DefenderUpdateFlagHeld => "network sensor flag held for an update",
     }
 }
+
+/// What a logon a program asked for shows: the program and the account it
+/// ran as beside what any logon shows.
+const PROGRAM_LOGON: &[&str] = &[
+    "TargetDomainName",
+    "ProcessName",
+    "SubjectDomainName",
+    "SubjectUserName",
+    "IpAddress",
+    "WorkstationName",
+];
 
 /// Which named fields an alert shows, per kind.
 const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
@@ -727,6 +740,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         Kind::Logon | Kind::LogonUnexpected => {
             &["TargetDomainName", "IpAddress", "WorkstationName"]
         }
+        Kind::ProgramLogon => PROGRAM_LOGON,
         Kind::ProcessStart => &[
             "Image",
             "OriginalFileName",
@@ -841,6 +855,12 @@ fn event_headline(
         {
             text.push_str(&format!(", rule {}", named(rule)));
         }
+        // Whole, so no two programs read alike; the threat is bounded.
+        (Kind::ProgramLogon, Some(t)) if let Some(parts) = logins::program_parts(t) => {
+            let [account, program, caller] =
+                parts.map(|p| p.chars().map(unquoted).collect::<String>());
+            text.push_str(&format!(": {account} by {program} as {caller}"));
+        }
         // What the R5 bucket is about (a channel, a rule, an image): a
         // summary has nothing else to tell its buckets apart.
         (_, Some(t)) => text.push_str(&format!(", {}", shown(t))),
@@ -886,8 +906,11 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
         text.push_str(", stored event details unavailable");
         return text;
     };
-    if matches!(kind, Kind::Logon | Kind::LogonUnexpected) {
-        text.push_str(&logon_text(event, facts.id, fields));
+    if matches!(
+        kind,
+        Kind::Logon | Kind::ProgramLogon | Kind::LogonUnexpected
+    ) {
+        text.push_str(&logon_text(event, kind, facts.id, fields));
     }
     if kind == Kind::Unrecognised {
         append_unrecognised_details(&mut text, event, fields);
@@ -934,6 +957,9 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
             }
             None => &[],
         }
+    } else if kind == Kind::Logon && logins::by_program(fields) {
+        // Not folded, for a field in doubt, but a program's all the same.
+        PROGRAM_LOGON
     } else {
         shown_fields(kind, facts.id)
     };
@@ -1174,10 +1200,16 @@ fn shown_field(kind: Kind, name: &str, value: &str) -> String {
             }
             _ => shown(value),
         },
+        // Cut from the start: a program is named by its path's end.
+        (Kind::Logon | Kind::ProgramLogon, "ProcessName") => plain(value),
         // Logon and firewall values read as Windows writes them (kvakk#11):
         // an account `DOMAIN\user`, a program's path.
         (
-            Kind::Logon | Kind::LogonUnexpected | Kind::FirewallChanged | Kind::IpBanRuleChanged,
+            Kind::Logon
+            | Kind::ProgramLogon
+            | Kind::LogonUnexpected
+            | Kind::FirewallChanged
+            | Kind::IpBanRuleChanged,
             _,
         ) => named(value),
         _ => shown(value),
@@ -1205,6 +1237,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         Kind::Logon => "interactive logon",
         Kind::LogonExcluded
         | Kind::LinkedLogon
+        | Kind::ProgramLogon
         | Kind::Unrecognised
         | Kind::IpBanBlockRule
         | Kind::DefenderBookkeeping
@@ -1259,14 +1292,20 @@ const USERS: usize = 3;
 
 /// A logon's type, its account (every value, if the name repeats, up to
 /// [`USERS`]) and the event's own time, since the message's is arrival.
-fn logon_text(event: &Value, id: u64, fields: Fields<'_>) -> String {
+fn logon_text(event: &Value, kind: Kind, id: u64, fields: Fields<'_>) -> String {
     let mut text = String::new();
     // A 4778 (a session reconnected) has no logon type and names its
     // account `AccountName`.
     let account = if id == RECONNECT {
         "AccountName"
     } else {
-        if let Ok(t) = fields.one("LogonType") {
+        if logins::by_program(fields) {
+            // Not "console": nothing says anyone is at the screen.
+            if kind == Kind::Logon {
+                text.push_str(" requested by a program");
+            }
+            text.push_str(" (LogonType 2)");
+        } else if let Ok(t) = fields.one("LogonType") {
             text.push_str(&format!(
                 ", {} (LogonType {})",
                 if t == logins::UNLOCK {
@@ -2169,6 +2208,54 @@ mod tests {
         assert_eq!(
             event_text(&facts, Some(&event)),
             "firewall rule added, rule {abc}, LocalPorts repeated"
+        );
+    }
+
+    #[test]
+    fn a_programs_logon_names_the_program_and_never_the_console() {
+        use crate::logins::tests::{PROGRAM, program_with};
+        let text = |fields: &[(&str, &str)]| {
+            let (channel, provider) = ("Security", "Microsoft-Windows-Security-Auditing");
+            let site = crate::site::HostRules::default();
+            let (kind, threat) = rules::classify(channel, provider, 4624, fields, &site);
+            let facts = EventFacts {
+                identity: [0; 32],
+                kind,
+                threat,
+                channel: channel.to_owned(),
+                provider: provider.to_owned(),
+                id: 4624,
+            };
+            let summary = event_headline(kind, channel, provider, 4624, facts.threat.as_deref());
+            let event = serde_json::json!({"time": "2026-12-10T20:14:03Z", "fields": fields});
+            (event_text(&facts, Some(&event)), summary)
+        };
+        let (alert, summary) = text(&PROGRAM);
+        assert_eq!(
+            alert,
+            "interactive logon requested by a program (LogonType 2), TargetUserName Administrator, \
+             at 2026-12-10T20:14:03Z, TargetDomainName SRV, \
+             ProcessName C:\\Program Files\\Agent\\svc.exe, SubjectDomainName WORKGROUP, \
+             SubjectUserName SRV$, IpAddress -"
+        );
+        assert_eq!(
+            summary,
+            "interactive logon requested by a program: SRV\\Administrator by \
+             C:\\Program Files\\Agent\\svc.exe as WORKGROUP\\SRV$"
+        );
+        // Not folded, but read the same way; a long path keeps its end.
+        let long = format!("C:\\{}\\a|b.exe", "x".repeat(100));
+        let (alert, _) = text(&program_with("ProcessName", &long));
+        assert!(
+            alert.starts_with("interactive logon requested by a program (LogonType 2), "),
+            "{alert}"
+        );
+        assert!(alert.contains("\\a|b.exe, SubjectDomainName"), "{alert}");
+        // A sign-in at the console.
+        let (alert, _) = text(&program_with("LogonProcessName", "User32 "));
+        assert!(
+            alert.starts_with("interactive logon, console (LogonType 2), "),
+            "{alert}"
         );
     }
 

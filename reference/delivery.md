@@ -86,8 +86,9 @@ count to an alert the owner has already seen. Priority is rendering, not
 stored, so replay and `--history` give older summaries the same priority.
 A logon (`protocol.md`, "Logons") is
 the exception: each is a message of its own at priority 3 with `key`,
-never grouped, so every logon is a notification; each counts against the
-retention's message limit like any other. Which alerts share a message is
+never grouped, so every logon is a notification, except that R5 folds the
+repeats of one a program asked for into a summary, grouped like any
+other; each message counts against the retention's limit. Which alerts share a message is
 fixed by those counts and the stored decisions alone, never by how long
 the text is, so a later kvakk that words an alert differently publishes it
 under the same id. Within one message, alerts whose lines are identical

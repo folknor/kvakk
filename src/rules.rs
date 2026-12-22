@@ -270,6 +270,12 @@ enum Kind: u8, inventory KINDS {
     /// A 4624 of type 7 by an account with no such entry on its host. Stored
     /// only; its reconnect's 4778 notifies.
     Unlock = 49,
+    /// A 4624 of type 2 a program asked for itself, by an account neither
+    /// excluded nor staff ([`crate::logins::by_program`], kvakk#54), its
+    /// account, program and caller all readable: a notice like
+    /// [`Kind::Logon`], but folded by R5 per those three, its threat. Such
+    /// logons stored before are [`Kind::Logon`].
+    ProgramLogon = 50,
 }
 }
 
@@ -342,7 +348,7 @@ impl Kind {
             | Self::FirewallChanged
             | Self::IpBanRuleChanged
             | Self::SmartWarning => Disposition::Alert(Severity::Warning),
-            Self::Logon => Disposition::Alert(Severity::Notice),
+            Self::Logon | Self::ProgramLogon => Disposition::Alert(Severity::Notice),
             Self::DefenderThreat
             | Self::ProtectionDisabled
             | Self::LogCleared
@@ -364,8 +370,8 @@ impl Kind {
     }
 }
 
-/// A kind that may hold an R5 window: it alerts, and is not a logon (every
-/// logon notifies on its own). The event arm of a key holds one, and a
+/// A kind that may hold an R5 window: it alerts, and is not
+/// [`Kind::Logon`] (every such logon notifies on its own). The event arm of a key holds one, and a
 /// stored key naming any other kind does not decode, so a counted or
 /// stored-only event can never reach a summary, and a key's severity
 /// needs no fallback.
@@ -1361,8 +1367,9 @@ fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
                 // the fallback is unreachable; it would only misnumber.
                 let at = u32::try_from(i).unwrap_or(u32::MAX);
                 // Every logon notifies (the owner's ruling): no R5 key, and
-                // AlertKind refuses one. Every other alerting kind has one.
-                let logon = e.kind == Kind::Logon;
+                // AlertKind refuses one. Every other alerting kind has one,
+                // a program's logon too, though a message of its own.
+                let logon = matches!(e.kind, Kind::Logon | Kind::ProgramLogon);
                 let what = AlertKind::new(e.kind).map(|kind| event_what(e, kind));
                 put(severity, Some(at), Fact::Event(e), what, logon);
             }

@@ -18,6 +18,12 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- A type 2 logon that a program asked Windows for, such as a service
+  checking a password, no longer reads "console": the alert names the
+  program and the account it ran as. Its repeats within the dedup window
+  are counted in one summary per account, program and caller instead of
+  each notifying (kvakk#54). New kind 50; an older kvakk cannot read a
+  store holding it. No sender change.
 - kvakk-sender 3.10.0 (PowerShell) and 4.5.0 (compiled) also send Security
   4624 of type 7. Upgrade the receiver first: an older one alerts at
   critical on each. The config and the event trigger are unchanged.

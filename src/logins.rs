@@ -23,6 +23,9 @@
 //! row label); replay and later readers never judge it again, so editing
 //! the config changes only what arrives afterwards.
 //!
+//! A type 2 a program asked for itself ([`by_program`], kvakk#54) notifies
+//! too, but R5 folds its repeats per account, program and caller.
+//!
 //! A 4624 the contract does not select (another logon type, or a `LogonType`
 //! missing, repeated or not written canonically) is a sender defect, not a
 //! logon: [`Kind::LogonUnexpected`], critical, its R5 threat naming which
@@ -94,7 +97,11 @@ pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(u
             if f.id != 4624
                 || !matches!(
                     f.kind,
-                    Kind::Logon | Kind::StaffLogon | Kind::KnownLogon | Kind::LinkedLogon
+                    Kind::Logon
+                        | Kind::ProgramLogon
+                        | Kind::StaffLogon
+                        | Kind::KnownLogon
+                        | Kind::LinkedLogon
                 )
             {
                 return None;
@@ -104,7 +111,10 @@ pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(u
                 .get(i)?;
             let pairs: Vec<_> = crate::rules::event_fields(event).collect();
             let time = crate::time::parse(event.get("time")?.as_str()?)?;
-            Some((i, token(Fields(&pairs), time, f.threat.as_deref())?))
+            // A program logon's threat is its R5 key, not a label: its half
+            // pairs as an unlabelled one, as it is stored once linked.
+            let label = f.threat.as_deref().filter(|_| f.kind != Kind::ProgramLogon);
+            Some((i, token(Fields(&pairs), time, label)?))
         })
         .collect()
 }
@@ -449,6 +459,11 @@ impl Logins {
         {
             return (Kind::KnownLogon, Some(k.label.clone()));
         }
+        if judged.0 == Kind::Logon
+            && let Some(threat) = program_threat(fields)
+        {
+            return (Kind::ProgramLogon, Some(threat));
+        }
         judged
     }
 
@@ -518,6 +533,66 @@ impl Logins {
 
 fn unexpected(defect: Defect) -> (Kind, Option<String>) {
     (Kind::LogonUnexpected, Some(defect.to_string()))
+}
+
+/// Whether a 4624 is a program asking Windows for an interactive logon
+/// (kvakk#54), as a service checking a password does: `LogonUser` writes
+/// type 2 as a sign-in at the console does, but `Advapi` as the logon
+/// process, where Windows' own sign-in writes `User32`. Windows pads the
+/// name with spaces.
+pub(crate) fn by_program(fields: Fields<'_>) -> bool {
+    fields.one("LogonType") == Ok("2")
+        && fields
+            .one("LogonProcessName")
+            .is_ok_and(|p| p.trim().eq_ignore_ascii_case("Advapi"))
+}
+
+/// Between the parts of a program logon's threat. Neither a Windows path
+/// nor an account name can hold it.
+const PART: char = '|';
+
+/// The R5 threat of a program logon: `DOMAIN\account|program|DOMAIN\caller`,
+/// as the event writes them. `None` where any part is missing, repeated,
+/// blank or `-`, holds a separator or a control character, or the whole
+/// would not be stored as it is: such a logon notifies on its own. So does
+/// one with a source address, which a local call does not have, or not one
+/// `TargetUserSid`.
+fn program_threat(fields: Fields<'_>) -> Option<String> {
+    let part = |name: &str, barred: &[char]| {
+        fields
+            .one(name)
+            .ok()
+            .filter(|v| !matches!(v.trim(), "" | "-") && !v.contains(barred))
+            // A summary would show it escaped, as another value may read.
+            .filter(|v| {
+                !v.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            })
+    };
+    let account = |domain: &str, name: &str| {
+        Some(format!(
+            "{}\\{}",
+            part(domain, &[PART, '\\'])?,
+            part(name, &[PART])?
+        ))
+    };
+    if !by_program(fields) || fields.one("IpAddress") != Ok("-") {
+        return None;
+    }
+    part("TargetUserSid", &[])?;
+    let target = account("TargetDomainName", "TargetUserName")?;
+    let program = part("ProcessName", &[PART])?;
+    let caller = account("SubjectDomainName", "SubjectUserName")?;
+    let threat = format!("{target}{PART}{program}{PART}{caller}");
+    (crate::rules::bounded_threat(threat.clone()) == threat).then_some(threat)
+}
+
+/// A program logon's stored threat as its account, program and caller.
+pub(crate) fn program_parts(threat: &str) -> Option<[&str; 3]> {
+    let mut parts = threat.split(PART);
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(account), Some(program), Some(caller), None) => Some([account, program, caller]),
+        _ => None,
+    }
 }
 
 /// What an alert calls a selected logon type, written canonically; `None`
@@ -732,6 +807,96 @@ pub(crate) mod tests {
             ("ClientAddress", "192.0.2.5"),
         ];
         assert_eq!(l.judge_reconnect(Fields(&reconnect)).0, Kind::Logon);
+    }
+
+    /// A backup agent's service checking a password, as Windows writes it.
+    pub(crate) const PROGRAM: [(&str, &str); 9] = [
+        ("SubjectUserName", "SRV$"),
+        ("SubjectDomainName", "WORKGROUP"),
+        ("TargetUserSid", "S-1-5-21-1-2-3-500"),
+        ("TargetUserName", "Administrator"),
+        ("TargetDomainName", "SRV"),
+        ("LogonType", "2"),
+        ("LogonProcessName", "Advapi  "),
+        ("ProcessName", "C:\\Program Files\\Agent\\svc.exe"),
+        ("IpAddress", "-"),
+    ];
+
+    /// [`PROGRAM`] with one field's value replaced.
+    pub(crate) fn program_with<'a>(name: &str, value: &'a str) -> Vec<(&'a str, &'a str)> {
+        PROGRAM
+            .iter()
+            .map(|&(n, v)| (n, if n == name { value } else { v }))
+            .collect()
+    }
+
+    #[test]
+    fn a_program_asking_for_a_logon_folds_only_when_fully_named() {
+        let l = Logins::default();
+        let threat = "SRV\\Administrator|C:\\Program Files\\Agent\\svc.exe|WORKGROUP\\SRV$";
+        assert_eq!(
+            judge(&l, &PROGRAM),
+            (Kind::ProgramLogon, Some(threat.to_owned()))
+        );
+        assert_eq!(
+            program_parts(threat),
+            Some([
+                "SRV\\Administrator",
+                "C:\\Program Files\\Agent\\svc.exe",
+                "WORKGROUP\\SRV$"
+            ])
+        );
+        let long = "x".repeat(1024);
+        for (name, value) in [
+            ("LogonProcessName", "User32 "),
+            ("LogonProcessName", "seclogo"),
+            ("LogonType", "10"),
+            ("LogonType", "11"),
+            ("IpAddress", "127.0.0.1"),
+            ("IpAddress", ""),
+            ("ProcessName", "-"),
+            ("ProcessName", " "),
+            ("ProcessName", "C:\\a|b"),
+            ("ProcessName", "C:\\a\tb"),
+            ("ProcessName", &long),
+            ("SubjectUserName", "-"),
+            ("SubjectDomainName", "A\\B"),
+            ("TargetDomainName", ""),
+            ("TargetUserSid", ""),
+        ] {
+            assert_eq!(
+                judge(&l, &program_with(name, value)),
+                (Kind::Logon, None),
+                "{name} {value}"
+            );
+        }
+        for (name, value) in PROGRAM {
+            let without: Vec<_> = PROGRAM.into_iter().filter(|f| f.0 != name).collect();
+            let mut twice = PROGRAM.to_vec();
+            twice.push((name, value));
+            for f in [without, twice] {
+                assert_ne!(judge(&l, &f).0, Kind::ProgramLogon, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn exclusions_and_staff_come_before_a_program_logon() {
+        let kind = |l: &Logins, f: &[(&str, &str)]| judge(l, f).0;
+        let account = "SRV\\Administrator";
+        assert_eq!(kind(&rules(&[account], &[]), &PROGRAM), Kind::LogonExcluded);
+        assert_eq!(kind(&rules(&[], &[account]), &PROGRAM), Kind::StaffLogon);
+        assert_eq!(
+            kind(
+                &Logins::default(),
+                &program_with("TargetUserSid", "S-1-5-18")
+            ),
+            Kind::LogonExcluded
+        );
+        assert_eq!(
+            kind(&known(&[], &[(account, "192.0.2.5")]), &PROGRAM),
+            Kind::ProgramLogon
+        );
     }
 
     #[test]

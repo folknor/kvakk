@@ -3,7 +3,7 @@
 //!
 //! Every alert a record raises, apart from the dead-man's silence and
 //! "back" (once per episode), an interactive logon (the owner ruled that
-//! every one notifies; [`crate::logins`]), an envelope refusal (the client quarantines
+//! every one notifies, but for one a program asked for; [`crate::logins`]), an envelope refusal (the client quarantines
 //! it, so it does not repeat) and an `id` reused for a different body (the
 //! contract promises one alert per distinct body), carries a [`Key`]
 //! ([`crate::rules::occurrences`]): for an event R5's (host, event ID,

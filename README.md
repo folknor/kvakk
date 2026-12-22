@@ -105,7 +105,8 @@ receiver: missing heartbeats, which alert.
   after it has cleared; in between the digest carries it.
 - **Dedup.** One alert per host, event ID and threat within a configured
   window (one hour by default). A storm becomes one alert plus a summary.
-  Logons classified for notification are sent individually.
+  Logons classified for notification are sent individually, but for
+  repeated logons by one program, such as a service checking a password.
 - **Dead-man.** A host alerts after going without a fresh heartbeat for
   the configured threshold (15 minutes by default). The next fresh
   heartbeat sends a "back" message.

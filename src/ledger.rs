@@ -1139,7 +1139,11 @@ impl Index {
                 if links.pair(token)
                     && let Verdict::New(f) = &mut verdicts[i]
                 {
-                    // Keep a staff row label so replay can distinguish staff from notices.
+                    // Keep a staff row label so replay can distinguish staff from
+                    // notices; a program logon's R5 key is no label.
+                    if f.kind == Kind::ProgramLogon {
+                        f.threat = None;
+                    }
                     f.kind = Kind::LinkedLogon;
                 }
             }
@@ -4911,6 +4915,118 @@ mod tests {
         drop(w);
         let mut w = reopen(&d).with_agents(agents()).forgetting(agents());
         w.start(|| Ok([1; 16])).expect("forgotten");
+    }
+
+    /// kvakk#54: a service checking a password notifies once per account,
+    /// program and caller, and the halves of a split token stay one logon.
+    #[test]
+    fn a_programs_logons_notify_once_and_pair_across_a_restart() {
+        use crate::logins::tests::{PROGRAM, program_with};
+        let event = |r: u32, own: &str, linked: &str, fields: &[(&str, &str)]| {
+            let mut fields = fields.to_vec();
+            fields.extend([("TargetLogonId", own), ("TargetLinkedLogonId", linked)]);
+            serde_json::json!({
+                "channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
+                "id": 4624, "record": r, "time": "2026-12-10T20:14:03Z", "level": 0,
+                "fields": fields,
+            })
+        };
+        let post = |id: &str, events: &[serde_json::Value]| {
+            serde_json::json!({
+                "id": id, "host": "qa", "sent": "2026-12-10T20:14:05Z", "sender": "s",
+                "events": events,
+            })
+            .to_string()
+        };
+        let (mut w, d) = server_01_writer("ledger-program-logons");
+        w.start(|| Ok([1; 16])).expect("start");
+        let other = program_with("ProcessName", "C:\\other.exe");
+        // One logon's first half, a second logon, and another program's.
+        let first = [
+            event(1, "0x1", "0x2", &PROGRAM),
+            event(2, "0x5", "0x0", &PROGRAM),
+            event(3, "0x6", "0x0", &other),
+        ];
+        send(&mut w, Endpoint::Events, &post("a", &first));
+        let out = w.outbox.poll(&publish::Since::All);
+        assert_eq!(out.len(), 2, "{out:?}");
+        for (o, program) in out.iter().zip(["svc.exe", "other.exe"]) {
+            assert_eq!(o.p.title, "QA: logon");
+            assert_eq!(o.p.presentation.ntfy().0, 3);
+            assert!(o.p.message.contains(program), "{}", o.p.message);
+            assert!(!o.p.message.contains("console"), "{}", o.p.message);
+        }
+        drop(w);
+        // The other half, after a restart, is the same logon: stored only,
+        // without the key, so replay pairs it as it was paired live.
+        let mut w = reopen(&d);
+        let half = [event(4, "0x2", "0x1", &PROGRAM)];
+        send(&mut w, Endpoint::Events, &post("b", &half));
+        drop(w);
+        // Spent on replay too: the same IDs again are no pair.
+        let mut w = reopen(&d);
+        // A half stored as an ordinary logon, as before the rule, pairs with
+        // a program's: they are one logon by the same evidence.
+        let unnamed = program_with("ProcessName", "-");
+        let again = [
+            event(5, "0x2", "0x1", &PROGRAM),
+            event(6, "0x7", "0x8", &unnamed),
+            event(7, "0x8", "0x7", &PROGRAM),
+        ];
+        send(&mut w, Endpoint::Events, &post("c", &again));
+        drop(w);
+        // Past the window, the repeats alone are summarised, by name.
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(
+            noon() + 2 * crate::time::TICKS_PER_HOUR,
+        ));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.settle();
+        drop(w);
+        let summaries: Vec<_> = frames(&d)
+            .iter()
+            .filter(|f| matches!(f.record, Record::Summaries(_)))
+            .flat_map(crate::text::alerts)
+            .collect();
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert_eq!(
+            (summaries[0].severity, summaries[0].text.as_str()),
+            (
+                rules::Severity::Notice,
+                "2 more in the window (60 minutes): interactive logon requested by a program: \
+                 SRV\\Administrator by C:\\Program Files\\Agent\\svc.exe as WORKGROUP\\SRV$"
+            )
+        );
+        let kinds: Vec<_> = frames(&d)
+            .iter()
+            .filter_map(|f| match &f.record {
+                Record::Post(p) => match &p.outcome {
+                    Outcome::Accepted {
+                        detail: Detail::Events(v),
+                        ..
+                    } => Some(v.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .flatten()
+            .map(|v| match v {
+                Verdict::New(f) => (f.kind, f.threat.is_some()),
+                v => panic!("{v:?}"),
+            })
+            .collect();
+        let program = (Kind::ProgramLogon, true);
+        assert_eq!(
+            kinds,
+            [
+                program,
+                program,
+                program,
+                (Kind::LinkedLogon, false),
+                program,
+                (Kind::Logon, false),
+                (Kind::LinkedLogon, false),
+            ]
+        );
     }
 
     #[test]

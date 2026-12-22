@@ -198,6 +198,12 @@ All notable changes to kvakk are recorded here. The format follows
   From block to audit or off still pages critical, and so does a new value
   at audit below the policy root, which may override a local block.
   Receiver only.
+- An ASR rule set to block where it was not set, and
+  `AllowNetworkProtectionOnWinServer` turned on from 0 or unset
+  (kvakk#47), are counted and listed the same way instead of warning,
+  below Defender's own root and its policy root. So, beyond what was
+  reported, is network protection set to block where it was not set. The
+  other way alerts as before. Receiver only.
 - Blocks by different ASR rules (Defender 1121) no longer share one R5
   window (kvakk#46): the threat is the rule's GUID, so each rule's first
   block notifies and a summary names its rule. An `ID` missing, repeated

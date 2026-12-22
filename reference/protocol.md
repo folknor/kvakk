@@ -1322,7 +1322,7 @@ added. A key under the policy root is never the same value as a
 The exclusion rules and table define weakening, less the moves to audit
 that the next rule counts.
 
-- **Strengthened** (kvakk#43, kvakk#45): a 5007 whose two
+- **Strengthened** (kvakk#43, kvakk#45, kvakk#47): a 5007 whose two
   sides are the same value (the same key, or a `Default\` side and the
   full key below Defender's root of its value; two `Default\` sides are
   not), both data read as numbers, moving along one of the transitions
@@ -1332,12 +1332,19 @@ that the next rule counts.
   Defender\`; for a `Default\` side, the full side's key is matched. Audit
   is a weak state in the table above, but a value that was off blocked
   nothing, so a move from off to audit is not a weakening; from block, warn
-  or an unknown mode it is. One creation counts too: an empty old side and
-  a new side setting an ASR rule or `EnableNetworkProtection`, on the
-  table's path below Defender's own root, to 2 (audit). The same creation
-  below the policy root stays a weakening, since a new policy value
-  overrides a local one that may have been blocking and the event does not
-  say. A strengthening is
+  or an unknown mode it is. A creation, an empty old side and a new side
+  with its full key, counts where the table says "unset". An old side that
+  names another value, or whose data is not a number, is not unset. An ASR
+  rule or `EnableNetworkProtection` created at 1 (block) counts below
+  either root, since block is the strictest mode and overriding a local
+  value with it loosens nothing; created at 2 (audit) it counts below
+  Defender's own root only, and below the policy root stays a weakening,
+  since a new policy value overrides a local one that may have been
+  blocking and the event does not say.
+  `AllowNetworkProtectionOnWinServer`, which lets network protection run on
+  Windows Server, is not in the table above, so turning it off or removing
+  it is a warning. A strengthening is a logged change toward stronger
+  protection, not a claim about the effective policy. It is
   counted in its own kind and listed in the digest (`delivery.md`, "The
   daily digest"), never alerted, and takes no R5 key, so it neither opens
   nor counts in any window, and a weakening before, after or in the same
@@ -1351,10 +1358,13 @@ that the next rule counts.
 
 | Value (path below the root) | Policy root too | From | To |
 |---|---|---|---|
-| `Windows Defender Exploit Guard\ASR\Rules\<GUID>`, the GUID with or without braces and not all zeros | yes | 0 (off), 2 (audit) or 6 (warn) | 1 (block) |
+| `Windows Defender Exploit Guard\ASR\Rules\<GUID>`, the GUID with or without braces and not all zeros | yes | unset, 0 (off), 2 (audit) or 6 (warn) | 1 (block) |
 | the same | yes | 0 (off) | 2 (audit) |
-| `Windows Defender Exploit Guard\Network Protection\EnableNetworkProtection` | yes | 0 (off) or 2 (audit) | 1 (block) |
+| the same | no | unset | 2 (audit) |
+| `Windows Defender Exploit Guard\Network Protection\EnableNetworkProtection` | yes | unset, 0 (off) or 2 (audit) | 1 (block) |
 | the same | yes | 0 (off) | 2 (audit) |
+| the same | no | unset | 2 (audit) |
+| `Windows Defender Exploit Guard\Network Protection\AllowNetworkProtectionOnWinServer` | yes | unset or 0 (off) | 1 (on) |
 | `Windows Defender Exploit Guard\Controlled Folder Access\EnableControlledFolderAccess` | yes | 0 (off) or 2 (audit) | 1 (block) |
 | `Features\TamperProtection` | no | 0 | 5 (on, as seen on the hosts) |
 | `Real-Time Protection\DisableRealtimeMonitoring` | yes | 1 | 0 |

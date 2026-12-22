@@ -8,11 +8,11 @@
 //! as `<key> = <data>`, empty where there is none. kvakk judges the new state
 //! (Defender logs a value only when it changes), the old side only for a
 //! removal, an exclusion rewrite, the cloud block level and the moves it
-//! counts as strengthening ([`STRENGTHENINGS`], [`audit_created`]). It does
-//! not model effective policy: precedence between local, policy and Policy
-//! Manager values, and what a removed value falls back to, are not in the
-//! event. So the alert is a logged change to a protective setting, never a
-//! claim that protection is off.
+//! counts as strengthening ([`strengthening`]). It does not model effective
+//! policy: precedence between local, policy and Policy Manager values, and
+//! what a removed value falls back to, are not in the event. So the alert
+//! is a logged change to a protective setting, never a claim that
+//! protection is off.
 //!
 //! A side keyed `Default\<path>` is the value at `<path>` below Defender's
 //! root where Defender uses its built-in default, the data being that
@@ -40,8 +40,8 @@ use crate::{
 pub(crate) enum Change {
     /// An exclusion added or a protective setting weakened or removed.
     Weakened(String),
-    /// A table control moved along one of [`STRENGTHENINGS`], or created in
-    /// audit mode ([`audit_created`]): counted, never alerted.
+    /// A setting moved along a transition [`strengthening`] knows: counted,
+    /// never alerted.
     Strengthened(String),
     /// Any other well-formed change.
     Changed(String),
@@ -233,9 +233,9 @@ fn one<'a>(fields: Fields<'a>, name: &'static str, what: &'static str) -> Result
 
 /// A protective Defender setting kvakk knows the safe direction of. The
 /// table is the whole of what kvakk calls weakening: a value in it moving
-/// into its weak state, unless the change is one of [`STRENGTHENINGS`] or
-/// [`audit_created`], which are judged first and counted. Any other change,
-/// and any to a value not in it, warns.
+/// into its weak state, unless the change is a [`strengthening`], which is
+/// judged first and counted. Any other change, and any other to a value not
+/// in it, warns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
     /// Weak when nonzero.
@@ -619,24 +619,27 @@ fn changed(old: &Side<'_>, key: &str, data: &str, class: Class) -> Change {
         Side::Empty => None,
     };
     let strengthened = || {
-        let Side::Pair(old_key, old_data) = old else {
-            return numbers::registry_number(data).is_some_and(|to| audit_created(key, to));
-        };
         // The full side names the value; two `Default\` sides prove
-        // nothing about where it lives.
-        let full = match form(old_key, key) {
-            Form::Same | Form::OldDefault => key,
-            Form::NewDefault => old_key,
-            Form::Other => return false,
+        // nothing about where it lives. Only an empty old side is an unset
+        // value: one naming another value, or whose data is no number, is
+        // never a strengthening.
+        let (full, from) = match old {
+            Side::Empty => (key, None),
+            Side::Pair(old_key, old_data) => {
+                let full = match form(old_key, key) {
+                    Form::Same | Form::OldDefault => key,
+                    Form::NewDefault => old_key,
+                    Form::Other => return false,
+                };
+                let Some(from) = numbers::registry_number(old_data) else {
+                    return false;
+                };
+                (full, Some(from))
+            }
         };
-        let (Some(rel), Some(from), Some(to)) = (
-            rooted(full),
-            numbers::registry_number(old_data),
-            numbers::registry_number(data),
-        ) else {
-            return false;
-        };
-        strengthening(rel, from, to)
+        rooted(full)
+            .zip(numbers::registry_number(data))
+            .is_some_and(|(rel, to)| strengthening(rel, from, to))
     };
     let weak = match class {
         // A rewrite of the same entry is assumed to leave its coverage as
@@ -653,8 +656,9 @@ fn changed(old: &Side<'_>, key: &str, data: &str, class: Class) -> Change {
         Class::Other => false,
     };
     // Before the weak test: audit is weak as a state, but a move to it from
-    // off is not a weakening.
-    if matches!(class, Class::Control(_)) && strengthened() {
+    // off is not a weakening. The exact paths decide, whatever the class:
+    // the server switch is no table control.
+    if strengthened() {
         Change::Strengthened(threat)
     } else if weak {
         Change::Weakened(threat)
@@ -664,7 +668,7 @@ fn changed(old: &Side<'_>, key: &str, data: &str, class: Class) -> Change {
 }
 
 /// A full key's path below Defender's own root, or below its policy root:
-/// what [`STRENGTHENINGS`] names. None for a `Default\` key or any other.
+/// what [`strengthening`] names. None for a `Default\` key or any other.
 fn rooted(key: &str) -> Option<(bool, &str)> {
     match short_key(key) {
         ("", rest) if rest.len() < key.len() => Some((false, rest)),
@@ -681,63 +685,52 @@ const ASR_RULES: &str = "windows defender exploit guard\\asr\\rules\\";
 const NETWORK_PROTECTION: &str =
     "windows defender exploit guard\\network protection\\enablenetworkprotection";
 
-/// The audit mode of an ASR rule and of network protection.
+/// The audit mode of an ASR rule, network protection and Controlled Folder
+/// Access.
 const AUDIT: u64 = 2;
 
-/// The transitions kvakk counts as a logged change toward stronger
-/// protection (kvakk#43, kvakk#45): the value's path below Defender's root
-/// (policy too, where the second field says so), the old data it may come
-/// from and the one new data it goes to. Each is a documented or observed
-/// mode, never the complement of the weakening table; any other transition
-/// is judged by that table.
-const STRENGTHENINGS: [(&str, bool, &[u64], u64); 5] = [
-    // Off or audit to block, and off to audit.
-    (NETWORK_PROTECTION, true, &[0, AUDIT], 1),
-    (NETWORK_PROTECTION, true, &[0], AUDIT),
-    (
-        "windows defender exploit guard\\controlled folder access\\enablecontrolledfolderaccess",
-        true,
-        &[0, 2],
-        1,
-    ),
-    // Off to on, as seen on the hosts (2026-12-15); Defender's root only.
-    ("features\\tamperprotection", false, &[0], 5),
-    (
-        "real-time protection\\disablerealtimemonitoring",
-        true,
-        &[1],
-        0,
-    ),
-];
+/// The value that lets network protection run on Windows Server at all, below
+/// either root. Not a [`Control`]: turning it off or removing it warns.
+const NETWORK_PROTECTION_ON_SERVER: &str =
+    "windows defender exploit guard\\network protection\\allownetworkprotectiononwinserver";
 
-/// Whether `from` to `to` on the value at `(policy, rel)` is one of
-/// [`STRENGTHENINGS`], or an ASR rule going from off (0), audit (2) or
-/// warn (6) to block (1), or from off to audit.
-fn strengthening((policy, rel): (bool, &str), from: u64, to: u64) -> bool {
+/// Controlled Folder Access's mode value, below either root.
+const FOLDER_ACCESS: &str =
+    "windows defender exploit guard\\controlled folder access\\enablecontrolledfolderaccess";
+
+/// Whether the value at `(policy, rel)` going from `from` to `to` is a
+/// logged change toward stronger protection (kvakk#43, kvakk#45, kvakk#47).
+/// `from` is `None` only where the event's old side is empty, so the value
+/// was not set; an old side that is another value or no number is not that.
+/// Each transition is a documented or observed mode, never the complement
+/// of the weakening table; any other is judged by that table.
+fn strengthening((policy, rel): (bool, &str), from: Option<u64>, to: u64) -> bool {
     let rel = rel.to_ascii_lowercase();
-    if let Some(leaf) = rel.strip_prefix(ASR_RULES) {
-        return guid(leaf).is_some() && matches!((from, to), (0 | AUDIT | 6, 1) | (0, AUDIT));
+    let asr = rel
+        .strip_prefix(ASR_RULES)
+        .is_some_and(|leaf| guid(leaf).is_some());
+    match rel.as_str() {
+        path if asr || path == NETWORK_PROTECTION => match (from, to) {
+            // Block is the strictest mode: whatever a new value overrides,
+            // it does not loosen it.
+            (None | Some(0 | AUDIT), 1) | (Some(0), AUDIT) => true,
+            // Warn, a mode only ASR rules have.
+            (Some(6), 1) => asr,
+            // A value created below Defender's own root overrides nothing;
+            // one created below the policy root may override a local block,
+            // which the event does not show.
+            (None, AUDIT) => !policy,
+            _ => false,
+        },
+        NETWORK_PROTECTION_ON_SERVER => matches!((from, to), (None | Some(0), 1)),
+        FOLDER_ACCESS => matches!((from, to), (Some(0 | AUDIT), 1)),
+        // Off to on, as seen on the hosts (2026-12-15); Defender's root only.
+        "features\\tamperprotection" => !policy && matches!((from, to), (Some(0), 5)),
+        "real-time protection\\disablerealtimemonitoring" => {
+            matches!((from, to), (Some(1), 0))
+        }
+        _ => false,
     }
-    STRENGTHENINGS.iter().any(|&(path, policy_too, olds, new)| {
-        path == rel && (policy_too || !policy) && olds.contains(&from) && new == to
-    })
-}
-
-/// Whether a value set where there was none (an empty old side) is an ASR
-/// rule or network protection created in audit mode (kvakk#45), below
-/// Defender's own root only. A policy overrides that root, so a creation
-/// there takes nothing away; one below the policy root may override a local
-/// block, which the event does not show, so it stays a weakening.
-fn audit_created(key: &str, to: u64) -> bool {
-    let Some((false, rel)) = rooted(key) else {
-        return false;
-    };
-    let rel = rel.to_ascii_lowercase();
-    to == AUDIT
-        && (rel == NETWORK_PROTECTION
-            || rel
-                .strip_prefix(ASR_RULES)
-                .is_some_and(|leaf| guid(leaf).is_some()))
 }
 
 /// Defender 1121: the ASR rule that blocked, its `ID` lower case without
@@ -1897,7 +1890,7 @@ mod tests {
             "changed"
         );
         // A `Default\` side counts against the full key of its value; two
-        // `Default\` sides, another value, a creation or a removal do not.
+        // `Default\` sides, another value or a removal do not.
         let default = format!("Default\\{RULE}");
         assert_eq!(
             kind(&format!("{default} = 2"), &format!("{WD}{RULE} = 1")),
@@ -1915,7 +1908,6 @@ mod tests {
             kind(&format!("{POL}{RULE} = 2"), &format!("{WD}{RULE} = 1")),
             "changed"
         );
-        assert_eq!(kind("", &format!("{WD}{RULE} = 1")), "changed");
         assert_eq!(kind(&format!("{WD}{RULE} = 2"), ""), "changed");
         // Data that is no number keeps warning.
         assert_eq!(pair(WD, RULE, "audit", "1"), "changed");
@@ -1978,6 +1970,81 @@ mod tests {
     }
 
     #[test]
+    fn a_value_set_straight_to_its_strictest_strengthens() {
+        const WD: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\";
+        const POL: &str = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\";
+        const DEF: &str = "Default\\";
+        const EG: &str = "Windows Defender Exploit Guard\\";
+        let rule = format!("{EG}ASR\\Rules\\d4f940ab-401b-4efc-aadc-ad5f3c50688a");
+        let mode = format!("{EG}Network Protection\\EnableNetworkProtection");
+        let switch = format!("{EG}Network Protection\\AllowNetworkProtectionOnWinServer");
+        let kind = |old: &str, new: &str| match judge(old, new) {
+            Change::Strengthened(_) => "strong",
+            Change::Weakened(_) => "weak",
+            Change::Changed(_) => "changed",
+            other => panic!("{old} to {new}: {other:?}"),
+        };
+        for rel in [&rule, &mode, &switch] {
+            let at = |root: &str, data: &str| format!("{root}{rel} = {data}");
+            // Set where there was nothing, or from off, on either root; as
+            // reported, from the built-in default too.
+            for root in [WD, POL] {
+                assert_eq!(kind("", &at(root, "0x1")), "strong", "{rel}");
+                assert_eq!(kind(&at(root, "0"), &at(root, "1")), "strong", "{rel}");
+            }
+            assert_eq!(kind(&at(DEF, "0x0"), &at(WD, "0x1")), "strong", "{rel}");
+            assert_eq!(
+                judge("", &at(WD, "0x1")),
+                Change::Strengthened(at(WD, "1").to_ascii_lowercase())
+            );
+            // Another value or unreadable data on the old side is not an
+            // unset one, and a lone or paired `Default\` key names no root.
+            assert_eq!(kind(&at(DEF, "0"), &at(POL, "1")), "changed", "{rel}");
+            assert_eq!(kind(&at(WD, "0"), &at(POL, "1")), "changed", "{rel}");
+            for from in ["", "off", "7"] {
+                assert_eq!(kind(&at(WD, from), &at(WD, "1")), "changed", "{rel}");
+            }
+            assert_eq!(kind("", &at(DEF, "1")), "changed", "{rel}");
+            assert_eq!(kind(&at(DEF, "0"), &at(DEF, "1")), "changed", "{rel}");
+        }
+        // The other way alerts as before: critical for the two modes, a
+        // warning for the switch, which is no table control.
+        for (rel, back) in [(&rule, "weak"), (&mode, "weak"), (&switch, "changed")] {
+            for root in [WD, POL] {
+                let on = format!("{root}{rel} = 1");
+                for to in ["0", "off"] {
+                    let new = format!("{root}{rel} = {to}");
+                    assert_eq!(kind(&on, &new), back, "{new}");
+                    assert_eq!(kind("", &new), back, "{new}");
+                }
+                assert_eq!(kind(&on, ""), back, "{on}");
+            }
+            let default = format!("{DEF}{rel} = 0");
+            assert_eq!(kind(&format!("{WD}{rel} = 1"), &default), back, "{rel}");
+        }
+        // Warn is a mode of ASR rules only.
+        for (rel, from_warn) in [(&rule, "strong"), (&mode, "changed")] {
+            let warn = format!("{WD}{rel} = 6");
+            assert_eq!(kind(&warn, &format!("{WD}{rel} = 1")), from_warn, "{rel}");
+        }
+        // The switch has no other mode.
+        for to in ["2", "on"] {
+            assert_eq!(kind("", &format!("{WD}{switch} = {to}")), "changed", "{to}");
+        }
+        // Other values set to their safe state where unset still warn.
+        for new in [
+            format!("{EG}Network Protection\\AllowNetworkProtectionDownLevel = 1"),
+            "Other\\AllowNetworkProtectionOnWinServer = 1".to_owned(),
+            format!("{EG}ASR\\Rules\\x = 1"),
+            format!("{EG}Controlled Folder Access\\EnableControlledFolderAccess = 1"),
+            "Features\\TamperProtection = 5".to_owned(),
+            "Real-Time Protection\\DisableRealtimeMonitoring = 0".to_owned(),
+        ] {
+            assert_eq!(kind("", &format!("{WD}{new}")), "changed", "{new}");
+        }
+    }
+
+    #[test]
     fn an_asr_block_is_told_apart_by_its_rule() {
         const LSASS: &str = "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2";
         let braced = format!("{{{}}}", LSASS.to_ascii_uppercase());
@@ -2015,7 +2082,7 @@ mod tests {
         ));
         assert!(matches!(
             judge("", &format!("{asr} = 1")),
-            Change::Changed(_)
+            Change::Strengthened(_)
         ));
         let cloud =
             "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\MpEngine\\MpCloudBlockLevel";

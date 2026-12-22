@@ -369,7 +369,8 @@ Requirements, not design; how it's built is this project's business.
     invalid, or both empty), since an unreadable change could hide either;
     a warning for any other change, except one that only strengthens a
     setting along a transition `protocol.md` lists (an ASR rule from audit
-    to block, or from off or unset to audit, say), which is counted and listed in the digest by setting.
+    or unset to block, say), which is
+    counted and listed in the digest by setting.
     The alert is one line naming the
     setting, its new value and what it was, the raw values staying in the
     store (`protocol.md`, "Security settings"); Defender 5013 (Tamper Protection

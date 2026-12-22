@@ -252,9 +252,9 @@ enum Kind: u8, inventory KINDS {
     PackageRuleDeleted = 44,
     /// A Defender 5007 moving a protective setting along one of the
     /// transitions [`crate::settings`] knows to strengthen it, such as an
-    /// ASR rule from audit to block (kvakk#43) or from off to audit
-    /// (kvakk#45): counted, never alerted; the digest lists each setting.
-    /// Such alerts stored before keep their decision.
+    /// ASR rule from audit to block (kvakk#43), from off to audit
+    /// (kvakk#45) or from unset to block (kvakk#47): counted in the
+    /// digest, never alerted. Such alerts stored before keep their decision.
     DefenderStrengthened = 45,
 }
 }

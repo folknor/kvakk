@@ -57,7 +57,7 @@ SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.10.0"
+PS_VERSION = "3.11.0"
 EXE = "--exe" in sys.argv[1:]
 SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
 
@@ -1000,20 +1000,92 @@ class Sysmon(Base):
                           ("files", 3, "c", "2025-01-01T00:00:04.000Z", 8),
                           ("files", 3, "d", "2025-01-01T00:00:07.000Z", 11)])
 
-    def test_activity_kept_before_the_edge_rule_starts_afresh(self):
+    # kvakk#52: Firefox writing below a profile path of its account's name.
+
+    FIREFOX = "C:\\Program Files\\Mozilla Firefox\\firefox.exe"
+    FF_USER = "CORP\\alice"
+    FF_ROAMING = "C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x1.default-release\\"
+    FF_LOCAL = "C:\\Users\\alice\\AppData\\Local\\Mozilla\\Firefox\\Profiles\\x1.default-release\\"
+
+    def firefox_file(self, record, guid, target, image=FIREFOX, user=FF_USER, extra=()):
+        return self.edge_file(record, guid, record, target, image=image, user=user, extra=extra)
+
+    def test_firefox_writing_its_profile_opens_no_files_burst(self):
+        self.config(file_activity={"files": 3, "notes": 2})
+        g = "a7" * 4 + "-1111-2222-3333-444444444444"
+        own = [self.firefox_file(2, g, self.FF_ROAMING + "datareporting\\glean\\db\\data.safe.tmp"),
+               self.firefox_file(3, g, self.FF_ROAMING + "prefs-1.js"),
+               self.firefox_file(4, g, self.FF_LOCAL + "cache2\\entries\\A1"),
+               self.firefox_file(5, g, self.FF_LOCAL.lower().replace("alice", "ALICE.corp") + "x",
+                                 image=self.FIREFOX.upper(), user="corp\\Alice"),
+               # Whole components a linguistic comparison would call empty or a dot.
+               self.firefox_file(6, g, self.FF_ROAMING + "\u00ad\\.\u00ad\\x")]
+        # A README.md there is no file of a burst, but still a note.
+        notes = [self.firefox_file(7, g, self.FF_ROAMING + "a\\README.md"),
+                 self.firefox_file(8, g, self.FF_ROAMING + "b\\README.md")]
+        self.assertEqual(self.capture([own + notes]), [("notes", 2, "a", "2025-01-01T00:00:07.000Z", 8)])
+        self.assertEqual(self.read_state()["activity"]["processes"]["{%s}" % g]["files"], [])
+
+    def test_firefox_writing_elsewhere_still_counts_from_its_first_file(self):
+        self.config(file_activity={"files": 3})
+        g = "b7" * 4 + "-1111-2222-3333-444444444444"
+        recs = [self.firefox_file(r, g, f"{self.FF_LOCAL}cache2\\entries\\{r}") for r in range(2, 8)]
+        recs += [self.firefox_file(8, g, "D:\\data\\a.docx"), self.firefox_file(9, g, self.FF_ROAMING + "x"),
+                 self.firefox_file(10, g, "D:\\data\\b.docx"), self.firefox_file(11, g, "D:\\data\\c.docx")]
+        self.assertEqual(self.capture([recs]), [("files", 3, "b", "2025-01-01T00:00:08.000Z", 11)])
+
+    def test_what_is_not_firefox_in_its_accounts_profile_still_counts(self):
+        """Each case is a process of its own whose one file reports."""
+        self.config(file_activity={"files": 1})
+        profile = "AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\"
+        x = self.FF_ROAMING + "x"
+        cases = [
+            (x, {"image": "C:\\Program Files (x86)\\Mozilla Firefox\\firefox.exe"}),
+            (x, {"image": "C:\\Users\\alice\\Mozilla Firefox\\firefox.exe"}),
+            (x, {"image": "C:\\Windows\\system32\\msiexec.exe"}),
+            (x, {"user": "NT AUTHORITY\\SYSTEM"}),
+            (x, {"user": "CORP\\bob"}),
+            (x, {"user": "alice"}),
+            (x, {"user": "A\\CORP\\alice"}),
+            (x, {"extra": [("User", self.FF_USER)]}),
+            (x, {"extra": [("Image", self.FIREFOX)]}),
+            (x, {"extra": [("TargetFilename", x)]}),
+            (f"C:\\Users\\alice.smith\\{profile}p\\x", {}),
+            (f"C:\\Users\\alice.CORP.000\\{profile}p\\x", {}),
+            (f"D:\\Users\\alice\\{profile}p\\x", {}),
+            (f"C:\\Users\\alice\\{profile}x", {}),
+            (f"C:\\Users\\alice\\{profile}p\\", {}),
+            (f"C:\\Users\\alice\\{profile}p\\..\\..\\x", {}),
+            (f"C:\\Users\\alice\\{profile}p\\a/x", {}),
+            ("C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\profiles.ini", {}),
+            ("C:\\Users\\alice\\AppData\\LocalLow\\Mozilla\\Firefox\\Profiles\\p\\x", {}),
+        ]
+        recs = [self.firefox_file(r, f"{r:08d}-1111-2222-3333-444444444444", target, **kw)
+                for r, (target, kw) in enumerate(cases, 2)]
+        got = [r[4] for r in self.capture([recs])]
+        self.assertEqual(got, list(range(2, 2 + len(cases))))
+
+    def test_msiexec_writing_a_vendor_folder_still_reports(self):
+        self.config(file_activity={"files": 3})
+        g = "c7" * 4 + "-1111-2222-3333-444444444444"
+        recs = [self.edge_file(r, g, r, f"C:\\Program Files\\Common Files\\Vendor\\f{r}.dll",
+                               image="C:\\Windows\\system32\\msiexec.exe") for r in range(2, 5)]
+        self.assertEqual(self.capture([recs]), [("files", 3, "c", "2025-01-01T00:00:02.000Z", 4)])
+
+    def test_activity_kept_under_older_built_in_rules_starts_afresh(self):
         g = "e5" * 4 + "-1111-2222-3333-444444444444"
         self.config(file_activity={"files": 3})
         self.assertEqual(self.capture([[self.file(2, g, 0), self.file(3, g, 1)]]), [])
         st = self.read_state()
-        self.assertEqual(st["activity"]["version"], 2)
-        st["activity"]["version"] = 1
+        self.assertEqual(st["activity"]["version"], 3)
+        st["activity"]["version"] = 2
         self.write_state(st)
         self.records(SYSMON, [event(SYSMON, 1, 5), self.file(2, g, 0), self.file(3, g, 1), self.file(4, g, 2)])
         self.run_sender("events")
         self.assertEqual([e for e in self.rx.events() if e["channel"] == "kvakk-sender"], [])
         st = self.read_state()
         self.assertEqual(st["anchors"][SYSMON]["record"], 4)
-        self.assertEqual((st["activity"]["version"], len(st["activity"]["processes"]["{%s}" % g]["files"])), (2, 1))
+        self.assertEqual((st["activity"]["version"], len(st["activity"]["processes"]["{%s}" % g]["files"])), (3, 1))
 
     def test_file_activity_settings_must_be_whole_numbers_in_range(self):
         for bad in ({"files": 0}, {"notes": 10001}, {"minutes": 1441}, {"files": 500.0}, {"minutes": None},

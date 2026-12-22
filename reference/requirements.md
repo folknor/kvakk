@@ -382,7 +382,9 @@ Requirements, not design; how it's built is this project's business.
     `MSBuild.exe` started at all, on files created as `*.sorry`, and on
     one process creating hundreds of files, or `README.md` notes in many
     directories, within minutes (a sliding window, so a service writing
-    steadily for weeks is no burst); at warning on SQL Server stopping, default or named
+    steadily for weeks is no burst; Edge installing its own update and
+    Firefox writing its profile are left out of the count, an MSI install
+    is not, `protocol.md` "File activity reports"); at warning on SQL Server stopping, default or named
     instance, with no maintenance window; at critical when the sender
     cannot tell whether a service change was SQL Server stopping. The
     sender selects these from Sysmon and the System log and counts the

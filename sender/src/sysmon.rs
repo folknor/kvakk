@@ -142,8 +142,10 @@ impl Activity {
         let window = self.window_ms();
         let (n_files, n_notes) = (self.settings.files, self.settings.notes);
         let target = p.first("TargetFilename").unwrap_or_default();
-        let excluded = self.excluded(p.one("Image"), p.one("TargetFilename"))
-            || edge_update(p.one("Image"), p.one("User"), p.one("TargetFilename"));
+        let (image, user, one_target) = (p.one("Image"), p.one("User"), p.one("TargetFilename"));
+        let excluded = self.excluded(image, one_target)
+            || edge_update(image, user, one_target)
+            || firefox_profile(image, user, one_target);
         let fresh = !self.processes.contains_key(guid);
         let proc = self.processes.entry(guid.to_owned()).or_default();
         // Within the tolerance of its own latest: counted at that latest.
@@ -246,6 +248,42 @@ fn edge_update(image: Option<&str>, user: Option<&str>, target: Option<&str>) ->
         && EDGE_PROGRAMS.iter().any(|root| {
             prefix(&target, root).is_some_and(|rest| rest >= 2) && is_version(target[root.len()])
         })
+}
+
+/// Firefox's executable, by component.
+const FIREFOX: [&str; 4] = ["C:", "Program Files", "Mozilla Firefox", "firefox.exe"];
+
+/// Whether a file is Firefox writing below a Firefox profile path of the
+/// account's name (kvakk#52), kept out of files bursts as an exclusion is:
+/// `Image`, `User` and `TargetFilename` each exactly once; `Image` exactly
+/// [`FIREFOX`]; `TargetFilename` below a folder directly in
+/// `C:\Users\<name>\AppData\{Roaming,Local}\Mozilla\Firefox\Profiles`,
+/// where `User` is `DOMAIN\account` and `<name>` is `account` or
+/// `account.DOMAIN`. Compared as [`edge_update`] compares.
+fn firefox_profile(image: Option<&str>, user: Option<&str>, target: Option<&str>) -> bool {
+    let (Some(image), Some(user), Some(target)) = (image, user, target) else {
+        return false;
+    };
+    let (Some(image), Some(user), Some(target)) =
+        (components(image), components(user), components(target))
+    else {
+        return false;
+    };
+    let ([domain, account], [drive, users, name, app_data, kind, rest @ ..]) =
+        (user.as_slice(), target.as_slice())
+    else {
+        return false;
+    };
+    prefix(&image, &FIREFOX) == Some(0)
+        && drive.eq_ignore_ascii_case("C:")
+        && users.eq_ignore_ascii_case("Users")
+        && (name.eq_ignore_ascii_case(account)
+            || name.eq_ignore_ascii_case(&format!("{account}.{domain}")))
+        && app_data.eq_ignore_ascii_case("AppData")
+        && ["Roaming", "Local"]
+            .iter()
+            .any(|k| kind.eq_ignore_ascii_case(k))
+        && prefix(rest, &["Mozilla", "Firefox", "Profiles"]).is_some_and(|below| below >= 2)
 }
 
 /// A path's `\`-separated components, or none if it has a `/` or an
@@ -510,6 +548,61 @@ mod tests {
             "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\1.2.3.4\\x.dll",
         ] {
             assert!(!ok(SETUP, SYSTEM, target), "{target}");
+        }
+    }
+
+    #[test]
+    fn only_firefox_below_a_profile_of_its_accounts_name_is_left_out() {
+        const FF: &str = "C:\\Program Files\\Mozilla Firefox\\firefox.exe";
+        const USER: &str = "CORP\\alice";
+        const ROAMING: &str = "C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\\
+            x1.default-release\\datareporting\\glean\\db\\data.safe.tmp";
+        fn ok(image: &str, user: &str, target: &str) -> bool {
+            firefox_profile(Some(image), Some(user), Some(target))
+        }
+        assert!(ok(FF, USER, ROAMING));
+        assert!(ok(
+            &FF.to_ascii_uppercase(),
+            "corp\\ALICE",
+            "c:\\users\\Alice.Corp\\appdata\\local\\mozilla\\firefox\\profiles\\p\\cache2\\entries\\A1"
+        ));
+        assert!(!firefox_profile(None, Some(USER), Some(ROAMING)));
+        assert!(!firefox_profile(Some(FF), None, Some(ROAMING)));
+        assert!(!firefox_profile(Some(FF), Some(USER), None));
+        for user in [
+            "CORP\\bob",
+            "alice",
+            "\\alice",
+            "CORP\\",
+            "A\\CORP\\alice",
+            "NT AUTHORITY\\SYSTEM",
+        ] {
+            assert!(!ok(FF, user, ROAMING), "{user}");
+        }
+        for image in [
+            "C:\\Program Files (x86)\\Mozilla Firefox\\firefox.exe",
+            "C:\\Program Files\\Mozilla Firefox\\updater.exe",
+            "C:\\Program Files\\Mozilla Firefox\\x\\firefox.exe",
+            "C:\\Users\\alice\\AppData\\Local\\Mozilla Firefox\\firefox.exe",
+            "D:\\Program Files\\Mozilla Firefox\\firefox.exe",
+            "firefox.exe",
+        ] {
+            assert!(!ok(image, USER, ROAMING), "{image}");
+        }
+        for target in [
+            "C:\\Users\\alice\\Documents\\x.docx",
+            "C:\\Users\\alice.smith\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\p\\x",
+            "C:\\Users\\alice.corp.000\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\p\\x",
+            "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\p\\x",
+            "C:\\Users\\alice\\AppData\\LocalLow\\Mozilla\\Firefox\\Profiles\\p\\x",
+            "C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x",
+            "C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\profiles.ini",
+            "C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\p\\..\\..\\x",
+            "C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\p\\a/x",
+            "C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\p\\",
+            "D:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\p\\x",
+        ] {
+            assert!(!ok(FF, USER, target), "{target}");
         }
     }
 

@@ -21,6 +21,12 @@ All notable changes to kvakk are recorded here. The format follows
 - kvakk-sender 3.10.0 (PowerShell) and 4.5.0 (compiled) also send Security
   4624 of type 7. Upgrade the receiver first: an older one alerts at
   critical on each. The config and the event trigger are unchanged.
+- kvakk-sender 3.11.0 (PowerShell) and 4.6.0 (compiled) leave files that
+  Firefox writes below a profile folder of its account's name out of mass
+  file activity (kvakk#52); its files anywhere else count as before. An
+  MSI install writing that many files still alerts at critical. The file
+  activity count starts afresh once at the upgrade; the queue and the
+  anchors are kept.
 
 ## [2.0.0] - 2026-12-22
 

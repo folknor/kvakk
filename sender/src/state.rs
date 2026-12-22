@@ -49,9 +49,9 @@ pub(crate) struct Exclude {
 
 /// The shape of [`Activity`] this sender writes, and the built-in rules it
 /// counts under; any other is dropped. 2 since kvakk#36 kept Edge's own
-/// update out of files bursts, so a handoff either way across that change
-/// starts the detector afresh.
-pub(crate) const ACTIVITY_VERSION: u64 = 2;
+/// update out of files bursts, 3 since kvakk#52 kept Firefox's profile out,
+/// so a handoff either way across such a change starts the detector afresh.
+pub(crate) const ACTIVITY_VERSION: u64 = 3;
 
 /// The file activity detector (contract "File activity reports"). Times
 /// are milliseconds since 1970 UTC.

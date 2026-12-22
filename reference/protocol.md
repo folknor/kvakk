@@ -782,6 +782,42 @@ stays under the files rule as before, configured exclusions included. Sysmon 11 
 at exactly that path, which takes an administrator, is trusted for
 writes into Edge's version folders; nothing more.
 
+**Firefox profiles.** A browser starting up or browsing writes hundreds of
+files into its profile within minutes (kvakk#52). Both senders exclude,
+built in and as an `exclude` entry would, a counted record with exactly
+one `Image`, one `User` and one `TargetFilename` where `Image` is exactly
+`C:\Program Files\Mozilla Firefox\firefox.exe`, `User` is
+`DOMAIN\account`, and `TargetFilename` lies at least one component below a
+folder directly in `C:\Users\<name>\AppData\Roaming\Mozilla\Firefox\Profiles`
+or `C:\Users\<name>\AppData\Local\Mozilla\Firefox\Profiles`, `<name>`
+being `account` or `account.DOMAIN`. It is compared as the Edge rule is,
+and a `/`, or an empty, `.` or `..` component, in the user or the target
+matches nothing. Nothing is sent for these files, so the digest does not
+show them either.
+
+This does not say such a burst is harmless. It says matching writes, to
+site storage and saved data included and whichever profile is in use, are
+no evidence for the files rule, alone or beside others. The threshold
+applies to the process's other files: a Firefox that writes `files` files
+elsewhere within the window is reported as before, however many profile
+files lie between them. The rule compares names. It does not prove that
+the account owns the folder, nor where a link in the path led. Code
+running inside Firefox gains little by it: opening existing files and
+changing them in place creates none for Sysmon to log, and so was never
+counted. Other browsers, a Firefox installed elsewhere, and a user folder
+named any other way (a renamed account's, or one with a number appended)
+stay under the files rule.
+
+**Windows Installer.** `msiexec.exe` has no such rule: an install that
+writes `files` files within the window is reported, at critical
+(kvakk#52). Nothing the sender reads ties a write to a package someone
+approved. A package's own custom actions can run inside `msiexec.exe` as
+SYSTEM, so its name and account cover hostile code too. Sysmon 11 names no
+package or signer and does not tell a new file from an overwritten one, so
+whether existing files were hit cannot be known. Where it writes does not
+tell either: a package chooses its folders, and `C:\Program Files` also
+holds databases and backup software, which ransomware goes for first.
+
 **Times.** A record's time `t` is its `UtcTime` (Sysmon's `2025-01-01
 20:14:03.123`), else its `System/TimeCreated/@SystemTime`, in milliseconds
 since 1970 UTC, truncated; a record with neither, or no `ProcessGuid`, is
@@ -849,8 +885,9 @@ A sender before kvakk#31 ignores `exclude` in saved settings and carries
 on with the window as kept, counting every file from then on. The
 activity's `version` names its shape and the built-in rules it was
 counted under; each sender reads only its own, 2 since kvakk#36's Edge
-rule (kvakk-sender 3.8.0, PowerShell, and 4.3.0, compiled), so a handoff
-either way across that change starts the detector afresh and keeps the
+rule (kvakk-sender 3.8.0, PowerShell, and 4.3.0, compiled) and 3 since
+kvakk#52's Firefox rule (3.11.0 and 4.6.0), so a handoff
+either way across such a change starts the detector afresh and keeps the
 anchors and the queue. Activity a sender cannot read as that shape, another version, a negative count or
 processes with no watermark among them, is dropped too. `ProcessGuid`
 keys and folders are compared byte for byte. Every rule above

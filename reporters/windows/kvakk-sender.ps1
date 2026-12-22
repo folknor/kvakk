@@ -104,7 +104,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.10.0'
+$ReporterVersion = '3.11.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -620,9 +620,10 @@ function New-Activity([Collections.IDictionary]$settings) {
     $x = @(Get-Exclusions $settings)
     if ($x.Count) { $s['exclude'] = $x }
     # Version 2 since kvakk#36 kept Edge's own update out of files bursts
-    # (Test-EdgeUpdate): activity of another version, kept under other
+    # (Test-EdgeUpdate), 3 since kvakk#52 kept Firefox's profile out
+    # (Test-FirefoxProfile): activity of another version, kept under other
     # rules, is dropped, as the compiled sender drops it.
-    [ordered]@{ version = 2; settings = $s; watermark = $null; processes = (New-ProcessMap) }
+    [ordered]@{ version = 3; settings = $s; watermark = $null; processes = (New-ProcessMap) }
 }
 
 # The settings' exclusions, each an ordered image and folder, both
@@ -705,22 +706,52 @@ function Test-EdgeUpdate($image, $user, $target) {
     if (-not ($image -is [string]) -or -not ($user -is [string]) -or -not ($target -is [string])) { return $false }
     if (-not [string]::Equals((ConvertTo-AsciiLower $user), 'nt authority\system', [StringComparison]::Ordinal)) { return $false }
     $i = ConvertTo-AsciiLower $image; $t = ConvertTo-AsciiLower $target
-    if ($i.Contains('/') -or $t.Contains('/')) { return $false }
-    # Ordinal: -ceq is linguistic, and reads a soft hyphen as nothing.
-    foreach ($c in @($i.Split('\')) + @($t.Split('\'))) {
-        if ($c.Length -eq 0 -or [string]::Equals($c, '.', [StringComparison]::Ordinal) -or [string]::Equals($c, '..', [StringComparison]::Ordinal)) { return $false }
-    }
+    if (-not (Test-WholePath $i) -or -not (Test-WholePath $t)) { return $false }
     $hex = '[0-9a-f]'
     $setup = "\Ac:\\program files \(x86\)\\microsoft\\edgeupdate\\install\\\{$hex{8}-$hex{4}-$hex{4}-$hex{4}-$hex{12}\}\\edgemitmp_[0-9a-z]+\.tmp\\setup\.exe\z"
     $version = '\Ac:\\program files \(x86\)\\microsoft\\(edgecore|edge\\application)\\[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\\'
     ($i -cmatch $setup) -and ($t -cmatch $version)
 }
 
+# Whether a file is Firefox writing below a Firefox profile path of the
+# account's name (kvakk#52), kept out of files bursts as an exclusion is:
+# Image, User and TargetFilename each exactly once; Image exactly Firefox's
+# under Program Files; the target below a folder directly in C:\Users\<name>\
+# AppData\Roaming or Local, Mozilla\Firefox\Profiles, where User is
+# DOMAIN\account and <name> is account or account.DOMAIN. Compared as
+# Test-EdgeUpdate compares. The compiled sender's firefox_profile.
+function Test-FirefoxProfile($image, $user, $target) {
+    if (-not ($image -is [string]) -or -not ($user -is [string]) -or -not ($target -is [string])) { return $false }
+    if (-not [string]::Equals((ConvertTo-AsciiLower $image), 'c:\program files\mozilla firefox\firefox.exe', [StringComparison]::Ordinal)) { return $false }
+    $u = ConvertTo-AsciiLower $user; $t = ConvertTo-AsciiLower $target
+    if (-not (Test-WholePath $u) -or -not (Test-WholePath $t)) { return $false }
+    $who = $u.Split('\')
+    if ($who.Length -ne 2) { return $false }
+    foreach ($name in $who[1], "$($who[1]).$($who[0])") {
+        foreach ($kind in 'roaming', 'local') {
+            $root = "c:\users\$name\appdata\$kind\mozilla\firefox\profiles\"
+            # The profile's folder and something in it.
+            if ($t.StartsWith($root, [StringComparison]::Ordinal) -and $t.Substring($root.Length).Contains('\')) { return $true }
+        }
+    }
+    $false
+}
+
+# Whether a path has no / and no empty, . or .. component.
+function Test-WholePath([string]$path) {
+    if ($path.Contains('/')) { return $false }
+    # Ordinal: -ceq is linguistic, and reads a soft hyphen as nothing.
+    foreach ($c in $path.Split('\')) {
+        if ($c.Length -eq 0 -or [string]::Equals($c, '.', [StringComparison]::Ordinal) -or [string]::Equals($c, '..', [StringComparison]::Ordinal)) { return $false }
+    }
+    $true
+}
+
 # Activity as read from JSON, in that shape with lists to grow, or $null if
 # it is not one (dropped, as the compiled sender drops it).
 function ConvertFrom-Activity($a) {
     try {
-        if (-not ($a -is [Collections.IDictionary]) -or -not (Test-Whole $a['version']) -or $a['version'] -ne 2) { return $null }
+        if (-not ($a -is [Collections.IDictionary]) -or -not (Test-Whole $a['version']) -or $a['version'] -ne 3) { return $null }
         $s = $a['settings']
         if (-not ($s -is [Collections.IDictionary])) { return $null }
         foreach ($k in 'files', 'notes', 'minutes') { if (-not (Test-Whole $s[$k])) { return $null } }
@@ -819,7 +850,8 @@ function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [lon
     # process's time above; it only stays out of the files burst.
     $tf = [string](Get-FirstField $fields 'TargetFilename')
     $excluded = (Test-Excluded $settings ([string](Get-OneField $fields 'Image')) ([string](Get-OneField $fields 'TargetFilename'))) -or
-        (Test-EdgeUpdate (Get-OneField $fields 'Image') (Get-OneField $fields 'User') (Get-OneField $fields 'TargetFilename'))
+        (Test-EdgeUpdate (Get-OneField $fields 'Image') (Get-OneField $fields 'User') (Get-OneField $fields 'TargetFilename')) -or
+        (Test-FirefoxProfile (Get-OneField $fields 'Image') (Get-OneField $fields 'User') (Get-OneField $fields 'TargetFilename'))
     if (-not $excluded) {
         # A whole window with no record at which the window held ends the
         # burst, before this record counts.

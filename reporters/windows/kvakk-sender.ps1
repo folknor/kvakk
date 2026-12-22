@@ -104,7 +104,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.9.1'
+$ReporterVersion = '3.10.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -524,9 +524,9 @@ function Test-Provider([string]$ch, [int]$id, [Xml.XmlDocument]$doc) {
 function Select-Event([string]$ch, [int]$id, [object[]]$fields, [Xml.XmlDocument]$doc) {
     if (-not (Test-Provider $ch $id $doc)) { return $false }
     if ((Test-Same $ch 'Security') -and $id -eq 4624) {
-        # "Logons": exactly one LogonType, 2, 10 or 11 by the raw XML value; no other 4624.
+        # "Logons": exactly one LogonType, 2, 7, 10 or 11 by the raw XML value; no other 4624.
         $lt = @($fields | Where-Object { Test-Same $_[0] 'LogonType' })
-        return $lt.Count -eq 1 -and (Test-OneOf $lt[0][1] @('2', '10', '11'))
+        return $lt.Count -eq 1 -and (Test-OneOf $lt[0][1] @('2', '7', '10', '11'))
     }
     if ((Test-Same $ch $SysmonChannel) -and $id -eq 1) {
         $img = Get-FinalName (Get-FirstField $fields 'Image')

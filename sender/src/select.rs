@@ -73,10 +73,10 @@ pub(crate) fn select(channel: &str, id: u32, p: &Parsed) -> bool {
     }
     match (channel, id) {
         (SECURITY, 4624) => {
-            // Exactly one LogonType, 2, 10 or 11 by the raw XML value.
+            // Exactly one LogonType, 2, 7, 10 or 11 by the raw XML value.
             let mut lt = p.fields.iter().filter(|[n, _]| n == "LogonType");
             match (lt.next(), lt.next()) {
-                (Some([_, v]), None) => matches!(v.as_str(), "2" | "10" | "11"),
+                (Some([_, v]), None) => matches!(v.as_str(), "2" | "7" | "10" | "11"),
                 _ => false,
             }
         }

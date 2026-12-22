@@ -32,7 +32,7 @@ use serde::Deserialize;
 use crate::{
     content::Endpoint,
     contract::API_PREFIX,
-    logins::LoginRules,
+    logins::{HostLogins, LoginRules},
     publish::{RawOutbox, Retention},
     rules::Class,
     settings::SVCHOST,
@@ -124,6 +124,10 @@ struct RawHost {
     /// ([`crate::sysmon::KnownProcess`]).
     #[serde(default)]
     known_process: Vec<RawKnownProcess>,
+    /// Accounts expected from one address each, whose Remote Desktop logons
+    /// and reconnects from it are counted instead of notified (kvakk#51).
+    #[serde(default)]
+    known_logon: Vec<RawKnownLogon>,
 }
 
 /// An agent that publishes notes to the owner's phone
@@ -135,6 +139,13 @@ struct RawAgent {
     /// The stable ID of the tailnet node it posts from: its only
     /// credential.
     node: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKnownLogon {
+    account: String,
+    source: String,
 }
 
 #[derive(Deserialize)]
@@ -481,7 +492,7 @@ impl Config {
     fn parse(text: &str) -> Result<Self, String> {
         let raw: RawConfig = toml::from_str(text).map_err(|e| position(text, &e))?;
         let mut hosts = Vec::with_capacity(raw.host.len());
-        let mut staff = Vec::new();
+        let mut listed = Vec::new();
         let mut sites = HashMap::new();
         let tailnet = raw
             .tailnet
@@ -524,7 +535,16 @@ impl Config {
                 }
             };
             let key = HostKey::from_name(&h.name);
-            staff.push((key.clone(), i + 1, h.staff));
+            listed.push(HostLogins {
+                host: key.clone(),
+                place: i + 1,
+                staff: h.staff,
+                known: h
+                    .known_logon
+                    .into_iter()
+                    .map(|k| (k.account, k.source))
+                    .collect(),
+            });
             let site =
                 host_site(h.ipban, h.known_process).map_err(|e| format!("host {}: {e}", i + 1))?;
             sites.insert(key.clone(), site);
@@ -547,7 +567,7 @@ impl Config {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let logins =
-            LoginRules::new(&raw.logins.exclude, &staff).map_err(|e| format!("logins: {e}"))?;
+            LoginRules::new(&raw.logins.exclude, &listed).map_err(|e| format!("logins: {e}"))?;
         let ntfy = Token::parse(raw.ntfy.token).map_err(|e| format!("ntfy: token {e}"))?;
         let timing = raw.timing.validate().map_err(|e| format!("timing: {e}"))?;
         let retention = raw.outbox.validate().map_err(|e| format!("outbox: {e}"))?;
@@ -1116,6 +1136,39 @@ mod tests {
         .expect_err("bare");
         assert!(e.starts_with("logins: host 1: staff 1: "), "{e}");
         assert!(!e.contains("userb"), "{e}");
+    }
+
+    #[test]
+    fn known_logons_belong_to_their_host() {
+        let with = |entry: &str| {
+            Config::parse(&format!(
+                "[[host]]\nname = \"srv002\"\ntoken = \"{T1}\"\n\n[[host.known_logon]]\n{entry}\n\
+                 [[host]]\nname = \"qa\"\ntoken = \"{T2}\"\n\n[ntfy]\ntoken = \"{T3}\"\n"
+            ))
+        };
+        let c = with("account = 'DOM\\adm'\nsource = \"192.0.2.5\"\n").expect("valid");
+        let fields = [
+            ("LogonType", "10"),
+            ("TargetDomainName", "DOM"),
+            ("TargetUserName", "adm"),
+            ("IpAddress", "192.0.2.5"),
+        ];
+        let kind = |host: &str| {
+            c.rules()
+                .for_host(&HostKey::from_name(host))
+                .logins()
+                .judge(crate::rules::Fields(&fields))
+                .0
+        };
+        assert_eq!(kind("srv002"), crate::rules::Kind::KnownLogon);
+        assert_eq!(kind("qa"), crate::rules::Kind::Logon);
+        // Both keys are required, and no value is shown.
+        assert!(with("account = 'DOM\\adm'\n").is_err());
+        let e = with("account = 'DOM\\adm'\nsource = \"sekrit\"\n").expect_err("source");
+        assert_eq!(
+            e,
+            "logins: host 1: known_logon 1: source must be one IP address"
+        );
     }
 
     #[test]

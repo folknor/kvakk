@@ -476,7 +476,10 @@ first heartbeat showing a later read of its channel ends it.
 
 The sender sends every Security event 4624 from provider
 `Microsoft-Windows-Security-Auditing` whose `LogonType` field is `2`, `10`
-or `11` (console, RDP, cached), and no other 4624, and no 4625. It selects
+or `11` (console, RDP, cached), or `7` (an unlock, which Windows also
+writes for a session reconnect; "Known logons" below; kvakk-sender 3.10.0,
+PowerShell, and 4.5.0, compiled), and no other 4624, and no 4625. A type 7
+starts no event-triggered run of its own. It selects
 them from the Security channel's unfiltered read under that channel's
 existing anchor, by the raw XML value, on event-triggered and periodic runs
 alike, and sends their fields as for any event, preserving the raw
@@ -529,6 +532,11 @@ is Windows'). An account may not be both excluded and staff on a host:
 the config is refused. A staff logon stores the matching `staff` entry as
 written, which the digest shows as its row, so case variants of one
 account share a row and a later config edit does not rewrite it.
+- **A known logon** is stored, never notifies, and is counted in the
+  digest per account and address ("Known logons" below).
+- **An unlock** (one `LogonType`, written `7`) is stored only, neither
+  alerted nor counted, except for an account with a known logon on that
+  host ("Known logons" below).
 - **Any other 4624** (another logon type, or a `LogonType` missing,
   repeated or not written as a plain decimal number) is a sender defect and
   critical. Its threat is `type N` for another type, else `LogonType
@@ -546,15 +554,15 @@ The receiver checks the last 128 unmatched candidates for this host in
 store order. Each can match once. The two event times must be within one
 second and the two distinct, nonzero hexadecimal IDs (`0x` or `0X`,
 up to a u64) in `TargetLogonId` and `TargetLinkedLogonId` must be
-reciprocal. Both records must agree on staff status, `LogonType`, nonempty
+reciprocal. Both records must agree on staff or known logon status, `LogonType`, nonempty
 `TargetDomainName` and `TargetUserName`, and the values or absence of
 `TargetUserSid`, `IpAddress` and `WorkstationName`. These fields compare
 byte for byte. A repeated field in this check prevents pairing. An
 unmatched record keeps its own decision.
 
 **Session reconnects.** Reconnecting to a disconnected session writes no
-4624 of a selected type (Windows writes one of `LogonType` 7, which is
-not sent) but a Security **4778** (a session reconnected). The sender also
+4624 of a logon type that notifies (Windows writes one of `LogonType` 7,
+an unlock) but a Security **4778** (a session reconnected). The sender also
 sends every 4778 from `Microsoft-Windows-Security-Auditing`, selected the
 same way; the host must audit it (Logon/Logoff, "Audit Other Logon/Logoff
 Events", Success). Without it, a reconnect to a session left disconnected
@@ -567,8 +575,62 @@ writes it for Fast User Switching. The message shows every `AccountName`
 SID, so the built-in exclusions cannot apply; its account for the config's
 lists is its one non-empty `AccountDomain` and `AccountName`, as above, so
 a staff reconnect is counted in the digest (as a reconnect, apart from
-logons) and an excluded one stored. The 4624 of type 7 that comes with it stays unselected; one sent
-anyway is a sender defect, as any other 4624 type is.
+logons) and an excluded one stored.
+
+**Known logons (kvakk#51).** The receiver's config can list, per host, an
+account together with the one address it is expected from (`known_logon`
+under a `[[host]]`, each with `account`, spelled as the lists above, and
+`source`, one IP address; at most 100 per host). An account that is also
+excluded, or staff on that host, is refused, since either would quiet it
+from anywhere. Addresses compare as addresses, an IPv4-mapped IPv6 one as
+its IPv4 address. Each match takes exactly one of every field it reads.
+What such an account does on that host is judged so:
+
+- **A 4624 of type 10** whose `IpAddress` is the source is counted. Types 2
+  and 11, and any other address, notify as any logon does.
+- **A 4624 of type 7** whose `IpAddress` is the source is stored only, as
+  evidence for a reconnect. From anywhere else it notifies as a logon,
+  including a console unlock and an address that is empty, `-`, loopback,
+  missing, repeated or unreadable. So does one whose account cannot be
+  read, on a host with any entry. A listed account reconnecting from
+  elsewhere therefore gives two notices, its 4624's and its 4778's.
+- **A 4778** whose `ClientAddress` is the source is counted only if a
+  type 7 stored as that evidence is within 2 seconds of it, by the events'
+  own times, in the same post or an earlier one, and no type 7 of that
+  account (or of an unreadable one) within those 2 seconds came from
+  anywhere else. Each unlock counts one reconnect, the oldest unused one
+  first; the two halves of a split token are one unlock. Otherwise it
+  notifies. kvakk keeps the host's last 128 unlocks, and counts no
+  reconnect whose 2 seconds reach back to one it has dropped.
+
+The digest shows a count per `DOMAIN\name from address`, logons and
+reconnects apart. The decision is made once, when the event is stored.
+
+Why a 4778 is not enough: Windows documents the Remote Desktop client
+address as reported by the client itself, not to be used to authenticate
+it, and does not say that a 4778's `ClientAddress` is anything else.
+`ClientName` and a 4624's `WorkstationName` are names the client gives.
+None of the three quiets anything alone. A 4624's `IpAddress` is what the
+service that authenticated the user told Windows. Microsoft does not
+document that this is the connection's own peer address for Remote
+Desktop, so an entry rests on an assumption, and adding one accepts:
+
+- **The address is the one Windows records.** Before adding an entry, log
+  on once from a machine whose own address differs from the one the server
+  sees (behind NAT, say) and look at the 4624: it must show what the
+  server sees. That checks the path tested, not every way to authenticate.
+- **The reconnect's match is inferred.** No documented field joins a 4778
+  to its type 7. Someone with the password who claims the source within 2
+  seconds of a genuine unlock from it could have their 4778 counted as
+  that one, if no type 7 of their own is stored by then. Their own type 7,
+  whenever it comes, still notifies.
+- **Whoever holds the address is the workstation.** Never list a NAT, a
+  gateway, a jump host or an address that is handed out again.
+
+Anything else in doubt costs a notice: a type 7 that reaches kvakk after
+its 4778, two reconnects closer together than their unlocks can tell
+apart, or a sender that does not yet send type 7 all leave the 4778
+notifying.
 
 ### Sysmon and services
 

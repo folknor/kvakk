@@ -86,7 +86,9 @@ receiver: missing heartbeats, which alert.
     or are stored only.
   - Interactive logons (4624 types 2, 10, 11) and session reconnects (4778)
     notify. Built-in Windows identities (by SID) and configured exclusions
-    are stored only. Per-host staff logons count in the digest.
+    are stored only. Per-host staff logons count in the digest, and so do
+    an account's RDP logons and reconnects from the one address a host's
+    `known_logon` lists for it.
     Two matching linked tokens for one logon notify or count once.
   - Linux (`POST /v1/linux`): ZFS faults from a ZED hook and SMART
     failures from a smartd hook are critical, other SMART fail types warn,
@@ -195,6 +197,13 @@ token = "<64+ hex digits or 43+ base64url chars>"
 # user = 'IIS APPPOOL\App'  # these three byte for byte
 # image = 'C:\Windows\System32\cmd.exe'
 # command_line = '"cmd.exe" /c NET SHARE App'
+
+# An account's RDP logons and reconnects on this host from its usual address
+# are counted in the digest; from anywhere else they notify. Read "Known
+# logons" in reference/protocol.md first. Repeat the table for more.
+# [[host.known_logon]]
+# account = 'DOMAIN\admin'   # as Windows writes it; the computer name if local
+# source = "192.0.2.10"      # one address only that workstation holds
 
 [[host]]
 name = "watcher-01"

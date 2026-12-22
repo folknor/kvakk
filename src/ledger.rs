@@ -317,6 +317,9 @@ pub(crate) struct Index {
     events: HashMap<String, HashSet<Identity>>,
     /// Unmatched linked tokens, scoped to the current host binding.
     links: HashMap<String, crate::logins::Links>,
+    /// Unlocks that back or stand against a known logon's reconnect, scoped
+    /// likewise.
+    unlocks: HashMap<String, crate::unlocks::Unlocks>,
     /// Per host, the threats (`rule <RuleId> <property hash>`) of every
     /// stored IPBan rule event ([`Kind::IpBanRuleChanged`] and
     /// [`Kind::IpBanRewrite`]), from stored kinds in journal order: a new
@@ -440,6 +443,7 @@ impl Index {
             ids: HashSet::new(),
             events: HashMap::new(),
             links: HashMap::new(),
+            unlocks: HashMap::new(),
             ipban: HashMap::new(),
             package_rules: HashMap::new(),
             updates: HashMap::new(),
@@ -665,6 +669,11 @@ impl Index {
         for (_, token) in crate::logins::tokens(verdicts, &p.body) {
             self.links.entry(p.host.clone()).or_default().pair(token);
         }
+        // The answers are the stored decisions; only the state moves.
+        self.unlocks
+            .entry(p.host.clone())
+            .or_default()
+            .take(verdicts, &p.body);
         let ipban = self.ipban.entry(p.host.clone()).or_default();
         for v in verdicts {
             if let Verdict::New(f) = v
@@ -734,6 +743,7 @@ impl Index {
         self.ids.retain(|(host, _, _)| host != key);
         self.events.remove(key);
         self.links.remove(key);
+        self.unlocks.remove(key);
         self.ipban.remove(key);
         self.package_rules.remove(key);
         self.updates.remove(key);
@@ -1110,6 +1120,17 @@ impl Index {
             })
             .collect();
         let mut verdicts = self.package_deletes(host, verdicts, body);
+        // Speculated on a copy, as the linked tokens below.
+        let mut unlocks = self.unlocks.get(host).cloned().unwrap_or_default();
+        for (i, counted) in unlocks.take(&verdicts, body) {
+            if let Verdict::New(f) = &mut verdicts[i] {
+                if counted {
+                    f.kind = Kind::KnownLogon;
+                } else {
+                    f.threat = None;
+                }
+            }
+        }
         let tokens = crate::logins::tokens(&verdicts, body);
         if !tokens.is_empty() {
             // Speculate on a copy. Only the committed frame advances the index.
@@ -2513,7 +2534,7 @@ mod tests {
             endpoint,
             &parse_object(body.as_bytes()).expect("object"),
             &crate::site::HostRules::with(
-                crate::logins::tests::rules(&[], &["TESTDOMAIN02\\userb"]),
+                crate::logins::tests::known(&["TESTDOMAIN02\\userb"], &[("LAB\\adm", "192.0.2.5")]),
                 Vec::new(),
                 Some("C:\\Program Files\\IPBan\\Example.IPBan.exe"),
             ),
@@ -3441,6 +3462,150 @@ mod tests {
                 .map(|x| crate::text::alerts(x).len())
                 .collect::<Vec<_>>(),
             vec![1, 0, 6]
+        );
+    }
+
+    /// A 4624 of `t` (7 or 10) by LAB\\adm from `ip`, or a 4778 for `t` 0,
+    /// at `ms` milliseconds; `ids` its own and linked logon IDs.
+    fn adm(record: u32, t: u32, ip: &str, ms: u32, ids: (&str, &str)) -> serde_json::Value {
+        let t = t.to_string();
+        let fields = if t == "0" {
+            serde_json::json!([
+                ["AccountName", "adm"],
+                ["AccountDomain", "LAB"],
+                ["ClientName", "pc"],
+                ["ClientAddress", ip]
+            ])
+        } else {
+            serde_json::json!([
+                ["LogonType", t],
+                ["TargetDomainName", "LAB"],
+                ["TargetUserName", "adm"],
+                ["IpAddress", ip],
+                ["TargetLogonId", ids.0],
+                ["TargetLinkedLogonId", ids.1]
+            ])
+        };
+        serde_json::json!({
+            "channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
+            "id": if t == "0" { 4778 } else { 4624 }, "record": record,
+            "time": format!("2026-12-15T08:00:{:02}.{:03}Z", ms / 1000, ms % 1000),
+            "level": 4, "fields": fields,
+        })
+    }
+
+    /// The new kinds of each post, the writer reopened between posts, and
+    /// the texts alerted.
+    fn judged(name: &str, posts: Vec<Vec<serde_json::Value>>) -> (Vec<Vec<Kind>>, Vec<String>) {
+        let (mut w, d) = writer(name);
+        for (i, events) in posts.into_iter().enumerate() {
+            let body = serde_json::json!({
+                "id": format!("p{i}"), "host": "qa", "sent": "2026-12-10T20:14:05Z",
+                "sender": "s", "events": events,
+            });
+            send(&mut w, Endpoint::Events, &body.to_string());
+            drop(w);
+            w = reopen(&d);
+        }
+        drop(w);
+        let f = frames(&d);
+        (
+            f.iter().map(new_kinds).filter(|k| !k.is_empty()).collect(),
+            f.iter()
+                .flat_map(crate::text::alerts)
+                .map(|a| a.text)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_known_logon_and_its_reconnects_are_counted_across_posts_and_restarts() {
+        const Y: &str = "192.0.2.5";
+        let none = ("0x1", "0x0");
+        let (kinds, alerts) = judged(
+            "ledger-known",
+            vec![
+                // A split-token logon counts once.
+                vec![
+                    adm(1, 10, Y, 0, ("0xa", "0xb")),
+                    adm(2, 10, Y, 0, ("0xb", "0xa")),
+                ],
+                // The unlock first, in an earlier post, and its duplicate.
+                vec![adm(3, 7, Y, 10_000, none)],
+                vec![adm(3, 7, Y, 10_000, none), adm(4, 0, Y, 10_500, none)],
+                // Two reconnects with an unlock each, in any order in a post.
+                vec![
+                    adm(5, 0, Y, 20_000, none),
+                    adm(6, 7, Y, 20_100, none),
+                    adm(7, 7, Y, 20_200, none),
+                    adm(8, 0, Y, 20_300, none),
+                ],
+            ],
+        );
+        let (known, unlock) = (Kind::KnownLogon, Kind::KnownUnlock);
+        assert_eq!(
+            kinds,
+            vec![
+                vec![known, Kind::LinkedLogon],
+                vec![unlock],
+                vec![known],
+                vec![known, unlock, unlock, known],
+            ]
+        );
+        assert!(alerts.is_empty(), "{alerts:?}");
+    }
+
+    #[test]
+    fn a_reconnect_only_claiming_a_known_source_notifies() {
+        const Y: &str = "192.0.2.5";
+        const Z: &str = "192.0.2.66";
+        let none = ("0x1", "0x0");
+        let (kinds, alerts) = judged(
+            "ledger-known-claims",
+            vec![
+                // No unlock at all, then one too far away.
+                vec![
+                    adm(1, 0, Y, 0, none),
+                    adm(2, 7, Y, 5_000, none),
+                    adm(3, 0, Y, 8_000, none),
+                ],
+                // Its own unlock tells: both reconnects near it notify.
+                vec![
+                    adm(4, 7, Y, 20_000, none),
+                    adm(5, 7, Z, 20_100, none),
+                    adm(6, 0, Y, 20_200, none),
+                    adm(7, 0, Y, 20_300, none),
+                ],
+                // A real unlock, but the client names another address.
+                vec![adm(8, 7, Y, 30_000, none), adm(9, 0, Z, 30_100, none)],
+                // A split token's late half is not a second unlock.
+                vec![
+                    adm(10, 7, Y, 40_000, ("0xa", "0xb")),
+                    adm(11, 0, Y, 40_100, none),
+                ],
+                vec![
+                    adm(12, 7, Y, 40_000, ("0xb", "0xa")),
+                    adm(13, 0, Y, 40_200, none),
+                ],
+            ],
+        );
+        let (notice, known, unlock) = (Kind::Logon, Kind::KnownLogon, Kind::KnownUnlock);
+        assert_eq!(
+            kinds,
+            vec![
+                vec![notice, unlock, notice],
+                vec![unlock, notice, notice, notice],
+                vec![unlock, notice],
+                vec![unlock, known],
+                vec![unlock, notice],
+            ]
+        );
+        assert_eq!(alerts.len(), 7);
+        assert!(
+            alerts
+                .iter()
+                .any(|t| t.contains("unlock or reconnect (LogonType 7)") && t.contains(Z)),
+            "{alerts:?}"
         );
     }
 

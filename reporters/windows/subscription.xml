@@ -10,7 +10,8 @@ System 7036 (any service change would start one), the Firewall channel
 (rule rewrites come in bursts); the periodic run reads them. Sysmon 1 and
 4624 trigger only for the values that select them; Event Log XPath
 compares exactly, so other spellings wait for the periodic run, which
-applies the contract's own predicates. The event trigger must never match
+applies the contract's own predicates. A 4624 of type 7 waits for the
+4778 it comes with, or the periodic run. The event trigger must never match
 the sender's own process starts: pwsh under any parent would feed itself.
 One Select per query: Event Log XPath refuses a top-level "or" between two
 *[...].

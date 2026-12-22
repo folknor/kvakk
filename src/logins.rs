@@ -4,7 +4,9 @@
 //! unless a 4624's SID identifies a built-in Windows identity,
 //! its account is excluded in the
 //! config (stored only), or it is a staff account on that host (counted in
-//! the digest per account, never notified).
+//! the digest per account, never notified), or a known logon: an account
+//! listed for that host with the address it comes from (kvakk#51), also
+//! counted. A 4778 is that only with an unlock beside it ([`crate::unlocks`]).
 //!
 //! Accounts in the config are exact and domain-qualified, `DOMAIN\name`
 //! (owner's ruling, 2026-12-15): a bare name would match across domains,
@@ -30,6 +32,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
+    net::IpAddr,
 };
 
 use crate::{
@@ -49,19 +52,23 @@ pub(crate) struct Token {
     context: [u8; 32],
 }
 
+impl Token {
+    /// Whether the two are the halves of one split-token logon.
+    pub(crate) fn mates(&self, other: &Self) -> bool {
+        self.own == other.linked
+            && self.linked == other.own
+            && self.context == other.context
+            && self.time.abs_diff(other.time) <= crate::time::ticks_from_seconds(1).unsigned_abs()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Links(VecDeque<Token>);
 
 impl Links {
     /// Consume one reciprocal match. An isolated token always stands alone.
     pub(crate) fn pair(&mut self, token: Token) -> bool {
-        if let Some(i) = self.0.iter().position(|old| {
-            old.own == token.linked
-                && old.linked == token.own
-                && old.context == token.context
-                && old.time.abs_diff(token.time)
-                    <= crate::time::ticks_from_seconds(1).unsigned_abs()
-        }) {
+        if let Some(i) = self.0.iter().position(|old| old.mates(&token)) {
             self.0.remove(i);
             return true;
         }
@@ -84,7 +91,11 @@ pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(u
             let crate::record::Verdict::New(f) = v else {
                 return None;
             };
-            if f.id != 4624 || !matches!(f.kind, Kind::Logon | Kind::StaffLogon | Kind::LinkedLogon)
+            if f.id != 4624
+                || !matches!(
+                    f.kind,
+                    Kind::Logon | Kind::StaffLogon | Kind::KnownLogon | Kind::LinkedLogon
+                )
             {
                 return None;
             }
@@ -93,12 +104,18 @@ pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(u
                 .get(i)?;
             let pairs: Vec<_> = crate::rules::event_fields(event).collect();
             let time = crate::time::parse(event.get("time")?.as_str()?)?;
-            Some((i, token(Fields(&pairs), time, f.threat.is_some())?))
+            Some((i, token(Fields(&pairs), time, f.threat.as_deref())?))
         })
         .collect()
 }
 
-fn token(fields: Fields<'_>, time: crate::time::Ticks, staff: bool) -> Option<Token> {
+/// `label` is the decision's stored label: a staff entry, a known logon, or
+/// none. One account is never both on one host, so it tells them apart.
+pub(crate) fn token(
+    fields: Fields<'_>,
+    time: crate::time::Ticks,
+    label: Option<&str>,
+) -> Option<Token> {
     let id = |name| {
         let value = fields.one(name).ok()?;
         let hex = value
@@ -115,7 +132,10 @@ fn token(fields: Fields<'_>, time: crate::time::Ticks, staff: bool) -> Option<To
         return None;
     }
     let mut hash = Sha256::new();
-    hash.update([u8::from(staff)]);
+    hash.update([u8::from(label.is_some())]);
+    let label = label.unwrap_or_default();
+    hash.update((label.len() as u64).to_le_bytes());
+    hash.update(label.as_bytes());
     for name in [
         "LogonType",
         "TargetDomainName",
@@ -152,6 +172,11 @@ fn token(fields: Fields<'_>, time: crate::time::Ticks, staff: bool) -> Option<To
 /// 4624 is accepted under and the types an alert can name never disagree.
 const TYPES: [(&str, &str); 3] = [("2", "console"), ("10", "RDP"), ("11", "cached")];
 
+/// The logon type of an unlock, which Windows also writes for a session
+/// reconnect: evidence for a 4778 ([`crate::unlocks`]), not a logon of its
+/// own, unless a known logon's account came from anywhere else.
+pub(crate) const UNLOCK: &str = "7";
+
 /// The longest account entry kvakk accepts, in bytes. A staff entry is
 /// stored as a digest row label as it is, so it is bounded where it is read.
 const ACCOUNT_MAX: usize = 256;
@@ -159,6 +184,9 @@ const ACCOUNT_MAX: usize = 256;
 /// The most staff accounts one host may list. Each is a digest row, and
 /// the digest lists every one, so the roster bounds the digest record.
 const STAFF_MAX: usize = 100;
+
+/// The most known logons one host may list, for the same reason.
+const KNOWN_MAX: usize = 100;
 
 /// Windows assigns these SIDs to SYSTEM, LOCAL SERVICE, NETWORK SERVICE,
 /// and the per-session Window Manager and Font Driver Host accounts.
@@ -219,6 +247,51 @@ impl Account {
     }
 }
 
+/// An account expected to log on to a host from one address (kvakk#51).
+#[derive(Clone)]
+struct Known {
+    key: String,
+    source: IpAddr,
+    /// `DOMAIN\name from address`: the stored label and the digest's row.
+    label: String,
+}
+
+impl Known {
+    fn parse(account: &str, source: &str) -> Result<Self, &'static str> {
+        let account = Account::parse(account)?;
+        let source = source
+            .parse::<IpAddr>()
+            .map_err(|_| "source must be one IP address")?
+            .to_canonical();
+        if source.is_loopback() || source.is_unspecified() || source.is_multicast() {
+            return Err("source must be another machine's own address");
+        }
+        Ok(Self {
+            label: format!("{} from {source}", account.shown),
+            key: account.key,
+            source,
+        })
+    }
+}
+
+/// One host's logon rules as the config lists them, with its place there.
+pub(crate) struct HostLogins {
+    pub(crate) host: HostKey,
+    pub(crate) place: usize,
+    pub(crate) staff: Vec<String>,
+    /// Account and source address.
+    pub(crate) known: Vec<(String, String)>,
+}
+
+/// The account an event names, as a comparison key: exactly one non-empty
+/// domain and name.
+pub(crate) fn identity(fields: Fields<'_>, domain: &str, name: &str) -> Option<String> {
+    match (fields.one(domain), fields.one(name)) {
+        (Ok(d), Ok(n)) if !d.is_empty() && !n.is_empty() => Some(key(d, n)),
+        _ => None,
+    }
+}
+
 fn key(domain: &str, name: &str) -> String {
     format!("{}\\{}", fold(domain), fold(name))
 }
@@ -243,6 +316,7 @@ fn accounts(list: &[String], what: &str) -> Result<Vec<Account>, String> {
 pub(crate) struct LoginRules {
     exclude: Vec<Account>,
     staff: HashMap<HostKey, Vec<Account>>,
+    known: HashMap<HostKey, Vec<Known>>,
 }
 
 impl fmt::Debug for LoginRules {
@@ -257,31 +331,65 @@ impl LoginRules {
     /// never its value. An account both excluded and staff on a host is
     /// refused: the two mean different things, and neither may win
     /// silently.
-    pub(crate) fn new(
-        exclude: &[String],
-        staff: &[(HostKey, usize, Vec<String>)],
-    ) -> Result<Self, String> {
+    pub(crate) fn new(exclude: &[String], hosts: &[HostLogins]) -> Result<Self, String> {
         let exclude = accounts(exclude, "exclude")?;
         let mut out = Self {
             exclude,
             staff: HashMap::new(),
+            known: HashMap::new(),
         };
-        for (host, place, list) in staff {
-            if list.len() > STAFF_MAX {
+        for HostLogins {
+            host,
+            place,
+            staff,
+            known,
+        } in hosts
+        {
+            if staff.len() > STAFF_MAX {
                 return Err(format!(
                     "host {place}: staff lists more than {STAFF_MAX} accounts"
                 ));
             }
-            let list = accounts(list, &format!("host {place}: staff"))?;
+            let list = accounts(staff, &format!("host {place}: staff"))?;
             if let Some(i) = list
                 .iter()
                 .position(|a| out.exclude.iter().any(|e| e.key == a.key))
             {
                 return Err(format!("host {place}: staff {}: also excluded", i + 1));
             }
+            let known = out
+                .known(known, &list)
+                .map_err(|e| format!("host {place}: {e}"))?;
+            if !known.is_empty() {
+                out.known.insert(host.clone(), known);
+            }
             if !list.is_empty() {
                 out.staff.insert(host.clone(), list);
             }
+        }
+        Ok(out)
+    }
+
+    /// One host's known logons. An account that is also staff there or
+    /// excluded is refused: either would quiet it from any address.
+    fn known(&self, entries: &[(String, String)], staff: &[Account]) -> Result<Vec<Known>, String> {
+        if entries.len() > KNOWN_MAX {
+            return Err(format!("more than {KNOWN_MAX} known_logon entries"));
+        }
+        let mut out: Vec<Known> = Vec::with_capacity(entries.len());
+        for (i, (account, source)) in entries.iter().enumerate() {
+            let at = |why: &str| format!("known_logon {}: {why}", i + 1);
+            let k = Known::parse(account, source).map_err(at)?;
+            if self.exclude.iter().any(|a| a.key == k.key) {
+                return Err(at("account also excluded"));
+            }
+            if staff.iter().any(|a| a.key == k.key) {
+                return Err(at("account also staff"));
+            }
+            if out.iter().any(|o| o.key == k.key && o.source == k.source) {
+                return Err(at("configured twice"));
+            }
+            out.push(k);
         }
         Ok(out)
     }
@@ -291,6 +399,7 @@ impl LoginRules {
         Logins {
             exclude: self.exclude.clone(),
             staff: self.staff.get(host).cloned().unwrap_or_default(),
+            known: self.known.get(host).cloned().unwrap_or_default(),
         }
     }
 }
@@ -301,6 +410,7 @@ impl LoginRules {
 pub(crate) struct Logins {
     exclude: Vec<Account>,
     staff: Vec<Account>,
+    known: Vec<Known>,
 }
 
 impl fmt::Debug for Logins {
@@ -322,33 +432,78 @@ impl Logins {
         let Some(numeric_type) = numbers::windows_decimal_u32(t) else {
             return unexpected(Defect::logon_type(DefectReason::Invalid));
         };
+        if t == UNLOCK {
+            return self.judge_unlock(fields);
+        }
         if type_word(t).is_none() {
             return unexpected(Defect::other_logon_type(numeric_type));
         }
         if fields.one("TargetUserSid").is_ok_and(built_in_sid) {
             return (Kind::LogonExcluded, None);
         }
-        self.by_account(fields, "TargetDomainName", "TargetUserName")
+        let (domain, name) = ("TargetDomainName", "TargetUserName");
+        let judged = self.by_account(fields, domain, name);
+        if judged.0 == Kind::Logon
+            && t == "10"
+            && let Some(k) = self.known(identity(fields, domain, name), fields, "IpAddress")
+        {
+            return (Kind::KnownLogon, Some(k.label.clone()));
+        }
+        judged
+    }
+
+    /// The known logon this account and the address in `source` match.
+    fn known(&self, account: Option<String>, fields: Fields<'_>, source: &str) -> Option<&Known> {
+        let account = account?;
+        let source = fields.one(source).ok()?.parse::<IpAddr>().ok()?;
+        self.known
+            .iter()
+            .find(|k| k.key == account && k.source == source.to_canonical())
+    }
+
+    /// The kind of a 4624 of type 7. For an account with a known logon on
+    /// this host, one from anywhere but its source is a notice itself, a
+    /// console unlock or unreadable address included, so whatever the 4778
+    /// beside it claims, the authentication is heard. An account that cannot
+    /// be read may be one of them. Any other account's is stored only.
+    fn judge_unlock(&self, fields: Fields<'_>) -> (Kind, Option<String>) {
+        let account = identity(fields, "TargetDomainName", "TargetUserName");
+        let listed = match &account {
+            Some(a) => self.known.iter().any(|k| k.key == *a),
+            None => !self.known.is_empty(),
+        };
+        if !listed {
+            return (Kind::Unlock, None);
+        }
+        match self.known(account, fields, "IpAddress") {
+            Some(k) => (Kind::KnownUnlock, Some(k.label.clone())),
+            None => (Kind::Logon, None),
+        }
     }
 
     /// The kind of a Security 4778, a session reconnected (owner's ruling,
     /// 2026-12-15, after a reconnect to a disconnected Administrator
     /// session sent nothing): a logon notice, like a 4624 of type 10. It
     /// carries no SID; the config's accounts match on exactly one non-empty
-    /// `AccountDomain` and `AccountName`.
+    /// `AccountDomain` and `AccountName`. One whose `ClientAddress` also
+    /// matches a known logon is still a notice, with that label as its
+    /// threat: a candidate the ledger counts or strips ([`crate::unlocks`]).
     pub(crate) fn judge_reconnect(&self, fields: Fields<'_>) -> (Kind, Option<String>) {
-        self.by_account(fields, "AccountDomain", "AccountName")
+        let (domain, name) = ("AccountDomain", "AccountName");
+        let judged = self.by_account(fields, domain, name);
+        if judged.0 == Kind::Logon
+            && let Some(k) = self.known(identity(fields, domain, name), fields, "ClientAddress")
+        {
+            return (Kind::Logon, Some(k.label.clone()));
+        }
+        judged
     }
 
     /// Excluded (stored only), staff (counted under the entry as written),
     /// or a notice. Missing, empty or repeated identity fields are no
     /// evidence for either list, so the event notifies.
     fn by_account(&self, fields: Fields<'_>, domain: &str, name: &str) -> (Kind, Option<String>) {
-        let identity = match (fields.one(domain), fields.one(name)) {
-            (Ok(d), Ok(n)) if !d.is_empty() && !n.is_empty() => Some(key(d, n)),
-            _ => None,
-        };
-        let Some(identity) = identity else {
+        let Some(identity) = identity(fields, domain, name) else {
             return (Kind::Logon, None);
         };
         if self.exclude.iter().any(|a| a.key == identity) {
@@ -366,7 +521,7 @@ fn unexpected(defect: Defect) -> (Kind, Option<String>) {
 }
 
 /// What an alert calls a selected logon type, written canonically; `None`
-/// for any type the contract does not select.
+/// for any type the contract does not select as a logon.
 pub(crate) fn type_word(t: &str) -> Option<&'static str> {
     TYPES
         .iter()
@@ -383,7 +538,27 @@ pub(crate) mod tests {
     pub(crate) fn rules(exclude: &[&str], staff: &[&str]) -> Logins {
         let owned = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let host = HostKey::from_name("srv002");
-        LoginRules::new(&owned(exclude), &[(host.clone(), 1, owned(staff))])
+        LoginRules::new(&owned(exclude), &[listed(&host, 1, staff, &[])])
+            .expect("valid")
+            .for_host(&host)
+    }
+
+    fn listed(host: &HostKey, place: usize, staff: &[&str], known: &[(&str, &str)]) -> HostLogins {
+        HostLogins {
+            host: host.clone(),
+            place,
+            staff: staff.iter().map(|s| (*s).to_owned()).collect(),
+            known: known
+                .iter()
+                .map(|&(a, s)| (a.to_owned(), s.to_owned()))
+                .collect(),
+        }
+    }
+
+    /// The rules for one test host with these known logons.
+    pub(crate) fn known(staff: &[&str], entries: &[(&str, &str)]) -> Logins {
+        let host = HostKey::from_name("qa");
+        LoginRules::new(&[], &[listed(&host, 1, staff, entries)])
             .expect("valid")
             .for_host(&host)
     }
@@ -489,7 +664,7 @@ pub(crate) mod tests {
         let host = |n| HostKey::from_name(n);
         let r = LoginRules::new(
             &[],
-            &[(host("srv002"), 1, vec!["TESTDOMAIN02\\userb".to_owned()])],
+            &[listed(&host("srv002"), 1, &["TESTDOMAIN02\\userb"], &[])],
         )
         .expect("valid");
         let fields = logon("10", "TESTDOMAIN02", "userb");
@@ -516,6 +691,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_known_logon_needs_its_account_type_and_observed_address() {
+        let l = known(&[], &[("DOM\\adm", "192.0.2.5")]);
+        let at = |t, name, ip| {
+            let mut f = logon(t, "dom", name).to_vec();
+            f.push(("IpAddress", ip));
+            judge(&l, &f)
+        };
+        let label = || Some("DOM\\adm from 192.0.2.5".to_owned());
+        assert_eq!(at("10", "ADM", "192.0.2.5"), (Kind::KnownLogon, label()));
+        assert_eq!(at("10", "adm", "::ffff:192.0.2.5").0, Kind::KnownLogon);
+        for (t, name, ip) in [
+            ("10", "adm", "192.0.2.6"),
+            ("10", "adm", "-"),
+            ("10", "other", "192.0.2.5"),
+            ("2", "adm", "192.0.2.5"),
+            ("11", "adm", "192.0.2.5"),
+            ("7", "adm", "192.0.2.6"),
+            ("7", "adm", "127.0.0.1"),
+            ("7", "adm", "-"),
+        ] {
+            assert_eq!(at(t, name, ip), (Kind::Logon, None), "{t} {name} {ip}");
+        }
+        assert_eq!(at("7", "adm", "192.0.2.5"), (Kind::KnownUnlock, label()));
+        assert_eq!(at("7", "other", "192.0.2.6"), (Kind::Unlock, None));
+        // An address repeated or missing, or an account that cannot be read.
+        let mut twice = logon("7", "DOM", "adm").to_vec();
+        assert_eq!(judge(&l, &twice).0, Kind::Logon);
+        twice.extend([("IpAddress", "192.0.2.5"); 2]);
+        assert_eq!(judge(&l, &twice).0, Kind::Logon);
+        assert_eq!(judge(&l, &[("LogonType", "7")]).0, Kind::Logon);
+        assert_eq!(
+            judge(&Logins::default(), &[("LogonType", "7")]).0,
+            Kind::Unlock
+        );
+        // A client's word alone never quiets a reconnect.
+        let reconnect = [
+            ("AccountDomain", "DOM"),
+            ("AccountName", "adm"),
+            ("ClientAddress", "192.0.2.5"),
+        ];
+        assert_eq!(l.judge_reconnect(Fields(&reconnect)).0, Kind::Logon);
+    }
+
+    #[test]
+    fn bad_known_logons_are_named_by_index() {
+        let host = HostKey::from_name("qa");
+        let new = |staff: &[&str], entries: &[(&str, &str)]| {
+            LoginRules::new(&["D\\x".to_owned()], &[listed(&host, 2, staff, entries)])
+                .map(|_| ())
+                .expect_err("refused")
+        };
+        let ip = "192.0.2.5";
+        for source in ["192.0.2.0/24", "pc1", "", "127.0.0.1", "::", "224.0.0.1"] {
+            let e = new(&[], &[("D\\a", source)]);
+            assert!(
+                e.starts_with("host 2: known_logon 1: source must be"),
+                "{e}"
+            );
+        }
+        assert!(new(&[], &[("a", ip)]).contains("known_logon 1: must be DOMAIN"));
+        assert!(new(&[], &[("d\\X", ip)]).ends_with("also excluded"));
+        assert!(new(&["D\\a"], &[("d\\A", ip)]).ends_with("also staff"));
+        assert!(
+            new(&[], &[("D\\a", ip), ("d\\A", "::ffff:192.0.2.5")])
+                .ends_with("known_logon 2: configured twice")
+        );
+    }
+
+    #[test]
     fn folding_is_per_character() {
         let l = rules(&["ΟΣ\\ΑΣ"], &[]);
         assert_eq!(judge(&l, &logon("2", "ος", "ας")).0, Kind::LogonExcluded);
@@ -535,19 +779,19 @@ pub(crate) mod tests {
         other[3] = ("TargetLogonId", "0x2");
         other[4] = ("TargetLinkedLogonId", "0x1");
         let mut links = Links::default();
-        assert!(!links.pair(token(Fields(&fields), 0, false).expect("first token")));
-        assert!(!links.pair(token(Fields(&other), 0, true).expect("staff token")));
+        assert!(!links.pair(token(Fields(&fields), 0, None).expect("first token")));
+        assert!(!links.pair(token(Fields(&other), 0, Some("DOMAIN\\user")).expect("staff token")));
         for name in ["IpAddress", "WorkstationName", "TargetUserSid"] {
             let mut changed = other.to_vec();
             changed.push((name, "different"));
-            assert!(!links.pair(token(Fields(&changed), 0, false).expect("different source")));
+            assert!(!links.pair(token(Fields(&changed), 0, None).expect("different source")));
             changed.push((name, "different"));
-            assert!(token(Fields(&changed), 0, false).is_none());
+            assert!(token(Fields(&changed), 0, None).is_none());
         }
-        assert!(links.pair(token(Fields(&other), 0, false).expect("other token")));
+        assert!(links.pair(token(Fields(&other), 0, None).expect("other token")));
         for bad in ["0x2", "0x0", "0x+1", "0x", "1", "0x10000000000000000"] {
             other[4].1 = bad;
-            assert!(token(Fields(&other), 0, false).is_none(), "{bad}");
+            assert!(token(Fields(&other), 0, None).is_none(), "{bad}");
         }
     }
 
@@ -556,7 +800,7 @@ pub(crate) mod tests {
         let host = HostKey::from_name("srv002");
         let new = |exclude: &[&str], staff: &[&str]| {
             let owned = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-            LoginRules::new(&owned(exclude), &[(host.clone(), 3, owned(staff))]).map(|_| ())
+            LoginRules::new(&owned(exclude), &[listed(&host, 3, staff, &[])]).map(|_| ())
         };
         assert_eq!(
             new(&["A\\b", "bare"], &[]).expect_err("bare"),

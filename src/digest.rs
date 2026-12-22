@@ -149,6 +149,8 @@ struct Window {
     clears: Vec<Clear>,
     /// Per staff account (the stored config entry): logons, reconnects.
     staff: BTreeMap<String, (u64, u64)>,
+    /// The same per known logon (its stored label).
+    known: BTreeMap<String, (u64, u64)>,
     /// Defender platform versions installed, at most [`UPDATES_MAX`].
     updates: BTreeSet<String>,
     /// Brief collection gaps per channel (cut to [`KEPT`]): how many, and
@@ -191,10 +193,15 @@ impl Window {
         *count = count.saturating_add(1);
     }
 
-    /// One staff logon (or a reconnect) under its stored account. The
-    /// accounts are the config's, bounded per host, so the map is too.
-    fn staff(&mut self, account: &str, reconnect: bool) {
-        let (logons, reconnects) = self.staff.entry(account.to_owned()).or_default();
+    /// One staff or known logon (or a reconnect) under its stored label.
+    /// The labels are the config's, bounded per host, so the maps are too.
+    fn logon(&mut self, kind: Kind, label: &str, reconnect: bool) {
+        let rows = match kind {
+            Kind::StaffLogon => &mut self.staff,
+            Kind::KnownLogon => &mut self.known,
+            _ => return,
+        };
+        let (logons, reconnects) = rows.entry(label.to_owned()).or_default();
         let n = if reconnect { reconnects } else { logons };
         *n = n.saturating_add(1);
     }
@@ -434,10 +441,8 @@ impl Recent {
                         }
                         _ => window.count(e.kind),
                     }
-                    if e.kind == Kind::StaffLogon
-                        && let Some(account) = &e.threat
-                    {
-                        window.staff(account, e.id == rules::RECONNECT);
+                    if let Some(label) = &e.threat {
+                        window.logon(e.kind, label, e.id == rules::RECONNECT);
                     }
                     if e.kind == Kind::DefenderPlatformUpdate
                         && let Some(version) = &e.threat
@@ -598,15 +603,17 @@ impl Recent {
         let more_audits = n(added.saturating_sub(u64::try_from(audits.len()).unwrap_or(u64::MAX)));
         let (strengthened, more_strengthened) =
             window.map_or((Vec::new(), 0), |w| w.strengthened(strength_room));
-        let staff = window
-            .into_iter()
-            .flat_map(|w| &w.staff)
-            .map(|(account, &(logons, reconnects))| StaffRow {
-                account: account.clone(),
-                logons: n(logons),
-                reconnects: n(reconnects),
-            })
-            .collect();
+        let rows = |of: fn(&Window) -> &BTreeMap<String, (u64, u64)>| {
+            window
+                .into_iter()
+                .flat_map(of)
+                .map(|(account, &(logons, reconnects))| StaffRow {
+                    account: account.clone(),
+                    logons: n(logons),
+                    reconnects: n(reconnects),
+                })
+                .collect()
+        };
         HostDigest {
             host: host.to_owned(),
             class: look.class,
@@ -626,7 +633,8 @@ impl Recent {
             events: counts,
             clears,
             more_clears: n(more),
-            staff,
+            staff: rows(|w| &w.staff),
+            known: rows(|w| &w.known),
             updates: window
                 .into_iter()
                 .flat_map(|w| &w.updates)
@@ -1059,16 +1067,17 @@ mod tests {
             content::EventFacts,
             record::{Dedup, Post},
         };
-        let staff = |n: u8, id: u64, account: &str| {
+        let logon = |kind: Kind, n: u8, id: u64, account: &str| {
             Verdict::New(EventFacts {
                 identity: [n; 32],
-                kind: Kind::StaffLogon,
+                kind,
                 threat: Some(account.to_owned()),
                 channel: "Security".to_owned(),
                 provider: "Microsoft-Windows-Security-Auditing".to_owned(),
                 id,
             })
         };
+        let staff = |n, id, account: &str| logon(Kind::StaffLogon, n, id, account);
         let mut r = Recent::default();
         r.apply(&Frame {
             seq: 0,
@@ -1092,6 +1101,7 @@ mod tests {
                         staff(2, 4778, "R\\userb"),
                         staff(3, 4778, "R\\userb"),
                         staff(4, 4624, "R\\ops"),
+                        logon(Kind::KnownLogon, 5, 4778, "R\\adm from 192.0.2.5"),
                     ]),
                 },
                 body: b"{}".to_vec(),
@@ -1101,7 +1111,12 @@ mod tests {
             dedup: Dedup::default(),
         });
         let report = r.host("srv002", AT, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
-        assert_eq!(report.events, vec![(Kind::StaffLogon, 4)]);
+        assert_eq!(
+            report.events,
+            vec![(Kind::StaffLogon, 4), (Kind::KnownLogon, 1)]
+        );
+        assert_eq!(report.known.len(), 1);
+        assert_eq!(report.known[0].reconnects, 1);
         let row = |account: &str, logons, reconnects| StaffRow {
             account: account.to_owned(),
             logons,
@@ -1270,6 +1285,7 @@ mod tests {
                         clears,
                         more_clears: 0,
                         staff: Vec::new(),
+                        known: Vec::new(),
                         updates: Vec::new(),
                         gaps: Vec::new(),
                         more_gaps: 0,
@@ -1326,6 +1342,7 @@ mod tests {
                         clears: Vec::new(),
                         more_clears: 0,
                         staff: Vec::new(),
+                        known: Vec::new(),
                         updates: Vec::new(),
                         gaps: Vec::new(),
                         more_gaps: 0,

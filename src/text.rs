@@ -618,6 +618,9 @@ const fn label(kind: Kind) -> &'static str {
         Kind::DefenderStrengthened => "Defender settings strengthened",
         Kind::OfficeRule => "Office firewall rules written by its Integrator",
         Kind::StaffLogon => "staff logons and reconnects",
+        Kind::KnownLogon => "known logons and reconnects",
+        Kind::KnownUnlock => "known unlocks",
+        Kind::Unlock => "unlocks",
         Kind::KnownProcess => "known process starts",
         Kind::DefenderWeakened => "Defender settings weakened",
         Kind::DefenderChanged => "Defender settings changed",
@@ -670,6 +673,9 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::DefenderStrengthened => "Defender setting strengthened",
         Kind::OfficeRule => "Office firewall rule written by its Integrator",
         Kind::StaffLogon => "staff logon or reconnect",
+        Kind::KnownLogon => "known logon or reconnect",
+        Kind::KnownUnlock => "known unlock",
+        Kind::Unlock => "unlock",
         Kind::KnownProcess => "known process start",
         Kind::DefenderWeakened => "Defender setting weakened",
         Kind::DefenderChanged => "Defender setting changed",
@@ -766,6 +772,9 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::DefenderUpdateFlagHeld
         | Kind::CollectionGapHeld
         | Kind::StaffLogon
+        | Kind::KnownLogon
+        | Kind::KnownUnlock
+        | Kind::Unlock
         | Kind::KnownProcess
         // Linux events show their own top-level fields (`linux_details`).
         | Kind::ZfsFault
@@ -1214,6 +1223,9 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::DefenderUpdateFlagHeld
         | Kind::CollectionGapHeld
         | Kind::StaffLogon
+        | Kind::KnownLogon
+        | Kind::KnownUnlock
+        | Kind::Unlock
         | Kind::KnownProcess
         | Kind::ZfsFault
         | Kind::ZfsRoutine
@@ -1257,7 +1269,11 @@ fn logon_text(event: &Value, id: u64, fields: Fields<'_>) -> String {
         if let Ok(t) = fields.one("LogonType") {
             text.push_str(&format!(
                 ", {} (LogonType {})",
-                logins::type_word(t).unwrap_or("other"),
+                if t == logins::UNLOCK {
+                    "unlock or reconnect"
+                } else {
+                    logins::type_word(t).unwrap_or("other")
+                },
                 named(t)
             ));
         }
@@ -1600,7 +1616,8 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     head.extend(client_counts(h));
     head.extend(routine_counts(h));
     let mut lines = vec![head.join("\n")];
-    lines.extend(staff_line(h));
+    lines.extend(accounts_line("staff", &h.staff));
+    lines.extend(accounts_line("known logons", &h.known));
     lines.extend(gaps_line(h));
     lines.extend(lag_line(&h.lag));
     for c in &h.clears {
@@ -1738,13 +1755,12 @@ const fn opening_text(rule: StateRule) -> &'static str {
     }
 }
 
-/// Each staff account's logons and reconnects, if any staff logged on.
-fn staff_line(h: &HostDigest) -> Option<String> {
-    if h.staff.is_empty() {
+/// Each staff account's or known logon's logons and reconnects, if any.
+fn accounts_line(what: &str, rows: &[crate::record::StaffRow]) -> Option<String> {
+    if rows.is_empty() {
         return None;
     }
-    let rows: Vec<String> = h
-        .staff
+    let rows: Vec<String> = rows
         .iter()
         .map(|s| {
             let mut parts = Vec::new();
@@ -1757,7 +1773,7 @@ fn staff_line(h: &HostDigest) -> Option<String> {
             format!("{} {}", named(&s.account), parts.join(", "))
         })
         .collect();
-    Some(format!("staff: {}", rows.join("; ")))
+    Some(format!("{what}: {}", rows.join("; ")))
 }
 
 /// The versions a host's current heartbeat reported below the newest in
@@ -2543,6 +2559,7 @@ mod tests {
             clears: Vec::new(),
             more_clears: 0,
             staff: Vec::new(),
+            known: Vec::new(),
             updates: vec!["4.18.3.4-0".to_owned()],
             gaps: Vec::new(),
             more_gaps: 0,
@@ -2636,6 +2653,7 @@ mod tests {
             clears: Vec::new(),
             more_clears: 0,
             staff: Vec::new(),
+            known: Vec::new(),
             updates: Vec::new(),
             gaps: Vec::new(),
             more_gaps: 0,
@@ -2709,6 +2727,24 @@ mod tests {
         assert!(lines[0].contains("\nABSENT\n"), "{lines:?}");
     }
 
+    fn known_logons_are_listed_and_quiet(h: &HostDigest) {
+        let known = HostDigest {
+            events: vec![(Kind::KnownLogon, 3)],
+            known: vec![crate::record::StaffRow {
+                account: "TESTDOMAIN1\\adm from 192.0.2.5".to_owned(),
+                logons: 1,
+                reconnects: 2,
+            }],
+            ..h.clone()
+        };
+        let lines = host_lines(&known, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            r"known logons: TESTDOMAIN1\adm from 192.0.2.5 1 logon, 2 reconnects"
+        );
+    }
+
     fn quiet_updates_and_staff(h: &HostDigest) {
         let updated = HostDigest {
             events: vec![
@@ -2750,6 +2786,7 @@ mod tests {
             lines[1],
             r"staff: TESTDOMAIN1\reader 1 logon, 2 reconnects; TESTDOMAIN1\ux 1 reconnect"
         );
+        known_logons_are_listed_and_quiet(h);
         let lines = host_lines(&updated, 0);
         assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         // An alerting kind breaks it, a notice-level logon among them.
@@ -2832,6 +2869,7 @@ mod tests {
             clears: Vec::new(),
             more_clears: 0,
             staff: Vec::new(),
+            known: Vec::new(),
             updates: Vec::new(),
             gaps: Vec::new(),
             more_gaps: 0,

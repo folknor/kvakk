@@ -57,7 +57,7 @@ SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.9.1"
+PS_VERSION = "3.10.0"
 EXE = "--exe" in sys.argv[1:]
 SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
 
@@ -519,18 +519,19 @@ class Capture(Base):
                 for r, lt in ((2, "2"), (3, "3"), (4, "10"), (5, "11"), (6, " 2"))]
         sec += [event("Security", 7, 4624, [("LogonType", "2"), ("LogonType", "2")]),
                 event("Security", 8, 4624, [("LogonType", "2")], provider="Other"),
-                event("Security", 9, 4688), event("Security", 10, 1102, [("", "unnamed"), ("x", "1"), ("x", "2")])]
+                event("Security", 9, 4688), event("Security", 10, 1102, [("", "unnamed"), ("x", "1"), ("x", "2")]),
+                event("Security", 11, 4624, [("LogonType", "7")])]
         self.records("Security", sec[:1])
         self.run_sender("events")
         self.records("Security", sec)
         self.run_sender("events")
         got = self.rx.events()
-        self.assertEqual([e["record"] for e in got], [1, 2, 4, 5, 10])
-        last = got[-1]
+        self.assertEqual([e["record"] for e in got], [1, 2, 4, 5, 10, 11])
+        last = got[-2]
         self.assertEqual(last, {"channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
                                 "id": 1102, "record": 10, "time": rtime(10), "level": 4,
                                 "fields": [["", "unnamed"], ["x", "1"], ["x", "2"]]})
-        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 10)
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 11)
 
     def test_7036_sql_stop_and_unreadable_binary(self):
         self.records("System", [event("System", 1, 104)])
@@ -1281,6 +1282,7 @@ class Subscription(unittest.TestCase):
             (ev("Security", 1116), False), (ev("Security", 1102), True),
             (ev("Security", 4624, [("LogonType", "10")]), True),
             (ev("Security", 4624, [("LogonType", "3")]), False),
+            (ev("Security", 4624, [("LogonType", "7")]), False),
             (ev("System", 104), True), (ev("System", 7036), False),
             (ev(FIREWALL, 2004), False), (ev(SYSMON, 11), False),
             (ev(SYSMON, 1, [("OriginalFileName", "MSBuild.exe")]), True),

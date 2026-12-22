@@ -255,9 +255,9 @@ Requirements, not design; how it's built is this project's business.
    not recognise) and warning (ASR blocks, stale signatures, a SQL Server
    stop, point 13's other changes). Point 13's weakening settings changes
    are critical. Logons (point 11) notify below both. Some events are
-   counted in the digest and never alerted: staff logons (point 11),
+   counted in the digest and never alerted: staff and known logons (point 11),
    known processes (point 12) and point 13's routine families. Some are
-   stored only, neither alerted nor counted: excluded logons (point 11)
+   stored only, neither alerted nor counted: excluded logons and most unlocks (point 11)
    and IPBan rule rewrites already seen (point 13). One critical alert
    is held back, and only this one: a channel the sender reports it could
    not read pages only if it is not read again within the configured
@@ -353,7 +353,7 @@ Requirements, not design; how it's built is this project's business.
 11. **Logons**: a push notification for every interactive logon outside
     the exclusions below, on every server whose sender collects them (a
     client counts them in the digest, point 17):
-    Security 4624 with logon type 2, 10 or 11 (console, RDP, cached) only;
+    Security 4624 with logon type 2, 10 or 11 (console, RDP, cached), and 7 only as stated below;
     network logons (type 3) and failed logons (4625) are out. kvakk uses a
     single `TargetUserSid` to exclude the built-in Windows identities
     listed in `protocol.md` ("Logons"). The config adds exclusions by
@@ -366,8 +366,15 @@ Requirements, not design; how it's built is this project's business.
     fields. Two reciprocally linked 4624 tokens for the same logon
     (as defined in `protocol.md`, "Logons") notify or count once, including
     for staff and clients. Both records are kept. A reconnect to a disconnected session (Security 4778, which
-    writes no selected 4624) notifies the same way, its config exclusions
-    matched on its `AccountName`.
+    writes only a 4624 of type 7) notifies the same way, its config exclusions
+    matched on its `AccountName`. The config can also list, per host, an
+    account with the one address it is expected from (kvakk#51): its RDP
+    logons and reconnects from there are counted in the digest, and from
+    anywhere else they notify. An address the client reports is never
+    enough: a reconnect is counted only with a type 7 4624 showing that
+    address beside it, and a type 7 of such an account from anywhere else
+    notifies by itself (`protocol.md`, "Logons", under **Known logons**).
+    The sender forwards type 7 for this; any other account's is stored only.
 
 12. **Web shells and ransomware**: on the hosts where the operator
     enables this collection (a web server, a database server), alert at

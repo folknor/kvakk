@@ -6,6 +6,22 @@ All notable changes to kvakk are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `[[host.known_logon]]` with `account` and `source`: that account's RDP
+  logons and session reconnects on that host from that address are counted
+  in the digest instead of notifying (kvakk#51). A reconnect is counted
+  only when a 4624 of type 7 beside it shows the address too, since a
+  4778's own is the client's word, and a type 7 of a listed account from
+  anywhere else notifies by itself. New kinds 47 to 49 and record tag 28;
+  an older kvakk cannot read a store holding them.
+
+### Changed
+
+- kvakk-sender 3.10.0 (PowerShell) and 4.5.0 (compiled) also send Security
+  4624 of type 7. Upgrade the receiver first: an older one alerts at
+  critical on each. The config and the event trigger are unchanged.
+
 ## [2.0.0] - 2026-12-22
 
 This is the first tagged receiver with tailnet agent notes. Upgrade the

@@ -68,6 +68,7 @@ mod tailnet;
 mod text;
 mod time;
 mod timing;
+mod unlocks;
 mod watcher;
 mod wire;
 

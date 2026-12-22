@@ -258,6 +258,18 @@ enum Kind: u8, inventory KINDS {
     DefenderStrengthened = 45,
     /// The other token of an interactive logon already handled (kvakk#41).
     LinkedLogon = 46,
+    /// A Remote Desktop logon, or a reconnect with an unlock to back it
+    /// ([`crate::unlocks`]), by an account the config lists for that host
+    /// with the address it came from (kvakk#51): counted in the digest,
+    /// never notified. Its stored threat is `DOMAIN\name from address`, the
+    /// digest's row label, never an R5 key.
+    KnownLogon = 47,
+    /// A 4624 of type 7 from such an account and address: evidence for its
+    /// reconnect, with the same label. Stored only.
+    KnownUnlock = 48,
+    /// A 4624 of type 7 by an account with no such entry on its host. Stored
+    /// only; its reconnect's 4778 notifies.
+    Unlock = 49,
 }
 }
 
@@ -301,6 +313,8 @@ impl Kind {
         match self {
             Self::LogonExcluded
             | Self::LinkedLogon
+            | Self::KnownUnlock
+            | Self::Unlock
             | Self::IpBanRewrite
             | Self::CollectionGapHeld
             | Self::DefenderUpdateFlagHeld => Disposition::Store,
@@ -311,6 +325,7 @@ impl Kind {
             | Self::DefenderUpdateFlag
             | Self::WindowsSessionRule
             | Self::StaffLogon
+            | Self::KnownLogon
             | Self::KnownProcess
             | Self::EdgeMdnsRule
             | Self::BrowserUpdaterRule
@@ -423,9 +438,12 @@ pub(crate) fn classify(
     rules: &HostRules,
 ) -> (Kind, Option<String>) {
     let (kind, threat) = classify_fields(channel, provider, id, Fields(fields), rules);
-    // A staff logon's stored value is its config entry, bounded at load,
+    // A logon's stored value is a label from the config, bounded at load,
     // and the digest's row label: never shortened to a hash.
-    if kind == Kind::StaffLogon {
+    if matches!(
+        kind,
+        Kind::StaffLogon | Kind::KnownLogon | Kind::KnownUnlock | Kind::Logon
+    ) {
         return (kind, threat);
     }
     (kind, threat.map(bounded_threat))

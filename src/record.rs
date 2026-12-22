@@ -546,6 +546,10 @@ pub(crate) struct HostDigest {
     /// staff account, in byte order of the account. Bounded by the config's
     /// per-host staff limit, so every account is listed.
     pub(crate) staff: Vec<StaffRow>,
+    /// Known logons and reconnects in the window (kvakk#51), one row per
+    /// stored label, bounded likewise. A digest with any is stored under
+    /// [`RecordTag::DigestKnownLogons`].
+    pub(crate) known: Vec<StaffRow>,
     /// Defender platform versions installed in the window (kvakk#8), each
     /// once, in byte order, at most [`crate::digest::UPDATES_MAX`]. A digest
     /// with none anywhere is stored under [`RecordTag::Digest`], byte for
@@ -618,10 +622,11 @@ pub(crate) struct GapRow {
     pub(crate) longest: Ticks,
 }
 
-/// One staff account's activity in a digest window.
+/// One staff account's or known logon's activity in a digest window.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct StaffRow {
-    /// The config entry as written, `DOMAIN\name`.
+    /// The config entry as written, `DOMAIN\name`, or a known logon's
+    /// `DOMAIN\name from address`.
     pub(crate) account: String,
     /// Security 4624s of a selected type.
     pub(crate) logons: u32,
@@ -1025,6 +1030,10 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// An agent's note: agent key, name, body digest, `id`, optional
     /// title, message, priority, then the body.
     Note = 26,
+    /// A digest counting known logons: the
+    /// [`RecordTag::DigestStrengthened`] layout, each host followed by its
+    /// known logon rows, as staff rows are stored.
+    DigestKnownLogons = 28,
 }
 }
 
@@ -1039,15 +1048,18 @@ struct DigestLayout {
     audits: bool,
     drains: bool,
     strengthened: bool,
+    known: bool,
 }
 
 impl DigestLayout {
     /// The one layout `hosts` is stored under. A decoded digest must have
     /// been stored under exactly this, so every digest has one encoding.
     fn needed_for(hosts: &[HostDigest]) -> Self {
-        let strengthened = hosts
-            .iter()
-            .any(|h| !h.strengthened.is_empty() || h.more_strengthened > 0);
+        let known = hosts.iter().any(|h| !h.known.is_empty());
+        let strengthened = known
+            || hosts
+                .iter()
+                .any(|h| !h.strengthened.is_empty() || h.more_strengthened > 0);
         let drains = strengthened || hosts.iter().any(|h| h.drains > 0);
         let audits = drains
             || hosts
@@ -1070,6 +1082,7 @@ impl DigestLayout {
             audits,
             drains,
             strengthened,
+            known,
         }
     }
 
@@ -1086,6 +1099,7 @@ impl DigestLayout {
             RecordTag::DigestAudits => 6,
             RecordTag::DigestDrains => 7,
             RecordTag::DigestStrengthened => 8,
+            RecordTag::DigestKnownLogons => 9,
             _ => return None,
         };
         Some(Self {
@@ -1097,11 +1111,14 @@ impl DigestLayout {
             audits: depth >= 6,
             drains: depth >= 7,
             strengthened: depth >= 8,
+            known: depth >= 9,
         })
     }
 
     const fn tag(self) -> RecordTag {
-        if self.strengthened {
+        if self.known {
+            RecordTag::DigestKnownLogons
+        } else if self.strengthened {
             RecordTag::DigestStrengthened
         } else if self.drains {
             RecordTag::DigestDrains
@@ -1545,7 +1562,8 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         | RecordTag::DigestRises
         | RecordTag::DigestAudits
         | RecordTag::DigestDrains
-        | RecordTag::DigestStrengthened => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
+        | RecordTag::DigestStrengthened
+        | RecordTag::DigestKnownLogons => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
             let pages: Vec<Page> = (0..n)
@@ -2129,6 +2147,7 @@ impl Enc {
             audits,
             drains,
             strengthened,
+            known,
         } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
@@ -2163,12 +2182,7 @@ impl Enc {
                 self.opt_str(c.backup.as_deref());
             }
             self.u32(h.more_clears);
-            self.len(h.staff.len());
-            for s in &h.staff {
-                self.str(&s.account);
-                self.u32(s.logons);
-                self.u32(s.reconnects);
-            }
+            self.staff_rows(&h.staff);
             if updates {
                 self.len(h.updates.len());
                 for u in &h.updates {
@@ -2217,6 +2231,17 @@ impl Enc {
                 }
                 self.u32(h.more_strengthened);
             }
+            if known {
+                self.staff_rows(&h.known);
+            }
+        }
+    }
+    fn staff_rows(&mut self, rows: &[StaffRow]) {
+        self.len(rows.len());
+        for s in rows {
+            self.str(&s.account);
+            self.u32(s.logons);
+            self.u32(s.reconnects);
         }
     }
     /// A host's version lag: each row's presence, then the row.
@@ -2571,6 +2596,9 @@ impl<'a> Dec<'a> {
                         .collect::<Option<_>>()?;
                     h.more_strengthened = self.u32()?;
                 }
+                if layout.known {
+                    h.known = self.staff_rows()?;
+                }
                 Some(h)
             })
             .collect::<Option<_>>()?;
@@ -2624,6 +2652,18 @@ impl<'a> Dec<'a> {
             .collect::<Option<_>>()?;
         Some((rows, self.u32()?))
     }
+    fn staff_rows(&mut self) -> Option<Vec<StaffRow>> {
+        let n = self.u32()?;
+        (0..n)
+            .map(|_| {
+                Some(StaffRow {
+                    account: self.str()?,
+                    logons: self.u32()?,
+                    reconnects: self.u32()?,
+                })
+            })
+            .collect()
+    }
     fn host_digest(&mut self, layout: DigestLayout) -> Option<HostDigest> {
         let DigestLayout {
             updates,
@@ -2659,16 +2699,7 @@ impl<'a> Dec<'a> {
             })
             .collect::<Option<_>>()?;
         let more_clears = self.u32()?;
-        let n = self.u32()?;
-        let staff = (0..n)
-            .map(|_| {
-                Some(StaffRow {
-                    account: self.str()?,
-                    logons: self.u32()?,
-                    reconnects: self.u32()?,
-                })
-            })
-            .collect::<Option<_>>()?;
+        let staff = self.staff_rows()?;
         let updates = if updates {
             let n = self.u32()?;
             (0..n).map(|_| self.str()).collect::<Option<_>>()?
@@ -2715,6 +2746,7 @@ impl<'a> Dec<'a> {
             clears,
             more_clears,
             staff,
+            known: Vec::new(),
             updates,
         })
     }
@@ -2885,6 +2917,7 @@ mod tests {
             }
             Record::Watch(hosts) if hosts.iter().any(|h| h.class == Class::Client) => 14,
             Record::Watch(_) => 4,
+            Record::Digest(d) if d.hosts.iter().any(|h| !h.known.is_empty()) => 28,
             Record::Digest(d)
                 if d.hosts
                     .iter()
@@ -3019,6 +3052,9 @@ mod tests {
             Kind::PackageRuleDeleted,
             Kind::DefenderStrengthened,
             Kind::LinkedLogon,
+            Kind::KnownLogon,
+            Kind::KnownUnlock,
+            Kind::Unlock,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -3149,6 +3185,7 @@ mod tests {
             clears: Vec::new(),
             more_clears: 0,
             staff: Vec::new(),
+            known: Vec::new(),
             updates: Vec::new(),
             gaps,
             more_gaps,
@@ -3312,6 +3349,7 @@ mod tests {
                     }],
                     more_clears: 1,
                     staff: Vec::new(),
+                    known: Vec::new(),
                     updates: Vec::new(),
                     gaps: Vec::new(),
                     more_gaps: 0,
@@ -3325,6 +3363,7 @@ mod tests {
                 },
                 HostDigest {
                     class: Class::Server,
+                    known: Vec::new(),
                     staff: vec![StaffRow {
                         account: "TESTDOMAIN02\\userb".to_owned(),
                         logons: 2,
@@ -3507,6 +3546,7 @@ mod tests {
             clears: Vec::new(),
             more_clears: 0,
             staff: Vec::new(),
+            known: Vec::new(),
             updates: Vec::new(),
             gaps: Vec::new(),
             more_gaps: 0,
@@ -3581,6 +3621,7 @@ mod tests {
             audits: true,
             drains: true,
             strengthened: false,
+            known: false,
         };
         let mut e = Enc::new(usize::MAX);
         e.digest(&digest(0), all);
@@ -3599,7 +3640,7 @@ mod tests {
             .filter_map(|&t| DigestLayout::of(t).map(|l| (t, l)))
             .inspect(|(t, l)| assert_eq!(l.tag(), *t))
             .count();
-        assert_eq!(digests, 9);
+        assert_eq!(digests, 10);
     }
 
     #[test]
@@ -3646,6 +3687,55 @@ mod tests {
         assert_ne!(bytes[17], RecordTag::DigestStrengthened.code());
         bytes[17] = RecordTag::DigestStrengthened.code();
         assert_eq!(Frame::decode(&bytes), None);
+    }
+
+    #[test]
+    fn known_logon_rows_take_their_own_layout_with_one_encoding() {
+        let digest = |known: Vec<StaffRow>| Digest {
+            slot: 1,
+            skipped: 0,
+            unauthorized: 0,
+            unauthorized_since: 0,
+            hosts: vec![
+                quiet_host("a"),
+                HostDigest {
+                    known,
+                    ..quiet_host("b")
+                },
+            ],
+        };
+        let row = StaffRow {
+            account: "D\\a from 192.0.2.5".to_owned(),
+            logons: 1,
+            reconnects: 2,
+        };
+        round_trip(Record::Digest(digest(vec![row.clone()])));
+        let encoded = |d: Digest| {
+            Frame {
+                seq: 1,
+                arrival: 1,
+                record: Record::Digest(d),
+                dedup: Dedup::default(),
+            }
+            .encode(usize::MAX)
+            .expect("encodes")
+        };
+        assert_eq!(
+            encoded(digest(vec![row]))[17],
+            RecordTag::DigestKnownLogons.code()
+        );
+        // None keeps the earlier layout, and this layout listing none is
+        // refused for its layout, not for running short.
+        let empty = digest(Vec::new());
+        assert_ne!(
+            encoded(digest(Vec::new()))[17],
+            RecordTag::DigestKnownLogons.code()
+        );
+        let all = DigestLayout::of(RecordTag::DigestKnownLogons).expect("a digest");
+        let mut e = Enc::new(usize::MAX);
+        e.digest(&empty, all);
+        let payload = e.finish().expect("encodes");
+        assert_eq!(Dec(&payload).digest(all), None);
     }
 
     #[test]
@@ -3705,6 +3795,7 @@ mod tests {
             audits: true,
             drains: false,
             strengthened: false,
+            known: false,
         };
         let empty = digest(Vec::new(), 0);
         let mut e = Enc::new(usize::MAX);
@@ -3855,10 +3946,11 @@ mod tests {
                 RecordTag::DigestDrains.code(),
                 RecordTag::Note.code(),
                 RecordTag::DigestStrengthened.code(),
+                RecordTag::DigestKnownLogons.code(),
             ],
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27
+                24, 25, 26, 27, 28
             ]
         );
         assert_eq!(
@@ -4006,6 +4098,7 @@ mod tests {
             clears: Vec::new(),
             more_clears: 0,
             staff: Vec::new(),
+            known: Vec::new(),
             updates: Vec::new(),
             gaps: Vec::new(),
             more_gaps: 0,
@@ -4272,13 +4365,16 @@ mod tests {
             Kind::PackageRuleDeleted,
             Kind::DefenderStrengthened,
             Kind::LinkedLogon,
+            Kind::KnownLogon,
+            Kind::KnownUnlock,
+            Kind::Unlock,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
                 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-                45, 46
+                45, 46, 47, 48, 49
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);

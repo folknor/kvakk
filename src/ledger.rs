@@ -2774,9 +2774,9 @@ mod tests {
         let notified: Vec<bool> = alerts.iter().map(|a| !a.is_empty()).collect();
         let expected: Vec<bool> = blocks.iter().map(|(_, n)| *n).collect();
         assert_eq!(notified, expected, "{alerts:?}");
-        assert!(alerts[0][0].contains(LSASS), "{alerts:?}");
+        assert!(alerts[0][0].contains("credential stealing"), "{alerts:?}");
         assert!(alerts[7][0].contains("ID repeated"), "{alerts:?}");
-        assert!(!alerts[7][0].contains(LSASS), "{alerts:?}");
+        assert!(!alerts[7][0].contains("stealing"), "{alerts:?}");
 
         // Past the window, each rule is summarised under its own name.
         clock.store(noon() + 2 * crate::time::TICKS_PER_HOUR, Ordering::Relaxed);
@@ -2790,9 +2790,117 @@ mod tests {
             .map(|a| a.text)
             .collect();
         assert_eq!(summaries.len(), 3, "{summaries:?}");
-        for name in [LSASS, OFFICE, "defect: ID invalid"] {
+        for name in ["credential stealing", "injecting", "defect: ID invalid"] {
             assert!(summaries.iter().any(|s| s.contains(name)), "{summaries:?}");
         }
+    }
+
+    /// kvakk#56: under the LSASS rule each program and user pages by itself,
+    /// whichever way round Defender writes the two paths; a listed one is
+    /// only counted, a digest later, whatever the config says by then.
+    #[test]
+    fn each_unknown_programs_lsass_block_notifies_and_a_known_ones_is_counted() {
+        use crate::asr::{
+            LSASS,
+            tests::{BLOCK, PROGRAM, USER, block_with, listing},
+        };
+        let rules = crate::site::HostRules::default()
+            .with_lsass(listing(&[(PROGRAM, USER)]).expect("valid"));
+        let dumper = "C:\\Users\\Public\\d.exe";
+        let agent = block_with("Path", "C:\\Agent\\a.exe");
+        let swapped = [
+            BLOCK[0],
+            ("Path", LSASS),
+            ("Process Name", dumper),
+            BLOCK[3],
+        ];
+        let steps = [
+            (BLOCK.to_vec(), false),
+            (agent.clone(), true),
+            (block_with("Path", dumper), true),
+            (swapped.to_vec(), false),
+            (agent, false),
+            (block_with("User", "SRV\\adm"), true),
+            (block_with("Process Name", "C:\\y.exe"), true),
+            (BLOCK.to_vec(), false),
+        ];
+        let (mut w, d) = server_01_writer("ledger-known-lsass");
+        w.start(|| Ok([1; 16])).expect("start");
+        for (r, (fields, _)) in steps.iter().enumerate() {
+            let body = serde_json::json!({
+                "id": format!("p{r}"), "host": "qa", "sent": "2026-12-10T20:14:05Z",
+                "sender": "s", "events": [{
+                    "channel": crate::contract::channels::DEFENDER_CHANNEL,
+                    "provider": crate::contract::channels::DEFENDER_PROVIDER,
+                    "id": 1121, "record": r, "time": "2026-12-10T20:14:03Z", "level": 3,
+                    "fields": fields,
+                }],
+            })
+            .to_string();
+            let p = content::prepare(
+                Endpoint::Events,
+                &parse_object(body.as_bytes()).expect("object"),
+                &rules,
+            );
+            w.post(
+                "qa".to_owned(),
+                Endpoint::Events,
+                body.into_bytes(),
+                p,
+                &Via::Token,
+            );
+            drop(w);
+            w = reopen(&d);
+        }
+        drop(w);
+        let blocks = |f: &[Frame]| -> Vec<Vec<String>> {
+            f.iter()
+                .filter(|f| !new_kinds(f).is_empty())
+                .map(|f| crate::text::alerts(f).into_iter().map(|a| a.text).collect())
+                .collect()
+        };
+        let alerts = blocks(&frames(&d));
+        let heard: Vec<bool> = alerts.iter().map(|a| !a.is_empty()).collect();
+        assert_eq!(heard, steps.map(|s| s.1), "{alerts:?}");
+        assert!(
+            alerts[2][0].contains("\"C:\\Users\\Public\\d.exe\" tried to open"),
+            "{alerts:?}"
+        );
+        // Past every window and the next digest's slot, with no entry left.
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon() + TICKS_PER_DAY));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.settle();
+        drop(w);
+        let f = frames(&d);
+        let summaries: Vec<String> = f
+            .iter()
+            .filter(|f| matches!(f.record, Record::Summaries(_)))
+            .flat_map(crate::text::alerts)
+            .map(|a| a.text)
+            .collect();
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        for program in [dumper, "C:\\Agent\\a.exe"] {
+            assert!(
+                summaries
+                    .iter()
+                    .any(|s| s.starts_with("1 more") && s.contains(program)),
+                "{summaries:?}"
+            );
+        }
+        let rows: Vec<_> = f
+            .iter()
+            .filter_map(|f| match &f.record {
+                Record::Digest(d) => Some(d.hosts.iter().flat_map(|h| h.lsass.clone())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].count, 2);
+        assert_eq!(
+            crate::asr::access_parts(&rows[0].access),
+            Some((PROGRAM, USER))
+        );
     }
 
     #[test]

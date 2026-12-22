@@ -589,6 +589,21 @@ pub(crate) struct HostDigest {
     pub(crate) strengthened: Vec<StrengthRow>,
     /// Strengthening events in the window beyond the rows listed.
     pub(crate) more_strengthened: u32,
+    /// Known programs' blocked attempts to open LSASS in the window
+    /// (kvakk#56): each stored threat once, in byte order, with its count,
+    /// at most [`crate::asr::KNOWN_MAX`]. A digest with any, or any beyond
+    /// them, is stored under [`RecordTag::DigestLsass`].
+    pub(crate) lsass: Vec<LsassRow>,
+    /// Such blocks in the window beyond the rows listed.
+    pub(crate) more_lsass: u32,
+}
+
+/// One known LSASS access in a digest window.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct LsassRow {
+    /// The events' stored threat ([`crate::asr::access_parts`]).
+    pub(crate) access: String,
+    pub(crate) count: u32,
 }
 
 /// One Defender setting strengthened in a digest window.
@@ -1035,6 +1050,10 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// [`RecordTag::DigestStrengthened`] layout, each host followed by its
     /// known logon rows, as staff rows are stored.
     DigestKnownLogons = 28,
+    /// A digest counting known LSASS accesses: the
+    /// [`RecordTag::DigestKnownLogons`] layout, each host followed by its
+    /// rows (threat, count) and the count beyond them.
+    DigestLsass = 29,
 }
 }
 
@@ -1050,13 +1069,17 @@ struct DigestLayout {
     drains: bool,
     strengthened: bool,
     known: bool,
+    lsass: bool,
 }
 
 impl DigestLayout {
     /// The one layout `hosts` is stored under. A decoded digest must have
     /// been stored under exactly this, so every digest has one encoding.
     fn needed_for(hosts: &[HostDigest]) -> Self {
-        let known = hosts.iter().any(|h| !h.known.is_empty());
+        let lsass = hosts
+            .iter()
+            .any(|h| !h.lsass.is_empty() || h.more_lsass > 0);
+        let known = lsass || hosts.iter().any(|h| !h.known.is_empty());
         let strengthened = known
             || hosts
                 .iter()
@@ -1084,6 +1107,7 @@ impl DigestLayout {
             drains,
             strengthened,
             known,
+            lsass,
         }
     }
 
@@ -1101,6 +1125,7 @@ impl DigestLayout {
             RecordTag::DigestDrains => 7,
             RecordTag::DigestStrengthened => 8,
             RecordTag::DigestKnownLogons => 9,
+            RecordTag::DigestLsass => 10,
             _ => return None,
         };
         Some(Self {
@@ -1113,11 +1138,14 @@ impl DigestLayout {
             drains: depth >= 7,
             strengthened: depth >= 8,
             known: depth >= 9,
+            lsass: depth >= 10,
         })
     }
 
     const fn tag(self) -> RecordTag {
-        if self.known {
+        if self.lsass {
+            RecordTag::DigestLsass
+        } else if self.known {
             RecordTag::DigestKnownLogons
         } else if self.strengthened {
             RecordTag::DigestStrengthened
@@ -1564,7 +1592,8 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         | RecordTag::DigestAudits
         | RecordTag::DigestDrains
         | RecordTag::DigestStrengthened
-        | RecordTag::DigestKnownLogons => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
+        | RecordTag::DigestKnownLogons
+        | RecordTag::DigestLsass => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
             let pages: Vec<Page> = (0..n)
@@ -2149,6 +2178,7 @@ impl Enc {
             drains,
             strengthened,
             known,
+            lsass,
         } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
@@ -2225,17 +2255,33 @@ impl Enc {
                 self.u32(h.drains);
             }
             if strengthened {
-                self.len(h.strengthened.len());
-                for s in &h.strengthened {
-                    self.str(&s.setting);
-                    self.u32(s.count);
-                }
-                self.u32(h.more_strengthened);
+                self.strength_rows(h);
             }
             if known {
                 self.staff_rows(&h.known);
             }
+            if lsass {
+                self.lsass_rows(h);
+            }
         }
+    }
+    /// A host's strengthened Defender settings and the count beyond them.
+    fn strength_rows(&mut self, h: &HostDigest) {
+        self.len(h.strengthened.len());
+        for s in &h.strengthened {
+            self.str(&s.setting);
+            self.u32(s.count);
+        }
+        self.u32(h.more_strengthened);
+    }
+    /// A host's known LSASS accesses and the count beyond them.
+    fn lsass_rows(&mut self, h: &HostDigest) {
+        self.len(h.lsass.len());
+        for row in &h.lsass {
+            self.str(&row.access);
+            self.u32(row.count);
+        }
+        self.u32(h.more_lsass);
     }
     fn staff_rows(&mut self, rows: &[StaffRow]) {
         self.len(rows.len());
@@ -2600,6 +2646,18 @@ impl<'a> Dec<'a> {
                 if layout.known {
                     h.known = self.staff_rows()?;
                 }
+                if layout.lsass {
+                    let n = self.u32()?;
+                    h.lsass = (0..n)
+                        .map(|_| {
+                            Some(LsassRow {
+                                access: self.str()?,
+                                count: self.u32()?,
+                            })
+                        })
+                        .collect::<Option<_>>()?;
+                    h.more_lsass = self.u32()?;
+                }
                 Some(h)
             })
             .collect::<Option<_>>()?;
@@ -2734,6 +2792,8 @@ impl<'a> Dec<'a> {
             drains: 0,
             strengthened: Vec::new(),
             more_strengthened: 0,
+            lsass: Vec::new(),
+            more_lsass: 0,
             class,
             quieted,
             openings,
@@ -2918,6 +2978,13 @@ mod tests {
             }
             Record::Watch(hosts) if hosts.iter().any(|h| h.class == Class::Client) => 14,
             Record::Watch(_) => 4,
+            Record::Digest(d)
+                if d.hosts
+                    .iter()
+                    .any(|h| !h.lsass.is_empty() || h.more_lsass > 0) =>
+            {
+                29
+            }
             Record::Digest(d) if d.hosts.iter().any(|h| !h.known.is_empty()) => 28,
             Record::Digest(d)
                 if d.hosts
@@ -3056,6 +3123,7 @@ mod tests {
             Kind::KnownLogon,
             Kind::KnownUnlock,
             Kind::Unlock,
+            Kind::KnownLsassAccess,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -3197,6 +3265,8 @@ mod tests {
             drains: 0,
             strengthened: Vec::new(),
             more_strengthened: 0,
+            lsass: Vec::new(),
+            more_lsass: 0,
         };
         let row = GapRow {
             channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
@@ -3361,6 +3431,8 @@ mod tests {
                     drains: 0,
                     strengthened: Vec::new(),
                     more_strengthened: 0,
+                    lsass: Vec::new(),
+                    more_lsass: 0,
                 },
                 HostDigest {
                     class: Class::Server,
@@ -3558,6 +3630,8 @@ mod tests {
             drains: 0,
             strengthened: Vec::new(),
             more_strengthened: 0,
+            lsass: Vec::new(),
+            more_lsass: 0,
         };
         // A client, or client counts on a host now a server: the class
         // layout, with empty updates and gaps.
@@ -3623,6 +3697,7 @@ mod tests {
             drains: true,
             strengthened: false,
             known: false,
+            lsass: false,
         };
         let mut e = Enc::new(usize::MAX);
         e.digest(&digest(0), all);
@@ -3641,7 +3716,7 @@ mod tests {
             .filter_map(|&t| DigestLayout::of(t).map(|l| (t, l)))
             .inspect(|(t, l)| assert_eq!(l.tag(), *t))
             .count();
-        assert_eq!(digests, 10);
+        assert_eq!(digests, 11);
     }
 
     #[test]
@@ -3740,6 +3815,40 @@ mod tests {
     }
 
     #[test]
+    fn known_lsass_rows_take_their_own_layout_with_one_encoding() {
+        let digest = |lsass: Vec<LsassRow>, more_lsass| Digest {
+            slot: 1,
+            skipped: 0,
+            unauthorized: 0,
+            unauthorized_since: 0,
+            hosts: vec![
+                quiet_host("a"),
+                HostDigest {
+                    lsass,
+                    more_lsass,
+                    ..quiet_host("b")
+                },
+            ],
+        };
+        let row = LsassRow {
+            access: "r|C:\\x.exe|NT AUTHORITY\\SYSTEM".to_owned(),
+            count: 3,
+        };
+        round_trip(Record::Digest(digest(vec![row.clone()], 0)));
+        round_trip(Record::Digest(digest(Vec::new(), 2)));
+        round_trip(Record::Digest(digest(vec![row], 7)));
+        // Counting none keeps the earlier layout, and this layout listing
+        // none is refused for its layout, not for running short.
+        let empty = digest(Vec::new(), 0);
+        assert_ne!(DigestLayout::needed_for(&empty.hosts).tag().code(), 29);
+        let all = DigestLayout::of(RecordTag::DigestLsass).expect("a digest");
+        let mut e = Enc::new(usize::MAX);
+        e.digest(&empty, all);
+        let payload = e.finish().expect("encodes");
+        assert_eq!(Dec(&payload).digest(all), None);
+    }
+
+    #[test]
     fn audit_rows_take_their_own_layout_with_one_encoding() {
         let digest = |audits: Vec<AuditRow>, more_audits| Digest {
             slot: 1,
@@ -3797,6 +3906,7 @@ mod tests {
             drains: false,
             strengthened: false,
             known: false,
+            lsass: false,
         };
         let empty = digest(Vec::new(), 0);
         let mut e = Enc::new(usize::MAX);
@@ -3948,10 +4058,11 @@ mod tests {
                 RecordTag::Note.code(),
                 RecordTag::DigestStrengthened.code(),
                 RecordTag::DigestKnownLogons.code(),
+                RecordTag::DigestLsass.code(),
             ],
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28
+                24, 25, 26, 27, 28, 29
             ]
         );
         assert_eq!(
@@ -4110,6 +4221,8 @@ mod tests {
             drains: 0,
             strengthened: Vec::new(),
             more_strengthened: 0,
+            lsass: Vec::new(),
+            more_lsass: 0,
         }
     }
 
@@ -4370,13 +4483,14 @@ mod tests {
             Kind::KnownUnlock,
             Kind::Unlock,
             Kind::ProgramLogon,
+            Kind::KnownLsassAccess,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
                 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-                45, 46, 47, 48, 49, 50
+                45, 46, 47, 48, 49, 50, 51
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);

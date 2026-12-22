@@ -21,6 +21,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    asr,
     config::Defender,
     content::{Endpoint, EventFacts, Problem},
     contract,
@@ -78,8 +79,9 @@ enum Kind: u8, inventory KINDS {
     /// The sender reported a continuity failure or unreadable channel.
     CollectionGap = 4,
     /// Defender blocked an action under an attack surface reduction rule.
-    /// Its stored threat is the rule (kvakk#46); blocks stored before keep
-    /// the threat they were stored with, usually none.
+    /// Its stored threat is the rule (kvakk#46), and under the LSASS rule
+    /// the program and user too ([`crate::asr`], kvakk#56); blocks stored
+    /// before keep the threat they were stored with.
     AsrBlock = 5,
     /// Anything else: critical, so a trigger added on the sender side is
     /// never quiet.
@@ -279,6 +281,11 @@ enum Kind: u8, inventory KINDS {
     /// [`Kind::Logon`], but folded by R5 per those three, its threat. Such
     /// logons stored before are [`Kind::Logon`].
     ProgramLogon = 50,
+    /// A block under the ASR rule that guards LSASS, of a program and user
+    /// the config lists for that host ([`crate::asr`], kvakk#56): counted in
+    /// the digest, never alerted, with the threat its [`Kind::AsrBlock`]
+    /// would have. Any other block, and those stored before, stay that.
+    KnownLsassAccess = 51,
 }
 }
 
@@ -336,6 +343,7 @@ impl Kind {
             | Self::StaffLogon
             | Self::KnownLogon
             | Self::KnownProcess
+            | Self::KnownLsassAccess
             | Self::EdgeMdnsRule
             | Self::BrowserUpdaterRule
             | Self::AuditPolicyAdded
@@ -544,6 +552,13 @@ fn classify_fields(
     {
         return (Kind::KnownProcess, threat);
     }
+    if kind == Kind::AsrBlock
+        && threat
+            .as_deref()
+            .is_some_and(|t| rules.knows_lsass_access(t))
+    {
+        return (Kind::KnownLsassAccess, threat);
+    }
     (kind, threat)
 }
 
@@ -616,8 +631,7 @@ pub(crate) fn fixed_event(channel: &str, provider: &str, id: u64) -> Option<(Kin
 /// empty as absent. Decided here, stored with the event, and used as is by
 /// dedup ([`crate::dedup`]). A 4624's is [`crate::logins`]'; Sysmon events,
 /// file-activity reports and SQL Server stops take [`crate::sysmon`]'s; a
-/// failed stop check has none; an ASR block's is its rule
-/// ([`settings::asr_threat`]);
+/// failed stop check has none; an ASR block's is [`crate::asr`]'s;
 /// security settings changes [`crate::settings`]', a 5007's decided in
 /// [`classify`].
 fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
@@ -639,7 +653,7 @@ fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
         // One bucket per host: a failing stop check pages once, whatever
         // service or record it was reading.
         Kind::SqlStopCheckFailed => return None,
-        Kind::AsrBlock => return Some(settings::asr_threat(fields)),
+        Kind::AsrBlock => return Some(asr::threat(fields)),
         Kind::TamperBlocked => return Some(settings::tamper_threat(fields)),
         Kind::AuditPolicyChanged | Kind::AuditPolicyAdded => {
             return Some(settings::audit_threat(fields));
@@ -2414,7 +2428,7 @@ mod tests {
             crate::config::HostKey::from_name("server-01"),
             crate::site::HostSite {
                 processes: vec![process],
-                ipban: None,
+                ..Default::default()
             },
         );
         let site = crate::site::SiteRules::new(crate::logins::LoginRules::default(), hosts);

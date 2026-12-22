@@ -286,7 +286,7 @@ One or more Windows events, in the order the sender read them, at most 500.
 
 kvakk alerts on the events the senders send (R2), except those the
 sections below count in the digest without alerting (staff logons, known
-processes, routine settings families) or store only (excluded logons,
+processes, known LSASS accesses, routine settings families) or store only (excluded logons,
 IPBan rule rewrites already seen). The sender chooses what to send. Severity is kvakk's, from `channel`,
 `provider` and `id`; a combination kvakk does not recognise alerts at
 critical, so a trigger added on the sender side is never quiet.
@@ -296,8 +296,8 @@ event ID and channel, the threat) and adds named fields from the stored
 body where the event has them: `Threat Name`, `Path` and `Process Name`
 for a Defender detection or action (1006, 1015, 1116-1119), with `Action
 Name` and `Error Description` after `Threat Name` for 1117 and 1118 (an
-action taken, or one that failed); `ID` (the ASR
-rule; `ID repeated` if there is more than one), `Path` and `Process Name` for a 1121; `Product Name` and `Product
+action taken, or one that failed); what "Attack surface reduction
+blocks" states for a 1121; `Product Name` and `Product
 Version` for a protection-disabled event (5001, 5010, 5012). An
 unrecognised event has no reviewed schema, so its alert shows none of its
 content, neither `message` nor any field name or value, since any of them
@@ -327,9 +327,10 @@ so each rule has its own bucket and one rule's blocks never count under
 another's (kvakk#46). An `ID` missing, repeated, or not one GUID (with or
 without braces, not all zeros) makes the threat `defect: ID missing`,
 `repeated` or `invalid`, one bucket each, whatever the value and whatever
-other fields the event has. Blocks stored before this rule keep the threat
-they were stored with, usually none, and a window open then ends on its
-own. An
+other fields the event has. Under the rule that guards LSASS the threat
+says more ("Attack surface reduction blocks"). Blocks stored before these
+rules keep the threat they were stored with, and a window open then ends on
+its own. An
 unrecognised event has no threat at all, whatever it carries: its
 `Threat ID` or `Threat Name` is sender text of an unknown schema, so its
 bucket is host, `channel`, `provider` and `id`, and repeats are counted
@@ -711,6 +712,74 @@ Anything else in doubt costs a notice: a type 7 that reaches kvakk after
 its 4778, two reconnects closer together than their unlocks can tell
 apart, or a sender that does not yet send type 7 all leave the 4778
 notifying.
+
+### Attack surface reduction blocks
+
+A Defender **1121** says that an attack surface reduction (ASR) rule
+blocked something. It is a warning, and each rule has its own R5 bucket
+("POST events", under **The threat**). The alert gives the rule by the name
+Microsoft's rule reference has for its `ID`, or the `ID` where that list
+has none or it is not a GUID, then `Path`, `Process Name` and `User` as
+Defender labels them. A repeated field is named as repeated, without a
+value.
+
+Microsoft does not document what `Path` and `Process Name` hold. It differs
+by rule, so kvakk does not say which of them did it, except under one rule.
+
+**The LSASS rule (kvakk#56).** "Block credential stealing from the Windows
+local security authority subsystem"
+(`9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2`) guards one target, so the other
+path is the program. Published events show both orders: older Defender
+versions write `lsass.exe` as `Path`, newer ones as `Process Name`. A block
+under this rule reads as a program opening LSASS when
+
+- `ID`, `Path`, `Process Name` and `User` are each there once;
+- exactly one of the two paths is `C:\Windows\System32\lsass.exe`, compared
+  ASCII case-insensitively;
+- the other is a full path from a drive letter, with no `/` and no empty,
+  `.` or `..` component;
+- neither it nor `User` is blank or `-`, or holds `"`, `|`, a control
+  character, U+2028 or U+2029, and the threat below is stored as it is, not as a hash.
+
+Its alert then says `"<program>" tried to open
+"C:\Windows\System32\lsass.exe" as "<user>"`, each value whole, and the
+rule. Its threat is `<rule>|<program>|<user>`, the same in both orders, so
+on a server each program and user warns by itself, and a harmless
+program's block never hides another's within the window. A block under this
+rule that does not read so, such as one of another target, shows its fields
+as any rule's does, and its threat is the rule, a space and every value of
+`Path`, `Process Name` and `User` as JSON, hashed if over the storage
+bound, so it has a bucket of its own too.
+
+**Known LSASS accesses (kvakk#56).** Security and backup products open
+`lsass.exe` as a matter of course, and Microsoft documents that this rule
+logs many blocks that do no harm. Once such a program has been looked at,
+the receiver's config can list it for the host (`known_lsass_access` under
+a `[[host]]`, each with `program` and `user`, both required; at most 32 per
+host). A block that reads as a program opening LSASS, from that host, with
+both equal to one entry's byte for byte, letter case included, is kind 51:
+stored, never alerted, and counted in the digest per program and user. Any
+other block keeps the decision it has without the entry: the same program
+blocked by another rule, opening something else or run as another user,
+another program, another host, or a field in doubt. An entry no such block
+can match, or a duplicate, is refused.
+
+Copy both values from the alert. An entry changes only what arrives after
+kvakk restarts with it. A window already open then still ends with one last
+summary if it counted repeats.
+
+The rule goes on blocking a listed program; the entry only stops the
+warning. Do not exclude the program from the rule in Defender instead,
+which would let it open LSASS. kvakk knows the program by the path and user
+Defender reports, not by its file or signature, so an entry also accepts a
+replaced executable at that path and code injected into that program.
+Therefore never list a program that runs what others give it, such as
+`powershell.exe`, `rundll32.exe` or `svchost.exe`, nor one in a folder
+ordinary users can write to. The digest's count is what still shows a
+change.
+
+No other rule has such a list, since its blocks do not say which path did
+it.
 
 ### Sysmon and services
 

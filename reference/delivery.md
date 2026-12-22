@@ -344,7 +344,7 @@ the retained log, live or after a restart, and no subscription or poll
 is ever served it. `kvakk --history` renders it, as one or more messages
 per watched host (the host's summary,
 then its log clears, then its audit policy additions, then its
-strengthened Defender settings, eight lines to a
+strengthened Defender settings, then its known LSASS accesses, eight lines to a
 message, the host's summary counting as one) and one for kvakk itself,
 all at priority 3 with `calendar`. Digest lines read like alert lines: one
 fact per line, a fragment with no full stop, and no host name, which the
@@ -370,7 +370,11 @@ wording; `--history` shows every stored digest in this form.
   session reconnects counted apart, and one with known logons (there too)
   a line for each account and address, and for each account, program and
   caller, whole and counted the same way; a digest with any is stored in a
-  layout of its own. A host whose Defender installed a new
+  layout of its own. So is one with known programs blocked from opening
+  LSASS (`protocol.md`, "Attack surface reduction blocks"), which get a
+  line for each program and user, whole, with how many times, at most 32
+  per host and 256 across all hosts, allocated as log clears are, with a
+  count of the rest. A host whose Defender installed a new
   platform reads "Defender updated to" and each version once, instead of
   a count of platform updates, followed by the counts of Defender's own
   firewall rule rewrites and of the network sensor flags it set while

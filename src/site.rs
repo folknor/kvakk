@@ -1,6 +1,7 @@
 //! The site's own classification rules from the config, per host: the
 //! logon rules ([`crate::logins`]), the processes known to run on a host
-//! ([`crate::sysmon::KnownProcess`]) and where IPBan is installed on a host
+//! ([`crate::sysmon::KnownProcess`]), the programs known to open LSASS there
+//! ([`crate::asr`]) and where IPBan is installed on a host
 //! that runs it ([`crate::settings`]). Nothing here is compiled in for one
 //! site: a host without entries gets kvakk's built-in judgment.
 //!
@@ -22,6 +23,8 @@ pub(crate) struct HostSite {
     /// IPBan's executable as the firewall logs it, byte for byte; `None`
     /// where the host does not run IPBan (the default).
     pub(crate) ipban: Option<String>,
+    /// Known LSASS accesses, as their blocks' threats ([`crate::asr::known`]).
+    pub(crate) lsass: Vec<String>,
 }
 
 /// Every host's rules, as the config was read at start. Config values are
@@ -51,6 +54,7 @@ impl SiteRules {
             logins: self.logins.for_host(host),
             processes: site.processes,
             ipban: site.ipban,
+            lsass: site.lsass,
         }
     }
 }
@@ -61,6 +65,7 @@ pub(crate) struct HostRules {
     logins: Logins,
     processes: Vec<KnownProcess>,
     ipban: Option<String>,
+    lsass: Vec<String>,
 }
 
 impl fmt::Debug for HostRules {
@@ -82,6 +87,17 @@ impl HostRules {
         self.ipban.as_deref()
     }
 
+    /// Whether an ASR block's threat is a known LSASS access on this host.
+    pub(crate) fn knows_lsass_access(&self, threat: &str) -> bool {
+        self.lsass.iter().any(|known| known == threat)
+    }
+
+    /// Test rules: these with these known LSASS accesses.
+    #[cfg(test)]
+    pub(crate) fn with_lsass(self, lsass: Vec<String>) -> Self {
+        Self { lsass, ..self }
+    }
+
     /// Test rules: these logon rules, known processes and IPBan path.
     #[cfg(test)]
     pub(crate) fn with(logins: Logins, processes: Vec<KnownProcess>, ipban: Option<&str>) -> Self {
@@ -89,6 +105,7 @@ impl HostRules {
             logins,
             processes,
             ipban: ipban.map(str::to_owned),
+            lsass: Vec::new(),
         }
     }
 }

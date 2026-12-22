@@ -27,6 +27,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("kvakk runs only on Linux");
 
+mod asr;
 mod auth;
 mod config;
 mod content;

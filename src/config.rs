@@ -133,6 +133,11 @@ struct RawHost {
     /// (kvakk#55).
     #[serde(default)]
     known_program_logon: Vec<RawKnownProgramLogon>,
+    /// Programs known to try to open LSASS on this host, whose blocks by the
+    /// ASR rule that guards it are counted instead of alerted
+    /// ([`crate::asr`], kvakk#56).
+    #[serde(default)]
+    known_lsass_access: Vec<RawKnownLsassAccess>,
 }
 
 /// An agent that publishes notes to the owner's phone
@@ -159,6 +164,19 @@ struct RawKnownProgramLogon {
     account: String,
     program: String,
     caller: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKnownLsassAccess {
+    program: String,
+    user: String,
+}
+
+impl From<RawKnownLsassAccess> for (String, String) {
+    fn from(k: RawKnownLsassAccess) -> Self {
+        (k.program, k.user)
+    }
 }
 
 impl From<RawKnownLogon> for (String, String) {
@@ -567,8 +585,8 @@ impl Config {
                 known: h.known_logon.into_iter().map(Into::into).collect(),
                 programs: h.known_program_logon.into_iter().map(Into::into).collect(),
             });
-            let site =
-                host_site(h.ipban, h.known_process).map_err(|e| format!("host {}: {e}", i + 1))?;
+            let site = host_site(h.ipban, h.known_process, h.known_lsass_access)
+                .map_err(|e| format!("host {}: {e}", i + 1))?;
             sites.insert(key.clone(), site);
             hosts.push(Host {
                 name: h.name,
@@ -668,9 +686,13 @@ impl Config {
     }
 }
 
-/// One host's IPBan path and known processes, validated. An error names the
-/// field and the entry's place, never a value.
-fn host_site(ipban: Option<String>, known: Vec<RawKnownProcess>) -> Result<HostSite, String> {
+/// One host's IPBan path, known processes and known LSASS accesses,
+/// validated. An error names the field and the entry's place, never a value.
+fn host_site(
+    ipban: Option<String>,
+    known: Vec<RawKnownProcess>,
+    lsass: Vec<RawKnownLsassAccess>,
+) -> Result<HostSite, String> {
     if let Some(path) = &ipban {
         // Blank is tested trimmed, but the path is kept as written: it is
         // compared byte for byte.
@@ -689,7 +711,12 @@ fn host_site(ipban: Option<String>, known: Vec<RawKnownProcess>) -> Result<HostS
                 .map_err(|e| format!("known_process {}: {e}", j + 1))
         })
         .collect::<Result<_, _>>()?;
-    Ok(HostSite { processes, ipban })
+    let lsass: Vec<(String, String)> = lsass.into_iter().map(Into::into).collect();
+    Ok(HostSite {
+        processes,
+        ipban,
+        lsass: crate::asr::known(&lsass)?,
+    })
 }
 
 /// What a config file makes this process.
@@ -1225,6 +1252,43 @@ mod tests {
             e,
             "logins: host 1: known_program_logon 1: program must be a full path from a drive \
              letter, as ProcessName shows it"
+        );
+    }
+
+    #[test]
+    fn known_lsass_accesses_belong_to_their_host() {
+        let with = |entry: &str| {
+            Config::parse(&format!(
+                "[[host]]\nname = \"srv002\"\ntoken = \"{T1}\"\n\n\
+                 [[host.known_lsass_access]]\n{entry}\n\
+                 [[host]]\nname = \"qa\"\ntoken = \"{T2}\"\n\n[ntfy]\ntoken = \"{T3}\"\n"
+            ))
+        };
+        let entry = "program = 'C:\\Program Files\\BackupClient\\DeviceLock\\DLPService.exe'\n\
+                     user = 'NT AUTHORITY\\SYSTEM'\n";
+        let c = with(entry).expect("valid");
+        let kind = |host: &str| {
+            crate::rules::classify(
+                crate::contract::channels::DEFENDER_CHANNEL,
+                crate::contract::channels::DEFENDER_PROVIDER,
+                1121,
+                &crate::asr::tests::BLOCK,
+                &c.rules().for_host(&HostKey::from_name(host)),
+            )
+            .0
+        };
+        assert_eq!(kind("srv002"), crate::rules::Kind::KnownLsassAccess);
+        assert_eq!(kind("qa"), crate::rules::Kind::AsrBlock);
+        // Every key is required, no other is taken, and no value is shown.
+        for line in entry.lines() {
+            assert!(with(&entry.replace(line, "")).is_err(), "{line}");
+        }
+        assert!(with(&format!("{entry}rule = \"x\"\n")).is_err());
+        let e = with(&entry.replace("C:\\Program Files", "sekrit")).expect_err("program");
+        assert_eq!(
+            e,
+            "host 1: known_lsass_access 1: program must be a full path from a drive letter, \
+             as the alert shows it"
         );
     }
 

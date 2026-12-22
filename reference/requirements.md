@@ -256,7 +256,10 @@ Requirements, not design; how it's built is this project's business.
    stop, point 13's other changes). Point 13's weakening settings changes
    are critical. Logons (point 11) notify below both. Some events are
    counted in the digest and never alerted: staff and known logons (point 11),
-   known processes (point 12) and point 13's routine families. Some are
+   known processes (point 12), known programs an ASR rule blocked from
+   opening LSASS (kvakk#56: the config lists each per host by program and
+   user, and any other block is judged as without the entry, `protocol.md`, "Attack surface
+   reduction blocks") and point 13's routine families. Some are
    stored only, neither alerted nor counted: excluded logons and most unlocks (point 11)
    and IPBan rule rewrites already seen (point 13). One critical alert
    is held back, and only this one: a channel the sender reports it could
@@ -298,7 +301,8 @@ Requirements, not design; how it's built is this project's business.
    within a window (configured, an hour by default), with a count; a
    storm (e.g. a scanner tripping one ASR rule hundreds of times) becomes
    one alert plus a summary. An ASR block's threat is its rule, so each
-   rule's first block notifies. The summary gives the count and stored window length,
+   rule's first block notifies; under the rule that guards LSASS it is the
+   program and user too, so each one's first block does (kvakk#56). The summary gives the count and stored window length,
    and pages one priority below the alert it follows.
    After a clock rollback, a counted repeat can have a timestamp earlier
    than the opening alert. Logons (point 11)

@@ -23,8 +23,23 @@ All notable changes to kvakk are recorded here. The format follows
   tag 28 above and adds no stored code of its own. A kvakk without it
   refuses the config table, so remove the table before going back to one.
   No sender change.
+- `[[host.known_lsass_access]]` with `program` and `user`: blocks of that
+  program by the attack surface reduction rule that guards LSASS are
+  counted in the digest on that host instead of warning (kvakk#56). The
+  same program blocked by another rule, opening something else or run as
+  another user is judged as without the entry. Read "Attack surface reduction blocks" in
+  `reference/protocol.md` before adding one. New kind 51 and digest record
+  tag 29; an older kvakk cannot read a store holding either, and refuses
+  the config table. No sender change.
 
 ### Changed
+
+- An attack surface reduction block (Defender 1121) names its rule, where
+  Microsoft's list has it, instead of giving a GUID, and one under the rule
+  that guards LSASS says which program tried to open it, as which user,
+  where its fields tell (kvakk#56). Warnings under that rule now have a
+  dedup window per program and user, where one program's block hid every
+  other's. No sender change.
 
 - A type 2 logon that a program asked Windows for, such as a service
   checking a password, no longer reads "console": the alert names the

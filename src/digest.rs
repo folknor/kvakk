@@ -24,8 +24,8 @@ use crate::{
     lag::{self, Versions},
     record::What,
     record::{
-        AuditRow, Clear, Detail, Effect, Frame, GapRow, HostDigest, Key, Outcome, Principal,
-        Record, StaffRow, StrengthRow, Verdict, key_bytes,
+        AuditRow, Clear, Detail, Effect, Frame, GapRow, HostDigest, Key, LsassRow, Outcome,
+        Principal, Record, StaffRow, StrengthRow, Verdict, key_bytes,
     },
     rules::{self, Class, Disposition, Kind, StateFinding, StateRule},
     settings,
@@ -170,6 +170,10 @@ struct Window {
     /// how many events set each, at most [`STRENGTHENED_MAX`] settings;
     /// the kind's count holds them all.
     strengthened: BTreeMap<String, u64>,
+    /// Known LSASS accesses blocked, by stored threat, at most
+    /// [`crate::asr::KNOWN_MAX`]: a config edited within the window can
+    /// have listed more. The kind's count holds them all.
+    lsass: BTreeMap<String, u64>,
 }
 
 /// How many strengthened Defender settings a digest lists per host, and
@@ -269,6 +273,41 @@ impl Window {
         let total = self
             .counts
             .get(&Kind::DefenderStrengthened.code())
+            .copied()
+            .unwrap_or(0);
+        (rows, n(total.saturating_sub(listed)))
+    }
+
+    /// One known LSASS access, by its stored threat, whole: classification
+    /// bounds it.
+    fn lsass(&mut self, threat: &str) {
+        let room = self.lsass.len() < crate::asr::KNOWN_MAX;
+        match self.lsass.get_mut(threat) {
+            Some(n) => *n = n.saturating_add(1),
+            None if room => {
+                self.lsass.insert(threat.to_owned(), 1);
+            }
+            None => {}
+        }
+    }
+
+    /// The known LSASS accesses listed, at most `room`, in byte order, and
+    /// the blocks beyond them.
+    fn lsass_rows(&self, room: usize) -> (Vec<LsassRow>, u32) {
+        let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let listed_rows = self.lsass.iter().take(room);
+        let listed = listed_rows
+            .clone()
+            .fold(0u64, |sum, (_, &count)| sum.saturating_add(count));
+        let rows = listed_rows
+            .map(|(access, &count)| LsassRow {
+                access: access.clone(),
+                count: n(count),
+            })
+            .collect();
+        let total = self
+            .counts
+            .get(&Kind::KnownLsassAccess.code())
             .copied()
             .unwrap_or(0);
         (rows, n(total.saturating_sub(listed)))
@@ -455,6 +494,11 @@ impl Recent {
                     {
                         window.strengthen(threat);
                     }
+                    if e.kind == Kind::KnownLsassAccess
+                        && let Some(threat) = &e.threat
+                    {
+                        window.lsass(threat);
+                    }
                     if e.kind == Kind::LogCleared {
                         window.keep_clear(at, || {
                             let list = listed.get_or_insert_with(|| rules::event_list(&p.body));
@@ -542,6 +586,7 @@ impl Recent {
         let mut room = CLEARS_TOTAL;
         let mut audit_room = AUDITS_TOTAL;
         let mut strength_room = STRENGTHENED_TOTAL;
+        let mut lsass_room = crate::asr::KNOWN_TOTAL;
         watched
             .into_iter()
             .zip(lags)
@@ -550,11 +595,13 @@ impl Recent {
                     clears: room,
                     audits: audit_room,
                     strengthened: strength_room,
+                    lsass: lsass_room,
                 };
                 let mut host = self.host(k, slot, &l, rooms);
                 room -= host.clears.len();
                 audit_room -= host.audits.len();
                 strength_room -= host.strengthened.len();
+                lsass_room -= host.lsass.len();
                 host.lag = lag;
                 host
             })
@@ -568,6 +615,7 @@ impl Recent {
             clears: clear_room,
             audits: audit_room,
             strengthened: strength_room,
+            lsass: lsass_room,
         } = rooms;
         let h = self.hosts.get(host);
         let window = h.and_then(|h| h.windows.get(&previous_slot(slot)));
@@ -603,6 +651,7 @@ impl Recent {
         let more_audits = n(added.saturating_sub(u64::try_from(audits.len()).unwrap_or(u64::MAX)));
         let (strengthened, more_strengthened) =
             window.map_or((Vec::new(), 0), |w| w.strengthened(strength_room));
+        let (lsass, more_lsass) = window.map_or((Vec::new(), 0), |w| w.lsass_rows(lsass_room));
         let rows = |of: fn(&Window) -> &BTreeMap<String, (u64, u64)>| {
             window
                 .into_iter()
@@ -657,6 +706,8 @@ impl Recent {
             drains: n(window.map_or(0, |w| w.drains)),
             strengthened,
             more_strengthened,
+            lsass,
+            more_lsass,
         }
     }
 }
@@ -667,6 +718,7 @@ struct Rooms {
     clears: usize,
     audits: usize,
     strengthened: usize,
+    lsass: usize,
 }
 
 /// The characters of a field a digest keeps. Bounds the digest record.
@@ -833,7 +885,43 @@ mod tests {
             clears,
             audits,
             strengthened: STRENGTHENED_TOTAL,
+            lsass: crate::asr::KNOWN_TOTAL,
         }
+    }
+
+    #[test]
+    fn known_lsass_accesses_are_listed_up_to_the_caps_and_all_counted() {
+        use crate::asr::{KNOWN_MAX, KNOWN_TOTAL};
+        let mut r = Recent::default();
+        // More hosts than the digest has room for, each with more programs
+        // than a host lists, the first program twice.
+        let hosts = KNOWN_TOTAL / KNOWN_MAX + 1;
+        for h in 0..hosts {
+            let window = r
+                .hosts
+                .entry(format!("h{h}"))
+                .or_default()
+                .windows
+                .entry(AT)
+                .or_default();
+            for i in (0..KNOWN_MAX + 2).chain([0]) {
+                window.count(Kind::KnownLsassAccess);
+                window.lsass(&format!("p{i:02}"));
+            }
+        }
+        let mut out = r.hosts(AT + DAY, |_| look());
+        out.sort_by(|a, b| a.host.cmp(&b.host));
+        let small = |n: usize| u32::try_from(n).expect("small");
+        for host in &out[..hosts - 1] {
+            assert_eq!(host.lsass.len(), KNOWN_MAX);
+            assert_eq!(
+                (host.lsass[0].access.as_str(), host.lsass[0].count),
+                ("p00", 2)
+            );
+            assert_eq!(host.more_lsass, 2);
+        }
+        assert!(out[hosts - 1].lsass.is_empty());
+        assert_eq!(out[hosts - 1].more_lsass, small(KNOWN_MAX + 3));
     }
 
     #[test]
@@ -1296,6 +1384,8 @@ mod tests {
                         drains: 0,
                         strengthened: Vec::new(),
                         more_strengthened: 0,
+                        lsass: Vec::new(),
+                        more_lsass: 0,
                     }],
                 }),
                 dedup: Dedup::default(),
@@ -1354,6 +1444,8 @@ mod tests {
                         drains: 0,
                         strengthened: Vec::new(),
                         more_strengthened: 0,
+                        lsass: Vec::new(),
+                        more_lsass: 0,
                     }],
                 }),
                 dedup: Dedup::default(),

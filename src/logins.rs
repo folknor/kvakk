@@ -344,7 +344,7 @@ impl KnownProgram {
 
 /// Whether a path is absolute from a drive letter and names something
 /// there: no empty, `.` or `..` component, and no forward slash.
-fn drive_path(path: &str) -> bool {
+pub(crate) fn drive_path(path: &str) -> bool {
     path.split_once('\\').is_some_and(|(drive, rest)| {
         matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
             && !rest.contains('/')
@@ -673,9 +673,9 @@ pub(crate) fn by_program(fields: Fields<'_>) -> bool {
             .is_ok_and(|p| p.trim().eq_ignore_ascii_case("Advapi"))
 }
 
-/// Between the parts of a program logon's threat. Neither a Windows path
-/// nor an account name can hold it.
-const PART: char = '|';
+/// Between the parts of a program logon's or an LSASS access's threat.
+/// Neither a Windows path nor an account name can hold it.
+pub(crate) const PART: char = '|';
 
 /// The three parts as one R5 threat.
 fn threat(account: &str, program: &str, caller: &str) -> String {
@@ -683,14 +683,14 @@ fn threat(account: &str, program: &str, caller: &str) -> String {
 }
 
 /// Whether a threat is stored as it is, not as a hash.
-fn stored_whole(threat: &str) -> bool {
+pub(crate) fn stored_whole(threat: &str) -> bool {
     crate::rules::bounded_threat(threat.to_owned()) == threat
 }
 
-/// Whether a part of a program logon says who or what it is: not blank or
+/// Whether a part of such a threat says who or what it is: not blank or
 /// `-`, none of `barred`, and no character a summary would show escaped, as
 /// another value may read.
-fn readable(v: &str, barred: &[char]) -> bool {
+pub(crate) fn readable(v: &str, barred: &[char]) -> bool {
     !matches!(v.trim(), "" | "-")
         && !v.contains(barred)
         && !v.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))

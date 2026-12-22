@@ -736,7 +736,8 @@ fn strengthening((policy, rel): (bool, &str), from: Option<u64>, to: u64) -> boo
 /// Defender 1121: the ASR rule that blocked, its `ID` lower case without
 /// braces, so each rule has its own R5 bucket (kvakk#46). A missing,
 /// repeated or invalid `ID` is one bucket per defect, never one per value.
-pub(crate) fn asr_threat(fields: Fields<'_>) -> String {
+/// [`crate::asr::threat`] adds what tells one LSASS block from another.
+pub(crate) fn asr_rule(fields: Fields<'_>) -> String {
     match one(fields, "ID", "") {
         Ok(id) => guid(id)
             .unwrap_or_else(|| Defect::prefixed_field("", "ID", DefectReason::Invalid).to_string()),
@@ -2049,20 +2050,20 @@ mod tests {
         const LSASS: &str = "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2";
         let braced = format!("{{{}}}", LSASS.to_ascii_uppercase());
         for id in [LSASS, &braced] {
-            assert_eq!(asr_threat(Fields(&[("ID", id), ("Path", "x")])), LSASS);
+            assert_eq!(asr_rule(Fields(&[("ID", id), ("Path", "x")])), LSASS);
         }
         // Another field never stands in for a missing rule.
         let other = [("Threat ID", "1"), ("Threat Name", "n"), ("id", LSASS)];
-        assert_eq!(asr_threat(Fields(&other)), "defect: ID missing");
+        assert_eq!(asr_rule(Fields(&other)), "defect: ID missing");
         let twice = [("ID", LSASS), ("ID", LSASS)];
-        assert_eq!(asr_threat(Fields(&twice)), "defect: ID repeated");
+        assert_eq!(asr_rule(Fields(&twice)), "defect: ID repeated");
         for id in [
             "",
             "x",
             " 9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2",
             "00000000-0000-0000-0000-000000000000",
         ] {
-            assert_eq!(asr_threat(Fields(&[("ID", id)])), "defect: ID invalid");
+            assert_eq!(asr_rule(Fields(&[("ID", id)])), "defect: ID invalid");
         }
     }
 

@@ -18,6 +18,7 @@
 use serde_json::Value;
 
 use crate::{
+    asr,
     content::{Endpoint, EventFacts, Problem},
     defect::DefectReason,
     digest, logins, numbers,
@@ -623,6 +624,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::Unlock => "unlocks",
         Kind::ProgramLogon => "interactive logons requested by a program",
         Kind::KnownProcess => "known process starts",
+        Kind::KnownLsassAccess => "blocked attempts by known programs to open LSASS",
         Kind::DefenderWeakened => "Defender settings weakened",
         Kind::DefenderChanged => "Defender settings changed",
         Kind::TamperBlocked => "changes blocked by Tamper Protection",
@@ -679,6 +681,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::Unlock => "unlock",
         Kind::ProgramLogon => "interactive logon requested by a program",
         Kind::KnownProcess => "known process start",
+        Kind::KnownLsassAccess => "blocked attempt by a known program to open LSASS",
         Kind::DefenderWeakened => "Defender setting weakened",
         Kind::DefenderChanged => "Defender setting changed",
         Kind::TamperBlocked => "change blocked by Tamper Protection",
@@ -720,7 +723,6 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
             "Process Name",
         ],
         Kind::DefenderThreat => &["Threat Name", "Path", "Process Name"],
-        Kind::AsrBlock => &["ID", "Path", "Process Name"],
         Kind::ProtectionDisabled => &["Product Name", "Product Version"],
         Kind::LogCleared => &["SubjectUserName", "Channel", "BackupPath"],
         Kind::CollectionGap => &[
@@ -762,9 +764,12 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
             "SubcategoryGuid",
             "AuditPolicyChanges",
         ],
-        // Firewall alerts choose their fields by operation in `event_text`;
+        // Firewall alerts choose their fields by operation in `event_text`,
+        // and ASR blocks have their own words (`asr_block`);
         // counted and stored-only kinds never make an alert.
         Kind::FirewallChanged
+        | Kind::AsrBlock
+        | Kind::KnownLsassAccess
         | Kind::IpBanRuleChanged
         | Kind::Unrecognised
         | Kind::LogonExcluded
@@ -861,9 +866,67 @@ fn event_headline(
                 parts.map(|p| p.chars().map(unquoted).collect::<String>());
             text.push_str(&format!(": {account} by {program} as {caller}"));
         }
+        (Kind::AsrBlock, Some(t)) => text.push_str(&asr_threat(t)),
         // What the R5 bucket is about (a channel, a rule, an image): a
         // summary has nothing else to tell its buckets apart.
         (_, Some(t)) => text.push_str(&format!(", {}", shown(t))),
+    }
+    text
+}
+
+/// An ASR block's threat ([`asr::threat`]) as a summary says it, after its
+/// headline: the program that tried to open LSASS, or the rule and whatever
+/// else tells the bucket apart, whole, since the threat is bounded.
+fn asr_threat(threat: &str) -> String {
+    if let Some(access) = lsass_access(threat) {
+        return format!(": {access}");
+    }
+    let (rule, fields) = threat.split_once(' ').unwrap_or((threat, ""));
+    let Some(name) = asr::rule_name(rule) else {
+        return format!(", {}", shown(threat));
+    };
+    let mut text = format!(", rule \"{name}\"");
+    if !fields.is_empty() {
+        let fields: String = fields.chars().map(unquoted).collect();
+        text.push_str(&format!(", {} {fields}", asr::FIELDS.join(", ")));
+    }
+    text
+}
+
+/// Who tried to open LSASS, each value whole and as written, so it can be
+/// copied into the config; none holds a quote. `None` for a threat that
+/// names no program.
+fn lsass_access(threat: &str) -> Option<String> {
+    let (program, user) = asr::access_parts(threat)?;
+    Some(format!(
+        "\"{program}\" tried to open \"{}\" as \"{user}\"",
+        asr::LSASS
+    ))
+}
+
+/// What an ASR block's own alert says after its headline (kvakk#56). Only
+/// the LSASS rule says which field is the program; any other block shows the
+/// rule by name, or its `ID` where Microsoft's list has none, and the fields
+/// as Defender labels them.
+fn asr_block(fields: Fields<'_>) -> String {
+    let rule = settings::asr_rule(fields);
+    let name = asr::rule_name(&rule);
+    let mut text = String::new();
+    if let Some(access) = lsass_access(&asr::threat(fields)) {
+        text.push_str(&format!(": {access}"));
+    }
+    let read = !text.is_empty();
+    if let Some(name) = name {
+        text.push_str(&format!(", rule \"{name}\""));
+    }
+    let labelled = name.is_none().then_some("ID");
+    let others = asr::FIELDS.into_iter().filter(|_| !read);
+    for field in labelled.into_iter().chain(others) {
+        match fields.one(field) {
+            Ok(value) => text.push_str(&format!(", {field} {}", shown(value))),
+            Err(DefectReason::Repeated) => text.push_str(&format!(", {field} repeated")),
+            Err(_) => {}
+        }
     }
     text
 }
@@ -915,6 +978,10 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
     if kind == Kind::Unrecognised {
         append_unrecognised_details(&mut text, event, fields);
     }
+    if kind == Kind::AsrBlock {
+        text.push_str(&asr_block(fields));
+        return text;
+    }
     if is_linux(kind) {
         linux_details(&mut text, kind, &facts.channel, event);
         return text;
@@ -964,8 +1031,7 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
         shown_fields(kind, facts.id)
     };
     for name in names {
-        // An ASR block's rule is its R5 threat, so it too must be single.
-        let value = if mark_repeated || (kind == Kind::AsrBlock && *name == "ID") {
+        let value = if mark_repeated {
             match fields.one(name) {
                 Ok(value) => Some(value),
                 Err(DefectReason::Repeated) => {
@@ -1260,6 +1326,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::KnownUnlock
         | Kind::Unlock
         | Kind::KnownProcess
+        | Kind::KnownLsassAccess
         | Kind::ZfsFault
         | Kind::ZfsRoutine
         | Kind::SmartFailing
@@ -1683,6 +1750,28 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     }
     lines.extend(audit_lines(h));
     lines.extend(strengthened_lines(h));
+    lines.extend(lsass_lines(h));
+    lines
+}
+
+/// Each known program's blocked attempts to open LSASS (kvakk#56), whole as
+/// known logons are, then the count beyond them.
+fn lsass_lines(h: &HostDigest) -> Vec<String> {
+    let mut lines: Vec<String> = h
+        .lsass
+        .iter()
+        .map(|row| {
+            let access = lsass_access(&row.access).unwrap_or_else(|| shown(&row.access));
+            format!(
+                "known LSASS access blocked ({}): {access}",
+                counted(u64::from(row.count), "time", "times")
+            )
+        })
+        .collect();
+    if h.more_lsass > 0 {
+        let more = counted(u64::from(h.more_lsass), "more attempt", "more attempts");
+        lines.push(format!("and {more} by known programs to open LSASS"));
+    }
     lines
 }
 
@@ -2670,6 +2759,8 @@ mod tests {
             drains: 0,
             strengthened: Vec::new(),
             more_strengthened: 0,
+            lsass: Vec::new(),
+            more_lsass: 0,
         };
         // Defender's own firewall rule rewrites go with the update line.
         let lines = host_lines(&h, 0);
@@ -2764,6 +2855,8 @@ mod tests {
             drains: 0,
             strengthened: Vec::new(),
             more_strengthened: 0,
+            lsass: Vec::new(),
+            more_lsass: 0,
         };
         let lines = host_lines(&h, 0);
         assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
@@ -2795,6 +2888,7 @@ mod tests {
         // A platform update reads as its version, the routine changes
         // around it as one count.
         quiet_updates_and_staff(&h);
+        known_lsass_accesses_are_listed_and_quiet(&h);
     }
 
     /// A client says so; what its filter counted stays quiet, and its long
@@ -2859,6 +2953,76 @@ mod tests {
                 r"known logon: TESTDOMAIN1\adm from 192.0.2.5 1 logon, 2 reconnects".to_owned(),
             ]
         );
+    }
+
+    fn known_lsass_accesses_are_listed_and_quiet(h: &HostDigest) {
+        let known = HostDigest {
+            events: vec![(Kind::KnownLsassAccess, 6)],
+            lsass: vec![crate::record::LsassRow {
+                access: asr::threat(Fields(&asr::tests::BLOCK)),
+                count: 4,
+            }],
+            more_lsass: 2,
+            ..h.clone()
+        };
+        let lines = host_lines(&known, 0);
+        assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
+        assert!(
+            lines[0].ends_with("\nreceived 6 blocked attempts by known programs to open LSASS"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1..],
+            [
+                r#"known LSASS access blocked (4 times): "C:\Program Files\BackupClient\DeviceLock\DLPService.exe" tried to open "C:\Windows\System32\lsass.exe" as "NT AUTHORITY\SYSTEM""#,
+                "and 2 more attempts by known programs to open LSASS",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_asr_block_names_its_rule_and_only_lsass_blocks_say_who_did_it() {
+        use asr::tests::{BLOCK, block_with};
+        const OFFICE: &str = "D4F940AB-401B-4EFC-AADC-AD5F3C50688A";
+        let alert = |fields: &[(&str, &str)]| asr_block(Fields(fields));
+        let summary = |fields: &[(&str, &str)]| asr_threat(&asr::threat(Fields(fields)));
+        let who = r#": "C:\Program Files\BackupClient\DeviceLock\DLPService.exe" tried to open "C:\Windows\System32\lsass.exe" as "NT AUTHORITY\SYSTEM""#;
+        let rule = ", rule \"Block credential stealing from the Windows local security authority \
+                    subsystem\"";
+        assert_eq!(alert(&BLOCK), format!("{who}{rule}"));
+        assert_eq!(summary(&BLOCK), who);
+        // Another target under the same rule claims nothing about who did it.
+        let other = block_with("Process Name", "C:\\y.exe");
+        assert_eq!(
+            alert(&other),
+            format!(
+                "{rule}, Path {:?}, Process Name \"C:\\\\y.exe\", User \"NT AUTHORITY\\\\SYSTEM\"",
+                asr::tests::PROGRAM
+            )
+        );
+        let says = summary(&other);
+        assert!(
+            says.starts_with(&format!("{rule}, Path, Process Name, User [[")),
+            "{says}"
+        );
+        assert!(says.contains("y.exe"), "{says}");
+        // Another rule: its name, and the fields as they are labelled.
+        let office = block_with("ID", OFFICE);
+        let name = ", rule \"Block all Office applications from creating child processes\"";
+        assert!(alert(&office).starts_with(&format!("{name}, Path \"")));
+        assert_eq!(summary(&office), name);
+        // A rule Microsoft's list does not have, or an unreadable ID.
+        let unknown = "00000000-0000-0000-0000-000000000001";
+        assert!(alert(&block_with("ID", unknown)).starts_with(&format!(", ID \"{unknown}\", ")));
+        assert_eq!(
+            summary(&block_with("ID", unknown)),
+            format!(", \"{unknown}\"")
+        );
+        let mut twice = BLOCK.to_vec();
+        twice.push(BLOCK[0]);
+        assert!(alert(&twice).starts_with(", ID repeated, Path "));
+        // A window opened before threats named programs.
+        assert_eq!(asr_threat("9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2"), rule);
     }
 
     fn quiet_updates_and_staff(h: &HostDigest) {
@@ -2996,6 +3160,8 @@ mod tests {
             drains: 2,
             strengthened: Vec::new(),
             more_strengthened: 0,
+            lsass: Vec::new(),
+            more_lsass: 0,
         };
         assert_eq!(
             host_lines(&h, 0),

@@ -535,7 +535,8 @@ the config is refused. A staff logon stores the matching `staff` entry as
 written, which the digest shows as its row, so case variants of one
 account share a row and a later config edit does not rewrite it.
 - **A known logon** is stored, never notifies, and is counted in the
-  digest per account and address ("Known logons" below).
+  digest per account and address ("Known logons" below), or per account,
+  program and caller ("Known program logons" below).
 - **An unlock** (one `LogonType`, written `7`) is stored only, neither
   alerted nor counted, except for an account with a known logon on that
   host ("Known logons" below).
@@ -556,7 +557,9 @@ The receiver checks the last 128 unmatched candidates for this host in
 store order. Each can match once. The two event times must be within one
 second and the two distinct, nonzero hexadecimal IDs (`0x` or `0X`,
 up to a u64) in `TargetLogonId` and `TargetLinkedLogonId` must be
-reciprocal. A program's logon pairs as any other that notifies. Both
+reciprocal. A program's logon pairs as any other that notifies, and a
+known program's only with one matching the same entry, so a half no entry
+accepts keeps its own decision. Both
 records must agree on staff or known logon status, `LogonType`, nonempty
 `TargetDomainName` and `TargetUserName`, and the values or absence of
 `TargetUserSid`, `IpAddress` and `WorkstationName`. These fields compare
@@ -596,6 +599,46 @@ any logon there. Where a field is in doubt, or the threat would be stored
 as a hash (above, the storage bound), the logon is an ordinary one and
 each notifies. One stored before this rule stays so.
 
+**Known program logons (kvakk#55).** A service that checks its password
+for as long as it runs would send a summary every window. Once such a
+logon has been looked at, the receiver's config can list it for the host
+(`known_program_logon` under a `[[host]]`, each with `account`, `program`
+and `caller`; at most 100 per host together with `known_logon`). A logon
+of kind 50 as defined above that matches an entry of its host in all three
+is a known logon instead (kind 47): stored, never notifying, and counted in
+the digest under `DOMAIN\account by "program" as DOMAIN\caller`, as the
+entry spells them. Any other logon keeps the decision it has without the
+entry: one that differs in one of the three, is on another host, is of
+another type or logon process, or has a field in doubt.
+
+- `account` is `TargetDomainName\TargetUserName` and `caller` is
+  `SubjectDomainName\SubjectUserName`, both spelled and compared as the
+  config's other accounts. For a service running as SYSTEM the caller is
+  the computer account, such as `WORKGROUP\SERVER-01$`.
+- `program` is the whole `ProcessName`, compared byte for byte, letter case
+  included. It must begin with an ASCII letter and `:\` and hold no `/` and
+  no empty, `.` or `..` component; a program on a network share, or one
+  Windows names by a device path, cannot be listed. An
+  alert shows only the last 80 characters of a long path, a window's
+  summary all of it.
+- An account that is also excluded, or staff on that host, is refused,
+  since those come first and the entry would never be read. So are a
+  duplicate, a value no such logon can have, one holding `"`, and an entry
+  whose threat would be stored as a hash, which no such logon has.
+
+An entry changes only what arrives after kvakk restarts with it. A window
+already open then still ends with one last summary if it counted repeats.
+
+kvakk knows such a logon by the names Windows reports, so adding an entry
+accepts every logon under those names, whatever it is for: one by a
+replaced executable at the same path, one by anybody who can make that
+program log the account on, and one to another account later created under
+the same name (its SID is not compared). Therefore never list a program
+that runs what others give it, such as `powershell.exe`, `svchost.exe` or
+`w3wp.exe`, nor one in a folder ordinary users can write to. The count in
+the digest is what still shows a change: a service that checks every 15
+minutes makes about 96 a day.
+
 **Session reconnects.** Reconnecting to a disconnected session writes no
 4624 of a logon type that notifies (Windows writes one of `LogonType` 7,
 an unlock) but a Security **4778** (a session reconnected). The sender also
@@ -616,7 +659,8 @@ logons) and an excluded one stored.
 **Known logons (kvakk#51).** The receiver's config can list, per host, an
 account together with the one address it is expected from (`known_logon`
 under a `[[host]]`, each with `account`, spelled as the lists above, and
-`source`, one IP address; at most 100 per host). An account that is also
+`source`, one IP address; at most 100 per host together with
+`known_program_logon`). An account that is also
 excluded, or staff on that host, is refused, since either would quiet it
 from anywhere. Addresses compare as addresses, an IPv4-mapped IPv6 one as
 its IPv4 address. Each match takes exactly one of every field it reads.

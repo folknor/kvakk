@@ -5029,6 +5029,121 @@ mod tests {
         );
     }
 
+    /// kvakk#55: a listed program's logons are counted, a split token once,
+    /// and a half no entry accepts keeps its own decision in either order,
+    /// across restarts. A window open when the entry is added ends with its
+    /// earlier repeats alone.
+    #[test]
+    fn a_known_programs_logons_are_counted_and_quiet_no_other_half() {
+        use crate::logins::tests::{ACCEPTED, PROGRAM, program_with, programs};
+        let listing = |entries: &[[&str; 3]]| {
+            crate::site::HostRules::with(
+                programs(&[], &[], entries).expect("valid"),
+                Vec::new(),
+                None,
+            )
+        };
+        let (before, after) = (listing(&[]), listing(&[ACCEPTED]));
+        let post = |w: &mut Writer, r: u32, own: &str, linked: &str, fields: &[(&str, &str)]| {
+            // The entry is added after the first two logons.
+            let rules = if r <= 2 { &before } else { &after };
+            let mut fields = fields.to_vec();
+            fields.extend([("TargetLogonId", own), ("TargetLinkedLogonId", linked)]);
+            let body = serde_json::json!({
+                "id": format!("p{r}"), "host": "qa", "sent": "2026-12-10T20:14:05Z",
+                "sender": "s", "events": [{
+                    "channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
+                    "id": 4624, "record": r, "time": "2026-12-10T20:14:03Z", "level": 0,
+                    "fields": fields,
+                }],
+            })
+            .to_string();
+            let p = content::prepare(
+                Endpoint::Events,
+                &parse_object(body.as_bytes()).expect("object"),
+                rules,
+            );
+            w.post(
+                "qa".to_owned(),
+                Endpoint::Events,
+                body.into_bytes(),
+                p,
+                &Via::Token,
+            );
+        };
+        let (mut w, d) = server_01_writer("ledger-known-programs");
+        w.start(|| Ok([1; 16])).expect("start");
+        let other = program_with("ProcessName", "C:\\other.exe");
+        let unnamed = program_with("ProcessName", "-");
+        let known = Kind::KnownLogon;
+        let steps = [
+            // Not listed yet: the first notifies, the second is a repeat.
+            ("0x8", "0x0", PROGRAM.as_slice(), Kind::ProgramLogon),
+            ("0x9", "0x0", &PROGRAM, Kind::ProgramLogon),
+            // One split-token logon, then a logon of its own.
+            ("0x1", "0x2", &PROGRAM, known),
+            ("0x2", "0x1", &PROGRAM, Kind::LinkedLogon),
+            ("0x3", "0x0", &PROGRAM, known),
+            // An accepted half first, then second.
+            ("0x4", "0x5", &PROGRAM, known),
+            ("0x5", "0x4", &other, Kind::ProgramLogon),
+            ("0x6", "0x7", &unnamed, Kind::Logon),
+            ("0x7", "0x6", &PROGRAM, known),
+            // Replay spent the first pair: the same IDs open a new one.
+            ("0x2", "0x1", &PROGRAM, known),
+        ];
+        for (r, (own, linked, fields, _)) in (1..).zip(steps) {
+            post(&mut w, r, own, linked, fields);
+            drop(w);
+            w = reopen(&d);
+        }
+        drop(w);
+        // Past every window and the next digest's slot.
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon() + TICKS_PER_DAY));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.settle();
+        drop(w);
+        let f = frames(&d);
+        let kinds: Vec<Kind> = f.iter().flat_map(new_kinds).collect();
+        assert_eq!(kinds, steps.map(|s| s.3));
+        // Of the logons, only the one before the entry and the two it does
+        // not accept are heard, then the open window's one repeat.
+        let alerts: Vec<String> = f
+            .iter()
+            .flat_map(crate::text::alerts)
+            .map(|a| a.text)
+            .filter(|t| t.contains("logon"))
+            .collect();
+        assert_eq!(alerts.len(), 4, "{alerts:?}");
+        for (alert, says) in alerts.iter().zip([
+            "ProcessName C:\\Program Files\\Agent\\svc.exe",
+            "ProcessName C:\\other.exe",
+            "ProcessName -",
+            "1 more in the window (60 minutes): ",
+        ]) {
+            assert!(alert.contains(says), "{alerts:?}");
+        }
+        // The rest are in the digest, by the entry.
+        let rows: Vec<_> = f
+            .iter()
+            .filter_map(|f| match &f.record {
+                Record::Digest(d) => Some(d.hosts.iter().flat_map(|h| h.known.clone())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(
+            rows,
+            [crate::record::StaffRow {
+                account: "SRV\\Administrator by \"C:\\Program Files\\Agent\\svc.exe\" \
+                          as WORKGROUP\\SRV$"
+                    .to_owned(),
+                logons: 5,
+                reconnects: 0,
+            }]
+        );
+    }
+
     #[test]
     fn each_logon_is_its_own_message_and_exclusions_are_silent() {
         let (mut w, _d) = server_01_writer("ledger-logons");

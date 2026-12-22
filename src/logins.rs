@@ -24,7 +24,9 @@
 //! the config changes only what arrives afterwards.
 //!
 //! A type 2 a program asked for itself ([`by_program`], kvakk#54) notifies
-//! too, but R5 folds its repeats per account, program and caller.
+//! too, but R5 folds its repeats per account, program and caller, unless
+//! the config lists those three for that host (kvakk#55): then it is a known
+//! logon, counted like the others.
 //!
 //! A 4624 the contract does not select (another logon type, or a `LogonType`
 //! missing, repeated or not written canonically) is a sender defect, not a
@@ -120,7 +122,9 @@ pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(u
 }
 
 /// `label` is the decision's stored label: a staff entry, a known logon, or
-/// none. One account is never both on one host, so it tells them apart.
+/// none. One account is never both staff and known on one host, so it tells
+/// them apart, and the halves of a known program's logon pair only under
+/// one entry: a half no entry accepts keeps its own decision.
 pub(crate) fn token(
     fields: Fields<'_>,
     time: crate::time::Ticks,
@@ -195,7 +199,8 @@ const ACCOUNT_MAX: usize = 256;
 /// the digest lists every one, so the roster bounds the digest record.
 const STAFF_MAX: usize = 100;
 
-/// The most known logons one host may list, for the same reason.
+/// The most known logons one host may list, by address and by program
+/// together, for the same reason.
 const KNOWN_MAX: usize = 100;
 
 /// Windows assigns these SIDs to SYSTEM, LOCAL SERVICE, NETWORK SERVICE,
@@ -284,6 +289,69 @@ impl Known {
     }
 }
 
+/// A program expected to log an account on to a host itself, run as one
+/// caller (kvakk#55).
+#[derive(Clone)]
+struct KnownProgram {
+    account: String,
+    /// Byte for byte, as `ProcessName` spells it.
+    program: String,
+    caller: String,
+    /// `DOMAIN\account by "program" as DOMAIN\caller`, as the entry spells
+    /// them: the stored label and the digest's row. No part holds a quote,
+    /// so no two entries share one, whichever config each came from. The
+    /// parts fit a threat stored whole, so it is at most a few bytes longer.
+    label: String,
+}
+
+impl KnownProgram {
+    fn parse([account, program, caller]: &[String; 3]) -> Result<Self, String> {
+        let named = |what: &str, entry: &str| {
+            let a = Account::parse(entry).map_err(|why| format!("{what} {why}"))?;
+            if entry.split('\\').all(|p| readable(p, &[PART, '"'])) {
+                Ok(a)
+            } else {
+                Err(format!("{what} can never match a logon"))
+            }
+        };
+        let (a, c) = (named("account", account)?, named("caller", caller)?);
+        if !drive_path(program) || !readable(program, &[PART, '"']) {
+            return Err(
+                "program must be a full path from a drive letter, as ProcessName shows it"
+                    .to_owned(),
+            );
+        }
+        let label = format!("{account} by \"{program}\" as {caller}");
+        if !stored_whole(&threat(account, program, caller)) {
+            return Err(
+                "account, program and caller together can never match a logon: \
+                 they are too long, or start with a reserved prefix"
+                    .to_owned(),
+            );
+        }
+        Ok(Self {
+            account: a.key,
+            program: program.clone(),
+            caller: c.key,
+            label,
+        })
+    }
+
+    fn same(&self, account: &str, program: &str, caller: &str) -> bool {
+        self.account == account && self.program == program && self.caller == caller
+    }
+}
+
+/// Whether a path is absolute from a drive letter and names something
+/// there: no empty, `.` or `..` component, and no forward slash.
+fn drive_path(path: &str) -> bool {
+    path.split_once('\\').is_some_and(|(drive, rest)| {
+        matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+            && !rest.contains('/')
+            && rest.split('\\').all(|c| !matches!(c, "" | "." | ".."))
+    })
+}
+
 /// One host's logon rules as the config lists them, with its place there.
 pub(crate) struct HostLogins {
     pub(crate) host: HostKey,
@@ -291,6 +359,8 @@ pub(crate) struct HostLogins {
     pub(crate) staff: Vec<String>,
     /// Account and source address.
     pub(crate) known: Vec<(String, String)>,
+    /// Account, program and caller.
+    pub(crate) programs: Vec<[String; 3]>,
 }
 
 /// The account an event names, as a comparison key: exactly one non-empty
@@ -327,6 +397,7 @@ pub(crate) struct LoginRules {
     exclude: Vec<Account>,
     staff: HashMap<HostKey, Vec<Account>>,
     known: HashMap<HostKey, Vec<Known>>,
+    programs: HashMap<HostKey, Vec<KnownProgram>>,
 }
 
 impl fmt::Debug for LoginRules {
@@ -347,12 +418,14 @@ impl LoginRules {
             exclude,
             staff: HashMap::new(),
             known: HashMap::new(),
+            programs: HashMap::new(),
         };
         for HostLogins {
             host,
             place,
             staff,
             known,
+            programs,
         } in hosts
         {
             if staff.len() > STAFF_MAX {
@@ -367,11 +440,22 @@ impl LoginRules {
             {
                 return Err(format!("host {place}: staff {}: also excluded", i + 1));
             }
+            if known.len().saturating_add(programs.len()) > KNOWN_MAX {
+                return Err(format!(
+                    "host {place}: more than {KNOWN_MAX} known_logon and known_program_logon entries"
+                ));
+            }
             let known = out
                 .known(known, &list)
                 .map_err(|e| format!("host {place}: {e}"))?;
+            let programs = out
+                .programs(programs, &list)
+                .map_err(|e| format!("host {place}: {e}"))?;
             if !known.is_empty() {
                 out.known.insert(host.clone(), known);
+            }
+            if !programs.is_empty() {
+                out.programs.insert(host.clone(), programs);
             }
             if !list.is_empty() {
                 out.staff.insert(host.clone(), list);
@@ -383,19 +467,11 @@ impl LoginRules {
     /// One host's known logons. An account that is also staff there or
     /// excluded is refused: either would quiet it from any address.
     fn known(&self, entries: &[(String, String)], staff: &[Account]) -> Result<Vec<Known>, String> {
-        if entries.len() > KNOWN_MAX {
-            return Err(format!("more than {KNOWN_MAX} known_logon entries"));
-        }
         let mut out: Vec<Known> = Vec::with_capacity(entries.len());
         for (i, (account, source)) in entries.iter().enumerate() {
             let at = |why: &str| format!("known_logon {}: {why}", i + 1);
             let k = Known::parse(account, source).map_err(at)?;
-            if self.exclude.iter().any(|a| a.key == k.key) {
-                return Err(at("account also excluded"));
-            }
-            if staff.iter().any(|a| a.key == k.key) {
-                return Err(at("account also staff"));
-            }
+            self.quieted_elsewhere(&k.key, staff).map_err(at)?;
             if out.iter().any(|o| o.key == k.key && o.source == k.source) {
                 return Err(at("configured twice"));
             }
@@ -404,12 +480,48 @@ impl LoginRules {
         Ok(out)
     }
 
+    /// One host's known program logons. An account that is also staff there
+    /// or excluded is refused: either comes first, so the entry would never
+    /// be read.
+    fn programs(
+        &self,
+        entries: &[[String; 3]],
+        staff: &[Account],
+    ) -> Result<Vec<KnownProgram>, String> {
+        let mut out: Vec<KnownProgram> = Vec::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            let at = |why: &str| format!("known_program_logon {}: {why}", i + 1);
+            let k = KnownProgram::parse(entry).map_err(|why| at(&why))?;
+            self.quieted_elsewhere(&k.account, staff).map_err(at)?;
+            if out
+                .iter()
+                .any(|o| o.same(&k.account, &k.program, &k.caller))
+            {
+                return Err(at("configured twice"));
+            }
+            out.push(k);
+        }
+        Ok(out)
+    }
+
+    /// Refuses an account the exclusions or this host's staff already hold.
+    fn quieted_elsewhere(&self, account: &str, staff: &[Account]) -> Result<(), &'static str> {
+        if self.exclude.iter().any(|a| a.key == account) {
+            return Err("account also excluded");
+        }
+        if staff.iter().any(|a| a.key == account) {
+            return Err("account also staff");
+        }
+        Ok(())
+    }
+
     /// The rules as they apply to posts from `host`.
     pub(crate) fn for_host(&self, host: &HostKey) -> Logins {
         Logins {
             exclude: self.exclude.clone(),
             staff: self.staff.get(host).cloned().unwrap_or_default(),
             known: self.known.get(host).cloned().unwrap_or_default(),
+            programs: self.programs.get(host).cloned().unwrap_or_default(),
         }
     }
 }
@@ -421,6 +533,7 @@ pub(crate) struct Logins {
     exclude: Vec<Account>,
     staff: Vec<Account>,
     known: Vec<Known>,
+    programs: Vec<KnownProgram>,
 }
 
 impl fmt::Debug for Logins {
@@ -462,9 +575,22 @@ impl Logins {
         if judged.0 == Kind::Logon
             && let Some(threat) = program_threat(fields)
         {
-            return (Kind::ProgramLogon, Some(threat));
+            return match self.known_program(&threat) {
+                Some(k) => (Kind::KnownLogon, Some(k.label.clone())),
+                None => (Kind::ProgramLogon, Some(threat)),
+            };
         }
         judged
+    }
+
+    /// The entry a program logon's threat matches: both accounts by the
+    /// project's comparison, the program byte for byte.
+    fn known_program(&self, threat: &str) -> Option<&KnownProgram> {
+        let [account, program, caller] = program_parts(threat)?;
+        let (account, caller) = (fold(account), fold(caller));
+        self.programs
+            .iter()
+            .find(|k| k.same(&account, program, &caller))
     }
 
     /// The known logon this account and the address in `source` match.
@@ -551,23 +677,33 @@ pub(crate) fn by_program(fields: Fields<'_>) -> bool {
 /// nor an account name can hold it.
 const PART: char = '|';
 
-/// The R5 threat of a program logon: `DOMAIN\account|program|DOMAIN\caller`,
+/// The three parts as one R5 threat.
+fn threat(account: &str, program: &str, caller: &str) -> String {
+    format!("{account}{PART}{program}{PART}{caller}")
+}
+
+/// Whether a threat is stored as it is, not as a hash.
+fn stored_whole(threat: &str) -> bool {
+    crate::rules::bounded_threat(threat.to_owned()) == threat
+}
+
+/// Whether a part of a program logon says who or what it is: not blank or
+/// `-`, none of `barred`, and no character a summary would show escaped, as
+/// another value may read.
+fn readable(v: &str, barred: &[char]) -> bool {
+    !matches!(v.trim(), "" | "-")
+        && !v.contains(barred)
+        && !v.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+/// The R5 threat of a program logon:`DOMAIN\account|program|DOMAIN\caller`,
 /// as the event writes them. `None` where any part is missing, repeated,
 /// blank or `-`, holds a separator or a control character, or the whole
 /// would not be stored as it is: such a logon notifies on its own. So does
 /// one with a source address, which a local call does not have, or not one
 /// `TargetUserSid`.
 fn program_threat(fields: Fields<'_>) -> Option<String> {
-    let part = |name: &str, barred: &[char]| {
-        fields
-            .one(name)
-            .ok()
-            .filter(|v| !matches!(v.trim(), "" | "-") && !v.contains(barred))
-            // A summary would show it escaped, as another value may read.
-            .filter(|v| {
-                !v.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-            })
-    };
+    let part = |name: &str, barred: &[char]| fields.one(name).ok().filter(|v| readable(v, barred));
     let account = |domain: &str, name: &str| {
         Some(format!(
             "{}\\{}",
@@ -582,8 +718,7 @@ fn program_threat(fields: Fields<'_>) -> Option<String> {
     let target = account("TargetDomainName", "TargetUserName")?;
     let program = part("ProcessName", &[PART])?;
     let caller = account("SubjectDomainName", "SubjectUserName")?;
-    let threat = format!("{target}{PART}{program}{PART}{caller}");
-    (crate::rules::bounded_threat(threat.clone()) == threat).then_some(threat)
+    Some(threat(&target, program, &caller)).filter(|t| stored_whole(t))
 }
 
 /// A program logon's stored threat as its account, program and caller.
@@ -627,7 +762,153 @@ pub(crate) mod tests {
                 .iter()
                 .map(|&(a, s)| (a.to_owned(), s.to_owned()))
                 .collect(),
+            programs: Vec::new(),
         }
+    }
+
+    /// The rules for one test host with these known program logons, each an
+    /// account, program and caller, or why they are refused.
+    pub(crate) fn programs(
+        exclude: &[&str],
+        staff: &[&str],
+        entries: &[[&str; 3]],
+    ) -> Result<Logins, String> {
+        let host = HostKey::from_name("qa");
+        let exclude: Vec<String> = exclude.iter().map(|s| (*s).to_owned()).collect();
+        let list = HostLogins {
+            programs: entries.iter().map(|e| e.map(str::to_owned)).collect(),
+            ..listed(&host, 2, staff, &[("D\\rdp", "192.0.2.5")])
+        };
+        LoginRules::new(&exclude, &[list]).map(|r| r.for_host(&host))
+    }
+
+    /// The entry that accepts [`PROGRAM`].
+    pub(crate) const ACCEPTED: [&str; 3] = [
+        "SRV\\Administrator",
+        "C:\\Program Files\\Agent\\svc.exe",
+        "WORKGROUP\\SRV$",
+    ];
+
+    #[test]
+    fn a_known_program_logon_needs_its_account_program_and_caller() {
+        let l = programs(&[], &[], &[ACCEPTED]).expect("valid");
+        let label =
+            "SRV\\Administrator by \"C:\\Program Files\\Agent\\svc.exe\" as WORKGROUP\\SRV$";
+        let known = (Kind::KnownLogon, Some(label.to_owned()));
+        assert_eq!(judge(&l, &PROGRAM), known);
+        // Accounts in any case, as every account in the config.
+        for (name, value) in [
+            ("TargetUserName", "administrator"),
+            ("SubjectDomainName", "workgroup"),
+        ] {
+            assert_eq!(judge(&l, &program_with(name, value)), known, "{name}");
+        }
+        // Another program, account or caller alerts as it did.
+        for (name, value) in [
+            ("ProcessName", "C:\\Program Files\\Agent\\other.exe"),
+            ("ProcessName", "C:\\Program Files\\Agent\\SVC.exe"),
+            ("ProcessName", "D:\\Program Files\\Agent\\svc.exe"),
+            ("TargetUserName", "backup"),
+            ("TargetDomainName", "OTHER"),
+            ("SubjectUserName", "someone"),
+            ("SubjectDomainName", "SRV"),
+        ] {
+            let judged = judge(&l, &program_with(name, value));
+            assert_eq!(judged.0, Kind::ProgramLogon, "{name} {value}");
+        }
+        // A logon at the console, or a field in doubt, is an ordinary one.
+        for (name, value) in [
+            ("LogonProcessName", "User32 "),
+            ("LogonProcessName", "seclogo"),
+            ("LogonType", "11"),
+            ("LogonType", "10"),
+            ("IpAddress", "192.0.2.5"),
+            ("ProcessName", "-"),
+            ("SubjectUserName", "-"),
+            ("TargetUserSid", ""),
+        ] {
+            let judged = judge(&l, &program_with(name, value));
+            assert_eq!(judged, (Kind::Logon, None), "{name} {value}");
+        }
+        for (name, value) in PROGRAM {
+            let mut twice = PROGRAM.to_vec();
+            twice.push((name, value));
+            assert_ne!(judge(&l, &twice).0, Kind::KnownLogon, "{name}");
+        }
+        // Nor does it make the account's unlocks or reconnects known.
+        assert_eq!(
+            judge(&l, &logon("7", "SRV", "Administrator")).0,
+            Kind::Unlock
+        );
+        let reconnect = [
+            ("AccountDomain", "SRV"),
+            ("AccountName", "Administrator"),
+            ("ClientAddress", "192.0.2.5"),
+        ];
+        assert_eq!(
+            l.judge_reconnect(Fields(&reconnect)),
+            (Kind::Logon, None),
+            "reconnect"
+        );
+    }
+
+    #[test]
+    fn bad_known_program_logons_are_named_by_index() {
+        let [account, program, caller] = ACCEPTED;
+        let refused = |entries: &[[&str; 3]]| {
+            programs(&["D\\x"], &["D\\y"], entries)
+                .map(|_| ())
+                .expect_err("refused")
+        };
+        for path in [
+            "svc.exe",
+            "Agent\\svc.exe",
+            "\\Agent\\svc.exe",
+            "C:Agent\\svc.exe",
+            "C:\\",
+            "C:\\Agent\\",
+            "C:\\Agent\\..\\svc.exe",
+            "C:\\Agent/svc.exe",
+            "\\\\server\\share\\svc.exe",
+            "C:\\a|b.exe",
+            "C:\\a\"b.exe",
+            "C:\\a\tb.exe",
+            "",
+        ] {
+            assert_eq!(
+                refused(&[[account, path, caller]]),
+                "host 2: known_program_logon 1: program must be a full path from a drive letter, \
+                 as ProcessName shows it",
+                "{path}"
+            );
+        }
+        assert!(refused(&[["a", program, caller]]).contains("1: account must be DOMAIN"));
+        assert!(refused(&[[account, program, "SRV$"]]).contains("1: caller must be DOMAIN"));
+        for bad in ["D\\-", "D\\a|b", "D\\a\"b", " \\a"] {
+            assert!(
+                refused(&[[account, program, bad]]).ends_with("1: caller can never match a logon"),
+                "{bad}"
+            );
+        }
+        let long = format!("C:\\{}.exe", "x".repeat(1024));
+        for (account, program) in [(account, long.as_str()), ("sha256:D\\a", program)] {
+            assert!(
+                refused(&[[account, program, caller]])
+                    .contains("1: account, program and caller together can never match"),
+                "{account}"
+            );
+        }
+        assert!(refused(&[["d\\X", program, caller]]).ends_with("account also excluded"));
+        assert!(refused(&[["d\\Y", program, caller]]).ends_with("account also staff"));
+        assert!(
+            refused(&[ACCEPTED, ["srv\\ADMINISTRATOR", program, "workgroup\\srv$"]])
+                .ends_with("known_program_logon 2: configured twice")
+        );
+        // One limit for both tables: the test host has one known_logon.
+        let paths: Vec<String> = (0..KNOWN_MAX).map(|i| format!("C:\\{i}.exe")).collect();
+        let many: Vec<_> = paths.iter().map(|p| [account, p, caller]).collect();
+        assert!(programs(&[], &[], &many[1..]).is_ok());
+        assert!(refused(&many).starts_with("host 2: more than 100 "));
     }
 
     /// The rules for one test host with these known logons.

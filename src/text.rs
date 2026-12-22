@@ -1655,8 +1655,13 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     head.extend(client_counts(h));
     head.extend(routine_counts(h));
     let mut lines = vec![head.join("\n")];
-    lines.extend(accounts_line("staff", &h.staff));
-    lines.extend(accounts_line("known logons", &h.known));
+    lines.extend(staff_line(h));
+    // A line each, whole: a label can be long and its end tells it from
+    // another, and a line is cut at the publication's byte bound.
+    lines.extend(h.known.iter().map(|k| {
+        let label: String = k.account.chars().map(unquoted).collect();
+        format!("known logon: {label} {}", logon_counts(k))
+    }));
     lines.extend(gaps_line(h));
     lines.extend(lag_line(&h.lag));
     for c in &h.clears {
@@ -1794,25 +1799,33 @@ const fn opening_text(rule: StateRule) -> &'static str {
     }
 }
 
-/// Each staff account's or known logon's logons and reconnects, if any.
-fn accounts_line(what: &str, rows: &[crate::record::StaffRow]) -> Option<String> {
-    if rows.is_empty() {
+/// Each staff account's logons and reconnects, if any staff logged on.
+fn staff_line(h: &HostDigest) -> Option<String> {
+    if h.staff.is_empty() {
         return None;
     }
-    let rows: Vec<String> = rows
+    let rows: Vec<String> = h
+        .staff
         .iter()
-        .map(|s| {
-            let mut parts = Vec::new();
-            if s.logons > 0 {
-                parts.push(counted(u64::from(s.logons), "logon", "logons"));
-            }
-            if s.reconnects > 0 {
-                parts.push(counted(u64::from(s.reconnects), "reconnect", "reconnects"));
-            }
-            format!("{} {}", named(&s.account), parts.join(", "))
-        })
+        .map(|s| format!("{} {}", named(&s.account), logon_counts(s)))
         .collect();
-    Some(format!("{what}: {}", rows.join("; ")))
+    Some(format!("staff: {}", rows.join("; ")))
+}
+
+/// A digest row's logons and reconnects, those it has.
+fn logon_counts(row: &crate::record::StaffRow) -> String {
+    let mut parts = Vec::new();
+    if row.logons > 0 {
+        parts.push(counted(u64::from(row.logons), "logon", "logons"));
+    }
+    if row.reconnects > 0 {
+        parts.push(counted(
+            u64::from(row.reconnects),
+            "reconnect",
+            "reconnects",
+        ));
+    }
+    parts.join(", ")
 }
 
 /// The versions a host's current heartbeat reported below the newest in
@@ -2815,20 +2828,36 @@ mod tests {
     }
 
     fn known_logons_are_listed_and_quiet(h: &HostDigest) {
+        // Two programs whose paths differ only at the end.
+        let program = |end: &str| {
+            format!(
+                "SRV\\adm by \"C:\\{}\\{end}.exe\" as WORKGROUP\\SRV$",
+                "x".repeat(200)
+            )
+        };
+        let row = |account: String, logons, reconnects| crate::record::StaffRow {
+            account,
+            logons,
+            reconnects,
+        };
         let known = HostDigest {
-            events: vec![(Kind::KnownLogon, 3)],
-            known: vec![crate::record::StaffRow {
-                account: "TESTDOMAIN1\\adm from 192.0.2.5".to_owned(),
-                logons: 1,
-                reconnects: 2,
-            }],
+            events: vec![(Kind::KnownLogon, 100)],
+            known: vec![
+                row(program("a"), 96, 0),
+                row(program("b"), 1, 0),
+                row("TESTDOMAIN1\\adm from 192.0.2.5".to_owned(), 1, 2),
+            ],
             ..h.clone()
         };
         let lines = host_lines(&known, 0);
         assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert_eq!(
-            lines[1],
-            r"known logons: TESTDOMAIN1\adm from 192.0.2.5 1 logon, 2 reconnects"
+            lines[1..4],
+            [
+                format!("known logon: {} 96 logons", program("a")),
+                format!("known logon: {} 1 logon", program("b")),
+                r"known logon: TESTDOMAIN1\adm from 192.0.2.5 1 logon, 2 reconnects".to_owned(),
+            ]
         );
     }
 

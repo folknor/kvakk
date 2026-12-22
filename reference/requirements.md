@@ -304,7 +304,8 @@ Requirements, not design; how it's built is this project's business.
    than the opening alert. Logons (point 11)
    are the exception: every one notifies (on a client each is counted
    instead, point 17), but for one a program asked for, which is folded
-   per account, program and caller. Events counted without alerting
+   per account, program and caller, and those the config lists as staff's
+   or known, which are counted. Events counted without alerting
    never open a window. A state rule (point 3) that stays the same pages
    once, when it begins, and again only when a current heartbeat shows it
    cleared and it then returns: in between its repeats, including those
@@ -370,7 +371,11 @@ Requirements, not design; how it's built is this project's business.
     program asked Windows for, such as a service checking a password
     (kvakk#54), names the program instead of the console and alerts once
     per account, program and caller within R5's window, with a count
-    (`protocol.md`, "Logons", under **Program logons**). A reconnect to a disconnected session (Security 4778, which
+    (`protocol.md`, "Logons", under **Program logons**). The config can
+    list those three for a host (kvakk#55): once the owner has accepted
+    such a logon there, it is counted in the digest and never notifies,
+    while one that differs in any of them, or is on another host, is
+    judged as without the entry (there, under **Known program logons**). A reconnect to a disconnected session (Security 4778, which
     writes only a 4624 of type 7) notifies the same way, its config exclusions
     matched on its `AccountName`. The config can also list, per host, an
     account with the one address it is expected from (kvakk#51): its RDP

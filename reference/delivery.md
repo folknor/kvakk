@@ -368,8 +368,9 @@ wording; `--history` shows every stored digest in this form.
   staff logged on (`protocol.md`, "Logons") gets a line listing each staff
   account by its config entry, in byte order, with its logons and its
   session reconnects counted apart, and one with known logons (there too)
-  a line listing each account and address the same way, stored in a layout
-  of its own. A host whose Defender installed a new
+  a line for each account and address, and for each account, program and
+  caller, whole and counted the same way; a digest with any is stored in a
+  layout of its own. A host whose Defender installed a new
   platform reads "Defender updated to" and each version once, instead of
   a count of platform updates, followed by the counts of Defender's own
   firewall rule rewrites and of the network sensor flags it set while

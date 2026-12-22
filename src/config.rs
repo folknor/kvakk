@@ -128,6 +128,11 @@ struct RawHost {
     /// and reconnects from it are counted instead of notified (kvakk#51).
     #[serde(default)]
     known_logon: Vec<RawKnownLogon>,
+    /// Programs expected to log an account on to this host themselves, such
+    /// as a service checking a password, counted instead of notified
+    /// (kvakk#55).
+    #[serde(default)]
+    known_program_logon: Vec<RawKnownProgramLogon>,
 }
 
 /// An agent that publishes notes to the owner's phone
@@ -146,6 +151,26 @@ struct RawAgent {
 struct RawKnownLogon {
     account: String,
     source: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKnownProgramLogon {
+    account: String,
+    program: String,
+    caller: String,
+}
+
+impl From<RawKnownLogon> for (String, String) {
+    fn from(k: RawKnownLogon) -> Self {
+        (k.account, k.source)
+    }
+}
+
+impl From<RawKnownProgramLogon> for [String; 3] {
+    fn from(k: RawKnownProgramLogon) -> Self {
+        [k.account, k.program, k.caller]
+    }
 }
 
 #[derive(Deserialize)]
@@ -539,11 +564,8 @@ impl Config {
                 host: key.clone(),
                 place: i + 1,
                 staff: h.staff,
-                known: h
-                    .known_logon
-                    .into_iter()
-                    .map(|k| (k.account, k.source))
-                    .collect(),
+                known: h.known_logon.into_iter().map(Into::into).collect(),
+                programs: h.known_program_logon.into_iter().map(Into::into).collect(),
             });
             let site =
                 host_site(h.ipban, h.known_process).map_err(|e| format!("host {}: {e}", i + 1))?;
@@ -1168,6 +1190,41 @@ mod tests {
         assert_eq!(
             e,
             "logins: host 1: known_logon 1: source must be one IP address"
+        );
+    }
+
+    #[test]
+    fn known_program_logons_belong_to_their_host() {
+        let with = |entry: &str| {
+            Config::parse(&format!(
+                "[[host]]\nname = \"srv002\"\ntoken = \"{T1}\"\n\n\
+                 [[host.known_program_logon]]\n{entry}\n\
+                 [[host]]\nname = \"qa\"\ntoken = \"{T2}\"\n\n[ntfy]\ntoken = \"{T3}\"\n"
+            ))
+        };
+        let entry = "account = 'SRV\\Administrator'\n\
+                     program = 'C:\\Program Files\\Agent\\svc.exe'\n\
+                     caller = 'WORKGROUP\\SRV$'\n";
+        let c = with(entry).expect("valid");
+        let kind = |host: &str| {
+            c.rules()
+                .for_host(&HostKey::from_name(host))
+                .logins()
+                .judge(crate::rules::Fields(&crate::logins::tests::PROGRAM))
+                .0
+        };
+        assert_eq!(kind("srv002"), crate::rules::Kind::KnownLogon);
+        assert_eq!(kind("qa"), crate::rules::Kind::ProgramLogon);
+        // Every key is required, no other is taken, and no value is shown.
+        for line in entry.lines() {
+            assert!(with(&entry.replace(line, "")).is_err(), "{line}");
+        }
+        assert!(with(&format!("{entry}source = \"192.0.2.5\"\n")).is_err());
+        let e = with(&entry.replace("C:\\Program Files", "sekrit")).expect_err("program");
+        assert_eq!(
+            e,
+            "logins: host 1: known_program_logon 1: program must be a full path from a drive \
+             letter, as ProcessName shows it"
         );
     }
 

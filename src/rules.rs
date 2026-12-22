@@ -260,9 +260,11 @@ enum Kind: u8, inventory KINDS {
     LinkedLogon = 46,
     /// A Remote Desktop logon, or a reconnect with an unlock to back it
     /// ([`crate::unlocks`]), by an account the config lists for that host
-    /// with the address it came from (kvakk#51): counted in the digest,
-    /// never notified. Its stored threat is `DOMAIN\name from address`, the
-    /// digest's row label, never an R5 key.
+    /// with the address it came from (kvakk#51), or a logon a program asked
+    /// for that the config lists there by account, program and caller
+    /// (kvakk#55): counted in the digest, never notified. Its stored threat
+    /// is `DOMAIN\name from address` or `DOMAIN\name by "program" as
+    /// DOMAIN\caller`, the digest's row label, never an R5 key.
     KnownLogon = 47,
     /// A 4624 of type 7 from such an account and address: evidence for its
     /// reconnect, with the same label. Stored only.
@@ -272,7 +274,8 @@ enum Kind: u8, inventory KINDS {
     Unlock = 49,
     /// A 4624 of type 2 a program asked for itself, by an account neither
     /// excluded nor staff ([`crate::logins::by_program`], kvakk#54), its
-    /// account, program and caller all readable: a notice like
+    /// account, program and caller all readable and not listed together for
+    /// the host ([`Kind::KnownLogon`]): a notice like
     /// [`Kind::Logon`], but folded by R5 per those three, its threat. Such
     /// logons stored before are [`Kind::Logon`].
     ProgramLogon = 50,

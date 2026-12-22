@@ -88,7 +88,9 @@ receiver: missing heartbeats, which alert.
     notify. Built-in Windows identities (by SID) and configured exclusions
     are stored only. Per-host staff logons count in the digest, and so do
     an account's RDP logons and reconnects from the one address a host's
-    `known_logon` lists for it.
+    `known_logon` lists for it, and the logons a program asks Windows for
+    itself where a host's `known_program_logon` lists that account,
+    program and caller.
     Two matching linked tokens for one logon notify or count once.
   - Linux (`POST /v1/linux`): ZFS faults from a ZED hook and SMART
     failures from a smartd hook are critical, other SMART fail types warn,
@@ -205,6 +207,16 @@ token = "<64+ hex digits or 43+ base64url chars>"
 # [[host.known_logon]]
 # account = 'DOMAIN\admin'   # as Windows writes it; the computer name if local
 # source = "192.0.2.10"      # one address only that workstation holds
+
+# A program that logs an account on by itself on this host, such as a backup
+# service checking its password (type 2, logon process Advapi), is counted in
+# the digest if all three match; any other logon is judged as without this.
+# Read "Known program logons" in reference/protocol.md first. Repeat the
+# table for more.
+# [[host.known_program_logon]]
+# account = 'SERVER-01\Administrator'            # TargetDomainName\TargetUserName
+# program = 'C:\Program Files\Agent\service.exe' # ProcessName, whole, byte for byte
+# caller = 'WORKGROUP\SERVER-01$'                # SubjectDomainName\SubjectUserName
 
 [[host]]
 name = "watcher-01"

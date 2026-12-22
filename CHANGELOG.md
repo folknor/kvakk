@@ -15,6 +15,14 @@ All notable changes to kvakk are recorded here. The format follows
   4778's own is the client's word, and a type 7 of a listed account from
   anywhere else notifies by itself. New kinds 47 to 49 and record tag 28;
   an older kvakk cannot read a store holding them.
+- `[[host.known_program_logon]]` with `account`, `program` and `caller`:
+  the logons of kind 50 (below) that program asks Windows for on that
+  host, for that account and run as that caller, are counted in the digest
+  instead of notifying (kvakk#55). Read "Known program logons" in
+  `reference/protocol.md` before adding one. It uses kind 47 and record
+  tag 28 above and adds no stored code of its own. A kvakk without it
+  refuses the config table, so remove the table before going back to one.
+  No sender change.
 
 ### Changed
 

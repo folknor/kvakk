@@ -546,8 +546,9 @@ pub(crate) struct HostDigest {
     /// staff account, in byte order of the account. Bounded by the config's
     /// per-host staff limit, so every account is listed.
     pub(crate) staff: Vec<StaffRow>,
-    /// Known logons and reconnects in the window (kvakk#51), one row per
-    /// stored label, bounded likewise. A digest with any is stored under
+    /// Known logons, a listed program's among them, and reconnects in the
+    /// window (kvakk#51, kvakk#55), one row per stored label, bounded
+    /// likewise. A digest with any is stored under
     /// [`RecordTag::DigestKnownLogons`].
     pub(crate) known: Vec<StaffRow>,
     /// Defender platform versions installed in the window (kvakk#8), each
@@ -626,7 +627,7 @@ pub(crate) struct GapRow {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct StaffRow {
     /// The config entry as written, `DOMAIN\name`, or a known logon's
-    /// `DOMAIN\name from address`.
+    /// stored label ([`Kind::KnownLogon`]).
     pub(crate) account: String,
     /// Security 4624s of a selected type.
     pub(crate) logons: u32,

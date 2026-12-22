@@ -104,7 +104,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.9.0'
+$ReporterVersion = '3.9.1'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -1228,6 +1228,8 @@ foreach ($x in $t) { if ($x.IsActive -isnot [bool]) { throw "MSFT_MpThreat.IsAct
             $p.Kill($true); $null = $p.WaitForExit(5000)
             return [ordered]@{ error = "Defender state query timed out after $TimeoutSec s" }
         }
+        # On Unix the timed wait can finish before the redirected streams drain.
+        $p.WaitForExit()
         if ($p.ExitCode -ne 0) { return [ordered]@{ error = ([IO.File]::ReadAllText("$out.err")).Trim() } }
         $d = Read-JsonText ([IO.File]::ReadAllText($out))
         if (-not ($d -is [Collections.IDictionary])) { return [ordered]@{ error = 'Defender state unreadable' } }

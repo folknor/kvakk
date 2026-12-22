@@ -38,29 +38,12 @@ stand-ins, the Windows event log and WMI backends (linted by the
 `windows-msvc` sweep, never compiled for Windows here), native Windows
 tests, `reporters/windows/test/e2e.ps1`, `.github/workflows/windows.yml`.
 
-## Left
+The first published binary is sender-v4.4.0. Windows runs 51050283278
+and 51050665821 passed the native suite and SYSTEM end-to-end test.
+The cutover and rollback instructions are in reference/requirements.md.
 
-- The workflow's first run: nothing Windows has run yet. Push, then
-  `gh run watch`; expect fixes in e2e.ps1 and in evt.rs/wmi.rs.
-- Release: tag `sender-v4.0.0` once CI is green, push the tag, then
-  `gh workflow run windows.yml --ref sender-v4.0.0`.
-- The cutover and rollback text for the operations side (issue must-keep
-  5). Points to carry: disable both tasks, wait for running ones to exit,
-  switch both actions to `<protected folder>\<version>\kvakk-sender.exe
-  periodic|events` with the state folder as working directory, keep the
-  spool; success is a receiver-seen heartbeat with version 4.0.0 and
-  advancing read times, on a Sysmon host via the event path too. The
-  compiled sender takes a proxy only from the environment, not from
-  WinINet settings as .NET did: check the servers reach kvakk directly.
-- Acceptance on a disposable Windows like the servers, Defender on, no
-  exclusion: does Defender block or quarantine the unsigned exe
-  (must-keep 6)? The CI runner's Defender is not the servers'.
-- Measure PowerShellCore/Operational volume after the cutover against the
-  issue's numbers.
+## Follow-up
 
-## Proposed, needs the owner
-
-- No anchor: start from the oldest record of the last few minutes instead
-  of the newest, so a record arriving between the trigger and the read
-  cannot hide the triggering event (issue, must-keep 2). Changes the
-  protocol's "No anchor" paragraph. Comes after parity, as its own change.
+- kvakk#48 covers disposable Windows acceptance with Defender enabled.
+- kvakk#49 covers private tooling, rollout, rollback and measuring log volume.
+- kvakk#50 covers the decision on channels without an anchor.

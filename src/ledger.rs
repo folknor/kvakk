@@ -315,6 +315,8 @@ pub(crate) struct Index {
     ids: HashSet<PostKey>,
     /// Every event identity stored, per host.
     events: HashMap<String, HashSet<Identity>>,
+    /// Unmatched linked tokens, scoped to the current host binding.
+    links: HashMap<String, crate::logins::Links>,
     /// Per host, the threats (`rule <RuleId> <property hash>`) of every
     /// stored IPBan rule event ([`Kind::IpBanRuleChanged`] and
     /// [`Kind::IpBanRewrite`]), from stored kinds in journal order: a new
@@ -437,6 +439,7 @@ impl Index {
             bodies: HashMap::new(),
             ids: HashSet::new(),
             events: HashMap::new(),
+            links: HashMap::new(),
             ipban: HashMap::new(),
             package_rules: HashMap::new(),
             updates: HashMap::new(),
@@ -622,32 +625,7 @@ impl Index {
                 self.ids.insert((p.host.clone(), p.endpoint, id.clone()));
                 match detail {
                     Detail::Events(verdicts) => {
-                        let known = self.events.entry(p.host.clone()).or_default();
-                        for v in verdicts {
-                            if let Verdict::New(f) = v {
-                                known.insert(f.identity);
-                            }
-                        }
-                        let ipban = self.ipban.entry(p.host.clone()).or_default();
-                        for v in verdicts {
-                            if let Verdict::New(f) = v
-                                && let Some(threat) = ipban_threat(f)
-                            {
-                                ipban.insert(threat.to_owned());
-                            }
-                        }
-                        let owned = self.package_rules.entry(p.host.clone()).or_default();
-                        for e in rule_evidence(verdicts, &p.body) {
-                            fold_rule(owned, e.rule, e.evidence);
-                        }
-                        self.fold_updates(&p.host, frame.arrival, verdicts, &p.body);
-                        for (channel, at) in unreadable_reports(verdicts, &p.body) {
-                            let latest = self
-                                .unreadable
-                                .entry((p.host.clone(), channel))
-                                .or_insert(at);
-                            *latest = (*latest).max(at);
-                        }
+                        self.fold_events(p, frame.arrival, verdicts);
                     }
                     // The stored decision, never decided again.
                     Detail::Heartbeat {
@@ -673,6 +651,39 @@ impl Index {
                     Detail::Heartbeat { .. } => {}
                 }
             }
+        }
+    }
+
+    /// Index only committed events, both live and during replay.
+    fn fold_events(&mut self, p: &Post, arrival: Ticks, verdicts: &[Verdict]) {
+        let known = self.events.entry(p.host.clone()).or_default();
+        for v in verdicts {
+            if let Verdict::New(f) = v {
+                known.insert(f.identity);
+            }
+        }
+        for (_, token) in crate::logins::tokens(verdicts, &p.body) {
+            self.links.entry(p.host.clone()).or_default().pair(token);
+        }
+        let ipban = self.ipban.entry(p.host.clone()).or_default();
+        for v in verdicts {
+            if let Verdict::New(f) = v
+                && let Some(threat) = ipban_threat(f)
+            {
+                ipban.insert(threat.to_owned());
+            }
+        }
+        let owned = self.package_rules.entry(p.host.clone()).or_default();
+        for e in rule_evidence(verdicts, &p.body) {
+            fold_rule(owned, e.rule, e.evidence);
+        }
+        self.fold_updates(&p.host, arrival, verdicts, &p.body);
+        for (channel, at) in unreadable_reports(verdicts, &p.body) {
+            let latest = self
+                .unreadable
+                .entry((p.host.clone(), channel))
+                .or_insert(at);
+            *latest = (*latest).max(at);
         }
     }
 
@@ -722,6 +733,7 @@ impl Index {
         self.bodies.retain(|(host, _, _), _| host != key);
         self.ids.retain(|(host, _, _)| host != key);
         self.events.remove(key);
+        self.links.remove(key);
         self.ipban.remove(key);
         self.package_rules.remove(key);
         self.updates.remove(key);
@@ -1097,7 +1109,21 @@ impl Index {
                 }
             })
             .collect();
-        Detail::Events(self.package_deletes(host, verdicts, body))
+        let mut verdicts = self.package_deletes(host, verdicts, body);
+        let tokens = crate::logins::tokens(&verdicts, body);
+        if !tokens.is_empty() {
+            // Speculate on a copy. Only the committed frame advances the index.
+            let mut links = self.links.get(host).cloned().unwrap_or_default();
+            for (i, token) in tokens {
+                if links.pair(token)
+                    && let Verdict::New(f) = &mut verdicts[i]
+                {
+                    // Keep a staff row label so replay can distinguish staff from notices.
+                    f.kind = Kind::LinkedLogon;
+                }
+            }
+        }
+        Detail::Events(verdicts)
     }
 
     /// Counts the deletes of a package's own rules (kvakk#27): a new delete
@@ -3346,6 +3372,79 @@ mod tests {
     }
 
     #[test]
+    fn linked_tokens_notify_or_count_once_across_posts_and_restarts() {
+        let event = |record: u32, user: &str, own: &str, linked: &str, time: &str| {
+            serde_json::json!({
+                "channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
+                "id": 4624, "record": record, "time": format!("2026-12-15T08:00:{time}Z"), "level": 4,
+                "fields": [["LogonType", "10"], ["TargetDomainName", "TESTDOMAIN02"],
+                           ["TargetUserName", user], ["TargetLogonId", own],
+                           ["TargetLinkedLogonId", linked], ["IpAddress", "192.0.2.5"]]
+            })
+        };
+        let post = |id: &str, events: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "id": id, "host": "qa", "sent": "2026-12-10T20:14:05Z", "sender": "s",
+                "events": events,
+            })
+            .to_string()
+        };
+        let (mut w, d) = writer("ledger-linked");
+        let first = event(1, "a", "0xA", "0xb", "00.9999999");
+        let second = event(2, "a", "0xB", "0x0a", "01");
+        send(&mut w, Endpoint::Events, &post("a", vec![first.clone()]));
+        drop(w);
+        let mut w = reopen(&d);
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post(
+                "b",
+                vec![
+                    first,
+                    second.clone(),
+                    event(3, "userb", "0xb", "0xa", "01"),
+                    event(4, "userb", "0xa", "0xb", "01"),
+                ],
+            ),
+        );
+        drop(w);
+        let mut w = reopen(&d);
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post(
+                "c",
+                vec![
+                    second,
+                    // The first pair is consumed. None of these can silence a notice.
+                    event(5, "a", "0xb", "0xa", "01"),
+                    event(6, "other", "0xa", "0xb", "01"),
+                    event(7, "a", "0xa", "0xc", "01"),
+                    event(8, "a", "0xa", "0xb", "03"),
+                    event(9, "a", "0x0", "0xb", "01"),
+                    event(10, "a", "0xb", "0x0", "01"),
+                ],
+            ),
+        );
+        drop(w);
+        let f = frames(&d);
+        assert_eq!(new_kinds(&f[0]), vec![Kind::Logon]);
+        assert_eq!(
+            new_kinds(&f[1]),
+            vec![Kind::LinkedLogon, Kind::StaffLogon, Kind::LinkedLogon]
+        );
+        assert_eq!(new_kinds(&f[2]), vec![Kind::Logon; 6]);
+        assert_eq!(Kind::LinkedLogon.disposition(), rules::Disposition::Store);
+        assert_eq!(
+            f.iter()
+                .map(|x| crate::text::alerts(x).len())
+                .collect::<Vec<_>>(),
+            vec![1, 0, 6]
+        );
+    }
+
+    #[test]
     fn staff_logons_are_stored_under_their_entry_and_never_notify() {
         let event = |id: u32, record: u32, fields: serde_json::Value| {
             serde_json::json!({
@@ -5277,16 +5376,10 @@ mod tests {
         assert_eq!((e.class, e.again), (Class::Client, false));
         assert_eq!(e.defender, Defender::Present { tamper: true });
         assert_eq!(p.class(), Class::Client);
-        let texts: Vec<String> = crate::text::alerts(&f[f.len() - 1])
-            .into_iter()
-            .map(|a| a.text)
-            .collect();
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.starts_with("new host on the tailnet")),
-            "{texts:?}"
-        );
+        let alerts = crate::text::alerts(&f[f.len() - 1]);
+        assert!(alerts.iter().any(|a| {
+            a.severity == rules::Severity::Warning && a.text.starts_with("new host on the tailnet")
+        }));
         // Known from now on, as its host; a second post enrolls nothing.
         assert_eq!(
             w.admit(&lap),
@@ -5325,6 +5418,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_client_pinned_before_its_first_post_has_no_enrollment_alert() {
+        let d = dir("ledger-client-pin");
+        let mut w = reopen(&d);
+        w.hosts.insert(
+            "lap".to_owned(),
+            HostView {
+                name: "lap".to_owned(),
+                defender: Defender::Absent,
+                class: Class::Client,
+                node: Some("nLap1".to_owned()),
+            },
+        );
+        w.start(|| Ok([1; 16])).expect("start");
+        let lap = Admission {
+            pin: Some(("lap".to_owned(), Class::Client)),
+            ..node("nLap1", "Lap", saw(Some(Class::Client)))
+        };
+        let before = frames(&d).len();
+        assert_eq!(
+            w.admit(&lap),
+            Admitted::Host {
+                key: "lap".to_owned(),
+                names: vec!["lap".to_owned()]
+            }
+        );
+        let via = Via::Node("nLap1".to_owned());
+        assert_eq!(post_as(&mut w, "lap", "a", &via), stored("a", None));
+        let f = frames(&d);
+        let Record::Post(p) = &f.last().expect("stored heartbeat").record else {
+            panic!("post expected");
+        };
+        assert_eq!(p.class(), Class::Client);
+        assert!(p.enrolled.is_none());
+        assert!(
+            f[before..]
+                .iter()
+                .flat_map(crate::text::alerts)
+                .all(|a| !a.text.starts_with("new host on the tailnet"))
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Interactive logons (the requirements' point 11): every Security 4624
 //! with logon type 2, 10 or 11 (console, RDP, cached), and every Security
-//! 4778 (a session reconnected), notifies the owner, unless a 4624's SID
-//! identifies a built-in Windows identity, its account is excluded in the
+//! 4778 (a session reconnected), notifies the owner once per logon,
+//! unless a 4624's SID identifies a built-in Windows identity,
+//! its account is excluded in the
 //! config (stored only), or it is a staff account on that host (counted in
 //! the digest per account, never notified).
 //!
@@ -25,7 +26,11 @@
 //! logon: [`Kind::LogonUnexpected`], critical, its R5 threat naming which
 //! defect so one cannot hide another.
 
-use std::{collections::HashMap, fmt};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+};
 
 use crate::{
     config::HostKey,
@@ -33,6 +38,114 @@ use crate::{
     numbers,
     rules::{Fields, Kind},
 };
+
+/// A split-token logon can straddle a post boundary or restart. Keep only
+/// bounded evidence, even for a sender with very large field values.
+#[derive(Clone)]
+pub(crate) struct Token {
+    own: u64,
+    linked: u64,
+    time: crate::time::Ticks,
+    context: [u8; 32],
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Links(VecDeque<Token>);
+
+impl Links {
+    /// Consume one reciprocal match. An isolated token always stands alone.
+    pub(crate) fn pair(&mut self, token: Token) -> bool {
+        if let Some(i) = self.0.iter().position(|old| {
+            old.own == token.linked
+                && old.linked == token.own
+                && old.context == token.context
+                && old.time.abs_diff(token.time)
+                    <= crate::time::ticks_from_seconds(1).unsigned_abs()
+        }) {
+            self.0.remove(i);
+            return true;
+        }
+        if self.0.len() == 128 {
+            self.0.pop_front();
+        }
+        self.0.push_back(token);
+        false
+    }
+}
+
+/// Rebuild the same evidence from stored decisions, including second halves.
+/// Exact retransmissions never open or consume a pair.
+pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(usize, Token)> {
+    let mut events = None;
+    verdicts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let crate::record::Verdict::New(f) = v else {
+                return None;
+            };
+            if f.id != 4624 || !matches!(f.kind, Kind::Logon | Kind::StaffLogon | Kind::LinkedLogon)
+            {
+                return None;
+            }
+            let event = events
+                .get_or_insert_with(|| crate::rules::event_list(body))
+                .get(i)?;
+            let pairs: Vec<_> = crate::rules::event_fields(event).collect();
+            let time = crate::time::parse(event.get("time")?.as_str()?)?;
+            Some((i, token(Fields(&pairs), time, f.threat.is_some())?))
+        })
+        .collect()
+}
+
+fn token(fields: Fields<'_>, time: crate::time::Ticks, staff: bool) -> Option<Token> {
+    let id = |name| {
+        let value = fields.one(name).ok()?;
+        let hex = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok().filter(|n| *n != 0)
+    };
+    let own = id("TargetLogonId")?;
+    let linked = id("TargetLinkedLogonId")?;
+    if own == linked {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update([u8::from(staff)]);
+    for name in [
+        "LogonType",
+        "TargetDomainName",
+        "TargetUserName",
+        "TargetUserSid",
+        "IpAddress",
+        "WorkstationName",
+    ] {
+        let mut values = fields.all(name);
+        let value = values.next();
+        if values.next().is_some()
+            || (matches!(name, "TargetDomainName" | "TargetUserName")
+                && value.is_none_or(str::is_empty))
+        {
+            return None;
+        }
+        if let Some(v) = value {
+            hash.update((v.len() as u64).to_le_bytes());
+            hash.update(v.as_bytes());
+        } else {
+            hash.update(u64::MAX.to_le_bytes());
+        }
+    }
+    Some(Token {
+        own,
+        linked,
+        time,
+        context: hash.finalize().into(),
+    })
+}
 
 /// The logon types the contract selects (`reference/protocol.md`,
 /// "Logons"), each with what an alert calls it. One table, so the types a
@@ -407,6 +520,35 @@ pub(crate) mod tests {
         let l = rules(&["ΟΣ\\ΑΣ"], &[]);
         assert_eq!(judge(&l, &logon("2", "ος", "ας")).0, Kind::LogonExcluded);
         assert_eq!(judge(&l, &logon("2", "ος", "ασ")).0, Kind::LogonExcluded);
+    }
+
+    #[test]
+    fn uncertain_or_conflicting_token_evidence_never_pairs() {
+        let fields = [
+            ("LogonType", "10"),
+            ("TargetDomainName", "DOMAIN"),
+            ("TargetUserName", "user"),
+            ("TargetLogonId", "0x1"),
+            ("TargetLinkedLogonId", "0x2"),
+        ];
+        let mut other = fields;
+        other[3] = ("TargetLogonId", "0x2");
+        other[4] = ("TargetLinkedLogonId", "0x1");
+        let mut links = Links::default();
+        assert!(!links.pair(token(Fields(&fields), 0, false).expect("first token")));
+        assert!(!links.pair(token(Fields(&other), 0, true).expect("staff token")));
+        for name in ["IpAddress", "WorkstationName", "TargetUserSid"] {
+            let mut changed = other.to_vec();
+            changed.push((name, "different"));
+            assert!(!links.pair(token(Fields(&changed), 0, false).expect("different source")));
+            changed.push((name, "different"));
+            assert!(token(Fields(&changed), 0, false).is_none());
+        }
+        assert!(links.pair(token(Fields(&other), 0, false).expect("other token")));
+        for bad in ["0x2", "0x0", "0x+1", "0x", "1", "0x10000000000000000"] {
+            other[4].1 = bad;
+            assert!(token(Fields(&other), 0, false).is_none(), "{bad}");
+        }
     }
 
     #[test]

@@ -87,6 +87,7 @@ receiver: missing heartbeats, which alert.
   - Interactive logons (4624 types 2, 10, 11) and session reconnects (4778)
     notify. Built-in Windows identities (by SID) and configured exclusions
     are stored only. Per-host staff logons count in the digest.
+    Two matching linked tokens for one logon notify or count once.
   - Linux (`POST /v1/linux`): ZFS faults from a ZED hook and SMART
     failures from a smartd hook are critical, other SMART fail types warn,
     and finished scrubs and resilvers count in the digest.
@@ -208,6 +209,11 @@ defender = false
 # node = "<the node's stable ID>"
 # defender = false
 
+# An agent on a separate tailnet node. Requires [tailnet].
+# [[agent]]
+# name = "ops"
+# node = "<the agent node's stable ID>"
+
 [ntfy]
 token = "<the phone's read-only token>"
 
@@ -292,12 +298,14 @@ PORT=8080 kvakk
   terminates TLS and forwards every path, so every path kvakk serves is
   public: the `/v1/` sender API and the `/alerts/` ntfy subscription.
 - With `[tailnet]`, also listens on the host's tailnet address, plain HTTP,
-  for host posts only, binding it once the address is up (health reports
+  for host posts and agent notes, binding once the address is up (health reports
   it unbound meanwhile). It asks the host's own `tailscaled` who each peer
   is over its local API socket, so kvakk's user needs read access to that
-  socket and must not be a Tailscale operator. A node no `[[host]]` pins
+  socket and must not be a Tailscale operator. A node with no host or agent pin
   is enrolled under its tailnet name by its first accepted post if its
   tags or owner give it a class, and refused with an alert otherwise.
+  Automatic enrollment sends a one-time priority-4 new-host alert,
+  including for clients.
 - Runtime data lives in `./data` under the working directory.
 - Stops cleanly on SIGTERM or when `~/.restart-requested` appears.
 - `kvakk --status` prints what only kvakk can tell: the config on disk and
@@ -311,6 +319,24 @@ PORT=8080 kvakk
   nodes it has bound, as one JSON document: each host's key, node,
   class, watch state and last fresh heartbeat. Run it the same way
   (`reference/delivery.md`, "Watched hosts").
+
+An agent pin allows only `POST /v1/note`. From that node, run
+`kvakk note --to http://HOST:PORT "Investigation started"` using the
+receiver's tailnet address. Check `kvakk --hosts` before adding a pin.
+A node already reporting as a host cannot also be an agent. See
+[Agents and notes](reference/protocol.md#agents-and-notes) for the
+binding rules, delivery budget and retry command.
+
+For a laptop you are deploying yourself, pin it before enabling its
+sender. Add a `[[host]]` to the receiver's `config.toml` with the laptop's
+Tailscale stable node ID (`node`), the sender's configured host name
+(`name`), `class = "client"`, and the appropriate Defender settings.
+Restart the receiver with that config and verify the name, stable ID
+and class with `kvakk --hosts`, then enable the sender. The pin creates
+the binding ahead of the first post, so no new-host alert is generated.
+A tag that maps to a different class can still warn, and normal alert
+rules still apply. A pin added after enrollment cannot retract the
+recorded alert.
 
 For a managed deployment, give the receiver a fixed working directory,
 preserve `config.toml` and `data/` across releases, and configure the
@@ -359,7 +385,9 @@ check`: the PowerShell sender under the PowerShell at
 accepted line, the one the servers run. The compiled sender's Windows
 code is linted from Linux and built and tested on Windows in CI.
 [`reference/protocol.md`](reference/protocol.md)
-is the full contract; in short, a sender:
+is the full contract. For a change of sender, follow the
+[cutover and rollback procedure](reference/requirements.md#switching-windows-senders).
+In short, a sender
 
 - posts to one fixed `https://<receiver domain>/v1/` base over TLS 1.2 or
   1.3, verifying the certificate against the system store, with a bearer

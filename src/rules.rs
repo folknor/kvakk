@@ -256,6 +256,8 @@ enum Kind: u8, inventory KINDS {
     /// (kvakk#45) or from unset to block (kvakk#47): counted in the
     /// digest, never alerted. Such alerts stored before keep their decision.
     DefenderStrengthened = 45,
+    /// The other token of an interactive logon already handled (kvakk#41).
+    LinkedLogon = 46,
 }
 }
 
@@ -298,6 +300,7 @@ impl Kind {
     pub(crate) const fn disposition(self) -> Disposition {
         match self {
             Self::LogonExcluded
+            | Self::LinkedLogon
             | Self::IpBanRewrite
             | Self::CollectionGapHeld
             | Self::DefenderUpdateFlagHeld => Disposition::Store,

@@ -356,7 +356,8 @@ wording; `--history` shows every stored digest in this form.
   kind received in the 24 hours before the slot, counted per kind by
   kvakk's arrival time (interactive logons among them, and the kinds
   `protocol.md` "Security settings" counts without alerting; repeats,
-  excluded logons and events kvakk could not judge not counted). A host
+  excluded logons, second halves of linked logons and events kvakk
+  could not judge not counted). A host
   that is not silent, has a current state with nothing wrong and no such
   events of an alerting kind reads "all quiet": counted kinds are routine
   and still show their counts after it, while any alerting kind's event,

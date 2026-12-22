@@ -57,7 +57,7 @@ SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.9.0"
+PS_VERSION = "3.9.1"
 EXE = "--exe" in sys.argv[1:]
 SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
 

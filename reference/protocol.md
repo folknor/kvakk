@@ -535,10 +535,22 @@ account share a row and a later config edit does not rewrite it.
   missing`, `LogonType repeated` or `LogonType invalid`, so one defect does
   not hide another.
 
-An administrator's interactive logon on a host with UAC writes two 4624s,
-one per token (`TargetLinkedLogonId` linking them); both are sent and both
-notify. The exclusions in force when an event is stored decide it; an
-edit to them applies to what arrives afterwards.
+**Linked tokens (kvakk#41).** Windows can write two 4624s for one
+interactive logon. Send both unchanged. Both are new events for the
+acknowledgment. The first notifies or counts immediately. The matching
+second is stored only (kind 46), even across posts or a receiver restart.
+An exact duplicate never opens or consumes a match. Exclusions still
+apply independently at storage time and excluded events never pair.
+
+The receiver checks the last 128 unmatched candidates for this host in
+store order. Each can match once. The two event times must be within one
+second and the two distinct, nonzero hexadecimal IDs (`0x` or `0X`,
+up to a u64) in `TargetLogonId` and `TargetLinkedLogonId` must be
+reciprocal. Both records must agree on staff status, `LogonType`, nonempty
+`TargetDomainName` and `TargetUserName`, and the values or absence of
+`TargetUserSid`, `IpAddress` and `WorkstationName`. These fields compare
+byte for byte. A repeated field in this check prevents pairing. An
+unmatched record keeps its own decision.
 
 **Session reconnects.** Reconnecting to a disconnected session writes no
 4624 of a selected type (Windows writes one of `LogonType` 7, which is

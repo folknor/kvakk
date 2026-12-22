@@ -6,7 +6,22 @@ All notable changes to kvakk are recorded here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-22
+
+This is the first tagged receiver with tailnet agent notes. Upgrade the
+receiver before adding an agent pin. Existing stores remain readable.
+Back up the store before upgrading because older binaries cannot read
+all new record tags and kinds.
+
 ### Added
+
+- Pin an agent by Tailscale stable node ID with `[[agent]]` and post to
+  `POST /v1/note` on the tailnet listener. The `kvakk note` command sends
+  notes and supports retrying the same request. An agent cannot report
+  as a host. Each agent can send 100 notes per 24 hours.
+- `kvakk --hosts` shows watch state and tailnet bindings. Pre-pin a
+  managed client before enabling its sender to avoid an automatic
+  enrollment warning.
 
 - `POST /v1/linux` for a Linux reporter's ZED and smartd hooks: ZFS
   faults and SMART failures alert at critical, other SMART fail types
@@ -67,11 +82,11 @@ All notable changes to kvakk are recorded here. The format follows
   from the store. New record tag 18.
 - The tailnet listener: with the new optional `[tailnet]` table (`listen`,
   `socket`), kvakk also listens on the host's tailnet address, plain HTTP,
-  for host posts only, and asks the host's own `tailscaled` who each peer
+  for host posts and agent notes, and asks the host's own `tailscaled` who each peer
   is over its local API socket. A `[[host]]` with `node = "<stable ID>"`
   is that node there, with no token; `token` becomes optional when `node`
   is given, and a host with both keeps the public endpoint as a fallback,
-  retries shared across the two. A node no host pins, a peer that is no
+  retries shared across the two. A node without admission, a peer that is no
   node, and a request carrying `Authorization` are refused and alert,
   grouped by stable ID or address; a failed lookup answers 503 and puts
   "kvakk cannot identify tailnet peers" in health, and an unbound listener
@@ -137,7 +152,8 @@ All notable changes to kvakk are recorded here. The format follows
   repeats of: a critical's summary is priority 4, no longer 5.
 - Digest lines read like alert lines: one fact per line, no full stops,
   and no host name ahead of the host's summary, since the title names it.
-  Stored digests replay in the new form under their old ids.
+  Read the daily digest with `kvakk --history`. It is no longer pushed
+  to the phone or included in ntfy replay.
 - Defender setting `NIS\Consumers\IPS\DisableBmNetworkSensor` to a
   non-zero value within 2 minutes of a platform update that kvakk already
   holds, or that arrives in the same post, is counted beside the digest's
@@ -246,6 +262,12 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- Linked 4624 tokens for one interactive logon now notify or count once
+  (kvakk#41). Both events stay in the store. The matching second token
+  uses new kind 46. Earlier decisions stand.
+- PowerShell sender 3.9.1 waits for the Defender child's redirected output
+  to drain before reading either file on Linux (kvakk#18).
+
 - A stop on a store of years no longer exits as unclean: the store thread
   reports itself stopped once it can commit nothing more, before freeing
   an index of gigabytes, which took longer than the stop allows.
@@ -322,5 +344,6 @@ server.
 - Watcher: probes the receiver from another host and mails the owner when
   the receiver itself goes quiet.
 
+[2.0.0]: https://github.com/folknor/kvakk/releases/tag/v2.0.0
 [1.1.0]: https://github.com/folknor/kvakk/releases/tag/v1.1.0
 [1.0.0]: https://github.com/folknor/kvakk/releases/tag/v1.0.0

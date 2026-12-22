@@ -161,7 +161,30 @@ Defender blocks or quarantines the unsigned executable is found out
 there, before any server runs it), and how much PowerShellCore log a day
 of runs writes. Nothing of it is repeated under `powershell.exe`.
 
-Triggers:
+### Switching Windows senders
+
+1. Complete the disposable Windows acceptance above. Check the SYSTEM
+   account can reach the receiver directly or through the configured
+   environment proxy. The executable does not inherit WinINet settings.
+   Tailnet posts must go directly. Verify the downloaded executable
+   against the operator's pinned SHA-256 and install it in a versioned
+   folder writable only by administrators and SYSTEM.
+2. Save the existing task definitions. Disable both tasks and wait for
+   running instances and their children to exit. Keep the protected
+   state directory, including the config, queue, anchors and locks.
+3. Change both SYSTEM actions to the versioned `kvakk-sender.exe`, with
+   argument `periodic` or `events` respectively and the same state
+   directory as working directory. Keep the triggers. Enable both tasks.
+4. Confirm the receiver sees a fresh heartbeat with the expected reporter
+   version, advancing channel read times and a draining queue. On a
+   Sysmon host verify a selected event also arrives through the event
+   trigger before the next periodic run.
+5. To roll back, disable both tasks, wait again, restore both saved
+   actions and re-enable them with the same state directory. Verify the
+   previous version and repeat the delivery checks. A change in detector
+   version or settings can reset file activity counts.
+
+### Triggers
 
 - **Event triggers** (Task Scheduler XML subscriptions) on:
   - `Microsoft-Windows-Windows Defender/Operational`: 1006, 1015 (malware
@@ -340,7 +363,9 @@ Requirements, not design; how it's built is this project's business.
     the list is per host and domain-qualified, since the same name can be
     active staff in one domain and a blocked account in another. The
     sender forwards all selected events with their raw `TargetUserSid`
-    fields. A reconnect to a disconnected session (Security 4778, which
+    fields. Two reciprocally linked 4624 tokens for the same logon
+    (as defined in `protocol.md`, "Logons") notify or count once, including
+    for staff and clients. Both records are kept. A reconnect to a disconnected session (Security 4778, which
     writes no selected 4624) notifies the same way, its config exclusions
     matched on its `AccountName`.
 

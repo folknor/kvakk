@@ -597,6 +597,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::Unrecognised => "unrecognised events",
         Kind::Logon => "interactive logons and session reconnects",
         Kind::LogonExcluded => "excluded logons",
+        Kind::LinkedLogon => "linked logon tokens",
         Kind::LogonUnexpected => "logons outside the contract",
         Kind::ProcessStart => "suspicious process starts",
         Kind::FileDrop => "ransomware file drops",
@@ -648,6 +649,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::Unrecognised => "unrecognised event",
         Kind::Logon => "interactive logon or session reconnect",
         Kind::LogonExcluded => "excluded logon",
+        Kind::LinkedLogon => "linked logon token",
         Kind::LogonUnexpected => "logon outside the contract",
         Kind::ProcessStart => "suspicious process start",
         Kind::FileDrop => "ransomware file drop",
@@ -746,6 +748,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::IpBanRuleChanged
         | Kind::Unrecognised
         | Kind::LogonExcluded
+        | Kind::LinkedLogon
         | Kind::IpBanBlockRule
         | Kind::DefenderBookkeeping
         | Kind::DefenderPlatformUpdate
@@ -1192,6 +1195,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         Kind::Logon if id == RECONNECT => "session reconnected",
         Kind::Logon => "interactive logon",
         Kind::LogonExcluded
+        | Kind::LinkedLogon
         | Kind::Unrecognised
         | Kind::IpBanBlockRule
         | Kind::DefenderBookkeeping

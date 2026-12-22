@@ -166,7 +166,8 @@ Triggers:
 - **Event triggers** (Task Scheduler XML subscriptions) on:
   - `Microsoft-Windows-Windows Defender/Operational`: 1006, 1015 (malware
     or suspicious behaviour), 1116, 1117, 1118, 1119 (detected, action
-    taken, action failed, critical failure), 5001, 5010, 5012 (real-time
+    taken, action failed, critical failure), 1121 (an ASR rule blocked),
+    5001, 5010, 5012 (real-time
     protection, antispyware or antivirus scanning disabled);
   - `Security` 1102 and `System` 104 (log cleared);
   - where the operator enables them, the Sysmon and service events of
@@ -175,8 +176,7 @@ Triggers:
     settings" states. The Windows Firewall's profile and rule events are
     not a trigger (a burst of them would start one run per event); the
     periodic run reads them like any selected event.
-  - Possible later: Defender 1121 (ASR block) once ASR rules move from
-    audit to block; Sysmon 25 (process tampering). kvakk today treats a
+  - Possible later: Sysmon 25 (process tampering). kvakk today treats a
     Sysmon 25 as an unrecognised event, critical.
 - **Every 5 minutes**: heartbeat carrying Defender's state as
   `Get-MpComputerStatus` reports it: real-time protection, behaviour
@@ -273,8 +273,9 @@ Requirements, not design; how it's built is this project's business.
    16). A client has a long absence instead (point 17).
 5. **Dedup and rate limiting**: one alert per (host, event ID, threat)
    within a window (configured, an hour by default), with a count; a
-   storm (e.g. a scanner tripping ASR hundreds of times) becomes one alert
-   plus a summary. The summary gives the count and stored window length,
+   storm (e.g. a scanner tripping one ASR rule hundreds of times) becomes
+   one alert plus a summary. An ASR block's threat is its rule, so each
+   rule's first block notifies. The summary gives the count and stored window length,
    and pages one priority below the alert it follows.
    After a clock rollback, a counted repeat can have a timestamp earlier
    than the opening alert. Logons (point 11)
@@ -368,7 +369,7 @@ Requirements, not design; how it's built is this project's business.
     invalid, or both empty), since an unreadable change could hide either;
     a warning for any other change, except one that only strengthens a
     setting along a transition `protocol.md` lists (an ASR rule from audit
-    to block, say), which is counted and listed in the digest by setting.
+    to block, or from off or unset to audit, say), which is counted and listed in the digest by setting.
     The alert is one line naming the
     setting, its new value and what it was, the raw values staying in the
     store (`protocol.md`, "Security settings"); Defender 5013 (Tamper Protection

@@ -297,7 +297,7 @@ body where the event has them: `Threat Name`, `Path` and `Process Name`
 for a Defender detection or action (1006, 1015, 1116-1119), with `Action
 Name` and `Error Description` after `Threat Name` for 1117 and 1118 (an
 action taken, or one that failed); `ID` (the ASR
-rule), `Path` and `Process Name` for a 1121; `Product Name` and `Product
+rule; `ID repeated` if there is more than one), `Path` and `Process Name` for a 1121; `Product Name` and `Product
 Version` for a protection-disabled event (5001, 5010, 5012). An
 unrecognised event has no reviewed schema, so its alert shows none of its
 content, neither `message` nor any field name or value, since any of them
@@ -320,7 +320,16 @@ recognised Security 1102 has no threat at all, even when it carries
 `Threat ID` or `Threat Name`: its event ID already names the cleared log. A
 collection gap (see "Collection gaps") is another exception: its threat
 is its first field named `channel`, the log the gap is in, so gaps in
-different logs never share a bucket; missing or empty means none. An
+different logs never share a bucket; missing or empty means none. A
+Defender 1121 (an ASR block) is another: it carries neither field, and its
+threat is the rule that blocked, its field `ID` lowercased without braces,
+so each rule has its own bucket and one rule's blocks never count under
+another's (kvakk#46). An `ID` missing, repeated, or not one GUID (with or
+without braces, not all zeros) makes the threat `defect: ID missing`,
+`repeated` or `invalid`, one bucket each, whatever the value and whatever
+other fields the event has. Blocks stored before this rule keep the threat
+they were stored with, usually none, and a window open then ends on its
+own. An
 unrecognised event has no threat at all, whatever it carries: its
 `Threat ID` or `Threat Name` is sender text of an unknown schema, so its
 bucket is host, `channel`, `provider` and `id`, and repeats are counted
@@ -1290,7 +1299,8 @@ added. A key under the policy root is never the same value as a
   the new list contains a nonempty item that was absent from the old list
   for the same value, comparing items exactly as written. If the old side
   is another value or is missing, the old list is treated as empty.
-- **Weakened**: the new key's value is in the table below and its data,
+- **Weakened**: the change is not one **Strengthened** lists (below),
+  which is judged first, and the new key's value is in the table below and its data,
   read as `0x` hex or plain decimal, is in the weak state, or cannot be
   read as a number. Or the new side is empty and the old side's value is in
   the table with data not in the weak state, or unreadable: a protective
@@ -1309,22 +1319,31 @@ added. A key under the policy root is never the same value as a
 | an ASR rule: any value whose parent components are `ASR\Rules` | not 1 |
 | `LowThreatDefaultAction`, `ModerateThreatDefaultAction`, `HighThreatDefaultAction`, `SevereThreatDefaultAction`, or any value directly under `ThreatIdDefaultAction` or `ThreatSeverityDefaultAction` | 6, 8 or 9 |
 
-The exclusion rules and table define weakening.
+The exclusion rules and table define weakening, less the moves to audit
+that the next rule counts.
 
-- **Strengthened** (kvakk#43): a 5007 not weakened as above whose two
+- **Strengthened** (kvakk#43, kvakk#45): a 5007 whose two
   sides are the same value (the same key, or a `Default\` side and the
   full key below Defender's root of its value; two `Default\` sides are
   not), both data read as numbers, moving along one of the transitions
   below. The path is matched exactly, ASCII case-insensitively, below
   `HKLM\SOFTWARE\Microsoft\Windows Defender\` or, where the table says
   so, its policy root `HKLM\SOFTWARE\Policies\Microsoft\Windows
-  Defender\`; for a `Default\` side, the full side's key is matched. It is
+  Defender\`; for a `Default\` side, the full side's key is matched. Audit
+  is a weak state in the table above, but a value that was off blocked
+  nothing, so a move from off to audit is not a weakening; from block, warn
+  or an unknown mode it is. One creation counts too: an empty old side and
+  a new side setting an ASR rule or `EnableNetworkProtection`, on the
+  table's path below Defender's own root, to 2 (audit). The same creation
+  below the policy root stays a weakening, since a new policy value
+  overrides a local one that may have been blocking and the event does not
+  say. A strengthening is
   counted in its own kind and listed in the digest (`delivery.md`, "The
   daily digest"), never alerted, and takes no R5 key, so it neither opens
   nor counts in any window, and a weakening before, after or in the same
   report is judged on its own as above. Each transition is a documented
   or observed mode, never the complement of the table above: any other
-  data on either side, a creation, a removal, an exclusion removed or a
+  data on either side, any other creation, a removal, an exclusion removed or a
   list shrunk, and every other table value (`SubmitSamplesConsent`,
   `MpCloudBlockLevel`, the threat actions, the other switches) are judged
   as they were, critical when weakened and a warning otherwise. Events
@@ -1333,7 +1352,9 @@ The exclusion rules and table define weakening.
 | Value (path below the root) | Policy root too | From | To |
 |---|---|---|---|
 | `Windows Defender Exploit Guard\ASR\Rules\<GUID>`, the GUID with or without braces and not all zeros | yes | 0 (off), 2 (audit) or 6 (warn) | 1 (block) |
+| the same | yes | 0 (off) | 2 (audit) |
 | `Windows Defender Exploit Guard\Network Protection\EnableNetworkProtection` | yes | 0 (off) or 2 (audit) | 1 (block) |
+| the same | yes | 0 (off) | 2 (audit) |
 | `Windows Defender Exploit Guard\Controlled Folder Access\EnableControlledFolderAccess` | yes | 0 (off) or 2 (audit) | 1 (block) |
 | `Features\TamperProtection` | no | 0 | 5 (on, as seen on the hosts) |
 | `Real-Time Protection\DisableRealtimeMonitoring` | yes | 1 | 0 |

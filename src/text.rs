@@ -926,7 +926,8 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
         shown_fields(kind, facts.id)
     };
     for name in names {
-        let value = if mark_repeated {
+        // An ASR block's rule is its R5 threat, so it too must be single.
+        let value = if mark_repeated || (kind == Kind::AsrBlock && *name == "ID") {
             match fields.one(name) {
                 Ok(value) => Some(value),
                 Err(DefectReason::Repeated) => {

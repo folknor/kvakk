@@ -78,6 +78,8 @@ enum Kind: u8, inventory KINDS {
     /// The sender reported a continuity failure or unreadable channel.
     CollectionGap = 4,
     /// Defender blocked an action under an attack surface reduction rule.
+    /// Its stored threat is the rule (kvakk#46); blocks stored before keep
+    /// the threat they were stored with, usually none.
     AsrBlock = 5,
     /// Anything else: critical, so a trigger added on the sender side is
     /// never quiet.
@@ -250,9 +252,9 @@ enum Kind: u8, inventory KINDS {
     PackageRuleDeleted = 44,
     /// A Defender 5007 moving a protective setting along one of the
     /// transitions [`crate::settings`] knows to strengthen it, such as an
-    /// ASR rule from audit to block (kvakk#43): counted, never alerted;
-    /// the digest lists each setting. Such warnings stored before keep
-    /// their decision.
+    /// ASR rule from audit to block (kvakk#43) or from off to audit
+    /// (kvakk#45): counted, never alerted; the digest lists each setting.
+    /// Such alerts stored before keep their decision.
     DefenderStrengthened = 45,
 }
 }
@@ -584,7 +586,8 @@ pub(crate) fn fixed_event(channel: &str, provider: &str, id: u64) -> Option<(Kin
 /// empty as absent. Decided here, stored with the event, and used as is by
 /// dedup ([`crate::dedup`]). A 4624's is [`crate::logins`]'; Sysmon events,
 /// file-activity reports and SQL Server stops take [`crate::sysmon`]'s; a
-/// failed stop check has none;
+/// failed stop check has none; an ASR block's is its rule
+/// ([`settings::asr_threat`]);
 /// security settings changes [`crate::settings`]', a 5007's decided in
 /// [`classify`].
 fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
@@ -606,6 +609,7 @@ fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
         // One bucket per host: a failing stop check pages once, whatever
         // service or record it was reading.
         Kind::SqlStopCheckFailed => return None,
+        Kind::AsrBlock => return Some(settings::asr_threat(fields)),
         Kind::TamperBlocked => return Some(settings::tamper_threat(fields)),
         Kind::AuditPolicyChanged | Kind::AuditPolicyAdded => {
             return Some(settings::audit_threat(fields));

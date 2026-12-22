@@ -76,7 +76,8 @@ receiver: missing heartbeats, which alert.
     host are counted in the digest.
   - Security settings: Defender 5007 is critical when it adds an exclusion
     or weakens a setting, or when the change cannot be read. Other changes
-    warn, with routine Defender housekeeping counted in the digest and a
+    warn, with known strengthenings and routine Defender housekeeping
+    counted in the digest and a
     Defender platform update named there by version. Defender
     5013 and Security 4719 are critical, except a 4719 that only adds
     auditing, which the digest lists. Windows Firewall profile and rule

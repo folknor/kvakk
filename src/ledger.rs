@@ -2679,6 +2679,72 @@ mod tests {
     }
 
     #[test]
+    fn each_asr_rules_first_block_notifies_and_its_repeats_are_counted() {
+        const LSASS: &str = "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2";
+        const OFFICE: &str = "75668c1f-73b5-4cf0-bb93-3ecf5cb7cc84";
+        let d = dir("ledger-asr-rules");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        let ids = |ids: &[&str]| {
+            let pairs: Vec<_> = ids.iter().map(|id| ["ID", *id]).collect();
+            serde_json::json!(pairs).to_string()
+        };
+        // Each block, and whether it notifies.
+        let blocks = [
+            (ids(&[LSASS]), true),
+            (ids(&[&LSASS.to_ascii_uppercase()]), false),
+            (ids(&[OFFICE]), true),
+            (ids(&[OFFICE]), false),
+            (ids(&[]), true),
+            (ids(&["junk"]), true),
+            (ids(&["other junk"]), false),
+            (ids(&[LSASS, OFFICE]), true),
+        ];
+        for (i, (fields, _)) in blocks.iter().enumerate() {
+            let at = noon() + Ticks::try_from(i).expect("i") * TICKS_PER_MINUTE;
+            clock.store(at, Ordering::Relaxed);
+            let body = format!(
+                r#"{{"id":"a{i}","host":"qa","sent":"2026-12-14T12:00:05Z","sender":"s","events":[{{"channel":"{}","provider":"{}","id":1121,"record":{i},"time":"2026-12-14T12:00:03Z","level":3,"fields":{fields}}}]}}"#,
+                crate::contract::channels::DEFENDER_CHANNEL,
+                crate::contract::channels::DEFENDER_PROVIDER
+            );
+            assert!(matches!(
+                send(&mut w, Endpoint::Events, &body),
+                Answer::Stored { .. }
+            ));
+        }
+        drop(w);
+        let stored = frames(&d);
+        let alerts: Vec<Vec<String>> = stored
+            .iter()
+            .filter(|f| matches!(f.record, Record::Post(_)))
+            .map(|f| crate::text::alerts(f).into_iter().map(|a| a.text).collect())
+            .collect();
+        let notified: Vec<bool> = alerts.iter().map(|a| !a.is_empty()).collect();
+        let expected: Vec<bool> = blocks.iter().map(|(_, n)| *n).collect();
+        assert_eq!(notified, expected, "{alerts:?}");
+        assert!(alerts[0][0].contains(LSASS), "{alerts:?}");
+        assert!(alerts[7][0].contains("ID repeated"), "{alerts:?}");
+        assert!(!alerts[7][0].contains(LSASS), "{alerts:?}");
+
+        // Past the window, each rule is summarised under its own name.
+        clock.store(noon() + 2 * crate::time::TICKS_PER_HOUR, Ordering::Relaxed);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.settle();
+        drop(w);
+        let summaries: Vec<String> = frames(&d)
+            .iter()
+            .filter(|f| matches!(f.record, Record::Summaries(_)))
+            .flat_map(crate::text::alerts)
+            .map(|a| a.text)
+            .collect();
+        assert_eq!(summaries.len(), 3, "{summaries:?}");
+        for name in [LSASS, OFFICE, "defect: ID invalid"] {
+            assert!(summaries.iter().any(|s| s.contains(name)), "{summaries:?}");
+        }
+    }
+
+    #[test]
     fn a_reused_id_stores_each_distinct_body_once() {
         let (mut w, d) = writer("ledger-reuse");
         let (a, b) = (ev("x", &[1]), ev("x", &[2]));

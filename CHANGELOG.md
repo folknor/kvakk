@@ -192,6 +192,17 @@ All notable changes to kvakk are recorded here. The format follows
   `DisableRealtimeMonitoring` 1 to 0, on exact paths, the same value on
   both sides. Every other change keeps its decision, a weakening stays
   critical. Receiver only. New stored kind 45 and digest record tag 27.
+- An ASR rule or network protection moving from off to audit, or set to
+  audit below Defender's own root where it was not set (kvakk#45), is
+  counted and listed the same way instead of paging critical as weakened.
+  From block to audit or off still pages critical, and so does a new value
+  at audit below the policy root, which may override a local block.
+  Receiver only.
+- Blocks by different ASR rules (Defender 1121) no longer share one R5
+  window (kvakk#46): the threat is the rule's GUID, so each rule's first
+  block notifies and a summary names its rule. An `ID` missing, repeated
+  or invalid has one window per defect. Windows open at the upgrade end on
+  their own, so a rule may notify once more beside one. Receiver only.
 - A state rule that stays the same pages once, when it begins (kvakk#28):
   until a current heartbeat shows it cleared, its repeats, and those from
   heartbeats that did not become current, are neither paged nor

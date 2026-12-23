@@ -40,6 +40,8 @@ pub(crate) const DIR: &str = "data";
 pub(crate) enum DataFile {
     Lock,
     Store,
+    /// The claims' journal ([`crate::claims`]).
+    Claims,
     WatcherState,
     WatcherTemp,
 }
@@ -49,6 +51,7 @@ impl DataFile {
         match self {
             Self::Lock => "kvakk.lock",
             Self::Store => "store",
+            Self::Claims => "claims",
             Self::WatcherState => "watcher.json",
             Self::WatcherTemp => "watcher.json.tmp",
         }

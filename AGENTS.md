@@ -46,6 +46,7 @@ src/
   send.rs                                            # kvakk note: an agent posts a note from its machine
   identity.rs                                        # tailnet node classes, bindings and names
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
+  claims.rs, claims/                                 # which agent has which alert: a journal and thread of its own
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
   unlocks.rs                                         # which session reconnects a known logon quiets
   asr.rs                                             # attack surface reduction blocks and known LSASS accesses
@@ -125,9 +126,19 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
   the tailnet node an `[[agent]]` pins by stable ID, and only on `POST
   note`. It is stored before it is published, and one that does not
   conform is refused unstored.
+- A pinned agent may post notes and nothing else, unless its pin says
+  `claims = true`: it may then also list, claim and resolve open alerts.
+- Claims never touch an alert. They read the store's synced frames and have
+  a journal, a thread and limits of their own; nothing that decides, stores
+  or publishes an alert reads a claim or waits for one, and no error or
+  panic of theirs stops kvakk. At most one claim holds a kvakk, decided and synced
+  by that one thread.
+- The messages a stored frame makes (ids, order, which alerts each holds)
+  never change: claims name them. A new grouping is for later frames only.
 - Every accepted post is stored append-only before anything acts on it.
 - The only other API reachable from outside is the ntfy subscription the
-  owner's phone reads, behind its own read-only token.
+  owner's phone reads, behind its own read-only token. Claims are on the
+  tailnet listener only.
 
 ## Rules
 

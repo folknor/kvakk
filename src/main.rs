@@ -29,6 +29,7 @@ compile_error!("kvakk runs only on Linux");
 
 mod asr;
 mod auth;
+mod claims;
 mod config;
 mod content;
 mod contract;
@@ -348,6 +349,39 @@ fn writer_nodes(writer: ledger::Writer, config: &config::Config) -> ledger::Writ
         .with_agents(config.agents().iter().map(|a| a.node.clone()).collect())
 }
 
+/// Starts the claims ([`claims`]) if an agent may use them. What they need
+/// of the store is taken before its writer decides anything new. A failure
+/// is theirs alone.
+fn start_claims(setup: claims::Setup) -> Option<claims::Handle> {
+    claims::spawn(setup)
+        .inspect_err(|e| log::error!("claims", "{e}; no claims until restart"))
+        .ok()
+}
+
+/// Whether the config lets any agent use the claims.
+fn claiming(config: &config::Config) -> bool {
+    config.agents().iter().any(|a| a.claims)
+}
+
+/// What the claims start with, if the config lets an agent use them.
+fn claims_setup(
+    root: &data::Root,
+    config: &config::Config,
+    journal: &journal::Journal,
+) -> Option<claims::Setup> {
+    claiming(config).then(|| claims::Setup {
+        journal: root.file(data::DataFile::Claims),
+        store: root.file(data::DataFile::Store),
+        synced: journal.synced(),
+        from: journal.next_seq(),
+        names: config
+            .hosts()
+            .iter()
+            .map(|h| (h.key().as_str().to_owned(), h.name().to_owned()))
+            .collect(),
+    })
+}
+
 /// Starts the receiver and serves until told to stop.
 fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
     let (flag, port) = receiver_settings()?;
@@ -385,8 +419,8 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
         outbox: Arc::clone(&outbox),
         unauthorized: Arc::clone(&unauthorized),
     };
+    let mut claims_setup = claims_setup(root, config, &journal);
     let writer = ledger::Writer::new(journal, index, links, hosts, retained);
-    let writer = writer_nodes(writer, config);
     let (gone_tx, gone) = tokio::sync::oneshot::channel::<()>();
     let mut gone_tx = Some(gone_tx);
     let mut spawned = false;
@@ -396,7 +430,7 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
             return Ok(true);
         }
         let gone_tx = gone_tx.take();
-        spawn_store(writer, rx, gone_tx)?;
+        spawn_store(writer_nodes(writer, config), rx, gone_tx)?;
         spawned = true;
         // The watched hosts are stored only once kvakk is sure to serve, and
         // before it does, so no post is decided against the old set. Once
@@ -406,6 +440,9 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
             return Ok(true);
         }
         tokio::spawn(publish::log(Arc::clone(&outbox)));
+        // After the start above, which stores the identity they read. Held
+        // while serving: the thread ends with its last handle.
+        let _claims = claims_setup.take().and_then(start_claims);
         let (tailnet, tailnet_listener) = tailnet_parts(config).unzip();
         let ingest = Arc::new(ingest::Ingest::new(
             auth::Auth::new(config),
@@ -434,10 +471,10 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
     let stopped = stop_writer(runtime, &tx, gone);
     let clean = match serving {
         Ok(clean) => clean,
-        Err(error) if stopped => return Err(error),
+        Err(error) if stopped && !claiming(config) => return Err(error),
         Err(error) => {
             // `_lock` is still held: returning would release it while the
-            // writer may yet append.
+            // writer, or the claims' own, may yet append.
             log::error!("kvakk", "{error}");
             std::process::exit(1)
         }

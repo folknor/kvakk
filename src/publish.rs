@@ -130,9 +130,9 @@ fn capped_with(mut line: String, suffix: &str) -> String {
 /// (severity, text), compared whole before any cut, at its first
 /// appearance with how many alerts share it. Only within one message, so
 /// which alerts share a message, and its id, never depend on the wording.
-fn merged(chunk: &[text::Alert]) -> Vec<(&text::Alert, usize)> {
+fn merged<'a>(chunk: &[&'a text::Alert]) -> Vec<(&'a text::Alert, usize)> {
     let mut out: Vec<(&text::Alert, usize)> = Vec::new();
-    for a in chunk {
+    for &a in chunk {
         match out
             .iter_mut()
             .find(|(b, _)| b.severity == a.severity && b.text == a.text)
@@ -561,10 +561,79 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
     if let Record::Note(n) = &frame.record {
         return vec![note_draft(frame, n)];
     }
-    let mut groups: Vec<(String, Vec<text::Alert>)> = Vec::new();
+    let alerts = text::alerts(frame);
+    layout(alerts.iter().map(|a| (&a.subject, a.alone, a.event)))
+        .into_iter()
+        .map(|slot| {
+            let chunk: Vec<&text::Alert> = slot.members.iter().map(|&i| &alerts[i]).collect();
+            let who = text::who(&chunk[0].subject, name);
+            if slot.alone {
+                let a = chunk[0];
+                return draft(
+                    slot.subject,
+                    slot.chunk,
+                    text::logon_title(&who),
+                    capped(a.text.clone()),
+                    Presentation::alert(a.severity, a.summary),
+                );
+            }
+            let worst = worst(chunk.iter().map(|a| a.severity));
+            let priority = chunk
+                .iter()
+                .map(|a| Presentation::priority(a.severity, a.summary))
+                .max()
+                .unwrap_or(3);
+            // The title and the ntfy priority already say the severity; a
+            // line repeats it only where the message mixes severities.
+            let mixed = chunk.iter().any(|a| a.severity != worst);
+            let lines: Vec<String> = merged(&chunk)
+                .into_iter()
+                .map(|(a, n)| {
+                    let text = if mixed { a.line() } else { a.text.clone() };
+                    capped_with(text, &text::repeated(n))
+                })
+                .collect();
+            draft(
+                slot.subject,
+                slot.chunk,
+                text::part(&text::group_title(&who, worst), slot.chunk, slot.chunks),
+                lines.join("\n"),
+                Presentation::Alert {
+                    severity: worst,
+                    priority,
+                },
+            )
+        })
+        .collect()
+}
+
+fn worst(severities: impl Iterator<Item = Severity>) -> Severity {
+    severities.min().unwrap_or(Severity::Info)
+}
+
+/// One publication of an alerting frame before it is worded: its id's
+/// subject and chunk, and which of the frame's alerts it holds.
+struct Slot {
+    subject: String,
+    chunk: usize,
+    /// How many chunks its subject has.
+    chunks: usize,
+    alone: bool,
+    /// Positions among the frame's alerts, in order; never empty.
+    members: Vec<usize>,
+}
+
+/// Which publications a frame's alerts make, from each alert's subject,
+/// whether it stands alone, and its event: the one place that groups them,
+/// for the phone and for the claims ([`claimable`]). Its result for a frame
+/// already stored is a storage contract (`reference/delivery.md`,
+/// "Messages"): ids, order and membership. A change of grouping applies to
+/// later frames only and keeps this one for the rest.
+fn layout<'a>(alerts: impl Iterator<Item = (&'a Principal, bool, Option<u32>)>) -> Vec<Slot> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut out = Vec::new();
-    for a in text::alerts(frame) {
-        let key = match &a.subject {
+    for (i, (subject, alone, event)) in alerts.enumerate() {
+        let key = match subject {
             Principal::Host(h) => format!("host {h}"),
             Principal::Ntfy => "ntfy".to_owned(),
             Principal::Node(id) => format!("node {id}"),
@@ -574,64 +643,64 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
         // A logon is a message of its own (the owner's ruling: every logon
         // notifies), under a subject no group or digest can take, so its id
         // is stable however the frame's other alerts group.
-        if a.alone {
-            let who = text::who(&a.subject, name);
-            let at = a.event.unwrap_or(u32::MAX);
-            out.push(draft(
-                format!("logon {key} {at}"),
-                0,
-                text::logon_title(&who),
-                capped(a.text.clone()),
-                Presentation::alert(a.severity, a.summary),
-            ));
+        if alone {
+            let at = event.unwrap_or(u32::MAX);
+            out.push(Slot {
+                subject: format!("logon {key} {at}"),
+                chunk: 0,
+                chunks: 1,
+                alone,
+                members: vec![i],
+            });
             continue;
         }
         match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, v)) => v.push(a),
-            None => groups.push((key, vec![a])),
+            Some((_, v)) => v.push(i),
+            None => groups.push((key, vec![i])),
         }
     }
-    for (key, alerts) in groups {
-        let who = text::who(&alerts[0].subject, name);
-        let chunks = alerts.chunks(PER).count();
-        for (i, chunk) in alerts.chunks(PER).enumerate() {
-            let worst = chunk
-                .iter()
-                .map(|a| a.severity)
-                .min()
-                .unwrap_or(Severity::Info);
-            let priority = chunk
-                .iter()
-                .map(|a| Presentation::priority(a.severity, a.summary))
-                .max()
-                .unwrap_or(3);
-            // The title and the ntfy priority already say the severity; a
-            // line repeats it only where the message mixes severities.
-            let mixed = chunk.iter().any(|a| a.severity != worst);
-            let lines: Vec<String> = merged(chunk)
-                .into_iter()
-                .map(|(a, n)| {
-                    let text = if mixed { a.line() } else { a.text.clone() };
-                    capped_with(text, &text::repeated(n))
-                })
-                .collect();
-            out.push(draft(
-                key.clone(),
-                i,
-                text::part(&text::group_title(&who, worst), i, chunks),
-                lines.join("\n"),
-                Presentation::Alert {
-                    severity: worst,
-                    priority,
-                },
-            ));
+    for (key, members) in groups {
+        let chunks = members.chunks(PER).count();
+        for (chunk, members) in members.chunks(PER).enumerate() {
+            out.push(Slot {
+                subject: key.clone(),
+                chunk,
+                chunks,
+                alone: false,
+                members: members.to_vec(),
+            });
         }
     }
     out
 }
 
+/// The publications of `frame` an agent may claim ([`crate::claims`]), each
+/// with its position among all of the frame's ([`drafts`]) and its id: every
+/// alert message but one that is good news alone. Never a digest or a note.
+/// Words nothing, so it costs what the stored decisions cost to read.
+pub(crate) fn claimable(frame: &Frame, identity: &[u8; 16]) -> Vec<(usize, String)> {
+    // A digest and a note show nothing here: they are no alerts.
+    let alerts = crate::rules::shown(frame);
+    layout(alerts.iter().map(|o| (&o.subject, o.alone, o.event)))
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| worst(s.members.iter().map(|&i| alerts[i].severity)) != Severity::Info)
+        .map(|(at, s)| (at, publication_id(identity, frame.seq, &s.subject, s.chunk)))
+        .collect()
+}
+
+/// The post events each publication of `frame` is about, in order.
+#[cfg(test)]
+pub(crate) fn events(frame: &Frame) -> Vec<Vec<Option<u32>>> {
+    let alerts = crate::rules::shown(frame);
+    layout(alerts.iter().map(|o| (&o.subject, o.alone, o.event)))
+        .into_iter()
+        .map(|s| s.members.iter().map(|&i| alerts[i].event).collect())
+        .collect()
+}
+
 /// A publication id's length in base62 characters.
-const ID_LEN: usize = 12;
+pub(crate) const ID_LEN: usize = 12;
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -1495,7 +1564,7 @@ mod tests {
             alert(Severity::Warning, "rule b"),
             alert(Severity::Warning, "rule a"),
         ];
-        let m: Vec<(&str, Severity, usize)> = merged(&chunk)
+        let m: Vec<(&str, Severity, usize)> = merged(&chunk.iter().collect::<Vec<_>>())
             .into_iter()
             .map(|(a, n)| (a.text.as_str(), a.severity, n))
             .collect();
@@ -1517,7 +1586,39 @@ mod tests {
         // Lines that differ only past the cut are not merged.
         let x = alert(Severity::Warning, &format!("{}x", "a".repeat(LINE_MAX)));
         let y = alert(Severity::Warning, &format!("{}y", "a".repeat(LINE_MAX)));
-        assert_eq!(merged(&[x, y]).len(), 2);
+        assert_eq!(merged(&[&x, &y]).len(), 2);
+    }
+
+    /// A storage contract, not a preference: claims name publications of
+    /// frames stored long ago, and the phone knows them by these ids. If
+    /// this fails, a new grouping must leave stored frames their old one.
+    #[test]
+    fn the_layout_of_stored_frames_is_fixed() {
+        let (qa, dc) = (
+            Principal::Host("qa".to_owned()),
+            Principal::Host("dc".to_owned()),
+        );
+        let mut alerts = vec![(&qa, false, None), (&dc, true, Some(3)), (&dc, false, None)];
+        alerts.extend((0..8).map(|i| (&qa, false, Some(i))));
+        alerts.push((&qa, true, None));
+        let slots: Vec<(String, usize, usize, Vec<usize>)> = layout(alerts.into_iter())
+            .into_iter()
+            .map(|s| (s.subject, s.chunk, s.chunks, s.members))
+            .collect();
+        let slot = |subject: &str, chunk, chunks, members: &[usize]| {
+            (subject.to_owned(), chunk, chunks, members.to_vec())
+        };
+        assert_eq!(
+            slots,
+            [
+                slot("logon host dc 3", 0, 1, &[1]),
+                slot("logon host qa 4294967295", 0, 1, &[11]),
+                slot("host qa", 0, 2, &[0, 3, 4, 5, 6, 7, 8, 9]),
+                slot("host qa", 1, 2, &[10]),
+                slot("host dc", 0, 1, &[2]),
+            ]
+        );
+        assert_eq!(publication_id(&[1; 16], 7, "host qa", 1), "cDW7KRTryIis");
     }
 
     #[test]

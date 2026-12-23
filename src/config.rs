@@ -149,6 +149,9 @@ struct RawAgent {
     /// The stable ID of the tailnet node it posts from: its only
     /// credential.
     node: String,
+    /// Whether it may read the open alerts, claim and resolve them.
+    #[serde(default)]
+    claims: bool,
 }
 
 #[derive(Deserialize)]
@@ -363,6 +366,8 @@ pub(crate) struct Agent {
     pub(crate) key: String,
     /// The stable ID of its tailnet node.
     pub(crate) node: String,
+    /// Whether it may use the claims ([`crate::claims`]).
+    pub(crate) claims: bool,
 }
 
 /// The validated receiver configuration.
@@ -427,6 +432,7 @@ impl RawAgent {
             key: self.name.to_ascii_lowercase(),
             name: self.name,
             node: self.node,
+            claims: self.claims,
         })
     }
 }
@@ -1099,13 +1105,16 @@ mod tests {
         let c = with(
             TAILNET,
             "[[agent]]\nname = \"Ops\"\nnode = \"nAg1\"\n\
-             [[agent]]\nname = \"qa\"\nnode = \"nOld\"\n",
+             [[agent]]\nname = \"qa\"\nnode = \"nOld\"\nclaims = true\n",
         )
         .expect("valid");
         assert_eq!(c.agents().len(), 2);
         assert_eq!(c.agents()[0].name, "Ops");
         assert_eq!(c.agents()[0].key, "ops");
         assert_eq!(c.agents()[0].node, "nAg1");
+        // Reading and resolving alerts is granted on its own.
+        assert!(!c.agents()[0].claims);
+        assert!(c.agents()[1].claims);
         assert!(with(TAILNET, "").expect("none").agents().is_empty());
         let e = Config::parse(&format!(
             "[[host]]\nname = \"qa\"\ntoken = \"{T1}\"\n\

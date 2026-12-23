@@ -5012,6 +5012,7 @@ mod tests {
             name: "Ops".to_owned(),
             key: "ops".to_owned(),
             node: "nAg1".to_owned(),
+            claims: false,
         }
     }
 
@@ -5025,6 +5026,145 @@ mod tests {
         let note =
             crate::note::read(&parse_object(body.as_bytes()).expect("object")).expect("note");
         w.note(&ops(), body.as_bytes().to_vec(), note)
+    }
+
+    /// The owner's rule for the claims: they change nothing about an alert.
+    /// The same posts make the same store, byte for byte, and the same
+    /// messages, with an agent claiming and resolving between them; and
+    /// what the agent sees as open is what the phone got, good news aside.
+    #[test]
+    fn claims_change_no_alert_and_list_what_the_phone_got() {
+        let (store, mut phone, _) = run_with_claims("ledger-unclaimed", false);
+        let (claimed_store, claimed_phone, mut listed) = run_with_claims("ledger-claimed", true);
+        assert!(store == claimed_store, "claims changed the alert store");
+        assert_eq!(phone, claimed_phone);
+        assert!(phone.len() >= 7, "{phone:?}");
+        let again = phone.iter().filter(|l| l.contains("once: critical"));
+        assert_eq!(again.filter(|l| l.contains("\"priority\":5")).count(), 1);
+        phone.sort();
+        listed.sort();
+        assert_eq!(listed, phone);
+    }
+
+    /// The store, the phone's lines and what an agent saw open, of one run.
+    fn run_with_claims(name: &str, claiming: bool) -> (Vec<u8>, Vec<String>, Vec<String>) {
+        let d = dir(name);
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let mut index = Index::default();
+        let journal = Journal::open(&store, |f| index.apply(&f)).expect("open");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let read = Arc::clone(&clock);
+        let hosts = HashMap::from([(
+            "qa".to_owned(),
+            HostView {
+                name: "QA".to_owned(),
+                defender: Defender::Absent,
+                class: Class::Server,
+                node: None,
+            },
+        )]);
+        let mut w = Writer::with_clock(
+            journal,
+            index,
+            links(),
+            hosts,
+            Replayed::default(),
+            Box::new(move || read.load(Ordering::Relaxed)),
+        );
+        let from = w.journal.next_seq();
+        w.start(|| Ok([1; 16])).expect("start");
+        let claims = claiming.then(|| {
+            crate::claims::spawn(crate::claims::Setup {
+                journal: crate::data::in_dir(&d, crate::data::DataFile::Claims),
+                store: store.clone(),
+                synced: w.journal.synced(),
+                from,
+                names: HashMap::from([("qa".to_owned(), "QA".to_owned())]),
+            })
+            .expect("claims")
+        });
+        let mut listed = Vec::new();
+        // Minutes from noon. At 61 nothing is posted and only the agent
+        // acts: a frame in the store then would drop the dedup window that
+        // has counted nothing since noon, and the clock set back to 30
+        // would find it gone and alert again. At 200 silences and summaries are
+        // due.
+        for (n, minute) in (1u8..).zip([0, 1, 61, 30, 31, 200, 201]) {
+            clock.store(noon() + minute * TICKS_PER_MINUTE, Ordering::Relaxed);
+            if minute != 61 {
+                alert_a_little(&mut w, n, minute);
+            }
+            // What minute 1 leaves open is what is resolved at 61.
+            if let Some(claims) = &claims
+                && minute != 1
+            {
+                let resolved = resolve_all(claims, n);
+                assert!(minute != 61 || !resolved.is_empty(), "nothing at 61");
+                listed.extend(resolved);
+            }
+        }
+        let phone: Vec<String> = w
+            .outbox
+            .poll(&publish::Since::All)
+            .iter()
+            .filter(|e| e.p.presentation.ntfy().1 != "white_check_mark")
+            .map(|e| e.p.line())
+            .collect();
+        assert!(w.health.problems().is_empty());
+        (std::fs::read(store).expect("store"), phone, listed)
+    }
+
+    /// Events that fold, a heartbeat whose queue warns and clears, and one
+    /// and the same refusal; and one that comes at noon and again at 30.
+    fn alert_a_little(w: &mut Writer, n: u8, minute: i64) {
+        send(w, Endpoint::Events, &ev(&format!("e{n}"), &[u32::from(n)]));
+        let sent = crate::time::rfc3339((w.clock)());
+        let queue = u32::from(n % 3) * 2;
+        send(w, Endpoint::Heartbeat, &hb(&format!("h{n}"), &sent, queue));
+        let at = w.settle().expect("settle");
+        let refused = Record::PathRefused(Principal::Host("qa".to_owned()), None);
+        let Ok(frame) = w.commit(refused, at, &[]) else {
+            panic!("not stored");
+        };
+        w.publish(&frame);
+        if minute == 0 || minute == 30 {
+            let refused = Record::PathRefused(Principal::Host("once".to_owned()), None);
+            let Ok(frame) = w.commit(refused, at, &[]) else {
+                panic!("not stored");
+            };
+            w.publish(&frame);
+        }
+    }
+
+    /// Claims and resolves every open kvakk; returns their messages.
+    fn resolve_all(claims: &crate::claims::Handle, n: u8) -> Vec<String> {
+        use crate::claims::{Actor, Answer, ClaimId, Kvakks, Listing, Message, Request, Verdict};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let Listing::Page(p) = rt.block_on(claims.list(None)) else {
+            panic!("no page");
+        };
+        let Some(kvakks) = Kvakks::new(p.rows.iter().map(|r| r.kvakk).collect()) else {
+            return Vec::new();
+        };
+        let who = || Actor::new("nAg1", "Ops").expect("agent");
+        let claim = ClaimId::parse(&format!("{n:032x}")).expect("id");
+        let request = Request::Claim {
+            claim,
+            by: None,
+            kvakks: kvakks.clone(),
+        };
+        let answer = rt.block_on(claims.ask(who(), request));
+        assert!(matches!(answer, Answer::Holds(_)), "{answer:?}");
+        let request = Request::Resolve {
+            claim,
+            kvakks,
+            verdict: Verdict::Harmless,
+            message: Message::new("a test").expect("message"),
+        };
+        assert_eq!(rt.block_on(claims.ask(who(), request)), Answer::Done);
+        p.rows.iter().map(|r| r.publication.line()).collect()
     }
 
     #[test]

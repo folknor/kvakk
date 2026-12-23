@@ -169,10 +169,19 @@ pub(crate) enum At {
 impl ReplayError {
     /// `at` is none for a failure of the frame as a whole.
     pub(crate) fn for_frame(frame: &Frame, at: Option<At>, reason: &'static str) -> Self {
+        Self::of(frame, at, reason)
+    }
+
+    /// [`Self::for_frame`] for any journal's payload.
+    pub(crate) fn of(
+        frame: &impl crate::journal::Stored,
+        at: Option<At>,
+        reason: &'static str,
+    ) -> Self {
         Self {
-            seq: frame.seq,
-            arrival: frame.arrival,
-            record_kind: frame.record.kind(),
+            seq: frame.seq(),
+            arrival: frame.arrival(),
+            record_kind: frame.kind(),
             at,
             reason,
         }

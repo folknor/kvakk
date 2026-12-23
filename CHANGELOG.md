@@ -32,6 +32,14 @@ All notable changes to kvakk are recorded here. The format follows
   tag 29; an older kvakk cannot read a store holding either. It refuses the
   config table too: to go back to one while the store holds neither,
   remove the table first. No sender change.
+- `claims = true` in an `[[agent]]`: kvakk keeps a ledger of open alerts
+  that such an agent will be able to claim and resolve, so two agents do
+  not take on the same one (kvakk#57). This version begins the ledger and holds
+  its rules; the requests and commands ("Claims" in `reference/protocol.md`)
+  are not served yet. It is stored apart, in `data/claims`, and the store
+  gets nothing new, so an older kvakk reads the store as before and ignores
+  that file. It refuses the config key: remove it before going back to one.
+  No sender change.
 
 ### Changed
 

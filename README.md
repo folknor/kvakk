@@ -246,6 +246,7 @@ defender = false
 # [[agent]]
 # name = "ops"
 # node = "<the agent node's stable ID>"
+# claims = true   # may also read, claim and resolve open alerts; default false
 
 [ntfy]
 token = "<the phone's read-only token>"
@@ -353,7 +354,8 @@ PORT=8080 kvakk
   class, watch state and last fresh heartbeat. Run it the same way
   (`reference/delivery.md`, "Watched hosts").
 
-An agent pin allows only `POST /v1/note`. From that node, run
+An agent pin allows only `POST /v1/note`, unless it says `claims = true`
+([Claims](reference/protocol.md#claims)). From that node, run
 `kvakk note --to http://HOST:PORT "Investigation started"` using the
 receiver's tailnet address. Check `kvakk --hosts` before adding a pin.
 A node already reporting as a host cannot also be an agent. See

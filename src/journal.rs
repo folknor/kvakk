@@ -22,16 +22,25 @@
 //! the offset, rather than guess what to cut. Power loss is not claimed: a
 //! damaged tail it leaves either refuses the start or, if it looks like a
 //! partial frame, is cut like one.
+//!
+//! The framing, the append and the recovery are [`Framed`]'s, whatever the
+//! payload: the store holds [`Frame`]s ([`Journal`]), and the claims'
+//! journal ([`crate::claims`]) its own.
 
 use std::{
     fmt,
     fs::{File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom},
+    marker::PhantomData,
     os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use crate::{dedup::ReplayError, record::Frame};
+use crate::{dedup::ReplayError, record::Frame, time::Ticks};
 
 const HEADER: usize = 12;
 
@@ -110,22 +119,58 @@ impl fmt::Display for ScanError {
     }
 }
 
-pub(crate) struct Journal {
+/// What a journal's payloads are.
+pub(crate) trait Stored: Sized {
+    fn seq(&self) -> u64;
+    fn arrival(&self) -> Ticks;
+    /// What kind of record it is, for a diagnostic naming it.
+    fn kind(&self) -> &'static str;
+    fn encode(&self, limit: usize) -> Option<Vec<u8>>;
+    fn decode(bytes: &[u8]) -> Option<Self>;
+}
+
+impl Stored for Frame {
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+    fn arrival(&self) -> Ticks {
+        self.arrival
+    }
+    fn kind(&self) -> &'static str {
+        self.record.kind()
+    }
+    fn encode(&self, limit: usize) -> Option<Vec<u8>> {
+        Self::encode(self, limit)
+    }
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
+    }
+}
+
+/// The store's journal.
+pub(crate) type Journal = Framed<Frame>;
+
+/// A journal of `F`s and the one place that appends to it.
+pub(crate) struct Framed<F> {
     file: File,
     len: u64,
     next_seq: u64,
+    /// [`Self::len`] for readers outside this thread: where the synced
+    /// frames end. Never past them, and after a rollback still right.
+    synced: Arc<AtomicU64>,
+    payload: PhantomData<fn(F) -> F>,
     /// A test's injected write failure: the next append acts as if its
     /// write returned this OS error, leaving the file untouched.
     #[cfg(test)]
     pub(crate) refuse_next: Option<i32>,
 }
 
-impl Journal {
+impl<F: Stored> Framed<F> {
     /// Opens or creates the store file at `path`, recovering a torn tail, and
     /// hands every committed frame to `replay` in order.
     pub(crate) fn open(
         path: &Path,
-        mut replay: impl FnMut(Frame) -> Result<(), ReplayError>,
+        mut replay: impl FnMut(F) -> Result<(), ReplayError>,
     ) -> Result<Self, String> {
         let shown = path.display();
         let parent = path
@@ -165,6 +210,8 @@ impl Journal {
             file,
             len: 0,
             next_seq: 1,
+            synced: Arc::default(),
+            payload: PhantomData,
             #[cfg(test)]
             refuse_next: None,
         };
@@ -184,6 +231,7 @@ impl Journal {
             );
         }
         journal.len = end;
+        journal.synced.store(end, Ordering::Release);
         Ok(journal)
     }
 
@@ -191,7 +239,7 @@ impl Journal {
     /// and the file's size.
     fn scan(
         &mut self,
-        replay: &mut impl FnMut(Frame) -> Result<(), ReplayError>,
+        replay: &mut impl FnMut(F) -> Result<(), ReplayError>,
     ) -> Result<(u64, u64), ScanError> {
         let size = size(&self.file)?;
         let (end, next_seq) = scan(&self.file, size, replay)?;
@@ -202,6 +250,12 @@ impl Journal {
     /// The store's length: where the next frame starts.
     pub(crate) const fn end(&self) -> u64 {
         self.len
+    }
+
+    /// Where the synced frames end, for a [`Prefix`] on another thread.
+    /// Its reader never makes an append wait.
+    pub(crate) fn synced(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.synced)
     }
 }
 
@@ -220,10 +274,10 @@ fn size(file: &File) -> Result<u64, ScanError> {
 /// as recovery does; returns where the last whole one ends and the next
 /// sequence number. A short header, or a valid header whose payload runs
 /// past `size`, ends the scan as a tail; anything else wrong is damage.
-fn scan(
+fn scan<F: Stored>(
     file: &File,
     size: u64,
-    replay: &mut impl FnMut(Frame) -> Result<(), ReplayError>,
+    replay: &mut impl FnMut(F) -> Result<(), ReplayError>,
 ) -> Result<(u64, u64), ScanError> {
     let mut file = file;
     file.seek(SeekFrom::Start(0))
@@ -270,16 +324,16 @@ fn scan(
                 reason: "damaged frame",
             });
         }
-        let frame = Frame::decode(&payload).ok_or(ScanError::Damage {
+        let frame = F::decode(&payload).ok_or(ScanError::Damage {
             offset: at,
             reason: "unreadable frame",
         })?;
         // Order is the sequence alone. Arrivals are kvakk's clock as it
         // read at each commit, so a clock step shows in them.
-        if frame.seq != next_seq {
+        if frame.seq() != next_seq {
             return Err(ScanError::Replay {
                 offset: at,
-                source: ReplayError::for_frame(&frame, None, "frame out of order"),
+                source: ReplayError::of(&frame, None, "frame out of order"),
             });
         }
         next_seq += 1;
@@ -316,7 +370,7 @@ impl Snapshot {
         let file = File::open(path).map_err(|e| format!("{shown}: cannot open: {e}"))?;
         for _ in 0..SNAPSHOT_TRIES {
             let before = size(&file).map_err(|e| format!("{shown}: {e}"))?;
-            let scanned = scan(&file, before, &mut |f| {
+            let scanned = scan(&file, before, &mut |f: Frame| {
                 first(&f);
                 Ok(())
             });
@@ -356,7 +410,102 @@ impl Snapshot {
     }
 }
 
-impl Journal {
+/// Reads a store another thread is appending to, forward and only as far as
+/// its synced end ([`Framed::synced`]): every byte below that end is final,
+/// so a partial frame there is damage and never a tail. Positional reads
+/// alone: nothing past the end is ever read, not even into a buffer.
+pub(crate) struct Prefix {
+    file: File,
+    at: u64,
+    next_seq: u64,
+}
+
+/// A whole frame as stored, its checks passed, not yet decoded.
+pub(crate) struct Raw {
+    /// Where it starts, for [`Prefix::read_at`].
+    pub(crate) offset: u64,
+    pub(crate) payload: Vec<u8>,
+}
+
+impl Prefix {
+    /// Opens the store at `path` at its start, under a file description of
+    /// its own.
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("cannot open the store: {e}"))?;
+        Ok(Self {
+            file,
+            at: 0,
+            next_seq: 1,
+        })
+    }
+
+    /// The sequence number of the next frame.
+    pub(crate) const fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    fn header(&self, at: u64, end: u64) -> Result<([u8; HEADER], u32, u32), String> {
+        let damaged = || format!("the store is damaged at offset {at}");
+        let mut header = [0u8; HEADER];
+        if at.saturating_add(HEADER as u64) > end {
+            return Err(damaged());
+        }
+        self.file
+            .read_exact_at(&mut header, at)
+            .map_err(|e| format!("cannot read the store at offset {at}: {e}"))?;
+        let [len, len_crc, crc] = words(header);
+        if crc32fast::hash(&len.to_le_bytes()) != len_crc
+            || len == 0
+            || len > MAX_PAYLOAD
+            || at + HEADER as u64 + u64::from(len) > end
+        {
+            return Err(damaged());
+        }
+        Ok((header, len, crc))
+    }
+
+    /// Steps over the next frame below `end` without reading its payload:
+    /// its header, which holds the payload's length and CRC. None at `end`.
+    pub(crate) fn skip(&mut self, end: u64) -> Result<Option<[u8; HEADER]>, String> {
+        if self.at >= end {
+            return Ok(None);
+        }
+        let (header, len, _) = self.header(self.at, end)?;
+        self.step(len);
+        Ok(Some(header))
+    }
+
+    /// Reads the next frame below `end`; none at `end`.
+    pub(crate) fn next(&mut self, end: u64) -> Result<Option<Raw>, String> {
+        if self.at >= end {
+            return Ok(None);
+        }
+        let raw = self.read_at(self.at, end)?;
+        self.at += (HEADER + raw.payload.len()) as u64;
+        self.next_seq += 1;
+        Ok(Some(raw))
+    }
+
+    fn step(&mut self, len: u32) {
+        self.at += HEADER as u64 + u64::from(len);
+        self.next_seq += 1;
+    }
+
+    /// Reads the frame that starts at `offset`, below `end`.
+    pub(crate) fn read_at(&self, offset: u64, end: u64) -> Result<Raw, String> {
+        let (_, len, crc) = self.header(offset, end)?;
+        let mut payload = vec![0u8; len as usize];
+        self.file
+            .read_exact_at(&mut payload, offset + HEADER as u64)
+            .map_err(|e| format!("cannot read the store at offset {offset}: {e}"))?;
+        if crc32fast::hash(&payload) != crc {
+            return Err(format!("the store is damaged at offset {offset}"));
+        }
+        Ok(Raw { offset, payload })
+    }
+}
+
+impl<F: Stored> Framed<F> {
     /// The next frame's sequence number.
     pub(crate) const fn next_seq(&self) -> u64 {
         self.next_seq
@@ -365,7 +514,7 @@ impl Journal {
     /// Appends `frame` and syncs it. An I/O error can leave the file's
     /// state unknown; a size refusal leaves it untouched, and so does a
     /// space refusal ([`AppendError::Full`]) once it has been rolled back.
-    pub(crate) fn append(&mut self, frame: &Frame) -> Result<(), AppendError> {
+    pub(crate) fn append(&mut self, frame: &F) -> Result<(), AppendError> {
         let payload = frame
             .encode(MAX_PAYLOAD as usize)
             .ok_or(AppendError::TooLarge)?;
@@ -395,7 +544,8 @@ impl Journal {
         }
         self.file.sync_data().map_err(AppendError::Io)?;
         self.len += buf.len() as u64;
-        self.next_seq = frame.seq + 1;
+        self.synced.store(self.len, Ordering::Release);
+        self.next_seq = frame.seq() + 1;
         Ok(())
     }
 
@@ -653,6 +803,37 @@ pub(crate) mod tests {
         bad[HEADER + 3] ^= 1;
         std::fs::write(&path, &bad).expect("write");
         assert!(Snapshot::open(&path, |_| ()).is_err());
+    }
+
+    #[test]
+    fn a_prefix_reads_only_what_is_synced() {
+        let d = dir("prefix");
+        let (mut j, _) = open(&d).expect("open");
+        let synced = j.synced();
+        let end = || synced.load(Ordering::Acquire);
+        assert_eq!(end(), 0);
+        j.append(&frame(1, 10)).expect("append");
+        let mut p = Prefix::open(&store_path(&d)).expect("prefix");
+        let first = p.next(end()).expect("read").expect("a frame");
+        assert_eq!(Frame::decode(&first.payload), Some(frame(1, 10)));
+        assert!(p.next(end()).expect("read").is_none());
+        // An append under way, then refused and rolled back, is never seen.
+        j.file.write_all_at(&[0xab; 100], j.end()).expect("dirty");
+        assert!(p.next(end()).expect("read").is_none());
+        let refused = io::Error::from_raw_os_error(libc::ENOSPC);
+        assert!(matches!(j.roll_back(refused), AppendError::Full(_)));
+        j.append(&frame(2, 11)).expect("append");
+        assert_eq!(p.next_seq(), 2);
+        let second = p.next(end()).expect("read").expect("a frame");
+        assert_eq!(Frame::decode(&second.payload), Some(frame(2, 11)));
+        let again = p.read_at(second.offset, end()).expect("read again");
+        assert_eq!(again.payload, second.payload);
+        // Synced bytes that stop short of a frame are damage, not a tail.
+        assert!(p.read_at(second.offset, end() - 1).is_err());
+        // A reopened journal's end is known before anything is appended.
+        drop(j);
+        let (j, _) = open(&d).expect("reopen");
+        assert_eq!(j.synced().load(Ordering::Acquire), j.end());
     }
 
     #[test]

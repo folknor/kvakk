@@ -96,7 +96,10 @@ under the same id. Within one message, alerts whose lines are identical
 in how many they are (` (2x)`), at the first one's place: Windows can log
 two events for one change whose lines read the same. Only lines within a
 message merge, never across messages or posts, and merging changes no
-message's alerts or id.
+message's alerts or id. The messages a stored record makes, their order,
+their ids and which alerts each holds are therefore fixed for good: claims
+(`protocol.md`, "Claims") name them long after. A change of that grouping
+applies to records stored after it and leaves earlier ones theirs.
 
 A message's title is the host's name and its worst severity
 (`server-01: critical`), or for a logon `server-01: logon`. Each alert is one
@@ -265,6 +268,11 @@ is kept in three places, each with its own readers:
   host names, agent names, `ntfy`, or a refused node's ID or peer's
   address (and, for a logon, the event's place in its post), not alert
   text.
+
+An agent whose pin says `claims = true` can read the messages of the alerts
+that are open, over the tailnet (`protocol.md`, "Claims"). `data/claims`
+holds no alert text, but what agents said of the alerts they resolved.
+`kvakk --history` does not print it.
 
 ## Watched hosts
 

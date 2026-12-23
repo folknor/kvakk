@@ -4,9 +4,10 @@
 //! On the tailnet route no proxy and no `Authorization`: kvakk knows the
 //! node by the TCP peer, which a proxy would replace.
 //!
-//! HTTPS is Windows' own: Schannel, verifying the certificate against the
-//! system store and pinning nothing (contract "Transport"), with the TLS
-//! versions the operating system has. Off Windows the sender is built for
+//! HTTPS is straumr-tls, TLS 1.3 or 1.2. Windows decides on the certificate,
+//! with the system store, and nothing is pinned (contract "Transport"). While
+//! Windows looks up a revocation or a missing certificate no bound of ours
+//! interrupts it; its own do. Off Windows the sender is built for
 //! its tests alone, which post over plain HTTP, and has no TLS.
 
 use std::{io::Read, time::Duration};
@@ -60,7 +61,7 @@ pub(crate) struct Client {
 
 impl Client {
     /// `url` is the base, `.../v1/`; `token` is `None` on the tailnet.
-    pub(crate) fn new(url: &str, token: Option<&str>) -> Self {
+    pub(crate) fn new(url: &str, token: Option<&str>) -> Result<Self> {
         let mut config = AgentConfig::builder()
             .max_redirects(0)
             .http_status_as_error(false)
@@ -69,21 +70,11 @@ impl Client {
         if token.is_none() {
             config = config.proxy(None);
         }
-        #[cfg(windows)]
-        {
-            use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-            config = config.tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            );
-        }
-        Self {
-            agent: config.build().new_agent(),
+        Ok(Self {
+            agent: agent(&config.build())?,
             url: url.to_owned(),
             authorization: token.map(|t| format!("Bearer {t}")),
-        }
+        })
     }
 
     /// Posts `bytes` to `<url><kind>` and judges the answer. `events` is the
@@ -106,7 +97,7 @@ impl Client {
         let mut resp = match req.send(bytes) {
             Ok(r) => r,
             Err(e) => {
-                log!("send {kind} {id}: {e}");
+                log!("send {kind} {id}: {}", causes(&e));
                 return (Outcome::Retry, "no-answer".to_owned());
             }
         };
@@ -125,12 +116,63 @@ impl Client {
             }
             Ok(_) => {}
             Err(e) => {
-                log!("send {kind} {id}: HTTP {status}, answer not read: {e}");
+                log!(
+                    "send {kind} {id}: HTTP {status}, answer not read: {}",
+                    causes(&e)
+                );
                 return (Outcome::Retry, seen);
             }
         }
         (judge(kind, id, status, &body, events), seen)
     }
+}
+
+/// ureq as it comes, but with TLS as the module says. The connectors before it
+/// are ureq's own, so a proxy of the environment serves as before.
+#[cfg(windows)]
+fn agent(config: &AgentConfig) -> Result<Agent> {
+    use straumr_tls::{
+        SystemTrust, TlsConnector,
+        tls::{ClientConfig, ClientPolicy},
+    };
+    use ureq::unversioned::{
+        resolver::DefaultResolver,
+        transport::{ConnectProxyConnector, Connector as _, TcpConnector},
+    };
+    let tls = ClientConfig::builder(ClientPolicy::public())
+        .system_trust(&SystemTrust::new()?)
+        .build()
+        .and_then(|config| TlsConnector::new(&config))
+        .map_err(|e| Error::new(format!("TLS could not be set up: {e}")))?;
+    let chain =
+        ().chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default())
+            .chain(tls);
+    Ok(Agent::with_parts(config.clone(), chain, DefaultResolver::default()))
+}
+
+#[cfg(not(windows))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "setting TLS up on Windows can fail"
+)]
+fn agent(config: &AgentConfig) -> Result<Agent> {
+    Ok(config.new_agent())
+}
+
+/// An error with what is behind it, which the first alone leaves out: that
+/// the connection failed, and that it was refused.
+fn causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        let said = cause.to_string();
+        if !text.ends_with(&said) {
+            text = format!("{text}: {said}");
+        }
+        next = cause.source();
+    }
+    text
 }
 
 /// kvakk's answers are exactly one JSON object with unique member names at
@@ -175,6 +217,58 @@ pub(crate) fn read_token(path: &std::path::Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows vouches for a public server, over the network.
+    #[cfg(windows)]
+    #[test]
+    fn a_public_server_is_trusted() {
+        let client = Client::new("https://github.com/", Some("x")).expect("client");
+        // Without the token: only that there is an answer counts.
+        let answer = client.agent.get("https://github.com/").call();
+        assert!(answer.is_ok(), "{}", causes(&answer.expect_err("error")));
+    }
+
+    /// Nobody vouches for a self-signed one, and it gets no request.
+    #[cfg(windows)]
+    #[test]
+    fn an_unknown_server_is_refused() {
+        use straumr_tls::{
+            TlsStream,
+            tls::{Connection, Identity, ServerConfig, ServerPolicy, SigningKey},
+            x509::{Certificate, Time, Validity},
+        };
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2124, 1, 1, 0, 0, 0),
+        );
+        let (cert, key) = Certificate::loopback_server(&validity, &[]).expect("certificate");
+        let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key));
+        let config = ServerConfig::builder(ServerPolicy::public(), identity.expect("identity"))
+            .build()
+            .expect("server config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            tcp.set_read_timeout(Some(CONNECT_BOUND)).expect("timeout");
+            let Ok(mut tls) = TlsStream::new(tcp, Connection::server(&config)) else {
+                return 0;
+            };
+            tls.read(&mut [0; 64]).unwrap_or(0)
+        });
+        let client = Client::new(&format!("https://127.0.0.1:{port}/v1/"), Some("x"));
+        let (outcome, seen) = client.expect("client").post("heartbeat", "a", b"{}", 0);
+        assert_eq!((outcome, seen.as_str()), (Outcome::Retry, "no-answer"));
+        assert_eq!(server.join().expect("server"), 0, "the post was sent");
+    }
+
+    #[test]
+    fn an_error_is_told_with_its_cause_once() {
+        let client = Client::new("http://127.0.0.1:1/", None).expect("client");
+        let error = client.agent.get("http://127.0.0.1:1/").call();
+        let said = causes(&error.expect_err("nobody listens on port 1"));
+        assert_eq!(said.matches("refused").count(), 1, "{said}");
+    }
 
     #[test]
     fn judges_only_kvakks_answers() {

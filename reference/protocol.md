@@ -23,7 +23,8 @@ Points cited as R1 and so on are the numbered receiver requirements in
   Every path below is relative to it. A later incompatible contract gets a
   new prefix; `/v1/` keeps its meaning.
 - HTTPS only. TLS 1.3 where the client has it, TLS 1.2 accepted (Windows
-  Server 2019 has nothing newer). The certificate is the proxy's, from a
+  Server 2019's own has nothing newer, which the PowerShell sender uses;
+  the compiled one brings TLS 1.3). The certificate is the proxy's, from a
   public CA; clients verify it against the system store and pin nothing.
 - Requests are `POST` with `Content-Type: application/json` and a UTF-8
   JSON body of at most 1 MiB. Clients keep their posts to 512 KiB, so a

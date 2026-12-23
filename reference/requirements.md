@@ -221,8 +221,9 @@ Behaviour:
 - Each post carries host, event channel, ID, record ID, time (UTC), and
   the event's rendered fields, so the receiver can deduplicate and the
   owner can read the alert without logging in.
-- Sends to one fixed URL on the receiver over HTTPS (TLS 1.3 where
-  Schannel has it; Windows Server 2019 has TLS 1.2 only). Bounded timeout.
+- Sends to one fixed URL on the receiver over HTTPS (TLS 1.3 from
+  the compiled sender; from the PowerShell one where Schannel has it, and
+  Windows Server 2019 has TLS 1.2 only). Bounded timeout.
 - On failure, queue to a local folder (ACL SYSTEM and Administrators) and
   resend in order at the next run; never drop. Queue length goes in the
   heartbeat.

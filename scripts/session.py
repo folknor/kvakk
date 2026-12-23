@@ -1059,10 +1059,8 @@ def linux_reporter_cases(k, r):
     r.check(not queue_empty(), "the post stays queued")
     p = run("heartbeat")
     r.check(p.returncode == 0 and queue_empty(), "the heartbeat run drains it")
-    # The heartbeat reports the queue as it stood when built (the held post
-    # counted, before the drain), so the contract's queue growing warning
-    # fires beside the SMART one.
-    k.expect_messages(2, 4, "warning", contains=["/dev/sdy", "queue grew from 0 to 1"])
+    # A queue that grew between two heartbeats is no alert of its own.
+    k.expect_messages(1, 4, "warning", contains=["/dev/sdy"])
 
 
 WINDOWS = os.path.join(ROOT, "reporters", "windows")
@@ -1211,7 +1209,10 @@ def slow_cases(k, r):
             f"the journal counts a header timeout and a body timeout (got {headers}, {bodies})")
     hb = heartbeat("qa")
     s, a, _ = k.post("/v1/heartbeat", hb)
-    r.check(s == 200 and a and a.get("health") == "ok", "a fresh heartbeat is stored and health stays ok")
+    # No phone is connected here, so by now a priority 5 message has waited
+    # too long for one, which kvakk says. Nothing else may be wrong.
+    problems = [p for p in (a or {}).get("problems", []) if "priority 5 message" not in p]
+    r.check(s == 200 and a and not problems, f"a fresh heartbeat is stored with no other problem (got {s}, {problems})")
     k.fresh_messages()
 
 

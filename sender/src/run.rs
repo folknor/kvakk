@@ -85,11 +85,13 @@ impl Run {
                     (h, true, c)
                 }
             };
-            (host, Some(Client::new(&config.url, None)), auto, confirmed)
+            (host, Some(Client::new(&config.url, None)?), auto, confirmed)
         } else {
             let host = config.host.clone().unwrap_or_default();
             let token = crate::http::read_token(&root.file("token"))?;
-            let client = token.map(|t| Client::new(&config.url, Some(&t)));
+            let client = token
+                .map(|t| Client::new(&config.url, Some(&t)))
+                .transpose()?;
             (host, client, false, false)
         };
         Ok(Self {

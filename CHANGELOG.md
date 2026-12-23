@@ -68,6 +68,10 @@ All notable changes to kvakk are recorded here. The format follows
   included; and after refusing a body it has not read, kvakk takes in up to
   a second of the rest, so that the client gets the answer rather than a
   reset. No sender change.
+- kvakk-sender 4.7.0 (compiled) speaks HTTPS with straumr-tls instead of
+  Schannel, so with TLS 1.3 on every Windows (kvakk#39). Windows still
+  decides whether the certificate is trusted, with the same store. A failed
+  post is logged with its cause. What it posts is unchanged.
 - The config table `[[agent]]` is now `[[machine]]`, and so are the words of
   the documentation, config errors, logs and the alert for a path a pinned
   machine may not use: kvakk knows the machine and nothing of who uses it.

@@ -584,13 +584,14 @@ impl Ingest {
                 PeerRefusal::NotNode,
                 None,
             ),
-            tailnet::Lookup::Node {
-                stable_id,
-                name,
-                tags,
-                os,
-                login,
-            } => {
+            tailnet::Lookup::Node(node) => {
+                let tailnet::Node {
+                    stable_id,
+                    name,
+                    tags,
+                    os,
+                    login,
+                } = *node;
                 if authorization {
                     (Principal::Node(stable_id), PeerRefusal::Authorization, name)
                 } else if let Some(machine) = t.machines.get(&stable_id) {

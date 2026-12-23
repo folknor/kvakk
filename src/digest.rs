@@ -449,7 +449,7 @@ impl Recent {
                 }
             }
         }
-        match detail {
+        match &**detail {
             Detail::Heartbeat { fresh, drained, .. } => {
                 if *fresh {
                     h.last_fresh = Some(at);
@@ -968,7 +968,7 @@ mod tests {
                     id: "e".to_owned(),
                     reused: false,
                     findings: Vec::new(),
-                    detail: Detail::Events(verdicts),
+                    detail: Box::new(Detail::Events(verdicts)),
                 },
                 body: b"{}".to_vec(),
                 client: None,
@@ -1047,10 +1047,10 @@ mod tests {
                     reused: false,
                     findings: Vec::new(),
                     // The list's index is the body's: the removal first.
-                    detail: Detail::Events(vec![
+                    detail: Box::new(Detail::Events(vec![
                         fact(1, Kind::AuditPolicyChanged),
                         fact(2, Kind::AuditPolicyAdded),
-                    ]),
+                    ])),
                 },
                 body: body.to_string().into_bytes(),
                 client: None,
@@ -1120,7 +1120,7 @@ mod tests {
                     id: "e".to_owned(),
                     reused: false,
                     findings: Vec::new(),
-                    detail: Detail::Events(vec![
+                    detail: Box::new(Detail::Events(vec![
                         fact(1, Kind::IpBanBlockRule),
                         fact(2, Kind::IpBanBlockRule),
                         fact(3, Kind::DefenderBookkeeping),
@@ -1128,7 +1128,7 @@ mod tests {
                         update(5, "4.18.3.4-0"),
                         update(6, "4.18.3.4-0"),
                         update(7, "4.18.1.2-0"),
-                    ]),
+                    ])),
                 },
                 body: b"{}".to_vec(),
                 client: None,
@@ -1184,13 +1184,13 @@ mod tests {
                     id: "e".to_owned(),
                     reused: false,
                     findings: Vec::new(),
-                    detail: Detail::Events(vec![
+                    detail: Box::new(Detail::Events(vec![
                         staff(1, 4624, "R\\userb"),
                         staff(2, 4778, "R\\userb"),
                         staff(3, 4778, "R\\userb"),
                         staff(4, 4624, "R\\ops"),
                         logon(Kind::KnownLogon, 5, 4778, "R\\adm from 192.0.2.5"),
-                    ]),
+                    ])),
                 },
                 body: b"{}".to_vec(),
                 client: None,
@@ -1249,7 +1249,7 @@ mod tests {
                     id: format!("e{seq}"),
                     reused: false,
                     findings: Vec::new(),
-                    detail: Detail::Events(new.clone()),
+                    detail: Box::new(Detail::Events(new.clone())),
                 },
                 body: body.to_vec(),
                 client: None,

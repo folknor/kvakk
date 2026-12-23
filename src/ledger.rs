@@ -532,16 +532,12 @@ impl Index {
         let Some(q) = &p.client else {
             return Ok(());
         };
-        let findings = match &p.outcome {
-            Outcome::Accepted {
-                detail:
-                    Detail::Heartbeat {
-                        current: true,
-                        findings,
-                        ..
-                    },
+        let findings = match p.outcome.detail() {
+            Some(Detail::Heartbeat {
+                current: true,
+                findings,
                 ..
-            } => findings,
+            }) => findings,
             _ if q.ended.is_empty() && q.opened.is_empty() => return Ok(()),
             _ => return Err("quiet episodes moved by a post that is no current heartbeat"),
         };
@@ -627,7 +623,7 @@ impl Index {
             Outcome::Refused(_) => {}
             Outcome::Accepted { id, detail, .. } => {
                 self.ids.insert((p.host.clone(), p.endpoint, id.clone()));
-                match detail {
+                match &**detail {
                     Detail::Events(verdicts) => {
                         self.fold_events(p, frame.arrival, verdicts);
                     }
@@ -829,6 +825,7 @@ impl Index {
         let outcome = match prepared {
             Prepared::Refused(problems) => Outcome::Refused(problems),
             Prepared::Accepted(a) => {
+                let a = *a;
                 let first = !self.ids.contains(&(host.clone(), endpoint, a.id.clone()));
                 let server = class.unwrap_or(Class::Server) == Class::Server;
                 let detail = self.detail(&host, &a, &body, first, (arrival, defender), server);
@@ -889,7 +886,7 @@ impl Index {
                         id,
                         reused: !first,
                         findings: a.findings,
-                        detail,
+                        detail: Box::new(detail),
                     },
                     body,
                     client,
@@ -3083,14 +3080,14 @@ mod tests {
             Answer::Refused(_)
         ));
         // As if a later parser accepted this envelope.
-        let now_valid = Prepared::Accepted(content::Accepted {
+        let now_valid = Prepared::Accepted(Box::new(content::Accepted {
             id: "x".to_owned(),
             sent: 0,
             findings: Vec::new(),
             events: Vec::new(),
             sample: None,
             read: Vec::new(),
-        });
+        }));
         let again = w.post(
             "qa".to_owned(),
             Endpoint::Heartbeat,
@@ -3103,16 +3100,16 @@ mod tests {
         assert_eq!(frames(&d).len(), 1);
     }
 
+    fn detail_of(f: &Frame) -> Option<&Detail> {
+        let Record::Post(p) = &f.record else {
+            return None;
+        };
+        p.outcome.detail()
+    }
+
     fn fresh(f: &Frame) -> bool {
-        match &f.record {
-            Record::Post(Post {
-                outcome:
-                    Outcome::Accepted {
-                        detail: Detail::Heartbeat { fresh, .. },
-                        ..
-                    },
-                ..
-            }) => *fresh,
+        match detail_of(f) {
+            Some(Detail::Heartbeat { fresh, .. }) => *fresh,
             _ => panic!("heartbeat expected"),
         }
     }
@@ -3142,15 +3139,8 @@ mod tests {
     }
 
     fn state_findings(f: &Frame) -> Vec<StateFinding> {
-        match &f.record {
-            Record::Post(Post {
-                outcome:
-                    Outcome::Accepted {
-                        detail: Detail::Heartbeat { findings, .. },
-                        ..
-                    },
-                ..
-            }) => findings.clone(),
+        match detail_of(f) {
+            Some(Detail::Heartbeat { findings, .. }) => findings.clone(),
             _ => panic!("heartbeat expected"),
         }
     }
@@ -3160,15 +3150,8 @@ mod tests {
     }
 
     fn drained(f: &Frame) -> Option<u64> {
-        match &f.record {
-            Record::Post(Post {
-                outcome:
-                    Outcome::Accepted {
-                        detail: Detail::Heartbeat { drained, .. },
-                        ..
-                    },
-                ..
-            }) => *drained,
+        match detail_of(f) {
+            Some(Detail::Heartbeat { drained, .. }) => *drained,
             _ => panic!("heartbeat expected"),
         }
     }
@@ -3463,18 +3446,15 @@ mod tests {
         assert!(crate::text::alerts(&f[0]).is_empty());
         assert!(f[0].dedup.marks.is_empty());
         let kinds: Vec<Kind> = match &f[0].record {
-            Record::Post(p) => match &p.outcome {
-                Outcome::Accepted {
-                    detail: Detail::Events(v),
-                    ..
-                } => v
+            Record::Post(p) => match p.outcome.detail() {
+                Some(Detail::Events(v)) => v
                     .iter()
                     .filter_map(|v| match v {
                         Verdict::New(e) => Some(e.kind),
                         _ => None,
                     })
                     .collect(),
-                Outcome::Accepted { .. } | Outcome::Refused(_) => Vec::new(),
+                _ => Vec::new(),
             },
             _ => Vec::new(),
         };
@@ -3511,11 +3491,7 @@ mod tests {
         let Record::Post(p) = &f.record else {
             return Vec::new();
         };
-        let Outcome::Accepted {
-            detail: Detail::Events(v),
-            ..
-        } = &p.outcome
-        else {
+        let Some(Detail::Events(v)) = p.outcome.detail() else {
             return Vec::new();
         };
         v.iter()
@@ -3888,11 +3864,7 @@ mod tests {
         let Record::Post(p) = &f[0].record else {
             panic!("post")
         };
-        let Outcome::Accepted {
-            detail: Detail::Events(v),
-            ..
-        } = &p.outcome
-        else {
+        let Some(Detail::Events(v)) = p.outcome.detail() else {
             panic!("events")
         };
         let Verdict::New(first) = &v[0] else {
@@ -4444,15 +4416,8 @@ mod tests {
                 vec!["warning: filesystem /srv is 85% full, past the warning level".to_owned()],
             ]
         );
-        let raised = |x: &Frame| match &x.record {
-            Record::Post(Post {
-                outcome:
-                    Outcome::Accepted {
-                        detail: Detail::Heartbeat { findings, .. },
-                        ..
-                    },
-                ..
-            }) => findings.iter().any(|f| {
+        let raised = |x: &Frame| match detail_of(x) {
+            Some(Detail::Heartbeat { findings, .. }) => findings.iter().any(|f| {
                 *f == StateFinding::FilesystemFill {
                     mount: "/srv".to_owned(),
                     level: crate::storage::Level::Critical,
@@ -4513,15 +4478,7 @@ mod tests {
         let f = frames(&d);
         assert!(!lines(&f[0], "filesystems is not an array").is_empty());
         assert!(lines(&f[0], "% full").is_empty());
-        let Record::Post(Post {
-            outcome:
-                Outcome::Accepted {
-                    detail: Detail::Heartbeat { fresh, .. },
-                    ..
-                },
-            ..
-        }) = &f[0].record
-        else {
+        let Some(Detail::Heartbeat { fresh, .. }) = detail_of(&f[0]) else {
             panic!("a heartbeat post");
         };
         assert!(!fresh);
@@ -4905,15 +4862,8 @@ mod tests {
         assert!(matches!(f[1].record, Record::Silence(ref s) if !s.heard));
         let backs: Vec<bool> = f[2..]
             .iter()
-            .map(|x| match &x.record {
-                Record::Post(Post {
-                    outcome:
-                        Outcome::Accepted {
-                            detail: Detail::Heartbeat { back, .. },
-                            ..
-                        },
-                    ..
-                }) => *back,
+            .map(|x| match detail_of(x) {
+                Some(Detail::Heartbeat { back, .. }) => *back,
                 _ => panic!("heartbeat expected"),
             })
             .collect();
@@ -5440,11 +5390,8 @@ AAAAAAAAAAAAAAAA";
         let kinds: Vec<_> = frames(&d)
             .iter()
             .filter_map(|f| match &f.record {
-                Record::Post(p) => match &p.outcome {
-                    Outcome::Accepted {
-                        detail: Detail::Events(v),
-                        ..
-                    } => Some(v.clone()),
+                Record::Post(p) => match p.outcome.detail() {
+                    Some(Detail::Events(v)) => Some(v.clone()),
                     _ => None,
                 },
                 _ => None,

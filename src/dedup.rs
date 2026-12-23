@@ -129,8 +129,8 @@ use std::{
 use crate::{
     content::Endpoint,
     record::{
-        Clearing, Dedup, Detail, Frame, Held, Hold, Key, Mark, Outcome, Page, Principal, Record,
-        Resolved, Verdict, What, Window, key_bytes, unreadable_report, window_size,
+        Clearing, Dedup, Detail, Frame, Held, Hold, Key, Mark, Page, Principal, Record, Resolved,
+        Verdict, What, Window, key_bytes, unreadable_report, window_size,
     },
     rules::Kind,
     time::Ticks,
@@ -659,19 +659,13 @@ impl Windows {
         };
         let heartbeat = post.endpoint == Endpoint::Heartbeat
             && matches!(
-                &post.outcome,
-                Outcome::Accepted {
-                    detail: Detail::Heartbeat { current: true, .. },
-                    ..
-                }
+                post.outcome.detail(),
+                Some(Detail::Heartbeat { current: true, .. })
             );
         // A flag hold's evidence: the sender `time` of each new platform
         // update the post carries, from its stored body.
-        let updates: Vec<Ticks> = match &post.outcome {
-            Outcome::Accepted {
-                detail: Detail::Events(verdicts),
-                ..
-            } => update_times(verdicts, &post.body),
+        let updates: Vec<Ticks> = match post.outcome.detail() {
+            Some(Detail::Events(verdicts)) => update_times(verdicts, &post.body),
             _ => Vec::new(),
         };
         if !heartbeat && updates.is_empty() {
@@ -781,11 +775,8 @@ fn held_keys(frame: &Frame) -> Result<Vec<(usize, Key)>, ReplayError> {
     {
         let mut bad = false;
         let reports: Vec<(usize, Key)> = match &frame.record {
-            Record::Post(p) => match &p.outcome {
-                Outcome::Accepted {
-                    detail: Detail::Events(verdicts),
-                    ..
-                } => verdicts
+            Record::Post(p) => match p.outcome.detail() {
+                Some(Detail::Events(verdicts)) => verdicts
                     .iter()
                     .enumerate()
                     .filter_map(|(i, v)| match v {
@@ -1348,7 +1339,7 @@ mod tests {
 
     fn heartbeat(dedup: &Dedup) -> Record {
         use crate::{
-            record::Post,
+            record::{Outcome, Post},
             rules::{StateFinding, StateRule},
         };
         let findings = dedup
@@ -1382,7 +1373,7 @@ mod tests {
                 id: "a".to_owned(),
                 reused: false,
                 findings: vec![],
-                detail: Detail::Heartbeat {
+                detail: Box::new(Detail::Heartbeat {
                     fresh: true,
                     sent: 0,
                     back: false,
@@ -1393,7 +1384,7 @@ mod tests {
                     queue: None,
                     findings,
                     drained: None,
-                },
+                }),
             },
             body: vec![],
             client: None,

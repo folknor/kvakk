@@ -2078,7 +2078,7 @@ mod tests {
                     problem: Problem::EventNotObject,
                     event: Some(0),
                 }],
-                detail: Detail::Events(vec![Verdict::Malformed]),
+                detail: Box::new(Detail::Events(vec![Verdict::Malformed])),
             },
             body: Vec::new(),
             client: None,

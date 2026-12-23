@@ -826,7 +826,7 @@ impl Post {
                 })
             })
             .collect();
-        match detail {
+        match &**detail {
             Detail::Heartbeat {
                 findings, current, ..
             } => {
@@ -858,8 +858,18 @@ pub(crate) enum Outcome {
         /// Another body was stored earlier under the same (host, path, id).
         reused: bool,
         findings: Vec<Finding>,
-        detail: Detail,
+        detail: Box<Detail>,
     },
+}
+
+impl Outcome {
+    /// What was decided on the content; none for a refused envelope.
+    pub(crate) fn detail(&self) -> Option<&Detail> {
+        match self {
+            Self::Refused(_) => None,
+            Self::Accepted { detail, .. } => Some(detail),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1863,7 +1873,7 @@ fn decode_post(d: &mut Dec<'_>) -> Option<Post> {
             id: d.str()?,
             reused: d.flag()?,
             findings: decode_findings(d)?,
-            detail: decode_detail(d)?,
+            detail: Box::new(decode_detail(d)?),
         },
     };
     let n = d.u32()?;
@@ -3496,7 +3506,7 @@ mod tests {
                         event: None,
                     },
                 ],
-                detail: Detail::Events(vec![
+                detail: Box::new(Detail::Events(vec![
                     Verdict::New(EventFacts {
                         identity: [1; 32],
                         kind: Kind::LogCleared,
@@ -3515,7 +3525,7 @@ mod tests {
                     }),
                     Verdict::Known,
                     Verdict::Malformed,
-                ]),
+                ])),
             },
             body: b"{}".to_vec(),
             client: None,
@@ -3538,7 +3548,7 @@ mod tests {
                 id: "h".to_owned(),
                 reused: false,
                 findings: Vec::new(),
-                detail: Detail::Heartbeat {
+                detail: Box::new(Detail::Heartbeat {
                     fresh: true,
                     sent: -5,
                     back: true,
@@ -3567,7 +3577,7 @@ mod tests {
                         filesystem_fill(Level::Critical),
                     ],
                     drained: None,
-                },
+                }),
             },
             body: b"{}".to_vec(),
             client: None,
@@ -4010,14 +4020,14 @@ mod tests {
                 id: "l".to_owned(),
                 reused: false,
                 findings: Vec::new(),
-                detail: Detail::Events(vec![Verdict::New(EventFacts {
+                detail: Box::new(Detail::Events(vec![Verdict::New(EventFacts {
                     identity: [3; 32],
                     kind: Kind::ZfsFault,
                     threat: Some("vdev /dev/sda".to_owned()),
                     channel: "zed".to_owned(),
                     provider: "ereport.fs.zfs.io".to_owned(),
                     id: 0,
-                })]),
+                })])),
             },
             body: b"{}".to_vec(),
             client: None,
@@ -4112,7 +4122,7 @@ mod tests {
                     id: "a".to_owned(),
                     reused: false,
                     findings: Vec::new(),
-                    detail: Detail::Heartbeat {
+                    detail: Box::new(Detail::Heartbeat {
                         fresh: true,
                         sent: 1,
                         back: false,
@@ -4120,7 +4130,7 @@ mod tests {
                         queue: Some(0),
                         findings: Vec::new(),
                         drained: Some(1),
-                    },
+                    }),
                 },
                 body: b"{}".to_vec(),
                 client,

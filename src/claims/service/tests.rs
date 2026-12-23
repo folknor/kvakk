@@ -330,8 +330,7 @@ fn only_a_list_is_dropped_with_its_asker() {
     drop(kept);
     assert_eq!(run(b.start(), Some(list(gone()))), idle);
     let change = Command::Ask {
-        who: who(1),
-        request: claim(1, &all),
+        asked: Box::new((who(1), claim(1, &all))),
         reply: gone(),
     };
     run(b.start(), Some(change));

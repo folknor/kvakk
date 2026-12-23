@@ -60,22 +60,26 @@ pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// A tailnet node, as tailscaled describes it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Node {
+    pub(crate) stable_id: String,
+    /// Its tailnet name without the trailing dot, cut to
+    /// [`PEER_NAME_MAX`] bytes; none if WhoIs gave none.
+    pub(crate) name: Option<String>,
+    /// Its tailnet tags.
+    pub(crate) tags: Vec<String>,
+    /// Its `Hostinfo.OS`, if given.
+    pub(crate) os: Option<String>,
+    /// Its user's `LoginName`, if given.
+    pub(crate) login: Option<String>,
+}
+
 /// What tailscaled said about a peer.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
     /// A node whose own address the peer's is.
-    Node {
-        stable_id: String,
-        /// Its tailnet name without the trailing dot, cut to
-        /// [`PEER_NAME_MAX`] bytes; none if WhoIs gave none.
-        name: Option<String>,
-        /// Its tailnet tags.
-        tags: Vec<String>,
-        /// Its `Hostinfo.OS`, if given.
-        os: Option<String>,
-        /// Its user's `LoginName`, if given.
-        login: Option<String>,
-    },
+    Node(Box<Node>),
     /// No node: tailscaled knows none at that address, or the node it
     /// names does not own it.
     NotNode,
@@ -221,13 +225,13 @@ fn judge(body: &[u8], peer: IpAddr) -> Lookup {
             }
             n[..end].to_owned()
         });
-    Lookup::Node {
+    Lookup::Node(Box::new(Node {
         stable_id,
         name,
         tags: node.tags.unwrap_or_default(),
         os: node.hostinfo.and_then(|h| h.os),
         login: answer.user.and_then(|u| u.login),
-    }
+    }))
 }
 
 /// An address prefix `ip/len`: its canonical address and whether it is a
@@ -302,29 +306,29 @@ mod tests {
         );
         assert_eq!(
             got,
-            Lookup::Node {
+            Lookup::Node(Box::new(Node {
                 stable_id: "nAbC123CNTRL".to_owned(),
                 name: Some("laptop.tail-net.ts.net".to_owned()),
                 tags: Vec::new(),
                 os: None,
                 login: None,
-            }
+            }))
         );
         let full = br#"{"Node":{"StableID":"n1","Addresses":["100.64.0.7/32"],"Tags":["tag:a"],"Hostinfo":{"OS":"windows"}},"UserProfile":{"LoginName":"me@example.com"}}"#;
         assert_eq!(
             judge(full, v4([100, 64, 0, 7])),
-            Lookup::Node {
+            Lookup::Node(Box::new(Node {
                 stable_id: "n1".to_owned(),
                 name: None,
                 tags: vec!["tag:a".to_owned()],
                 os: Some("windows".to_owned()),
                 login: Some("me@example.com".to_owned()),
-            }
+            }))
         );
         let six: IpAddr = "fd7a:115c:a1e0::7".parse().expect("ip");
         assert!(matches!(
             judge(&answer(r#""100.64.0.7/32","fd7a:115c:a1e0::7/128""#), six),
-            Lookup::Node { .. }
+            Lookup::Node(_)
         ));
     }
 
@@ -433,7 +437,7 @@ mod tests {
             String::from_utf8(request).expect("utf8")
         });
         let got = whois(&path, "100.64.0.7:41641".parse().expect("addr")).await;
-        assert!(matches!(got, Lookup::Node { .. }), "{got:?}");
+        assert!(matches!(got, Lookup::Node(_)), "{got:?}");
         let request = server.await.expect("server");
         assert!(
             request.starts_with("GET /localapi/v0/whois?addr=100.64.0.7%3A41641 HTTP/1.1\r\n"),

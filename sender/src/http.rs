@@ -148,7 +148,11 @@ fn agent(config: &AgentConfig) -> Result<Agent> {
         ().chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default())
             .chain(tls);
-    Ok(Agent::with_parts(config.clone(), chain, DefaultResolver::default()))
+    Ok(Agent::with_parts(
+        config.clone(),
+        chain,
+        DefaultResolver::default(),
+    ))
 }
 
 #[cfg(not(windows))]

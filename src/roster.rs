@@ -98,11 +98,12 @@ impl Roster {
                     self.deadman.enroll(&p.host, e.class, frame.arrival);
                 }
                 if let Outcome::Accepted {
-                    detail: Detail::Heartbeat { fresh, sent, .. },
+                    detail,
                     reused,
                     findings,
                     ..
                 } = &p.outcome
+                    && let Detail::Heartbeat { fresh, sent, .. } = &**detail
                 {
                     let beat = Beat {
                         fresh: *fresh,

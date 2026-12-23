@@ -88,8 +88,7 @@ pub(crate) struct Setup {
 
 pub(crate) enum Command {
     Ask {
-        who: Actor,
-        request: Request,
+        asked: Box<(Actor, Request)>,
         reply: oneshot::Sender<Answer>,
     },
     List {
@@ -111,8 +110,7 @@ impl Handle {
     /// Unavailable when the claims have ended.
     pub(crate) async fn ask(&self, who: Actor, request: Request, until: Instant) -> Option<Answer> {
         let command = |reply| Command::Ask {
-            who,
-            request,
+            asked: Box::new((who, request)),
             reply,
         };
         self.send(command, until, Answer::Unavailable).await
@@ -271,11 +269,10 @@ impl Service {
         while let Some(command) = rx.blocking_recv() {
             // Whoever stopped waiting still had the request decided.
             match command {
-                Command::Ask {
-                    who,
-                    request,
-                    reply,
-                } => drop(reply.send(self.ask(&who, &request))),
+                Command::Ask { asked, reply } => {
+                    let (who, request) = *asked;
+                    drop(reply.send(self.ask(&who, &request)));
+                }
                 // A list decides nothing, and can read much of the store:
                 // not for someone who has gone.
                 Command::List { reply, .. } if reply.is_closed() => {}

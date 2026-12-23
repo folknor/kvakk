@@ -144,7 +144,7 @@ pub(crate) struct EventFacts {
 pub(crate) enum Prepared {
     /// Step 6 failed: these envelope fields are wrong.
     Refused(Vec<Problem>),
-    Accepted(Accepted),
+    Accepted(Box<Accepted>),
 }
 
 pub(crate) struct Accepted {
@@ -209,7 +209,7 @@ pub(crate) fn prepare(
             accepted.read = body.get("read").and_then(read).unwrap_or_default();
         }
     }
-    Prepared::Accepted(accepted)
+    Prepared::Accepted(Box::new(accepted))
 }
 
 /// SHA-256 of a body, the retry key's stand-in for its bytes.

@@ -1325,7 +1325,7 @@ fn post_occurrences(p: &Post) -> Vec<Occurrence<'_>> {
             findings,
             detail,
             ..
-        } => (*reused, findings, detail),
+        } => (*reused, findings, &**detail),
     };
     if reused {
         put(Severity::Critical, None, Fact::Reused, None, false);

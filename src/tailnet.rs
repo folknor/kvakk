@@ -15,13 +15,14 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{Request, StatusCode, body::Bytes, header::HOST};
-use hyper_util::rt::TokioIo;
+use straumr_http::{Client, Config, ErrorKind, Request, StatusCode, Unix, WireBytes};
 
 use crate::{contract::health_problem, record::PEER_NAME_MAX};
 
@@ -34,7 +35,7 @@ pub(crate) const STABLE_ID_MAX: usize = 64;
 pub(crate) const LOOKUP: Duration = Duration::from_secs(5);
 
 /// The most of a WhoIs answer kvakk reads.
-const ANSWER_MAX: usize = 1 << 20;
+const ANSWER_MAX: u64 = 1 << 20;
 
 /// The `Host` tailscaled's local API expects.
 const LOCAL_API_HOST: &str = "local-tailscaled.sock";
@@ -90,50 +91,43 @@ pub(crate) async fn whois(socket: &Path, peer: SocketAddr) -> Lookup {
         .unwrap_or(Lookup::Failed("the lookup timed out"))
 }
 
-/// Ends the connection's driver when the lookup ends, whichever way.
-struct Abort(tokio::task::AbortHandle);
-
-impl Drop for Abort {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 async fn ask(socket: &Path, peer: SocketAddr) -> Lookup {
-    let Ok(stream) = tokio::net::UnixStream::connect(socket).await else {
-        return Lookup::Failed("cannot connect to tailscaled's socket");
+    // One client per lookup and no pool: every lookup is a connection of its
+    // own, so a restarted tailscaled is never met through a stale one.
+    let config = Config {
+        connector: Arc::new(Unix::new(socket)),
+        idle_pool: None,
+        decode: false,
+        wire_limit: WireBytes(ANSWER_MAX),
+        body_limit: ANSWER_MAX,
+        ..Config::default()
     };
-    let Ok((mut sender, connection)) =
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-    else {
-        return Lookup::Failed("cannot speak HTTP to tailscaled");
+    let Ok(client) = Client::try_tokio(config) else {
+        return Lookup::Failed("cannot set up the lookup");
     };
-    let _driver = Abort(tokio::spawn(async move { drop(connection.await) }).abort_handle());
-    let uri = format!(
-        "/localapi/v0/whois?addr={}",
+    let url = format!(
+        "http://{LOCAL_API_HOST}/localapi/v0/whois?addr={}",
         query_escape(&peer.to_string())
     );
-    let Ok(request) = Request::get(uri)
-        .header(HOST, LOCAL_API_HOST)
-        .body(Empty::<Bytes>::new())
-    else {
+    let Ok(request) = Request::get(&url) else {
         return Lookup::Failed("cannot build the lookup");
     };
-    let Ok(response) = sender.send_request(request).await else {
-        return Lookup::Failed("tailscaled did not answer");
+    let response = match client.send(request).await {
+        Ok(response) => response,
+        Err(e) if e.kind() == ErrorKind::Connect => {
+            return Lookup::Failed("cannot connect to tailscaled's socket");
+        }
+        Err(_) => return Lookup::Failed("tailscaled did not answer"),
     };
-    match response.status() {
+    match response.status {
         StatusCode::OK => {}
         // tailscaled's definitive "no match for IP:port".
         StatusCode::NOT_FOUND => return Lookup::NotNode,
         // Access denied (403) included: the socket refused kvakk.
         _ => return Lookup::Failed("tailscaled refused or failed the lookup"),
     }
-    match Limited::new(response.into_body(), ANSWER_MAX)
-        .collect()
-        .await
-    {
-        Ok(body) => judge(&body.to_bytes(), peer.ip()),
+    match response.bytes().await {
+        Ok(body) => judge(&body, peer.ip()),
         Err(_) => Lookup::Failed("cannot read tailscaled's answer"),
     }
 }

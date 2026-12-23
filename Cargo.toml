@@ -32,7 +32,7 @@ bifrost-smtp = "=0.2.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
 # The watcher deploy command uses libc's effective-uid call, not procfs parsing.
 libc = "0.2"
@@ -41,6 +41,10 @@ crc32fast = "1"
 # which is pure Rust and needs no particular CPU feature. Roots come from the
 # system store, as the sender contract asks of every client. Pinned exactly:
 # straumr is pre-1.0 and its API moves.
+#
+# straumr-http asks tailscaled who a tailnet peer is, over its Unix socket
+# (src/tailnet.rs).
+straumr-http = { version = "=0.0.1", default-features = false, features = ["high-level-client", "public-suffix", "tokio"] }
 straumr-tls = { version = "=0.0.1", default-features = false, features = ["native-roots", "public-suffix", "ureq"] }
 ureq = { version = "3.6", default-features = false }
 serde = { version = "1", features = ["derive"] }

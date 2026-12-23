@@ -42,7 +42,10 @@ All notable changes to kvakk are recorded here. The format follows
   No sender change.
 - `kvakk open`, `claim`, `claims`, `renew`, `release`, `resolve` and `retry`,
   run on such a machine, list the open alerts, take some on and resolve them
-  (kvakk#57). Each has `--help`, and `--json` for a script.
+  (kvakk#57). Each has `--help`, and `--json` for a script. What someone wrote
+  about an alert is kept until it is stored, whatever becomes of the answer.
+- `kvakk --help` lists every command and exits 0, and `kvakk note --help`
+  explains that one.
 - `kvakk --verdicts [SINCE] [--json]`, run on the receiver beside the running
   kvakk, prints how alerts were resolved, by whom and with what words.
 - The environment variable `KVAKK_TO` stands in for `--to` in `kvakk open`,
@@ -84,6 +87,12 @@ All notable changes to kvakk are recorded here. The format follows
   MSI install writing that many files still alerts at critical. The file
   activity count starts afresh once at the upgrade; the queue and the
   anchors are kept.
+
+### Fixed
+
+- `kvakk --history` and `kvakk --hosts` end quietly when their reader closes
+  the output early, as `head` does, where they panicked. A command whose
+  words cannot be written to stderr exits with its own status, not 101.
 
 ## [2.0.0] - 2026-12-22
 

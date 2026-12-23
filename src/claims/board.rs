@@ -11,7 +11,10 @@
 //! Time itself is the ledger's own ([`Board::now`]): it starts at 0, grows
 //! by its host's time since boot between entries of one boot, and across
 //! a boot by the wall clock's difference, never less than the new boot has
-//! run. It is a function of the stored entries, so every process computes
+//! run. A host whose time since boot is found to have gone back within one
+//! boot, as when a virtual machine's memory is resumed from a snapshot, is
+//! stored as booted again and only the wall clock's difference counts, since
+//! what it says it has run was counted before. The ledger's time is a function of the stored entries, so every process computes
 //! the same, and no step of the wall clock moves it but one taken across a
 //! boot.
 //!
@@ -186,6 +189,11 @@ impl Board {
         self.boot.as_ref()
     }
 
+    /// Whether `r`, read in the boot of the last entry, is from before it.
+    pub(super) const fn went_back(&self, r: Reading) -> bool {
+        r.up < self.clock.up
+    }
+
     /// The ledger time at `r`, read in the boot of the last entry.
     fn now(&self, r: Reading) -> Ticks {
         let since = r.up.saturating_sub(self.clock.up).max(0);
@@ -203,7 +211,7 @@ impl Board {
             return Err("claims begun twice or not at all");
         }
         if let Event::Boot(id) = &e.event {
-            return if self.boot == Some(*id) {
+            return if self.boot == Some(*id) && e.up >= self.clock.up {
                 Err("the same boot twice")
             } else {
                 Ok(())
@@ -318,6 +326,7 @@ impl Board {
         let passed = match e.event {
             // The first two entries start it.
             _ if self.boot.is_none() => 0,
+            Event::Boot(id) if self.boot == Some(id) => e.at.saturating_sub(self.clock.at),
             Event::Boot(_) => e.at.saturating_sub(self.clock.at).max(e.up),
             _ => e.up.saturating_sub(self.clock.up),
         };
@@ -407,15 +416,21 @@ impl Board {
         }
     }
 
-    /// Takes in a claimable publication of the store. False if one with the
-    /// same name is already there, which only a broken store or 2^64
-    /// against one can bring.
-    pub(super) fn publication(&mut self, kvakk: Kvakk, place: Place, offset: u64) -> bool {
-        if self.known.insert(kvakk, place).is_some() {
+    /// Takes in the claimable publications of store frame `seq` at
+    /// `offset`, all or none. False, for none, if a name is there twice or
+    /// already, which only a broken store or 2^64 against one can bring.
+    pub(super) fn publications(&mut self, made: &[(usize, Kvakk)], seq: u64, offset: u64) -> bool {
+        let known = |(i, (_, k)): (usize, &(usize, Kvakk))| {
+            self.known.contains_key(k) || made[..i].iter().any(|(_, q)| q == k)
+        };
+        if made.iter().enumerate().any(known) {
             return false;
         }
-        if !self.resolved.contains_key(&kvakk) {
-            self.open.insert(place, (kvakk, offset));
+        for &(at, kvakk) in made {
+            self.known.insert(kvakk, (seq, at));
+            if !self.resolved.contains_key(&kvakk) {
+                self.open.insert((seq, at), (kvakk, offset));
+            }
         }
         true
     }
@@ -644,7 +659,8 @@ impl Board {
             .filter(|k| kvakks.is_none_or(|l| l.0.binary_search(k).is_ok()))
             .copied()
             .collect();
-        Kvakks::new(let_go)
+        // As many as it holds; only of nothing is there no list.
+        Kvakks::of(let_go)
             .map(|kvakks| Event::Released {
                 claim: *claim,
                 kvakks,
@@ -685,7 +701,7 @@ impl Board {
             return Err(Answer::Refused(blocked));
         }
         // Confirming what is done takes no authority, so it outlives it.
-        let Some(left) = Kvakks::new(left) else {
+        let Some(left) = Kvakks::of(left) else {
             return Err(Answer::Done);
         };
         if !mine?.able(now) {

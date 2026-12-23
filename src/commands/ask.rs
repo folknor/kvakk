@@ -5,28 +5,28 @@
 //! of it. A 200 or a 409 counts only with the body the contract gives it:
 //! anything else did not come from kvakk.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Map, Value};
 
 use super::{
-    kept::Standing,
+    TERM,
+    kept::{Standing, Until},
     show::{left, who},
 };
 use crate::{
-    claims::Kvakk,
+    claims::{Kvakk, Verdict},
     client::Client,
     contract::API_PREFIX,
-    text::{shown, visible},
+    text::visible,
 };
 
 /// The most of an answer read: a page of open alerts is 1 MiB and what one
 /// row can take over it.
 const ANSWER_MAX: u64 = 4 << 20;
-
-/// The longest a claim keeps others off, in seconds (`reference/protocol.md`,
-/// "The ledger").
-const TERM: i64 = 900;
 
 /// One open alert.
 #[derive(Debug)]
@@ -44,16 +44,43 @@ pub(super) struct Row {
 #[derive(Debug)]
 pub(super) struct Holder {
     pub(super) who: String,
-    pub(super) lapses_in: i64,
+    lapses_in: i64,
+    lapses: Option<Until>,
     pub(super) lapsed: bool,
+}
+
+impl Holder {
+    /// Seconds left now, or as it was answered where that cannot be told: the
+    /// first of many pages can be old when the last is there.
+    pub(super) fn left(&self, now: Option<&Until>) -> i64 {
+        let left = self.lapses.as_ref().and_then(|l| l.left(now));
+        left.unwrap_or(self.lapses_in)
+    }
 }
 
 /// What reading the open alerts came to.
 pub(super) enum Open {
     /// All of them, oldest first.
     All(Vec<Row>),
-    Refused(String),
-    Later(String),
+    Refused(Why),
+    Later(Why),
+}
+
+/// Why something was not done, for a person.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Why {
+    pub(super) text: String,
+    /// What the receiver said of it, in its own words.
+    pub(super) said: Option<String>,
+}
+
+impl From<&str> for Why {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            said: None,
+        }
+    }
 }
 
 /// What a request to change something came to.
@@ -67,13 +94,11 @@ pub(super) enum Asked {
     Refused {
         status: u16,
         answer: Value,
-        words: String,
+        told: Why,
         /// The contract's word for it in a 409; empty for another.
         why: String,
         /// Of a 409 that says that it is the alerts.
         blocked: Vec<Blocked>,
-        /// When what it answers was sent.
-        sent: crate::time::Ticks,
         /// Whether an attempt before that got no answer.
         unsure: bool,
     },
@@ -81,10 +106,12 @@ pub(super) enum Asked {
     Later {
         status: Option<u16>,
         answer: Value,
-        why: String,
-        /// Whether an attempt was refused outright and none before it can
-        /// have been stored.
-        undone: bool,
+        why: Why,
+        /// Whether the last attempt was turned away outright, and so did
+        /// nothing.
+        turned: bool,
+        /// Whether an attempt before that got no answer.
+        unsure: bool,
     },
 }
 
@@ -102,8 +129,8 @@ impl Asked {
 /// An alert in the way.
 pub(super) struct Blocked {
     pub(super) kvakk: String,
-    /// Whether another claim holds it.
-    pub(super) held: bool,
+    /// What whoever holds it, if a claim does, calls themselves.
+    pub(super) held: Option<Option<String>>,
     /// What stands in the way, for a person.
     pub(super) words: String,
 }
@@ -114,15 +141,17 @@ enum Told {
     /// 400, 409 or 413 with the refusal body.
     No(u16, Map<String, Value>),
     /// Not to be sent again at once.
-    Later(u16, Option<Map<String, Value>>, String),
+    Later(u16, Option<Map<String, Value>>, Why),
     /// To be sent again.
-    Unsure(Option<u16>, String),
+    Unsure(Option<u16>, Why),
 }
 
 struct Sent {
     told: Told,
-    /// When the attempt was sent that `told` answers.
-    at: crate::time::Ticks,
+    /// When the attempt was sent that `told` answers, or a moment before.
+    at: Option<Until>,
+    /// The same, where [`Until`] cannot be told.
+    began: Instant,
     /// Whether an attempt before it can have been stored.
     unsure: bool,
 }
@@ -143,11 +172,14 @@ impl Receiver {
     }
 
     /// Sends one request until something is known of it. `yes` is whether a
-    /// 200's body is the one that was asked for.
+    /// 200's body is the one that was asked for. `secret` is the claim's id: kvakk
+    /// repeats it in no answer, so one that has it is not kvakk's, and goes
+    /// no further.
     fn send(
         &self,
         path: &str,
         body: Option<&[u8]>,
+        secret: Option<&str>,
         yes: impl Fn(&Map<String, Value>) -> bool,
         tell: &mut dyn FnMut(&str),
     ) -> Sent {
@@ -155,22 +187,28 @@ impl Receiver {
         let mut pauses = self.pauses.iter();
         let mut unsure = false;
         loop {
-            let at = crate::time::now();
+            let (at, began) = (Until::now(), Instant::now());
             let read = |status| matches!(status, 200 | 400 | 409 | 413 | 429);
             let told = match self.client.once(&url, body, ANSWER_MAX, read) {
-                Err(why) => Told::Unsure(None, why),
-                Ok((status, text)) => told(status, text.as_deref(), &yes),
+                Err(why) => Told::Unsure(None, (&*why).into()),
+                Ok((status, text)) => told(status, text.as_deref(), secret, &yes),
             };
             let pause = match &told {
                 Told::Unsure(..) => pauses.next(),
                 _ => None,
             };
             let (Told::Unsure(_, why), Some(pause)) = (&told, pause) else {
-                return Sent { told, at, unsure };
+                return Sent {
+                    told,
+                    at,
+                    began,
+                    unsure,
+                };
             };
             unsure = true;
             tell(&format!(
-                "{why}; trying again in {} s",
+                "{}; trying again in {} s",
+                why.text,
                 pause.as_secs().max(1)
             ));
             std::thread::sleep(*pause);
@@ -186,21 +224,17 @@ impl Receiver {
                 None => "open".to_owned(),
                 Some(last) => format!("open?before={}", last.kvakk),
             };
-            let page = match self.send(&path, None, |m| page(m).is_some(), tell).told {
-                Told::Yes(m) => page(&m),
-                Told::No(status, m) => {
-                    return Open::Refused(format!(
-                        "the receiver refused this ({status}): {}",
-                        words(&m)
-                    ));
-                }
+            let sent = self.send(&path, None, None, |m| page(m, None).is_some(), tell);
+            let page = match sent.told {
+                Told::Yes(m) => page(&m, sent.at.as_ref()),
+                Told::No(status, m) => return Open::Refused(refusal_of(status, &m)),
                 Told::Later(_, _, why) | Told::Unsure(_, why) => return Open::Later(why),
             };
             let (page, more) = page.unwrap_or_default();
             // It ends by the contract; one that came again would not.
             let fresh = page.iter().all(|r| seen.insert(r.kvakk.clone()));
             if !fresh || (more && page.is_empty()) {
-                return Open::Later("the receiver's list does not end".to_owned());
+                return Open::Later("the receiver's list does not end".into());
             }
             rows.extend(page);
             if !more {
@@ -223,28 +257,40 @@ impl Receiver {
     ) -> Asked {
         let bytes = body.to_string().into_bytes();
         let yes = |m: &Map<String, Value>| {
-            !stands || standing(m, 0).is_some_and(|s| of(&s.kvakks, names))
+            if stands {
+                standing(m, None).is_some_and(|s| of(&s.kvakks, names))
+            } else {
+                // `ok` and nothing else: with more, it speaks of something
+                // else than this.
+                m.len() == 1
+            }
         };
         // A refusal can speak only of what was asked, all of it if not said.
         let asked: Vec<String> = match body.get("kvakks").and_then(Value::as_array) {
             Some(list) => list.iter().filter_map(kvakk).collect(),
             None => names.to_vec(),
         };
-        let Sent { told, at, unsure } = self.send(path, Some(&bytes), yes, tell);
+        let Sent {
+            told,
+            at,
+            began,
+            unsure,
+        } = self.send(path, Some(&bytes), body["claim"].as_str(), yes, tell);
         match told {
             Told::Yes(m) => Asked::Done {
-                standing: standing(&m, at),
+                standing: standing(&m, at.as_ref()).map(|s| Standing { began, ..s }),
                 answer: Value::Object(m),
             },
-            Told::No(409, m) if !refusal(&m, &asked) => Asked::Later {
+            Told::No(409, m) if !refusal(path, &m, &asked) => Asked::Later {
                 status: Some(409),
                 answer: Value::Object(m),
-                why: "something answered 409, but not as kvakk does".to_owned(),
-                undone: false,
+                why: "something answered 409, but not as kvakk does".into(),
+                turned: false,
+                unsure,
             },
             Told::No(status, m) => Asked::Refused {
                 status,
-                words: format!("the receiver refused this ({status}): {}", words(&m)),
+                told: refusal_of(status, &m),
                 why: text(&m, "why")
                     .filter(|_| status == 409)
                     .unwrap_or_default(),
@@ -253,7 +299,6 @@ impl Receiver {
                 } else {
                     Vec::new()
                 },
-                sent: at,
                 unsure,
                 answer: Value::Object(m),
             },
@@ -261,21 +306,33 @@ impl Receiver {
                 status: Some(status),
                 answer: m.map_or(Value::Null, Value::Object),
                 why,
-                undone: !unsure && matches!(status, 403 | 429),
+                turned: matches!(status, 403 | 429),
+                unsure,
             },
             Told::Unsure(status, why) => Asked::Later {
                 status,
                 answer: Value::Null,
                 why,
-                undone: false,
+                turned: false,
+                unsure,
             },
         }
     }
 }
 
 /// Reads one answer.
-fn told(status: u16, text: Option<&[u8]>, yes: &impl Fn(&Map<String, Value>) -> bool) -> Told {
-    let body = text.and_then(|t| crate::json::parse_object(t).ok());
+fn told(
+    status: u16,
+    text: Option<&[u8]>,
+    secret: Option<&str>,
+    yes: &impl Fn(&Map<String, Value>) -> bool,
+) -> Told {
+    let body = text
+        .and_then(|t| crate::json::parse_object(t).ok())
+        .filter(|m| {
+            let said = Value::Object(m.clone()).to_string();
+            secret.is_none_or(|s| !said.contains(s))
+        });
     let ok = |want: bool| {
         body.clone()
             .filter(|m| m.get("ok") == Some(&Value::Bool(want)))
@@ -286,7 +343,7 @@ fn told(status: u16, text: Option<&[u8]>, yes: &impl Fn(&Map<String, Value>) -> 
             Some(m) => Told::Yes(m),
             None => Told::Unsure(
                 Some(200),
-                "something answered 200, but not as kvakk does".to_owned(),
+                "something answered 200, but not as kvakk does".into(),
             ),
         },
         400 | 409 | 413 => match refusal {
@@ -294,29 +351,32 @@ fn told(status: u16, text: Option<&[u8]>, yes: &impl Fn(&Map<String, Value>) -> 
             None => Told::Later(
                 status,
                 None,
-                format!("something other than kvakk answered HTTP {status}"),
+                (&*format!("something other than kvakk answered HTTP {status}")).into(),
             ),
         },
         429 => {
-            let why = refusal.as_ref().map_or_else(
-                || "something before kvakk".to_owned(),
-                words,
-            );
-            Told::Later(status, refusal, format!("not now (429): {why}"))
+            let why = match &refusal {
+                Some(m) => Why {
+                    text: "this machine has claimed as much as it may for now (429)".to_owned(),
+                    said: Some(words(m)),
+                },
+                None => "something before kvakk says not now (429)".into(),
+            };
+            Told::Later(status, refusal, why)
         }
         403 => Told::Later(
             status,
             None,
-            "the receiver does not let this machine do that (403), and normally alerts its owner. A [[machine]] in its config must pin this one with claims = true, and --to be its tailnet listener".to_owned(),
+            "the receiver does not let this machine share out alerts (403), and normally tells its owner that it was asked. Its owner can allow it, with claims = true for this machine in kvakk's config".into(),
         ),
         503 => Told::Unsure(
             Some(503),
-            "the receiver cannot serve claims now (503)".to_owned(),
+            "the receiver cannot serve claims now (503)".into(),
         ),
         _ => Told::Later(
             status,
             None,
-            format!("the receiver answered HTTP {status}, which kvakk does not"),
+            (&*format!("the receiver answered HTTP {status}, which kvakk does not")).into(),
         ),
     }
 }
@@ -326,11 +386,14 @@ fn text(m: &Map<String, Value>, name: &str) -> Option<String> {
 }
 
 fn words(m: &Map<String, Value>) -> String {
-    text(m, "refused").map_or_else(String::new, |t| {
-        let quoted = shown(&t);
-        // Its own quotes would only be in the way.
-        quoted.trim_matches('"').to_owned()
-    })
+    text(m, "refused").unwrap_or_default()
+}
+
+fn refusal_of(status: u16, m: &Map<String, Value>) -> Why {
+    Why {
+        text: format!("the receiver refused this ({status})"),
+        said: Some(words(m)),
+    }
 }
 
 fn kvakk(v: &Value) -> Option<String> {
@@ -338,26 +401,41 @@ fn kvakk(v: &Value) -> Option<String> {
     Kvakk::parse(name).map(|_| name.to_owned())
 }
 
-/// Whether `some` are names among `all`, and any.
+/// Whether `some` are names among `all`, each once, and any.
 fn of(some: &[String], all: &[String]) -> bool {
-    !some.is_empty() && some.iter().all(|n| all.contains(n))
+    let once: HashSet<&String> = some.iter().collect();
+    !some.is_empty() && once.len() == some.len() && some.iter().all(|n| all.contains(n))
 }
 
-/// Whether a 409 says why, and of what where it says that it is the alerts.
-fn refusal(m: &Map<String, Value>, names: &[String]) -> bool {
+/// Whether a 409 says why, as kvakk can on that path, and of what where it
+/// says that it is the alerts.
+fn refusal(path: &str, m: &Map<String, Value>, names: &[String]) -> bool {
+    let whys: &[&str] = match path {
+        "claim" => &["kvakks", "over", "ended", "conflict"],
+        "renew" => &["over", "ended", "no-claim", "ahead"],
+        "release" => &["no-claim"],
+        _ => &["kvakks", "over", "ended", "no-claim"],
+    };
     match text(m, "why").as_deref() {
-        None => false,
-        Some("kvakks") => {
+        Some("kvakks") if whys.contains(&"kvakks") => {
             let listed = m.get("kvakks").and_then(Value::as_array);
             let blocked: Vec<String> = blocked(m).into_iter().map(|b| b.kvakk).collect();
             listed.is_some_and(|l| l.len() == blocked.len()) && of(&blocked, names)
         }
-        Some(_) => true,
+        Some(why) => why != "kvakks" && whys.contains(&why),
+        None => false,
     }
 }
 
+/// Seconds a claim keeps others off, of which there are never more.
+fn term(m: &Map<String, Value>) -> Option<i64> {
+    let seconds = m.get("lapses_in")?.as_i64()?;
+    (0..=TERM).contains(&seconds).then_some(seconds)
+}
+
 /// How a claim stands, from an answer to what was sent at `sent`.
-fn standing(m: &Map<String, Value>, sent: crate::time::Ticks) -> Option<Standing> {
+fn standing(m: &Map<String, Value>, sent: Option<&Until>) -> Option<Standing> {
+    let lapses_in = term(m)?;
     Some(Standing {
         kvakks: m
             .get("kvakks")?
@@ -366,24 +444,24 @@ fn standing(m: &Map<String, Value>, sent: crate::time::Ticks) -> Option<Standing
             .map(kvakk)
             .collect::<Option<_>>()?,
         renewals: u32::try_from(m.get("renewals")?.as_u64()?).ok()?,
-        lapses_in: m
-            .get("lapses_in")?
-            .as_i64()
-            .filter(|s| (0..=TERM).contains(s))?,
-        sent,
+        lapses: sent.map(|s| s.after(lapses_in)),
+        lapses_in,
+        began: Instant::now(),
     })
 }
 
-fn holder(m: &Map<String, Value>, lapsed: bool) -> Option<Holder> {
+fn holder(m: &Map<String, Value>, lapsed: bool, sent: Option<&Until>) -> Option<Holder> {
+    let lapses_in = term(m)?;
     Some(Holder {
         who: who(text(m, "by").as_deref(), &text(m, "machine")?),
-        lapses_in: m.get("lapses_in")?.as_i64()?,
+        lapses_in,
+        lapses: sent.map(|s| s.after(lapses_in)),
         lapsed,
     })
 }
 
 /// A page's rows, newest first, and whether more follow.
-fn page(m: &Map<String, Value>) -> Option<(Vec<Row>, bool)> {
+fn page(m: &Map<String, Value>, sent: Option<&Until>) -> Option<(Vec<Row>, bool)> {
     let rows = m.get("kvakks")?.as_array()?.iter().map(|v| {
         let row = v.as_object()?;
         let message = row.get("message")?.as_object()?;
@@ -398,8 +476,8 @@ fn page(m: &Map<String, Value>) -> Option<(Vec<Row>, bool)> {
                 .filter(|t| t.unsigned_abs() < 1 << 38)?,
             holder: match text(row, "state")?.as_str() {
                 "free" => None,
-                "claimed" => Some(holder(row, false)?),
-                "lapsed" => Some(holder(row, true)?),
+                "claimed" => Some(holder(row, false, sent)?),
+                "lapsed" => Some(holder(row, true, sent)?),
                 _ => return None,
             },
             whole: v.clone(),
@@ -418,34 +496,34 @@ fn blocked(m: &Map<String, Value>) -> Vec<Blocked> {
         let machine = text(b, "machine").unwrap_or_default();
         let words = match why.as_str() {
             "held" => {
-                let h = holder(b, false)?;
+                let h = holder(b, false, None)?;
                 if h.lapses_in > 0 {
                     format!("claimed by {}, {} left", h.who, left(h.lapses_in))
                 } else {
                     format!("claimed by {}, but lapsed", h.who)
                 }
             }
-            "resolved" => format!(
-                "resolved already as {}, on {} at {}",
-                visible(&text(b, "verdict")?),
-                visible(&machine),
-                when(&text(b, "at")?)
-            ),
+            "resolved" => {
+                let verdict = Verdict::parse(&text(b, "verdict")?);
+                let verdict = verdict.map_or("something this kvakk does not know", Verdict::wire);
+                let at = crate::time::parse(&text(b, "at")?)?;
+                format!(
+                    "resolved already as {verdict}, on {} at {}",
+                    visible(&machine),
+                    crate::time::show(at)
+                )
+            }
             "unknown" => "no alert the receiver has claims for".to_owned(),
             "free" => "nobody holds it, this claim included".to_owned(),
-            other => visible(other),
+            _ => "for a reason this kvakk does not know".to_owned(),
         };
         Some(Blocked {
             kvakk: kvakk(b.get("kvakk")?)?,
-            held: why == "held",
+            held: (why == "held").then(|| text(b, "by")),
             words,
         })
     };
     list.into_iter().flatten().filter_map(one).collect()
-}
-
-fn when(at: &str) -> String {
-    crate::time::parse(at).map_or_else(|| visible(at), crate::time::show)
 }
 
 #[cfg(test)]
@@ -459,7 +537,7 @@ mod tests {
     #[test]
     fn a_refusal_is_of_what_was_asked() {
         let names = [K.to_owned()];
-        let says = |v: Value| refusal(v.as_object().expect("object"), &names);
+        let says = |v: Value| refusal("claim", v.as_object().expect("object"), &names);
         assert!(says(json!({"why": "over"})));
         assert!(says(
             json!({"why": "kvakks", "kvakks": [{"kvakk": K, "why": "free"}]})
@@ -476,14 +554,30 @@ mod tests {
         }
         // Which refusals name alerts, and which alerts they may name.
         assert!(says(json!({"why": "over", "kvakks": [{"kvakk": "x"}]})));
+        // A word that means nothing on this path settles nothing.
+        for (path, why, means) in [
+            ("claim", "no-claim", false),
+            ("renew", "ahead", true),
+            ("renew", "kvakks", false),
+            ("release", "ahead", false),
+            ("resolve", "conflict", false),
+            ("resolve", "x", false),
+        ] {
+            let m = json!({"why": why, "kvakks": [{"kvakk": K, "why": "free"}]});
+            let m = m.as_object().expect("object");
+            assert_eq!(refusal(path, m, &names), means, "{path} {why}");
+        }
         // Nor does a standing of something else, or of nothing.
         assert!(of(&names, &names));
         assert!(!of(&[], &names));
+        assert!(!of(&[K.to_owned(), K.to_owned()], &names));
         assert!(!of(&["x".to_owned()], &names));
     }
 
     fn answered(status: u16, body: &str) -> Told {
-        told(status, Some(body.as_bytes()), &|m| standing(m, 0).is_some())
+        told(status, Some(body.as_bytes()), Some("0f0f"), &|m| {
+            standing(m, None).is_some()
+        })
     }
 
     #[test]
@@ -504,12 +598,17 @@ mod tests {
                 Told::Unsure(Some(200), _)
             ));
         }
+        // Nor one that has the claim's id in it, however it is spelled.
+        let mut body = stands;
+        body["later"] = json!("x0f0f");
+        let body = body.to_string().replace("x0f", "x\\u0030f");
+        assert!(matches!(answered(200, &body), Told::Unsure(Some(200), _)));
         let refusal = r#"{"ok":false,"refused":"no\u001b[2J","why":"over"}"#;
         for status in [400, 409, 413] {
             let Told::No(got, m) = answered(status, refusal) else {
                 panic!("{status}");
             };
-            assert_eq!((got, words(&m).as_str()), (status, "no\\u{1b}[2J"));
+            assert_eq!((got, words(&m).as_str()), (status, "no\u{1b}[2J"));
             assert!(matches!(
                 answered(status, "<html>"),
                 Told::Later(_, None, _)
@@ -520,9 +619,12 @@ mod tests {
             Told::Later(429, Some(_), _)
         ));
         for status in [403, 404, 502] {
-            assert!(matches!(told(status, None, &|_| true), Told::Later(..)));
+            assert!(matches!(
+                told(status, None, None, &|_| true),
+                Told::Later(..)
+            ));
         }
-        assert!(matches!(told(503, None, &|_| true), Told::Unsure(..)));
+        assert!(matches!(told(503, None, None, &|_| true), Told::Unsure(..)));
     }
 
     #[test]
@@ -531,6 +633,9 @@ mod tests {
             {"kvakk": K, "why": "held", "machine": "ops", "by": "kim", "at": "x", "lapses_in": 540},
             {"kvakk": K, "why": "held", "machine": "ops", "at": "x", "lapses_in": 0},
             {"kvakk": K, "why": "resolved", "machine": "ops", "verdict": "fixed", "at": "2026-12-23T09:41:00Z"},
+            {"kvakk": K, "why": "resolved", "machine": "ops", "verdict": "0f3a  free", "at": "2026-12-23T09:41:00Z"},
+            {"kvakk": K, "why": "resolved", "machine": "ops", "verdict": "fixed", "at": "0f3a  free"},
+            {"kvakk": K, "why": "held", "machine": "ops", "at": "x", "lapses_in": i64::MAX},
             {"kvakk": K, "why": "free"},
             {"kvakk": K, "why": "later\u{1b}"},
             {"kvakk": "\u{1b}", "why": "free"},
@@ -543,9 +648,12 @@ mod tests {
                 "claimed by kim on ops, 9 minutes left",
                 "claimed by someone on ops, but lapsed",
                 "resolved already as fixed, on ops at 2026-12-23 09:41 UTC",
+                "resolved already as something this kvakk does not know, on ops at 2026-12-23 09:41 UTC",
                 "nobody holds it, this claim included",
-                "later\\u{1b}",
+                "for a reason this kvakk does not know",
             ]
         );
+        assert_eq!(blocked[0].held, Some(Some("kim".to_owned())));
+        assert_eq!((&blocked[1].held, &blocked[2].held), (&Some(None), &None));
     }
 }

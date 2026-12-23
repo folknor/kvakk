@@ -88,7 +88,7 @@ impl Ledger {
         for n in 1..=n {
             assert!(
                 self.board
-                    .publication(k(n), (u64::from(n), 0), u64::from(n))
+                    .publications(&[(0, k(n))], u64::from(n), u64::from(n))
             );
         }
     }
@@ -323,7 +323,7 @@ fn a_claim_on_what_the_store_lacks_is_inert() {
         .map(|n| {
             let mut kvakk = k(0);
             kvakk.tag = n.to_be_bytes();
-            assert!(l.board.publication(kvakk, (n, 0), 0));
+            assert!(l.board.publications(&[(0, kvakk)], n, 0));
             kvakk
         })
         .collect();
@@ -345,7 +345,7 @@ fn a_claim_on_what_the_store_lacks_is_inert() {
     assert_eq!(l.ask(1, &one(100, all[0])), Answer::Over);
     // They count as live until they lapse, since the store can come back,
     // and then stand in the way of nothing.
-    assert!(l.board.publication(k(9), (9, 0), 9));
+    assert!(l.board.publications(&[(0, k(9))], 9, 9));
     assert_eq!(l.ask(1, &claim(2, &[9])), Answer::Busy(Limit::Live));
     l.pass(10 * MIN);
     assert_eq!(l.ask(1, &claim(2, &[9])), holds(&[9], 0, 15));
@@ -454,7 +454,7 @@ fn a_machine_can_claim_only_so_much() {
             .map(|i| {
                 let mut kvakk = k(0);
                 kvakk.tag[..8].copy_from_slice(&(1_000 + i as u64).to_be_bytes());
-                assert!(l.board.publication(kvakk, (1_000 + i as u64, 0), 0));
+                assert!(l.board.publications(&[(0, kvakk)], 1_000 + i as u64, 0));
                 kvakk
             })
             .collect()
@@ -597,4 +597,59 @@ fn the_list_is_newest_first_and_goes_on_from_a_resolved_row() {
     assert_eq!(order(&l, Some(k(4))), [k(3), k(2), k(1)]);
     assert_eq!(l.board.open(), 4);
     assert!(l.board.list(Some(&k(99)), l.reading()).is_none());
+}
+
+/// A claim made when one could name more is released whole all the same.
+#[test]
+fn a_release_lets_go_of_however_many_are_held() {
+    let mut l = Ledger::new(0);
+    let all: Vec<(usize, Kvakk)> = (0..PER_CLAIM_TEST + 20)
+        .map(|n| {
+            let mut kvakk = k(0);
+            kvakk.tag = (n as u64).to_be_bytes();
+            (n, kvakk)
+        })
+        .collect();
+    assert!(l.board.publications(&all, 1, 0));
+    l.store(Event::Granted(Box::new(Granted {
+        actor: machine(1),
+        claim: id(1),
+        by: None,
+        kvakks: Kvakks::of(all.iter().map(|&(_, k)| k).collect()).expect("list"),
+        from: Vec::new(),
+    })));
+    assert_eq!(l.ask(1, &release(1, None)), Answer::Done);
+    assert!(l.states().iter().all(|(_, s)| *s == State::Free));
+}
+
+/// A frame's names are taken in all or not at all.
+#[test]
+fn a_name_there_twice_takes_nothing_in() {
+    let mut l = Ledger::new(1);
+    assert!(!l.board.publications(&[(0, k(2)), (1, k(2))], 5, 0));
+    assert!(!l.board.publications(&[(0, k(3)), (1, k(1))], 5, 0));
+    assert_eq!(l.board.open(), 1);
+    assert!(l.board.publications(&[(0, k(2)), (1, k(3))], 5, 0));
+}
+
+/// A host whose time since boot goes back within a boot is as one booted
+/// again, but for the time it says it has run, which was counted before.
+#[test]
+fn time_since_boot_going_back_starts_again_from_there() {
+    let mut l = Ledger::new(2);
+    l.ask(1, &claim(1, &[1]));
+    l.at += 4 * MIN;
+    l.up -= 300 * MIN;
+    assert!(l.board.went_back(l.reading()));
+    l.store(Event::Boot([1; 16]));
+    assert!(!l.board.went_back(l.reading()));
+    assert_eq!(l.ask(1, &claim(1, &[1])), holds(&[1], 0, 11));
+    // The wall clock went back too: no time has passed, and time goes on.
+    l.at -= 500 * MIN;
+    l.up -= 300 * MIN;
+    l.store(Event::Boot([1; 16]));
+    assert_eq!(l.ask(1, &claim(1, &[1])), holds(&[1], 0, 11));
+    l.pass(11 * MIN);
+    assert_eq!(l.ask(2, &claim(2, &[1])), holds(&[1], 0, 15));
+    assert_eq!(l.replayed(2).states(), l.states());
 }

@@ -32,7 +32,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom},
     marker::PhantomData,
-    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{
         Arc,
@@ -127,9 +127,21 @@ pub(crate) trait Stored: Sized {
     fn kind(&self) -> &'static str;
     fn encode(&self, limit: usize) -> Option<Vec<u8>>;
     fn decode(bytes: &[u8]) -> Option<Self>;
+    /// What the journal is called in diagnostics, and their subsystem.
+    const JOURNAL: &'static str;
+    /// Whether opening writes the last whole frame once more before it syncs.
+    /// After a failed sync Linux takes the pages it could not write for
+    /// clean: a new process reads the frame, syncs with success, and the
+    /// disk never got it. Written again, the same bytes are dirty again, and
+    /// that sync tells the truth. No other frame can be in doubt, since
+    /// nothing is appended after a sync that failed.
+    const REWRITE_LAST: bool;
 }
 
 impl Stored for Frame {
+    const JOURNAL: &'static str = "store";
+    const REWRITE_LAST: bool = false;
+
     fn seq(&self) -> u64 {
         self.seq
     }
@@ -159,10 +171,16 @@ pub(crate) struct Framed<F> {
     /// frames end. Never past them, and after a rollback still right.
     synced: Arc<AtomicU64>,
     payload: PhantomData<fn(F) -> F>,
-    /// A test's injected write failure: the next append acts as if its
-    /// write returned this OS error, leaving the file untouched.
+    /// The bytes and sequence number of an append of which nobody can tell
+    /// whether it is on disk ([`AppendError::Io`]), until [`Self::settle`].
+    doubt: Option<(Vec<u8>, u64)>,
+    /// A test's injected write failure: the next write acts as if it
+    /// returned this OS error, leaving the file untouched.
     #[cfg(test)]
     pub(crate) refuse_next: Option<i32>,
+    /// The same for the sync after a write that went through.
+    #[cfg(test)]
+    pub(crate) fail_sync: Option<i32>,
 }
 
 impl<F: Stored> Framed<F> {
@@ -194,7 +212,8 @@ impl<F: Stored> Framed<F> {
             & 0o777;
         if mode & 0o077 != 0 {
             return Err(format!(
-                "{shown}: store mode {mode:04o} grants group or other access"
+                "{shown}: {} mode {mode:04o} grants group or other access",
+                F::JOURNAL
             ));
         }
         if mode != 0o600 {
@@ -212,22 +231,40 @@ impl<F: Stored> Framed<F> {
             next_seq: 1,
             synced: Arc::default(),
             payload: PhantomData,
+            doubt: None,
             #[cfg(test)]
             refuse_next: None,
+            #[cfg(test)]
+            fail_sync: None,
         };
-        let (end, size) = journal
-            .scan(&mut replay)
+        let size = size(&journal.file).map_err(|e| format!("{shown}: {e}"))?;
+        let Scanned {
+            end,
+            next_seq,
+            last,
+        } = scan(&journal.file, size, &mut |f| replay(f).map(|()| true))
             .map_err(|e| format!("{shown}: {e}"))?;
-        journal
-            .file
-            .set_len(end)
+        journal.next_seq = next_seq;
+        let rewritten = if F::REWRITE_LAST && !last.is_empty() {
+            // The very bytes that passed the scan: read again, they could be
+            // others.
+            let frame = framed(&last);
+            journal.file.write_all_at(&frame, end - frame.len() as u64)
+        } else {
+            Ok(())
+        };
+        rewritten
+            .and_then(|()| journal.file.set_len(end))
             .and_then(|()| journal.file.sync_all())
             .map_err(|e| format!("{shown}: cannot recover: {e}"))?;
         if size > end {
-            crate::log::warning!(
-                "store",
-                "{shown}: cut a partial frame of {} bytes at offset {end}",
-                size - end
+            crate::log::emit(
+                crate::log::Level::Warning,
+                F::JOURNAL,
+                format_args!(
+                    "{shown}: cut a partial frame of {} bytes at offset {end}",
+                    size - end
+                ),
             );
         }
         journal.len = end;
@@ -235,16 +272,23 @@ impl<F: Stored> Framed<F> {
         Ok(journal)
     }
 
-    /// Reads frames from the start; returns where the last whole one ends,
-    /// and the file's size.
-    fn scan(
-        &mut self,
-        replay: &mut impl FnMut(F) -> Result<(), ReplayError>,
-    ) -> Result<(u64, u64), ScanError> {
-        let size = size(&self.file)?;
-        let (end, next_seq) = scan(&self.file, size, replay)?;
-        self.next_seq = next_seq;
-        Ok((end, size))
+    /// The journal's file, to ask about its filesystem.
+    pub(crate) const fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Whether `path` still is the file this appends to, as long as this
+    /// left it. A file moved away and put back is; one written over in its
+    /// place at the same length cannot be told.
+    pub(crate) fn in_place(&self, path: &Path) -> io::Result<bool> {
+        let there = match std::fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            there => there?,
+        };
+        let ours = self.file.metadata()?;
+        let doubt = self.doubt.as_ref().map_or(0, |(b, _)| b.len() as u64);
+        Ok((there.dev(), there.ino()) == (ours.dev(), ours.ino())
+            && (self.len..=self.len + doubt).contains(&ours.len()))
     }
 
     /// The store's length: where the next frame starts.
@@ -264,35 +308,60 @@ fn size(file: &File) -> Result<u64, ScanError> {
         .metadata()
         .map_err(|source| ScanError::Io {
             offset: None,
-            operation: "inspect store size",
+            operation: "inspect the size",
             source,
         })?
         .len())
 }
 
+/// What a scan came to.
+struct Scanned {
+    /// Where the last whole frame read ends.
+    end: u64,
+    next_seq: u64,
+    /// That frame's payload; empty for none.
+    last: Vec<u8>,
+}
+
+/// A payload with its header, as a journal holds it. None can be longer
+/// than a `u32` says: [`MAX_PAYLOAD`] bounds each.
+fn framed(payload: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    let mut buf = Vec::with_capacity(HEADER + payload.len());
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&crc32fast::hash(&len.to_le_bytes()).to_le_bytes());
+    buf.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
 /// Reads the frames of `file` from the start up to `size`, checking each
-/// as recovery does; returns where the last whole one ends and the next
-/// sequence number. A short header, or a valid header whose payload runs
+/// as recovery does, until `replay` says false. A short header, or a valid header whose payload runs
 /// past `size`, ends the scan as a tail; anything else wrong is damage.
 fn scan<F: Stored>(
     file: &File,
     size: u64,
-    replay: &mut impl FnMut(F) -> Result<(), ReplayError>,
-) -> Result<(u64, u64), ScanError> {
+    replay: &mut impl FnMut(F) -> Result<bool, ReplayError>,
+) -> Result<Scanned, ScanError> {
     let mut file = file;
     file.seek(SeekFrom::Start(0))
         .map_err(|source| ScanError::Io {
             offset: Some(0),
-            operation: "seek to the start of the store",
+            operation: "seek to the start",
             source,
         })?;
     let mut r = BufReader::new(file);
     let mut at = 0u64;
     let mut next_seq = 1;
+    let mut last = Vec::new();
     loop {
         let left = size - at;
         if left < HEADER as u64 {
-            return Ok((at, next_seq));
+            return Ok(Scanned {
+                end: at,
+                next_seq,
+                last,
+            });
         }
         let mut header = [0u8; HEADER];
         r.read_exact(&mut header).map_err(|source| ScanError::Io {
@@ -308,7 +377,11 @@ fn scan<F: Stored>(
             });
         }
         if left < HEADER as u64 + u64::from(len) {
-            return Ok((at, next_seq));
+            return Ok(Scanned {
+                end: at,
+                next_seq,
+                last,
+            });
         }
         // Linux targets have at least 32-bit usize, and len is capped by
         // `MAX_PAYLOAD` above.
@@ -337,8 +410,16 @@ fn scan<F: Stored>(
             });
         }
         next_seq += 1;
-        replay(frame).map_err(|source| ScanError::Replay { offset: at, source })?;
+        let more = replay(frame).map_err(|source| ScanError::Replay { offset: at, source })?;
         at += HEADER as u64 + u64::from(len);
+        last = payload;
+        if !more {
+            return Ok(Scanned {
+                end: at,
+                next_seq,
+                last,
+            });
+        }
     }
 }
 
@@ -373,10 +454,10 @@ impl<F: Stored> Snapshot<F> {
             let before = size(&file).map_err(|e| format!("{shown}: {e}"))?;
             let scanned = scan(&file, before, &mut |f: F| {
                 first(&f);
-                Ok(())
+                Ok(true)
             });
             match scanned {
-                Ok((end, _)) => {
+                Ok(Scanned { end, .. }) => {
                     return Ok(Self {
                         file,
                         end,
@@ -401,12 +482,21 @@ impl<F: Stored> Snapshot<F> {
 
     /// Reads the view's frames again, in order, checking each as before.
     pub(crate) fn frames(&self, mut each: impl FnMut(F)) -> Result<(), String> {
-        let (end, _) = scan(&self.file, self.end, &mut |f: F| {
+        self.frames_while(|f| {
             each(f);
-            Ok(())
+            true
+        })
+    }
+
+    /// The same, until `each` says false.
+    pub(crate) fn frames_while(&self, mut each: impl FnMut(F) -> bool) -> Result<(), String> {
+        let mut more = true;
+        let Scanned { end, .. } = scan(&self.file, self.end, &mut |f: F| {
+            more = each(f);
+            Ok(more)
         })
         .map_err(|e| format!("changed while it was read: {e}"))?;
-        if end == self.end {
+        if end == self.end || !more {
             Ok(())
         } else {
             Err(format!(
@@ -505,13 +595,26 @@ impl Prefix {
 
     /// Reads the next frame below `end`; none at `end`.
     pub(crate) fn next(&mut self, end: u64) -> Result<Option<Raw>, String> {
+        let raw = self.peek(end)?;
+        if let Some(raw) = &raw {
+            self.pass(raw);
+        }
+        Ok(raw)
+    }
+
+    /// The same, but stays before it: what cannot be read or taken in is
+    /// there to be read again.
+    pub(crate) fn peek(&self, end: u64) -> Result<Option<Raw>, String> {
         if self.at >= end {
             return Ok(None);
         }
-        let raw = self.read_at(self.at, end)?;
+        self.read_at(self.at, end).map(Some)
+    }
+
+    /// Steps over `raw`, the frame [`Self::peek`] gave.
+    pub(crate) const fn pass(&mut self, raw: &Raw) {
         self.at += (HEADER + raw.payload.len()) as u64;
         self.next_seq += 1;
-        Ok(Some(raw))
     }
 
     fn step(&mut self, len: u32) {
@@ -546,35 +649,60 @@ impl<F: Stored> Framed<F> {
         let payload = frame
             .encode(MAX_PAYLOAD as usize)
             .ok_or(AppendError::TooLarge)?;
-        let len = u32::try_from(payload.len()).map_err(|_| AppendError::TooLarge)?;
-        let mut buf = Vec::with_capacity(HEADER + payload.len());
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(&crc32fast::hash(&len.to_le_bytes()).to_le_bytes());
-        buf.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
-        buf.extend_from_slice(&payload);
+        let buf = framed(&payload);
         // Commit durability assumes sync_data has its stated effect on the
         // local disks used for receiver and watcher data. No durability claim is
         // made for network filesystems or tools such as eatmydata that fake
         // a successful sync.
-        #[cfg(test)]
-        let written = self.refuse_next.take().map_or_else(
-            || self.file.write_all_at(&buf, self.len),
-            |errno| Err(io::Error::from_raw_os_error(errno)),
-        );
-        #[cfg(not(test))]
-        let written = self.file.write_all_at(&buf, self.len);
-        if let Err(e) = written {
-            return Err(if out_of_space(&e) {
-                self.roll_back(e)
-            } else {
-                AppendError::Io(e)
-            });
+        let done = match self.write(&buf) {
+            Err(e) if out_of_space(&e) => Err(self.roll_back(e)),
+            Err(e) => Err(AppendError::Io(e)),
+            Ok(()) => self.sync().map_err(AppendError::Io),
+        };
+        match done {
+            Ok(()) => self.took(buf.len(), frame.seq()),
+            Err(AppendError::Io(_)) => self.doubt = Some((buf, frame.seq())),
+            Err(_) => {}
         }
-        self.file.sync_data().map_err(AppendError::Io)?;
-        self.len += buf.len() as u64;
+        done
+    }
+
+    fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(errno) = self.refuse_next.take() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        self.file.write_all_at(buf, self.len)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(errno) = self.fail_sync.take() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        self.file.sync_data()
+    }
+
+    fn took(&mut self, bytes: usize, seq: u64) {
+        self.len += bytes as u64;
         self.synced.store(self.len, Ordering::Release);
-        self.next_seq = frame.seq() + 1;
-        Ok(())
+        self.next_seq = seq + 1;
+    }
+
+    /// Settles an append of unknown outcome by writing the very same bytes
+    /// to the very same place and syncing them, whatever of them was there:
+    /// done, it is stored. Until then, whatever fails, it stays in doubt,
+    /// and nothing may be appended.
+    pub(crate) fn settle(&mut self) -> io::Result<()> {
+        let Some((buf, seq)) = self.doubt.take() else {
+            return Ok(());
+        };
+        let done = self.write(&buf).and_then(|()| self.sync());
+        match done {
+            Ok(()) => self.took(buf.len(), seq),
+            Err(_) => self.doubt = Some((buf, seq)),
+        }
+        done
     }
 
     /// Undoes an append the filesystem refused space for, so a full disk
@@ -594,7 +722,8 @@ impl<F: Stored> Framed<F> {
             // set_len would pad it with zeros and hide that.
             if m.len() < self.len {
                 return Err(io::Error::other(format!(
-                    "store shrank to {} bytes below its end {} after a refused write",
+                    "{} shrank to {} bytes below its end {} after a refused write",
+                    F::JOURNAL,
                     m.len(),
                     self.len
                 )));
@@ -825,6 +954,14 @@ pub(crate) mod tests {
         let mut again = Vec::new();
         s.frames(|f| again.push(f)).expect("frames");
         assert_eq!(again, vec![frame(1, 10), frame(2, 11)]);
+        // No further than whoever reads wants.
+        let mut some = Vec::new();
+        s.frames_while(|f| {
+            some.push(f.seq);
+            false
+        })
+        .expect("frames");
+        assert_eq!(some, [1]);
         let mut payloads = Vec::new();
         s.payloads(|p| {
             payloads.extend(Frame::decode(p));

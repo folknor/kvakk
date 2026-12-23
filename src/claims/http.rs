@@ -4,9 +4,11 @@
 //!
 //! [`crate::ingest`] identifies the machine, checks its pin and refuses
 //! everything else; what comes here is allowed. From then on a request
-//! holds nothing a post or a note waits for: a connection of a pool of its
-//! own ([`CONNECTIONS`]), then one of [`PLACES`], both kept until the
-//! connection has ended ([`crate::conn`]). Its waits end [`ANSWER_ROOM`]
+//! holds nothing a post or a note waits for, nor another machine's request: a
+//! connection of its machine's own pool ([`CONNECTIONS`]), then one of its
+//! [`PLACES`], both kept until the connection has ended ([`crate::conn`]).
+//! What all of them can hold is bounded by how many machines the config lets
+//! claim. Its waits end [`ANSWER_ROOM`]
 //! before the request deadline, so that an answer can still be read, and
 //! the connection is cut at the deadline whatever its reader does.
 //!
@@ -14,6 +16,7 @@
 //! fields and never what was in them, since a claim id is a secret.
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -31,6 +34,7 @@ use tokio::{
 use super::{
     Actor, Answer, ClaimId, Handle, Holder, Kvakk, Kvakks, Label, Limit, Listing, Message, Page,
     Request, State, Verdict, Why,
+    board::{BUDGET, LIVE},
 };
 use crate::{
     conn::Conn,
@@ -40,9 +44,10 @@ use crate::{
     time::rfc3339,
 };
 
-/// Claims connections at once, those waiting for a place included.
+/// Claims connections of one machine at once, those waiting for a place
+/// included.
 const CONNECTIONS: usize = 16;
-/// Requests at once whose body, decision or answer kvakk holds.
+/// Requests of one machine at once whose body, decision or answer kvakk holds.
 const PLACES: usize = 4;
 /// The most bytes of a request's body.
 const BODY_MAX: usize = 64 * 1024;
@@ -153,6 +158,10 @@ fn read(route: Route, query: Option<&str>, body: &[u8]) -> Result<Ask, String> {
                 Some(Value::Bool(true)) if !map.contains_key("kvakks") => Some(None),
                 Some(_) => {
                     f.problems.push("all is not true, or is beside kvakks");
+                    if map.contains_key("kvakks") {
+                        // Named too if it is wrong.
+                        f.kvakks();
+                    }
                     None
                 }
             };
@@ -325,15 +334,19 @@ fn answer(a: &Answer) -> Response<Body> {
         Answer::Busy(limit) => {
             let (words, why) = match limit {
                 Limit::Budget => (
-                    "this would take the machine past the 1000 kvakks it may be granted in 24 hours",
+                    format!(
+                        "this would take the machine past the {BUDGET} kvakks it may be granted in 24 hours"
+                    ),
                     "budget",
                 ),
                 Limit::Live => (
-                    "the machine has 50 claims that have not lapsed, as many as it may",
+                    format!(
+                        "the machine has {LIVE} claims that have not lapsed, as many as it may"
+                    ),
                     "live",
                 ),
             };
-            respond(StatusCode::TOO_MANY_REQUESTS, &refused(words, why))
+            respond(StatusCode::TOO_MANY_REQUESTS, &refused(&words, why))
         }
         Answer::Unavailable => status(StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -396,31 +409,40 @@ fn page(p: Page) -> Value {
     json!({"ok": true, "open": p.open, "more": p.more, "kvakks": rows})
 }
 
+/// What the requests of one machine may hold.
+struct Pool {
+    connections: Arc<Semaphore>,
+    places: Arc<Semaphore>,
+}
+
 /// Where the claims' requests come in: the ledger's thread, if it started,
 /// and what they may hold.
 pub(crate) struct Desk {
     handle: Option<Handle>,
-    connections: Arc<Semaphore>,
-    places: Arc<Semaphore>,
+    /// By the machine's node: every one the config lets claim.
+    pools: HashMap<String, Pool>,
     /// Requests answered 503 for a wait that ran out, since the last report.
     late: AtomicU64,
 }
 
 impl Desk {
-    pub(crate) fn new(handle: Option<Handle>) -> Self {
-        Self {
-            handle,
+    pub(crate) fn new(handle: Option<Handle>, nodes: impl Iterator<Item = String>) -> Self {
+        let pool = || Pool {
             connections: Arc::new(Semaphore::new(CONNECTIONS)),
             places: Arc::new(Semaphore::new(PLACES)),
+        };
+        Self {
+            handle,
+            pools: nodes.map(|n| (n, pool())).collect(),
             late: AtomicU64::new(0),
         }
     }
 
-    /// Serves a request of `who`, a machine whose pin allows it. `deadline`
-    /// is the request's; `stopping` whether shutdown has begun.
+    /// Serves a request of `who`, a machine on `node` whose pin allows it.
+    /// `deadline` is the request's; `stopping` whether shutdown has begun.
     pub(crate) async fn serve(
         &self,
-        (route, who): (Route, Option<Actor>),
+        (route, node, who): (Route, &str, Option<Actor>),
         req: HttpRequest<Incoming>,
         conn: &Conn,
         deadline: Instant,
@@ -434,7 +456,8 @@ impl Desk {
         }
         // Without an answer: writing even a small one could wait on the
         // reader, and the connection still holds a general permit.
-        let permit = Arc::clone(&self.connections)
+        let pool = self.pools.get(node).ok_or(Dropped::Crowded)?;
+        let permit = Arc::clone(&pool.connections)
             .try_acquire_owned()
             .map_err(|_| Dropped::Crowded)?;
         conn.enter_claims(permit, deadline);
@@ -445,7 +468,7 @@ impl Desk {
         if declared(&req).is_some_and(|n| n > BODY_MAX as u64) {
             return Ok(too_large(BODY_MAX));
         }
-        let place = Arc::clone(&self.places).acquire_owned();
+        let place = Arc::clone(&pool.places).acquire_owned();
         let admitted = until.min(Instant::now() + ADMIT);
         let Ok(Ok(place)) = timeout_at(admitted, place).await else {
             return Ok(self.late());
@@ -483,8 +506,10 @@ impl Desk {
 
     #[cfg(test)]
     pub(crate) fn idle(&self) -> bool {
-        self.connections.available_permits() == CONNECTIONS
-            && self.places.available_permits() == PLACES
+        self.pools.values().all(|p| {
+            p.connections.available_permits() == CONNECTIONS
+                && p.places.available_permits() == PLACES
+        })
     }
 
     /// Logs what [`Self::late`] counted since the last report.

@@ -45,6 +45,19 @@ const ANSWER_MAX: u64 = 64 * 1024;
 
 pub(crate) const USAGE: &str = "usage: kvakk note [--to http://HOST:PORT] [--title TITLE] [--priority 1-5] [--] MESSAGE|-\n       kvakk note --to http://HOST:PORT --resend FILE|-\n--to can be left out of a new note if KVAKK_TO holds it";
 
+/// What `kvakk note --help` prints.
+const HELP: &str = "\
+usage: kvakk note [--to http://HOST:PORT] [--title TITLE] [--priority 1-5] [--] MESSAGE
+Sends a message to the phone the alerts go to.
+  MESSAGE     what to say, in quotes; - reads it from the input
+  --title     shown after this machine's name
+  --priority  5 interrupts as a critical alert does; 3 if left out
+  --to        the receiver; can be left out if KVAKK_TO holds it
+If it is not known to have arrived it exits 75 and writes the message to the
+output. Save that to a file and send the same one, never a second, with
+       kvakk note --to http://HOST:PORT --resend FILE
+";
+
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -68,6 +81,15 @@ enum What {
 
 /// Runs `kvakk note` with the arguments after `note`.
 pub(crate) fn run(args: &[String]) -> ExitCode {
+    // Alone, or a message that is these words would be taken for a question.
+    if let [one] = args
+        && (one == "--help" || one == "-h")
+    {
+        return match crate::commands::print(HELP) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&format!("kvakk note: {e}"), ExitCode::from(IOERR)),
+        };
+    }
     let args = match parse(args) {
         Ok(args) => args,
         Err(e) => return fail(&format!("kvakk note: {e}\n{USAGE}"), ExitCode::from(2)),
@@ -111,9 +133,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 }
 
 /// A command-line error, as plain stderr text.
-#[allow(clippy::print_stderr)]
 fn fail(text: &str, code: ExitCode) -> ExitCode {
-    eprintln!("{text}");
+    crate::log::tell(text);
     code
 }
 

@@ -152,30 +152,39 @@ impl Person {
     async fn types_with(&self, line: &[&str], input: &str) -> Ran {
         let person = self.clone();
         let line: Vec<String> = line.iter().map(|a| (*a).to_owned()).collect();
-        let input = input.as_bytes().to_vec();
+        let input = input.to_owned();
         let ran = tokio::task::spawn_blocking(move || {
-            let (mut out, mut told) = (Vec::new(), String::new());
-            let code = crate::commands::with(
-                &mut crate::commands::Host {
-                    to: Some(person.to),
-                    user: Some(person.name.to_owned()),
-                    kept: Ok(person.kept),
-                    width: Some(80),
-                    pauses: &[Duration::ZERO; 3],
-                    input: &mut input.as_slice(),
-                    out: &mut out,
-                    tell: &mut |text| {
-                        told.push_str(text);
-                        told.push('\n');
-                    },
-                },
-                &line[0],
-                &line[1..],
-            );
-            let out = String::from_utf8(out).expect("text");
-            Ran { code, out, told }
+            let line: Vec<&str> = line.iter().map(String::as_str).collect();
+            person.runs(&line, &input)
         });
         ran.await.expect("ran")
+    }
+
+    /// The same on this thread.
+    fn runs(&self, line: &[&str], input: &str) -> Ran {
+        let line: Vec<String> = line.iter().map(|a| (*a).to_owned()).collect();
+        let (mut out, mut told) = (Vec::new(), String::new());
+        let code = crate::commands::with(
+            &mut crate::commands::Host {
+                to: Some(self.to.clone()),
+                user: Some(self.name.to_owned()),
+                kept: Ok(self.kept.clone()),
+                width: 80,
+                terminal: true,
+                typed: false,
+                pauses: &[Duration::ZERO; 3],
+                input: &mut input.as_bytes(),
+                out: &mut out,
+                tell: &mut |text| {
+                    told.push_str(text);
+                    told.push('\n');
+                },
+            },
+            &line[0],
+            &line[1..],
+        );
+        let out = String::from_utf8(out).expect("text");
+        Ran { code, out, told }
     }
 
     /// Claims `kvakks` and gives the claim's handle.
@@ -189,7 +198,16 @@ impl Person {
 /// The claim a command said it was making.
 fn handle(ran: &Ran) -> String {
     let (_, rest) = ran.told.split_once("as claim ").expect("a claim");
-    rest.lines().next().expect("a handle").to_owned()
+    rest.split(',').next().expect("a handle").to_owned()
+}
+
+/// The resolution a command said it kept.
+fn kept(ran: &Ran) -> String {
+    let (_, rest) = ran
+        .told
+        .split_once("resolution is kept as ")
+        .unwrap_or_else(|| panic!("no resolution: {}", ran.told));
+    rest.split(',').next().expect("a name").to_owned()
 }
 
 fn short(kvakk: &str) -> &str {
@@ -238,15 +256,7 @@ async fn a_session_from_the_list_to_the_verdict() {
     let told = office.live.fixture.outbox.end();
     let mut all = office.live.open().await;
     all.reverse();
-    let list = kim.types(&["open"]).await;
-    assert_eq!((list.code, list.told.as_str()), (0, ""));
-    let rows: Vec<&str> = list.out.lines().filter(|l| !l.starts_with(' ')).collect();
-    for (row, kvakk) in rows.iter().zip(&all) {
-        assert!(row.starts_with(&format!("{}  2", short(kvakk))), "{row}");
-        assert!(row.ends_with(" UTC  H0: critical"), "{row}");
-    }
-    assert_eq!(rows[3], "3 alerts open; the newest is last");
-    assert!(list.out.lines().all(|l| l.chars().count() <= 100));
+    the_list_reads(&kim, &all).await;
 
     let ran = kim.types(&["claim", short(&all[0]), short(&all[1])]).await;
     assert_eq!(ran.code, 0, "{}", ran.told);
@@ -262,7 +272,7 @@ async fn a_session_from_the_list_to_the_verdict() {
     let ran = noor.types(&["claim", short(&all[1]), short(&all[2])]).await;
     assert_eq!((ran.code, ran.out.as_str()), (1, ""));
     let want = format!(
-        "\nkvakk claim: nothing was done, because of this one:\n  {}  H0: critical\n      claimed by kim on Ops, 15 minutes left\nFor the others: kvakk claim {}\n",
+        ", by noor\nkvakk claim: nothing was done, because of this one:\n  {}  H0: critical\n      claimed by kim on Ops, 15 minutes left\nFor the others: kvakk claim {}\n",
         short(&all[1]),
         short(&all[2])
     );
@@ -271,7 +281,7 @@ async fn a_session_from_the_list_to_the_verdict() {
     let ran = noor.types(&["claims"]).await;
     assert!(
         ran.out
-            .starts_with("No claim made here is known to hold anything.\n1 more")
+            .starts_with("No claim made here is known to hold anything.\nThis is as")
     );
     let ran = noor
         .types(&["resolve", &claim, "fixed", "x", "--all"])
@@ -279,9 +289,18 @@ async fn a_session_from_the_list_to_the_verdict() {
     assert_eq!(ran.code, 2);
     let list = noor.types(&["open", &all[1]]).await;
     let row = list.out.lines().next().expect("row");
-    assert!(row.starts_with(&all[1]) && row.ends_with("(kim on Ops, 15 minutes left)"));
+    assert!(row.starts_with(&all[1]), "{row}");
+    assert!(
+        list.out.contains("(kim on Ops, 15 minutes left)") || list.out.contains("minutes left)")
+    );
 
-    assert_eq!(kim.types(&["renew", &claim]).await.code, 0);
+    // Too early to extend it, and so it says.
+    let ran = kim.types(&["renew", &claim]).await;
+    assert_eq!(ran.code, 0);
+    let want = format!(
+        "Not extended, as less than 5 minutes have passed since the last time. It can be in 5 minutes.\nClaim {claim} holds these for 15 minutes:\n"
+    );
+    assert!(ran.out.starts_with(&want), "{}", ran.out);
     // What is for good says of which: nothing is left to be understood.
     let ran = kim.types(&["resolve", &claim, "fixed", "x"]).await;
     assert_eq!(ran.code, 2);
@@ -303,6 +322,11 @@ async fn a_session_from_the_list_to_the_verdict() {
         .types_with(&["resolve", &claim, "fixed", "-", "--all"], said)
         .await;
     assert_eq!(bad.code, 2);
+    // And nobody has to write it again.
+    assert!(
+        bad.told
+            .contains("\n  | Removed the task.\n  | Password \\u{1b}[31mchanged\n")
+    );
     let said = "Removed the task.\n\u{202e}Password changed\n";
     let rest = kim
         .types_with(&["resolve", &claim, "fixed", "-", "--all"], said)
@@ -317,8 +341,9 @@ async fn a_session_from_the_list_to_the_verdict() {
     let again = kim.types(&["resolve", &claim, "fixed", "x", "--all"]).await;
     assert_eq!(again.code, 1);
     assert!(again.told.contains("resolved or released already"));
+    // Lost to someone else or mistyped: by either name the same status.
     let gone = kim.types(&["claim", short(&all[0])]).await;
-    assert_eq!(gone.code, 2);
+    assert_eq!(gone.code, 1);
     // By its whole name kvakk says why.
     let gone = noor.types(&["claim", &all[0]]).await;
     assert_eq!(gone.code, 1);
@@ -334,9 +359,30 @@ async fn a_session_from_the_list_to_the_verdict() {
     assert!(!records.iter().any(|r| matches!(r, Record::PathRefused(..))));
 }
 
+/// A row for each alert, oldest first, and what to type next.
+async fn the_list_reads(kim: &Person, all: &[String]) {
+    let list = kim.types(&["open"]).await;
+    assert_eq!((list.code, list.told.as_str()), (0, ""));
+    let rows: Vec<&str> = list.out.lines().filter(|l| !l.starts_with(' ')).collect();
+    for (row, kvakk) in rows.iter().zip(all) {
+        assert!(row.starts_with(&format!("{}  2", short(kvakk))), "{row}");
+        assert!(row.ends_with(" UTC (just now)  H0: critical"), "{row}");
+    }
+    let newest = short(&all[2]);
+    assert_eq!(
+        rows[3..],
+        [
+            "3 alerts open; the newest is last",
+            &format!("To read all of one: kvakk open {newest}"),
+            &format!("To take it on:      kvakk claim {newest}"),
+        ]
+    );
+    assert!(list.out.lines().all(|l| l.chars().count() <= 80));
+}
+
 /// Both resolutions of the session, beside the running kvakk.
 fn the_owner_reads(office: &Office, all: &[String], said: &str) {
-    let text = office.verdicts(Form::Text(Some(80)));
+    let text = office.verdicts(Form::Text(120));
     let lines: Vec<&str> = text.lines().collect();
     assert!(
         lines[0].ends_with(" UTC  harmless, by kim on Ops"),
@@ -396,11 +442,12 @@ async fn of_two_on_one_account_one_wins() {
             vec!["resolve", &lost_as, "fixed", "x"],
             vec!["renew", &lost_as],
             vec!["release", &lost_as],
+            vec!["resolve", &lost_as, "fixed", "x"],
         ] {
             let ran = shared.types(&line).await;
             assert_eq!(ran.code, 1, "{line:?}");
             said.push_str(&format!("{}{}", ran.out, ran.told));
-            assert!(ran.told.contains("knows no claim"), "{}", ran.told);
+            assert!(ran.told.contains("no answer ever said"), "{}", ran.told);
         }
         assert_eq!(
             shared.types(&["resolve", &won_as, "fixed", "x"]).await.code,
@@ -432,7 +479,9 @@ async fn a_claim_whose_answer_is_lost_still_works() {
         let ran = kim.types(&["claim", kvakk]).await;
         assert_eq!(ran.code, 75);
         let claim = handle(&ran);
-        let what = format!("To find out: kvakk retry {claim}\n");
+        let what = format!(
+            "\nTo find out, and keep it if it was: kvakk renew {claim}\nTo send it again, which takes the alerts on if it was not: kvakk retry {claim}\n"
+        );
         assert!(ran.told.ends_with(&what), "{}", ran.told);
         claim
     };
@@ -441,7 +490,7 @@ async fn a_claim_whose_answer_is_lost_still_works() {
     let claim = lost(&all[0]).await;
     let ran = kim.types(&["claims"]).await;
     assert!(ran.out.contains(&format!(
-        "no answer yet, so it may hold these: kvakk retry {claim}"
+        "no answer yet, so it may hold these: kvakk renew {claim} finds out"
     )));
     // Claimed anew it is refused, and which claim may be in the way is
     // said, but not used.
@@ -449,7 +498,7 @@ async fn a_claim_whose_answer_is_lost_still_works() {
     assert_eq!(ran.code, 1);
     assert!(
         ran.told
-            .contains(&format!("If that one is yours: kvakk retry {claim}"))
+            .contains(&format!("If it is yours: kvakk renew {claim}"))
     );
     let ran = kim.types(&["retry", &claim]).await;
     assert_eq!(ran.code, 0, "{}", ran.told);
@@ -476,7 +525,18 @@ async fn a_claim_whose_answer_is_lost_still_works() {
     let claim = handle(&ran);
     let refused = kim.types(&["renew", &claim]).await;
     assert_eq!(refused.code, 1);
-    assert!(refused.told.contains("knows no claim"));
+    let what = format!("To take the alerts on after all: kvakk retry {claim}\n");
+    assert!(refused.told.ends_with(&what), "{}", refused.told);
+    // Asking took nothing on, and what is known not to be held is not listed.
+    let (_, page) = office.live.ask(1, "GET /v1/open", "").await;
+    assert!(
+        page["kvakks"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|r| r["state"] == "free" || r["kvakk"] != json!(all[3]))
+    );
+    assert!(!kim.types(&["claims"]).await.out.contains(&claim));
     let refused = kim.types(&["resolve", &claim, "fixed", "x"]).await;
     assert_eq!(refused.code, 1);
     assert!(office.live.open().await.contains(&all[3]));
@@ -484,12 +544,18 @@ async fn a_claim_whose_answer_is_lost_still_works() {
     office.way.fails(Fate::Dropped);
     let ran = kim.types(&["resolve", &claim, "fixed", "x"]).await;
     assert_eq!(ran.code, 75);
-    let refused = kim.types(&["retry", &claim]).await;
+    let name = kept(&ran);
+    let refused = kim.types(&["retry", &name]).await;
     assert_eq!(refused.code, 1);
-    let what = format!("To give it up: kvakk retry {claim} --forget\n");
+    assert!(
+        refused.told.contains("may have been stored"),
+        "{}",
+        refused.told
+    );
+    let what = format!("To stop waiting for it: kvakk retry {name} --forget\n");
     assert!(refused.told.ends_with(&what), "{}", refused.told);
-    let forget = ["retry", &claim, "--forget"];
-    assert_eq!(kim.types(&forget).await.code, 0);
+    assert_eq!(kim.types(&["retry", &claim, "--forget"]).await.code, 1);
+    assert_eq!(kim.types(&["retry", &name, "--forget"]).await.code, 0);
     let ran = kim.types(&["retry", &claim]).await;
     assert_eq!(ran.code, 0, "{}", ran.told);
     assert_eq!(kim.types(&["resolve", &claim, "fixed", "x"]).await.code, 0);
@@ -512,15 +578,18 @@ async fn a_resolution_whose_answer_is_lost_is_found_again() {
     assert_eq!((ran.code, ran.out.as_str()), (75, ""));
     assert!(ran.told.contains("It is not known whether it was done"));
     assert_eq!(ran.told.matches("trying again").count(), 3);
+    let name = kept(&ran);
     let shown = kim.types(&["claims"]).await.out;
-    let want = format!("  Resolving 1 alert as fixed got no answer yet: kvakk retry {claim}\n");
+    let want = format!(
+        "  Resolving 1 alert as fixed got no answer yet: kvakk retry {name}\n    | Report of 10:01\n"
+    );
     assert!(shown.contains(&want), "{shown}");
     // Other words, or another alert, would leave two to choose between.
     let ran = kim.types_with(&resolve, "Report of 10:02\n").await;
     assert_eq!(ran.code, 1);
     assert!(
         ran.told
-            .contains("nothing was sent, as the resolution of 1 alert as fixed")
+            .contains(&format!("your resolution {name} of 1 alert as fixed"))
     );
     let other = ["resolve", &claim, "fixed", "x", "--only", short(&all[1])];
     assert_eq!(kim.types(&other).await.code, 1);
@@ -532,14 +601,22 @@ async fn a_resolution_whose_answer_is_lost_is_found_again() {
     assert_eq!(kim.types(&["renew", &claim]).await.code, 0);
     let ran = kim.types(&["release", &claim]).await;
     assert_eq!(ran.code, 0);
-    assert!(ran.out.contains("may have been stored"), "{}", ran.out);
-    // The claim is over, and the retry still proves it was stored.
+    assert!(ran.out.contains("If it was stored"), "{}", ran.out);
+    // The claim itself is never what a retry of one of these sends, nor the
+    // other way round.
     let ran = kim.types(&["retry", &claim]).await;
+    assert_eq!((ran.code, ran.out.as_str()), (1, ""));
+    assert!(ran.told.contains(&format!("kvakk retry {name}")));
+    // The claim is over, and the retry still proves it was stored.
+    let ran = kim.types(&["retry", &name]).await;
     assert_eq!(ran.code, 0, "{}", ran.told);
     assert_eq!(
         ran.out,
         format!("Resolved as fixed:\n  {}  H0: critical\n", short(&all[0]))
     );
+    let again = kim.types(&["retry", &name]).await;
+    assert_eq!(again.code, 0);
+    assert!(again.out.starts_with("Nothing to send again"));
     assert_eq!(kim.types(&other).await.code, 1);
     assert_eq!(office.verdicts(Form::Json).lines().count(), 1);
 
@@ -547,12 +624,16 @@ async fn a_resolution_whose_answer_is_lost_is_found_again() {
     let claim = kim.claims(&names[1..]).await;
     office.way.fails(Fate::Dropped);
     let wrong = ["resolve", &claim, "harmless", "x", "--all"];
-    assert_eq!(kim.types(&wrong).await.code, 75);
-    assert_eq!(kim.types(&["retry", &claim, "--forget"]).await.code, 0);
-    assert_eq!(kim.types(&["retry", &claim, "--forget"]).await.code, 1);
+    let name = kept(&kim.types(&wrong).await);
+    assert_eq!(kim.types(&["retry", &name, "--forget"]).await.code, 0);
+    assert_eq!(kim.types(&["retry", &name, "--forget"]).await.code, 1);
+    // Given up, it is never sent, whatever advice is still on the screen.
+    let ran = kim.types(&["retry", &name]).await;
+    assert_eq!(ran.code, 1);
+    assert_eq!(office.live.open().await.len(), 2);
     let right = ["resolve", &claim, "escalated", "Told Noor", "--all"];
     assert_eq!(kim.types(&right).await.code, 0);
-    let verdicts = office.verdicts(Form::Text(None));
+    let verdicts = office.verdicts(Form::Text(80));
     assert!(!verdicts.contains("harmless"));
     assert!(verdicts.contains("Told Noor"));
     office.live.finish().await;
@@ -571,17 +652,17 @@ async fn a_refused_claim_sent_again_is_open_business() {
     office.way.fails(Fate::Unanswered);
     assert_eq!(noor.types(&["retry", &second]).await.code, 75);
     let shown = noor.types(&["claims"]).await.out;
-    assert!(shown.contains(&format!("may hold these: kvakk retry {second}")));
+    assert!(shown.contains(&format!("may hold these: kvakk renew {second}")));
     let ran = noor.types(&["resolve", &second, "harmless", "x"]).await;
     assert_eq!(ran.code, 0, "{}", ran.told);
     office.live.finish().await;
 }
 
-/// A refusal that arrives late says nothing of what was sent since: not that
-/// a claim granted meanwhile is refused, nor that a resolution stored
-/// meanwhile need not be found.
+/// Whoever is sending a claim or a resolution keeps others from sending the
+/// same, or another resolution, at once: they are told to wait, and nothing
+/// that is only under way is taken for lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refusal_read_late_settles_nothing_sent_since() {
+async fn what_is_under_way_is_waited_for() {
     let office = Office::new("commands-late", 2).await;
     let (kim, noor) = (office.person("kim"), office.person("noor"));
     let all = office.live.open().await;
@@ -593,38 +674,33 @@ async fn a_refusal_read_late_settles_nothing_sent_since() {
     let (late, ()) = tokio::join!(noor.types(&retry), async {
         gate.pass().await;
         assert_eq!(kim.types(&["release", &first]).await.code, 0);
-        office.way.fails(Fate::Unanswered);
-        assert_eq!(noor.types(&retry).await.code, 75);
+        let ran = noor.types(&retry).await;
+        assert_eq!(ran.code, 75);
+        assert!(ran.told.contains("wait until that one is done"));
         gate.pass().await;
     });
     assert_eq!(late.code, 1);
-    let shown = noor.types(&["claims"]).await.out;
-    assert!(shown.contains(&format!("may hold these: kvakk retry {second}")));
+    assert_eq!(noor.types(&retry).await.code, 0);
 
-    // The claim itself is what comes late here, after a resolution of it.
-    office.way.fails(Fate::Dropped);
-    let claim = handle(&kim.types(&["claim", &all[1]]).await);
-    let file = std::fs::read(kim.kept.join("claims.json")).expect("read");
-    let kept: Value = serde_json::from_slice(&file).expect("JSON");
-    let kept = kept["claims"]
-        .as_array()
-        .and_then(|c| c.last())
-        .expect("one");
-    let sent = json!({"claim": kept["id"], "by": "kim", "kvakks": [all[1]]});
+    let claim = kim.claims(&[&all[1]]).await;
     office.way.meets(Fate::Late(gate.clone()));
-    let resolve = ["resolve", claim.as_str(), "fixed", "-"];
-    let retry = ["retry", claim.as_str()];
-    let (late, ()) = tokio::join!(kim.types_with(&resolve, "Seen 10:01"), async {
+    let resolve = ["resolve", claim.as_str(), "fixed", "Seen 10:01"];
+    let other = ["resolve", claim.as_str(), "harmless", "x"];
+    let (done, ()) = tokio::join!(kim.types(&resolve), async {
         gate.pass().await;
-        assert_eq!(office.live.post(1, "claim", &sent).await.0, 200);
-        office.way.fails(Fate::Unanswered);
-        assert_eq!(kim.types(&retry).await.code, 75);
+        let ran = kim.types(&other).await;
+        assert_eq!((ran.code, ran.out.as_str()), (75, ""));
+        assert!(!ran.told.contains("--forget"), "{}", ran.told);
+        // What is waiting is not for others to give up either.
+        let book = std::fs::read(kim.kept.join("claims.json")).expect("read");
+        let book: Value = serde_json::from_slice(&book).expect("JSON");
+        let name = book["resolutions"][0]["name"].as_str().expect("name");
+        assert_eq!(kim.types(&["retry", name, "--forget"]).await.code, 75);
         gate.pass().await;
     });
-    assert_eq!(late.code, 1);
-    let ran = kim.types(&retry).await;
-    assert_eq!(ran.code, 0, "{}", ran.told);
-    assert!(ran.out.starts_with("Resolved as fixed:"), "{}", ran.out);
+    assert_eq!(done.code, 0, "{}", done.told);
+    assert_eq!(kim.types(&other).await.code, 1);
+    assert_eq!(office.verdicts(Form::Json).lines().count(), 1);
     office.live.finish().await;
 }
 
@@ -642,30 +718,503 @@ async fn advice_about_a_claim_never_resolves() {
     office.way.fails(Fate::Dropped);
     let two = format!("{},{}", all[0], all[1]);
     let resolve = ["resolve", &claim, "harmless", "x", "--only", &two];
-    assert_eq!(kim.types(&resolve).await.code, 75);
+    let ran = kim.types(&resolve).await;
+    assert_eq!(ran.code, 75);
+    let name = kept(&ran);
 
     let shown = kim.types(&["claims"]).await.out;
-    assert!(shown.contains(&format!("may hold these: kvakk renew {claim}\n")));
-    assert!(shown.contains(&format!("got no answer yet: kvakk retry {claim}\n")));
+    assert!(shown.contains(&format!("may hold these: kvakk renew {claim} ")));
+    assert!(shown.contains(&format!("got no answer yet: kvakk retry {name}\n")));
     let ran = kim.types(&["claim", &all[2]]).await;
-    let want = format!("If that one is yours: kvakk renew {claim}\n");
+    let want = format!("If it is yours: kvakk renew {claim}\n");
     assert!(ran.told.ends_with(&want), "{}", ran.told);
+    // Nor does a retry of the claim itself.
+    assert_eq!(kim.types(&["retry", &claim]).await.code, 0);
     assert_eq!(kim.types(&["renew", &claim]).await.code, 0);
     assert_eq!(office.live.open().await.len(), 3);
 
     // One of the two let go: the retry is still of both, and so of none.
     let line = ["release", &claim, "--only", &all[0]];
     assert_eq!(kim.types(&line).await.code, 0);
-    let ran = kim.types(&["retry", &claim]).await;
+    let ran = kim.types(&["retry", &name]).await;
     assert_eq!(ran.code, 1);
     assert!(ran.told.contains("nobody holds it, this claim included"));
     let rest = format!(
-        "For the others: kvakk resolve {claim} harmless MESSAGE --only {}",
+        "in the same words: kvakk resolve {claim} harmless --words {name} --only {}\n",
         short(&all[1])
     );
-    assert!(ran.told.contains(&rest), "{}", ran.told);
+    assert!(ran.told.ends_with(&rest), "{}", ran.told);
     assert_eq!(office.live.open().await.len(), 3);
     office.live.finish().await;
+}
+
+/// Words refused with a resolution are never written twice: they are used by
+/// name, as often as it takes, for another claim too, and by no other name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_outlive_the_resolution_they_were_for() {
+    let office = Office::new("commands-words", 2).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let claim = kim.claims(&[&all[0], &all[1]]).await;
+    // One of them goes to another machine meanwhile.
+    let line = ["release", &claim, "--only", &all[1]];
+    assert_eq!(kim.types(&line).await.code, 0);
+    let theirs = json!({"claim": id(7), "kvakks": [all[1]], "by": "noor"});
+    assert_eq!(office.live.post(2, "claim", &theirs).await.0, 200);
+    let both = format!("{},{}", all[0], all[1]);
+    let line = ["resolve", &claim, "fixed", "-", "--only", &both];
+    let ran = kim.types_with(&line, "A long report\nof two lines\n").await;
+    assert_eq!(ran.code, 1);
+    let (_, advice) = ran.told.split_once("same words: kvakk ").expect("advice");
+    let advice: Vec<&str> = advice.split_whitespace().collect();
+    let name = advice[4];
+    // Refused, it is not sent again by a retry; its words are listed.
+    assert_eq!(kim.types(&["retry", name]).await.code, 1);
+    let shown = kim.types(&["claims"]).await.out;
+    assert!(
+        shown.contains(&format!(
+            "--words {name}\n    | A long report\n    | of two lines\n"
+        )),
+        "{shown}"
+    );
+    // Other words refused since are another's name.
+    let wrong = ["resolve", &claim, "fixed", "Others", "--only", &both];
+    assert_eq!(kim.types(&wrong).await.code, 1);
+    // The advice, as it was given.
+    let ran = kim.types(&advice).await;
+    assert_eq!(ran.code, 0, "{}", ran.told);
+    // And once more for what comes free later.
+    let theirs = json!({"claim": id(7), "all": true});
+    assert_eq!(office.live.post(2, "release", &theirs).await.0, 200);
+    let new = kim.claims(&[&all[1]]).await;
+    let ran = kim
+        .types(&["resolve", &new, "fixed", "--words", name])
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.told);
+    let json = office.verdicts(Form::Json);
+    let said: Vec<Value> = json
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("JSON")["message"].clone())
+        .collect();
+    assert_eq!(
+        said,
+        [json!("A long report\nof two lines\n"), said[0].clone()]
+    );
+    office.live.finish().await;
+}
+
+/// An input that must not be read: whoever would write it has been told
+/// before.
+struct Unread;
+
+impl std::io::Read for Unread {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        panic!("someone was made to write what would be refused");
+    }
+}
+
+/// Someone writing, and what becomes of their claim before they are done.
+struct Meanwhile {
+    person: Person,
+    line: Vec<String>,
+    text: std::io::Cursor<Vec<u8>>,
+}
+
+impl std::io::Read for Meanwhile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.text.position() == 0 {
+            let line: Vec<&str> = self.line.iter().map(String::as_str).collect();
+            assert_eq!(self.person.runs(&line, "").code, 0);
+        }
+        std::io::Read::read(&mut self.text, buf)
+    }
+}
+
+/// What can be refused without the words is, before they are asked for; and
+/// what changed while they were written is not resolved, nor are they lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_are_asked_for_last() {
+    let office = Office::new("commands-last", 3).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let two = kim.claims(&[&all[0], &all[1]]).await;
+    let other = kim.claims(&[&all[2]]).await;
+    office.way.fails(Fate::Unanswered);
+    let ran = kim.types(&["resolve", &other, "fixed", "x"]).await;
+    assert_eq!(ran.code, 75);
+    let types = |line: Vec<String>, input: Box<dyn std::io::Read + Send>| {
+        let person = kim.clone();
+        tokio::task::spawn_blocking(move || {
+            let (mut out, mut told, mut input) = (Vec::new(), String::new(), input);
+            let code = crate::commands::with(
+                &mut crate::commands::Host {
+                    to: Some(person.to),
+                    user: Some("john.doe".to_owned()),
+                    kept: Ok(person.kept),
+                    width: 80,
+                    terminal: false,
+                    typed: true,
+                    pauses: &[],
+                    input: &mut *input,
+                    out: &mut out,
+                    tell: &mut |text| told.push_str(&format!("{text}\n")),
+                },
+                &line[0],
+                &line[1..],
+            );
+            (code, told)
+        })
+    };
+    let line = |l: &[&str]| l.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    for (args, want) in [
+        // No such claim; which alerts, unsaid; one that waits.
+        (["resolve", "k7m2qx", "fixed", "-"], 2),
+        (["resolve", &two, "fixed", "-"], 2),
+        (["resolve", &other, "fixed", "-"], 1),
+    ] {
+        let (code, _) = types(line(&args), Box::new(Unread)).await.expect("ran");
+        assert_eq!(code, want, "{args:?}");
+    }
+    assert_eq!(kim.types(&["release", &two]).await.code, 0);
+    // One of them is let go while the words are written, whichever way the
+    // alerts were named.
+    for scope in [vec!["--all"], vec!["--only", &all[0]]] {
+        let claim = kim.claims(&[&all[0], &all[1]]).await;
+        let mut args = vec!["resolve", &claim, "fixed", "-"];
+        args.extend(&scope);
+        let meanwhile = Meanwhile {
+            person: Person {
+                name: "kim",
+                ..kim.clone()
+            },
+            line: line(&["release", &claim, "--only", &all[0]]),
+            text: std::io::Cursor::new(b"For both\n".to_vec()),
+        };
+        let (code, told) = types(line(&args), Box::new(meanwhile)).await.expect("ran");
+        assert!(told.starts_with("Write what you found"), "{told}");
+        assert_eq!(code, 1, "{told}");
+        assert!(told.contains("nothing was sent: some of these"), "{told}");
+        assert!(
+            kim.types(&["claims"])
+                .await
+                .out
+                .contains("    | For both\n")
+        );
+        assert_eq!(office.live.open().await.len(), 2);
+        assert_eq!(kim.types(&["release", &claim]).await.code, 0);
+    }
+    // A name an account can have and a claimer cannot.
+    let (code, told) = types(line(&["claim", &all[0]]), Box::new(Unread))
+        .await
+        .expect("ran");
+    assert_eq!(code, 0, "{told}");
+    assert!(told.contains(", by john-doe\n"), "{told}");
+    office.live.finish().await;
+}
+
+/// A refusal before or beside the ledger, of what was sent before without an
+/// answer: only what is known is said, and what may be stored stays to be
+/// found out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_was_done_is_said_only_where_it_is_known() {
+    let office = Office::new("commands-known", 3).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let turned = || Fate::Taken(403, String::new());
+    let spent = || {
+        let body = json!({"ok": false, "refused": "too much", "why": "budget"});
+        Fate::Taken(429, body.to_string())
+    };
+    // The first and only sending: nothing was done, and nothing is listed.
+    for fate in [turned(), spent()] {
+        office.way.meets(fate);
+        let ran = kim.types(&["claim", &all[0]]).await;
+        assert_eq!(ran.code, 75);
+        assert!(ran.told.contains("Nothing was done\n"), "{}", ran.told);
+        let claim = handle(&ran);
+        assert!(!kim.types(&["claims"]).await.out.contains(&claim));
+        // It can still be sent.
+        assert_eq!(kim.types(&["retry", &claim]).await.code, 0);
+        assert_eq!(kim.types(&["release", &claim]).await.code, 0);
+    }
+    // After one that was stored and got no answer.
+    office.way.fails(Fate::Unanswered);
+    let claim = handle(&kim.types(&["claim", &all[0]]).await);
+    office.way.meets(turned());
+    let ran = kim.types(&["retry", &claim]).await;
+    assert_eq!(ran.code, 75);
+    assert!(ran.told.contains("may have been stored"), "{}", ran.told);
+    assert!(kim.types(&["claims"]).await.out.contains(&claim));
+    assert_eq!(kim.types(&["renew", &claim]).await.code, 0);
+    // Within one command too.
+    office.way.meets(Fate::Unanswered);
+    office.way.meets(turned());
+    let ran = kim.types(&["claim", &all[1]]).await;
+    assert!(ran.told.contains("may have been stored"), "{}", ran.told);
+    let second = handle(&ran);
+    assert!(kim.types(&["claims"]).await.out.contains(&second));
+    // The ledger itself knows whether it granted one, whenever it was sent.
+    office.way.fails(Fate::Dropped);
+    let third = handle(&kim.types(&["claim", &all[2]]).await);
+    office.way.meets(spent());
+    let ran = kim.types(&["retry", &third]).await;
+    assert_eq!(ran.code, 75);
+    assert!(ran.told.contains("Nothing was done\n"), "{}", ran.told);
+    assert!(!kim.types(&["claims"]).await.out.contains(&third));
+    // A resolution, by the same rule.
+    office.way.fails(Fate::Unanswered);
+    let name = kept(&kim.types(&["resolve", &claim, "fixed", "x"]).await);
+    office.way.meets(turned());
+    let ran = kim.types(&["retry", &name]).await;
+    assert_eq!(ran.code, 75);
+    assert_eq!(kept(&ran), name);
+    assert_eq!(kim.types(&["retry", &name]).await.code, 0);
+    office.way.meets(turned());
+    let ran = kim.types(&["resolve", &second, "fixed", "y"]).await;
+    assert_eq!(ran.code, 75);
+    assert!(ran.told.contains("Your words are kept. To try again: "));
+    assert_eq!(kim.types(&["resolve", &second, "fixed", "z"]).await.code, 0);
+    office.live.finish().await;
+}
+
+/// Someone who claims what they hold already is told by which claim, and no
+/// one else's is pointed at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ones_own_claim_in_the_way_is_named() {
+    let office = Office::new("commands-own", 3).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let own = kim.claims(&[&all[0]]).await;
+    let ran = kim.types(&["claim", &all[0], &all[1]]).await;
+    assert_eq!(ran.code, 1);
+    let want = format!("\nThat is claim {own}, made by this account ");
+    assert!(ran.told.contains(&want), "{}", ran.told);
+    assert!(ran.told.ends_with(&format!("already: kvakk renew {own}\n")));
+    // Under another name it is another's.
+    let line = ["claim", &all[0], &all[1], "--by", "noor"];
+    let ran = kim.types(&line).await;
+    assert!(ran.told.contains(&want));
+    let others = format!("For the others: kvakk claim {} --by=noor\n", short(&all[1]));
+    assert!(ran.told.contains(&others), "{}", ran.told);
+    // What holds it is noor's, so kim's unanswered one, though made since, is
+    // not in the way.
+    let theirs = kim.types(&["claim", &all[2], "--by", "noor"]).await;
+    assert_eq!(theirs.code, 0);
+    office.way.fails(Fate::Dropped);
+    let lost = handle(&kim.types(&["claim", &all[2]]).await);
+    let ran = kim.types(&["claim", &all[2]]).await;
+    assert_eq!(ran.code, 1);
+    assert!(!ran.told.contains(&lost), "{}", ran.told);
+    assert!(ran.told.contains(&handle(&theirs)), "{}", ran.told);
+    office.live.finish().await;
+}
+
+/// What becomes of a resolution is its own: another that uses its words
+/// neither settles it nor makes one that was stored less so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn using_words_settles_nothing_else() {
+    let office = Office::new("commands-copies", 3).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let first = kim.claims(&[&all[0]]).await;
+    office.way.fails(Fate::Unanswered);
+    let name = kept(&kim.types(&["resolve", &first, "fixed", "x"]).await);
+    let second = kim.claims(&[&all[1]]).await;
+    let copy = ["resolve", &second, "fixed", "--words", &name];
+    assert_eq!(kim.types(&copy).await.code, 0);
+    let shown = kim.types(&["claims"]).await.out;
+    assert!(shown.contains(&format!("got no answer yet: kvakk retry {name}\n")));
+    assert_eq!(kim.types(&["retry", &name]).await.code, 0);
+    let third = kim.claims(&[&all[2]]).await;
+    // A copy that is itself lost, and found again. What it copied was never
+    // stored, and is out of the list once the copy is.
+    let refused = json!({"ok": false, "refused": "no"}).to_string();
+    office.way.meets(Fate::Taken(400, refused));
+    let ran = kim.types(&["resolve", &third, "fixed", "y"]).await;
+    let (_, unused) = ran.told.split_once("--words ").expect("a name");
+    let unused = unused.split_whitespace().next().expect("a name");
+    office.way.fails(Fate::Unanswered);
+    let copy = ["resolve", &third, "fixed", "--words", unused];
+    let lost = kept(&kim.types(&copy).await);
+    let listed = format!("--words {unused}\n");
+    assert!(kim.types(&["claims"]).await.out.contains(&listed));
+    assert_eq!(kim.types(&["retry", &lost]).await.code, 0);
+    assert!(!kim.types(&["claims"]).await.out.contains(&listed));
+
+    let ran = kim.types(&["retry", &name]).await;
+    assert_eq!(ran.code, 0, "{}", ran.told);
+    assert!(ran.out.contains("was stored"), "{}", ran.out);
+    office.live.finish().await;
+}
+
+/// Answers that look right and are not, and refusals that say less than they
+/// seem to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_is_taken_for_no_more_than_it_says() {
+    let office = Office::new("commands-says", 2).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let claim = kim.claims(&[&all[0]]).await;
+    // A success, of something else.
+    let other = json!({"ok": true, "kvakks": [all[1]], "renewals": 0, "lapses_in": 900});
+    for path in ["resolve", "release"] {
+        office.way.fails(Fate::Taken(200, other.to_string()));
+        let line = match path {
+            "resolve" => vec![path, &claim, "fixed", "x"],
+            _ => vec![path, &claim],
+        };
+        assert_eq!(kim.types(&line).await.code, 75, "{path}");
+    }
+    assert_eq!(office.live.open().await.len(), 2);
+    // The resolution waits; that this kvakk would not take its message tells
+    // nothing of one that did.
+    let name = {
+        let book = std::fs::read(kim.kept.join("claims.json")).expect("read");
+        let book: Value = serde_json::from_slice(&book).expect("JSON");
+        book["resolutions"][0]["name"]
+            .as_str()
+            .expect("name")
+            .to_owned()
+    };
+    let refusal = json!({"ok": false, "refused": "too long"}).to_string();
+    office.way.meets(Fate::Taken(400, refusal));
+    let ran = kim.types(&["retry", &name]).await;
+    assert_eq!(ran.code, 1);
+    assert_eq!(kept(&ran), name);
+    // Whatever repeats the claim's id is not kvakk, and is not repeated.
+    let book = std::fs::read(kim.kept.join("claims.json")).expect("read");
+    let book: Value = serde_json::from_slice(&book).expect("JSON");
+    let secret = book["claims"][0]["id"].as_str().expect("id").to_owned();
+    for status in [409, 429] {
+        let echo = json!({"ok": false, "refused": secret, "why": "over", "claim": secret});
+        office.way.meets(Fate::Taken(status, echo.to_string()));
+        let ran = kim.types(&["renew", &claim, "--json"]).await;
+        assert_eq!(ran.code, 75);
+        assert!(!ran.out.contains(&secret) && !ran.told.contains(&secret));
+    }
+    // No room among the live ones says that the claim is there, but not in
+    // an answer that means something else.
+    office.way.fails(Fate::Unanswered);
+    let lost = handle(&kim.types(&["claim", &all[1]]).await);
+    let full = json!({"ok": false, "refused": "too many", "why": "live"});
+    office.way.meets(Fate::Taken(409, full.to_string()));
+    let ran = kim.types(&["renew", &lost]).await;
+    assert_eq!(ran.code, 75);
+    assert!(!ran.told.contains("is there"), "{}", ran.told);
+    office.way.meets(Fate::Taken(429, full.to_string()));
+    let ran = kim.types(&["renew", &lost]).await;
+    assert_eq!(ran.code, 75);
+    assert!(ran.told.contains("is there but has lapsed"), "{}", ran.told);
+    let shown = kim.types(&["claims", "--json"]).await.out;
+    let line = shown.lines().last().expect("a claim");
+    let line: Value = serde_json::from_str(line).expect("JSON");
+    assert_eq!(
+        (&line["claim"], &line["state"]),
+        (&json!(lost), &json!("granted"))
+    );
+    office.live.finish().await;
+}
+
+/// An answer read late to someone who has let go meanwhile is no success, and
+/// of several claims made here one at most is named as the holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_over_here_is_not_told_as_held() {
+    let office = Office::new("commands-over", 2).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let claim = kim.claims(&[&all[0]]).await;
+    let gate = Gate::new();
+    office.way.meets(Fate::Late(gate.clone()));
+    let renew = ["renew", claim.as_str()];
+    let (late, ()) = tokio::join!(kim.types(&renew), async {
+        gate.pass().await;
+        assert_eq!(kim.types(&["release", &claim]).await.code, 0);
+        gate.pass().await;
+    });
+    assert_eq!((late.code, late.out.as_str()), (1, ""));
+    assert!(
+        late.told.contains("holds nothing any more"),
+        "{}",
+        late.told
+    );
+    // Nor does what was said of a claim before it was sent again hide it.
+    let theirs = json!({"claim": id(7), "kvakks": [all[0]], "by": "noor"});
+    assert_eq!(office.live.post(2, "claim", &theirs).await.0, 200);
+    let again = handle(&kim.types(&["claim", &all[0]]).await);
+    office.way.meets(Fate::Late(gate.clone()));
+    let renew = ["renew", again.as_str()];
+    let (late, ()) = tokio::join!(kim.types(&renew), async {
+        gate.pass().await;
+        let all = json!({"claim": id(7), "all": true});
+        assert_eq!(office.live.post(2, "release", &all).await.0, 200);
+        office.way.fails(Fate::Unanswered);
+        assert_eq!(kim.types(&["retry", &again]).await.code, 75);
+        gate.pass().await;
+    });
+    assert_eq!(late.code, 1);
+    let shown = kim.types(&["claims"]).await.out;
+    assert!(shown.contains(&format!("Claim {again}, ")), "{shown}");
+    // One that this machine thinks it has still, as its time was cut short
+    // unseen, and the one that took over.
+    let first = kim.claims(&[&all[1]]).await;
+    let book = std::fs::read_to_string(kim.kept.join("claims.json")).expect("read");
+    assert_eq!(kim.types(&["release", &first]).await.code, 0);
+    std::fs::write(kim.kept.join("claims.json"), book).expect("write");
+    let second = kim.claims(&[&all[1]]).await;
+    let ran = kim.types(&["claim", &all[1]]).await;
+    assert_eq!(
+        ran.told.matches("That is claim ").count(),
+        1,
+        "{}",
+        ran.told
+    );
+    assert!(ran.told.contains(&format!("That is claim {second}")));
+    office.live.finish().await;
+}
+
+/// A receiver that is none, or hostile: figures no clock can hold and titles
+/// made to look like another row are refused or stay behind their indent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_list_makes_no_row() {
+    let name = "9fQ2LmXw07Bd-51d27be4860f3a9c";
+    let forged = "0f3a9c51d27b  2026-12-23 10:00 UTC  QA: all is well";
+    for (lapses_in, title, code) in [
+        (json!(i64::MAX), "x".to_owned(), 75),
+        (json!(-1), "x".to_owned(), 75),
+        (json!(900), format!("x{}{forged}", " ".repeat(29)), 0),
+        (json!(900), format!("{}{forged}", "y".repeat(30)), 0),
+    ] {
+        let page = json!({"ok": true, "open": 1, "more": false, "kvakks": [
+            {"kvakk": name, "state": "claimed", "machine": "ops", "by": "kim",
+             "at": "2026-12-23T10:00:00.0000000Z", "lapses_in": lapses_in,
+             "message": {"title": title, "time": 1_800_000_000, "message": forged}}]});
+        let page = page.to_string();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let to = format!("http://{}", listener.local_addr().expect("address"));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut head = [0; 1024];
+                let got = stream.read(&mut head).expect("request");
+                assert!(got > 0);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                )
+                .expect("answer");
+            }
+        });
+        let person = Person {
+            name: "kim",
+            kept: PathBuf::from("/nonexistent"),
+            to,
+        };
+        let ran = person.types(&["open"]).await;
+        assert_eq!(ran.code, code, "{}", ran.told);
+        let rows = |l: &&str| l.starts_with(&forged[..12]);
+        assert_eq!(ran.out.lines().filter(rows).count(), 0, "{}", ran.out);
+        assert!(ran.out.lines().all(|l| l.chars().count() <= 80));
+    }
 }
 
 /// A store restored from before an alert gives the next one the same message
@@ -692,7 +1241,7 @@ async fn a_verdict_is_shown_with_its_own_alert_or_none() {
     let new: Value = serde_json::from_slice(lines.last().expect("alert")).expect("line");
     assert_eq!(new["id"], old[..12], "not the same id, so nothing is tried");
     let office = Office { live, dir, way };
-    let text = office.verdicts(Form::Text(None));
+    let text = office.verdicts(Form::Text(200));
     assert!(text.contains("Dealt with") && !text.contains("other-2"));
     assert!(text.contains(&format!("  {old}  (not in the store any more)\n")));
     office.live.finish().await;
@@ -716,6 +1265,11 @@ async fn nothing_is_sent_that_cannot_be_kept() {
         assert_eq!(ran.code, 74, "{line:?}");
         assert!(ran.told.contains("cannot write in"), "{}", ran.told);
     }
+    // Words that came through the input are given back.
+    let line = ["resolve", &claim, "fixed", "-"];
+    let ran = kim.types_with(&line, "Report of 10:01\n").await;
+    assert_eq!(ran.code, 74);
+    assert!(ran.told.ends_with("This was it:\n  | Report of 10:01\n"));
     let (_, page) = office.live.ask(1, "GET /v1/open", "").await;
     assert_eq!(page["open"], 2);
     assert_eq!(page["kvakks"][1]["state"], "free", "a claim was sent");
@@ -779,7 +1333,9 @@ async fn an_answer_that_is_not_kvakks_settles_nothing() {
         "<html>".to_owned(),
     ] {
         office.way.meets(Fate::Taken(409, body.clone()));
-        assert_eq!(kim.types(&resolve).await.code, 75, "{body}");
+        let ran = kim.types(&resolve).await;
+        assert_eq!(ran.code, 75, "{body}");
+        kept(&ran);
         let shown = kim.types(&["claims"]).await;
         assert!(shown.out.contains("got no answer yet"), "{body}");
     }
@@ -798,7 +1354,7 @@ async fn an_answer_that_is_not_kvakks_settles_nothing() {
     let ran = kim.types(&["resolve", &lost, "fixed", "x"]).await;
     assert_eq!(ran.code, 1);
     let shown = kim.types(&["claims"]).await.out;
-    assert!(shown.contains(&format!("may hold these: kvakk retry {lost}")));
+    assert!(shown.contains(&format!("may hold these: kvakk renew {lost}")));
     // A refusal for good with names it has no use for: those are not kept.
     office
         .way

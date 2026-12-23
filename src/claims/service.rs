@@ -6,12 +6,21 @@
 //! what changes and syncs it, and only then answers. The store's writer
 //! never waits for any of this and is told nothing.
 //!
-//! What can fail here stops the claims, never kvakk. An entry that fails
-//! its own check, a write whose outcome is unknown and a panic each end
-//! them until the next start, which recovers the journal. A journal or
-//! store that cannot be opened, is damaged or do not fit each other, and a
-//! disk without room, are tried again at a later request. Meanwhile every
-//! request is answered as not served.
+//! What can fail here stops the claims, never kvakk, and most of it only
+//! for as long as it lasts: a journal or store that cannot be opened or
+//! read, is damaged or do not fit each other, a clock that cannot be read, a
+//! disk without room, and a journal's file that is no longer at its path are
+//! each looked at again at a later request. Until then every request is
+//! answered as not served, and nothing is decided: the state is what the
+//! journal and the store said up to a point, whole, and following the store
+//! goes on from there. An entry that fails its own check and a panic end the
+//! claims until the next start.
+//!
+//! A write whose outcome is unknown leaves its entry in doubt, and the claims
+//! wait until it is settled: the same bytes are written again to the same
+//! place ([`Framed::settle`]). Nothing is ever opened a second time in one
+//! process. A new ledger would begin where this process started, and could
+//! give away what the one before it said was held.
 
 use std::{
     collections::HashMap,
@@ -31,7 +40,7 @@ use tokio::{
 };
 
 use super::{
-    Actor, Answer, Kvakk, Listing, Page, Request, Row, TAG,
+    Actor, Answer, Kvakk, Listing, Page, Request, Row, State, TAG,
     board::{Board, Decision, Listed},
     entry::{Begun, Entry, Event},
     host::{self, Reading},
@@ -48,16 +57,17 @@ const QUEUE: usize = 16;
 /// Bytes the disk must have free for the claims to write: they stop well
 /// before the store does. A precaution, not a reservation: others write to
 /// the same disk.
-const RESERVE: u64 = 256 << 20;
+pub(super) const RESERVE: u64 = 256 << 20;
 
-/// How often claims that could not be opened are tried again, at a request.
-const RETRY: Duration = Duration::from_secs(60);
+/// How often claims that could not be opened, or an entry in doubt, are tried
+/// again, at a request.
+pub(super) const RETRY: Duration = Duration::from_secs(60);
 
 /// The most rows of a page.
-const ROWS: usize = 100;
+pub(super) const ROWS: usize = 100;
 /// A page's rows, as the phone's own lines with room for the rest of each,
 /// take at most this.
-const PAGE_BYTES: usize = publish::POLL_BYTES;
+pub(super) const PAGE_BYTES: usize = publish::POLL_BYTES;
 /// What a row takes beside its publication's line.
 pub(super) const ROW_ROOM: usize = 512;
 /// The most of the store read for one page, its last frame aside.
@@ -146,11 +156,15 @@ impl Handle {
 /// Starts the claims on a thread of their own and returns at once: kvakk
 /// serves whether or not they come up.
 pub(crate) fn spawn(setup: Setup) -> Result<Handle, String> {
+    run_on_thread(move || Service::new(setup))
+}
+
+fn run_on_thread(make: impl FnOnce() -> Service + Send + 'static) -> Result<Handle, String> {
     let (tx, rx) = mpsc::channel(QUEUE);
     std::thread::Builder::new()
         .name("claims".to_owned())
         .spawn(move || {
-            let run = std::panic::AssertUnwindSafe(|| Service::new(setup).run(rx));
+            let run = std::panic::AssertUnwindSafe(|| make().run(rx));
             if std::panic::catch_unwind(run).is_err() {
                 crate::log::error!(
                     "claims",
@@ -165,19 +179,24 @@ pub(crate) fn spawn(setup: Setup) -> Result<Handle, String> {
 /// Why a command is not served. Either is answered as unavailable.
 #[derive(Debug)]
 enum Fault {
-    /// For now: nothing was stored and the state is sound.
+    /// For now, and the state is sound. Most often nothing was stored; what
+    /// was is in the state.
     Later(String),
+    /// For now, for what has to be stored: there is no room.
+    Full(String),
     /// Until restart.
     Ended(String),
 }
 
+/// What could not be read can be read later.
 impl From<String> for Fault {
     fn from(why: String) -> Self {
-        Self::Ended(why)
+        Self::Later(why)
     }
 }
 
 type Clocks = Box<dyn FnMut() -> Result<Reading, String> + Send>;
+type Room = Box<dyn Fn(&File) -> std::io::Result<u64> + Send>;
 
 pub(super) struct Service {
     setup: Setup,
@@ -187,14 +206,21 @@ pub(super) struct Service {
     running: Option<Running>,
     /// Ended until restart.
     ended: bool,
-    /// The [`Fault::Later`] logged last with nothing stored since: the same
+    /// The [`Fault::Later`] logged last with nothing served since: the same
     /// one is not logged again, another is.
     paused: Option<String>,
-    /// [`RESERVE`] and [`PAGE_BYTES`], or a test's own.
+    /// The same for [`Fault::Full`], until something is stored.
+    full: Option<String>,
+    /// The entry that [`Framed::settle`] has yet to settle.
+    doubt: Option<Entry>,
+    /// Bytes free on a file's filesystem.
+    room: Room,
+    /// [`RESERVE`], [`PAGE_BYTES`] and [`PAGE_READ`], or a test's own.
     reserve: u64,
     page_bytes: usize,
-    /// How long after a failed opening the next is tried, [`RETRY`] or a
-    /// test's own, and when that is.
+    page_read: usize,
+    /// How long after a failed opening or settling the next is tried,
+    /// [`RETRY`] or a test's own, and when that is.
     retry: Duration,
     next_try: Option<Instant>,
 }
@@ -202,8 +228,6 @@ pub(super) struct Service {
 /// The journal and the store, open and matched.
 struct Running {
     journal: Framed<Entry>,
-    /// The journal's file again, to ask its filesystem for room.
-    file: File,
     board: Board,
     store: Prefix,
     identity: [u8; 16],
@@ -229,8 +253,12 @@ impl Service {
             running: None,
             ended: false,
             paused: None,
+            full: None,
+            doubt: None,
+            room: Box::new(host::room),
             reserve: RESERVE,
             page_bytes: PAGE_BYTES,
+            page_read: PAGE_READ,
             retry: RETRY,
             next_try: None,
         }
@@ -262,7 +290,7 @@ impl Service {
             Decision::Store(event) => {
                 s.store(event, r)?;
                 // Told as it stands once stored: the sync took time too.
-                let r = (s.clocks)()?;
+                let r = s.read_clocks()?;
                 Ok(s.running()?.board.stored(request, r))
             }
         })
@@ -281,13 +309,33 @@ impl Service {
         if self.ended {
             return None;
         }
-        let served = self.ready().and_then(|r| f(self, r));
+        // Looked at last too, since all of it takes time: what a restart would
+        // not find is neither confirmed nor shown.
+        let served = self
+            .ready()
+            .and_then(|r| f(self, r))
+            .and_then(|t| self.in_place().map(|()| t));
         match served {
-            Ok(t) => Some(t),
+            Ok(t) => {
+                if self.paused.take().is_some() {
+                    crate::log::info!("claims", "claims are served again");
+                }
+                Some(t)
+            }
             Err(Fault::Later(why)) => {
                 if self.paused.as_ref() != Some(&why) {
                     crate::log::error!("claims", "{why}; no claims for now, will try again");
                     self.paused = Some(why);
+                }
+                None
+            }
+            Err(Fault::Full(why)) => {
+                if self.full.as_ref() != Some(&why) {
+                    crate::log::error!(
+                        "claims",
+                        "{why}; nothing is claimed or resolved for now, will try again"
+                    );
+                    self.full = Some(why);
                 }
                 None
             }
@@ -312,18 +360,17 @@ impl Service {
             // Opening can always be tried again: it grants nothing, and
             // recovery only cuts what was never answered. Not at every
             // request, since a refusal can take reading all of a journal.
-            if self.next_try.is_some_and(|t| Instant::now() < t) {
-                // Still for what the last try met.
-                return Err(Fault::Later(self.paused.clone().unwrap_or_default()));
-            }
-            self.next_try = Some(Instant::now() + self.retry);
+            self.due()?;
             let opened = (self.boot)()
                 .map_err(Fault::from)
-                .and_then(|boot| open(&self.setup, end, boot, self.reserve));
+                .and_then(|boot| self.open(end, boot));
             self.running = Some(opened.map_err(|f| match f {
-                Fault::Ended(why) | Fault::Later(why) => Fault::Later(why),
+                Fault::Ended(why) | Fault::Later(why) | Fault::Full(why) => Fault::Later(why),
             })?);
+            self.next_try = None;
         }
+        self.in_place()?;
+        self.settle()?;
         let r = (self.clocks)()?;
         let s = self.running()?;
         let (begin, boot) = (s.begin, s.boot);
@@ -335,7 +382,8 @@ impl Service {
                 begin.from
             );
         }
-        if self.running()?.board.boot() != Some(&boot) {
+        let board = &self.running()?.board;
+        if board.boot() != Some(&boot) || board.went_back(r) {
             self.store(Event::Boot(boot), r)?;
         }
         if let Some(s) = &mut self.running {
@@ -343,12 +391,99 @@ impl Service {
         }
         // Read again: following can take long, and a decision counts from
         // when it is made.
-        Ok((self.clocks)()?)
+        self.read_clocks()
+    }
+
+    /// A reading that something can be decided at.
+    fn read_clocks(&mut self) -> Result<Reading, Fault> {
+        let r = (self.clocks)()?;
+        if self.running()?.board.went_back(r) {
+            return Err(Fault::Later("time since boot went back".to_owned()));
+        }
+        Ok(r)
+    }
+
+    /// Refuses a try that comes too soon after the last, for what that met.
+    fn due(&mut self) -> Result<(), Fault> {
+        let now = Instant::now();
+        if self.next_try.is_some_and(|t| now < t) {
+            return Err(Fault::Later(self.paused.clone().unwrap_or_default()));
+        }
+        self.next_try = Some(now + self.retry);
+        Ok(())
+    }
+
+    /// Whether what is stored will be there at the next start. Asked before
+    /// anything is said, not only before storing: that a request was stored
+    /// before is an answer too.
+    fn in_place(&self) -> Result<(), Fault> {
+        let path = &self.setup.journal;
+        match self.running()?.journal.in_place(path) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Fault::Later(format!(
+                "{} is not the file kvakk has open, or not as kvakk left it: put that back, or restart kvakk to go on with what is there",
+                path.display()
+            ))),
+            Err(e) => Err(Fault::Later(format!(
+                "cannot inspect {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Settles the entry in doubt, if there is one, and takes it in.
+    fn settle(&mut self) -> Result<(), Fault> {
+        if self.doubt.is_none() {
+            return Ok(());
+        }
+        self.due()?;
+        // It may not have taken its room yet, and that is the store's.
+        self.ask_room(self.running()?.journal.file())?;
+        self.in_place()?;
+        let Some(s) = &mut self.running else {
+            return Err(Fault::Ended("the claims are not open".to_owned()));
+        };
+        s.journal
+            .settle()
+            .map_err(|e| Fault::Later(format!("an entry may be stored or not: {e}")))?;
+        self.next_try = None;
+        if let Some(entry) = self.doubt.take() {
+            s.board.fold(&entry);
+        }
+        Ok(())
+    }
+
+    /// Replays the claims journal and finds its place in the store, which must
+    /// be the one it began on.
+    fn open(&self, end: u64, boot: [u8; 16]) -> Result<Running, Fault> {
+        let setup = &self.setup;
+        if !setup.journal.exists()
+            && let Some(dir) = setup.journal.parent()
+        {
+            let dir = File::open(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+            self.ask_room(&dir)?;
+        }
+        open(setup, end, boot)
+    }
+
+    fn ask_room(&self, file: &File) -> Result<(), Fault> {
+        let room = (self.room)(file)
+            .map_err(|e| Fault::Later(format!("cannot ask how much room the disk has: {e}")))?;
+        if room < self.reserve {
+            return Err(Fault::Full(format!(
+                "no room for claims: less than {} bytes free, which are kept for the store",
+                self.reserve
+            )));
+        }
+        Ok(())
     }
 
     /// Checks, appends and syncs one entry, then takes it in.
     fn store(&mut self, event: Event, r: Reading) -> Result<(), Fault> {
-        let reserve = self.reserve;
+        self.ask_room(self.running()?.journal.file())?;
+        // Again, just before: written where a shortened file no longer
+        // reaches, the entry would hide that it was.
+        self.in_place()?;
         let Some(s) = &mut self.running else {
             return Err(Fault::Ended("the claims are not open".to_owned()));
         };
@@ -360,23 +495,26 @@ impl Service {
         };
         s.board
             .check(&entry)
-            .map_err(|e| format!("refusing an entry replay would refuse: {e}"))?;
-        ask_room(&s.file, reserve)?;
+            .map_err(|e| Fault::Ended(format!("refusing an entry replay would refuse: {e}")))?;
         match s.journal.append(&entry) {
             Ok(()) => {
                 s.board.fold(&entry);
-                if self.paused.take().is_some() {
+                if self.full.take().is_some() {
                     crate::log::info!("claims", "claims are stored again");
                 }
                 Ok(())
             }
-            Err(AppendError::Full(e)) => Err(Fault::Later(format!("no room for claims: {e}"))),
+            Err(AppendError::Full(e)) => Err(Fault::Full(format!("no room for claims: {e}"))),
             Err(AppendError::TooLarge) => {
                 Err(Fault::Ended("an entry exceeds the journal's limit".into()))
             }
-            // The entry may be on disk or not: only recovery can tell, and
-            // deciding on without it could grant a kvakk twice.
-            Err(AppendError::Io(e)) => Err(Fault::Ended(format!("append failed: {e}"))),
+            // The entry may be on disk or not, and deciding on without it
+            // could grant a kvakk twice.
+            Err(AppendError::Io(e)) => {
+                self.doubt = Some(entry);
+                self.next_try = Some(Instant::now() + self.retry);
+                Err(Fault::Later(format!("an entry may be stored or not: {e}")))
+            }
         }
     }
 
@@ -386,7 +524,7 @@ impl Service {
             return Ok(Listing::NoCursor);
         };
         let end = self.setup.synced.load(Ordering::Acquire);
-        let name = |key: &str| {
+        let shown = |key: &str| {
             self.setup
                 .names
                 .get(key)
@@ -399,8 +537,9 @@ impl Service {
             more: false,
         };
         let (mut bytes, mut read) = (0, 0);
-        // The frame read last, worded: a frame's rows follow each other.
-        let mut frame: Option<(u64, Vec<Option<publish::Publication>>)> = None;
+        // The frame read last, its payload hashed and its messages worded: a
+        // frame's rows follow each other.
+        let mut frame: Option<(u64, Sha256, Vec<Option<publish::Publication>>)> = None;
         for Listed {
             kvakk,
             place: (_, at),
@@ -408,26 +547,30 @@ impl Service {
             state,
         } in listed
         {
-            if page.rows.len() == ROWS || read > PAGE_READ {
+            if page.rows.len() == ROWS || read > self.page_read {
                 page.more = true;
                 break;
             }
-            if frame.as_ref().is_none_or(|(o, _)| *o != offset) {
+            if frame.as_ref().is_none_or(|(o, ..)| *o != offset) {
                 let raw = s.store.read_at(offset, end)?;
                 read += raw.payload.len();
-                let stored = decode(&raw)?;
-                let worded = publish::drafts(&stored, &name)
+                let decoded = decode(&raw)?;
+                let worded = publish::drafts(&decoded, &shown)
                     .into_iter()
                     .map(|d| Some(d.finish(&s.identity)))
                     .collect();
-                frame = Some((offset, worded));
+                let mut stored = Sha256::new();
+                stored.update(&raw.payload);
+                frame = Some((offset, stored, worded));
             }
             let publication = frame
                 .as_mut()
-                .and_then(|(_, all)| all.get_mut(at)?.take())
-                .filter(|p| p.id == kvakk.id())
+                .and_then(|(_, stored, all)| {
+                    let p = all.get_mut(at)?.take()?;
+                    (name(stored, at, &p.id) == Some(kvakk)).then_some(p)
+                })
                 .ok_or_else(|| format!("no message at store offset {offset} is the one listed"))?;
-            let size = publication.line().len() + ROW_ROOM;
+            let size = publication.line().len() + ROW_ROOM + spelled(&state);
             if !page.rows.is_empty() && bytes + size > self.page_bytes {
                 page.more = true;
                 break;
@@ -448,26 +591,19 @@ fn decode(raw: &Raw) -> Result<Frame, String> {
         .ok_or_else(|| format!("unreadable store frame at offset {}", raw.offset))
 }
 
-fn ask_room(file: &File, reserve: u64) -> Result<(), Fault> {
-    let room = host::room(file)
-        .map_err(|e| Fault::Later(format!("cannot ask how much room the disk has: {e}")))?;
-    if room < reserve {
-        return Err(Fault::Later(format!(
-            "no room for claims: less than {reserve} bytes free, which are kept for the store"
-        )));
+/// The most a row's holder can take beyond [`ROW_ROOM`]: a journal can hold
+/// longer names than are given today.
+fn spelled(state: &State) -> usize {
+    match state {
+        State::Free => 0,
+        State::Claimed(h) | State::Lapsed(h) => {
+            // Six bytes for one, where JSON escapes it.
+            6 * (h.machine.len() + h.by.as_ref().map_or(0, |b| b.as_str().len()))
+        }
     }
-    Ok(())
 }
 
-/// Replays the claims journal and finds its place in the store, which must
-/// be the one it began on.
-fn open(setup: &Setup, end: u64, boot: [u8; 16], reserve: u64) -> Result<Running, Fault> {
-    if !setup.journal.exists()
-        && let Some(dir) = setup.journal.parent()
-    {
-        let dir = File::open(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
-        ask_room(&dir, reserve)?;
-    }
+fn open(setup: &Setup, end: u64, boot: [u8; 16]) -> Result<Running, Fault> {
     let mut board = Board::default();
     let journal = Framed::open(&setup.journal, |e: Entry| {
         board
@@ -476,8 +612,6 @@ fn open(setup: &Setup, end: u64, boot: [u8; 16], reserve: u64) -> Result<Running
         board.fold(&e);
         Ok(())
     })?;
-    let file = File::open(&setup.journal)
-        .map_err(|e| format!("cannot open {}: {e}", setup.journal.display()))?;
     let identity = identity(&setup.store, end)?;
     let from = board.begun().map_or(setup.from, |b| b.from);
     let (store, before) = walk(&setup.store, from, end)?;
@@ -488,14 +622,13 @@ fn open(setup: &Setup, end: u64, boot: [u8; 16], reserve: u64) -> Result<Running
     };
     if board.begun().is_some_and(|b| *b != begin) || store.next_seq() != from {
         return Err(Fault::Ended(format!(
-            "{} began on a store history that {} no longer holds; move it away to begin a new ledger",
+            "{} began on a store history that {} no longer holds; to begin a new ledger, stop kvakk and move it away",
             setup.journal.display(),
             setup.store.display()
         )));
     }
     Ok(Running {
         journal,
-        file,
         board,
         store,
         identity,
@@ -534,18 +667,22 @@ fn walk(store: &std::path::Path, from: u64, end: u64) -> Result<(Prefix, [u8; 32
 
 impl Running {
     /// Puts the claimable publications of the store's next frames on the
-    /// ledger, up to `end`.
+    /// ledger, up to `end`. A frame is taken in whole and only then stepped
+    /// over, so whatever fails leaves it to be read again.
     fn follow(&mut self, end: u64) -> Result<(), String> {
-        while let Some(raw) = self.store.next(end)? {
-            let seq = self.store.next_seq() - 1;
-            for (at, kvakk) in names(&raw.payload, &decode(&raw)?, &self.identity) {
-                let kvakk = kvakk.filter(|k| self.board.publication(*k, (seq, at), raw.offset));
-                if kvakk.is_none() {
-                    return Err(format!(
-                        "store frame {seq} makes a message with no name of its own"
-                    ));
-                }
+        while let Some(raw) = self.store.peek(end)? {
+            let seq = self.store.next_seq();
+            let made: Option<Vec<(usize, Kvakk)>> =
+                names(&raw.payload, &decode(&raw)?, &self.identity)
+                    .into_iter()
+                    .map(|(at, kvakk)| Some((at, kvakk?)))
+                    .collect();
+            if !made.is_some_and(|m| self.board.publications(&m, seq, raw.offset)) {
+                return Err(format!(
+                    "store frame {seq} makes a message with no name of its own"
+                ));
             }
+            self.store.pass(&raw);
         }
         Ok(())
     }

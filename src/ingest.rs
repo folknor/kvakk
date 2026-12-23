@@ -150,7 +150,8 @@ pub(crate) enum Dropped {
     /// The server declined to start a subscription or a claims request
     /// during shutdown.
     Shutdown,
-    /// As many claims requests as kvakk takes have a connection.
+    /// As many claims requests as kvakk takes of the machine have a
+    /// connection.
     Crowded,
 }
 
@@ -246,9 +247,15 @@ pub(crate) struct Shared {
 
 impl Ingest {
     pub(crate) fn new(auth: Auth, shared: Shared) -> Self {
+        let claiming = shared
+            .tailnet
+            .iter()
+            .flat_map(|t| t.machines.values())
+            .filter(|m| m.claims)
+            .map(|m| m.node.clone());
         Self {
+            claims: Desk::new(shared.claims, claiming),
             tailnet: shared.tailnet,
-            claims: Desk::new(shared.claims),
             auth,
             unauthorized: shared.unauthorized,
             writer: shared.writer,
@@ -400,9 +407,9 @@ impl Ingest {
             {
                 let who = claims::Actor::new(&machine.node, &machine.name);
                 let stopping = *self.stop.borrow();
-                let asked = self
-                    .claims
-                    .serve((route, who), req, conn, deadline, stopping);
+                let asked =
+                    self.claims
+                        .serve((route, &machine.node, who), req, conn, deadline, stopping);
                 return asked.await;
             }
         }

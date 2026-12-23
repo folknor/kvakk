@@ -81,6 +81,13 @@ pub(crate) fn emit(level: Level, subsystem: &'static str, message: fmt::Argument
     drop(writeln!(std::io::stderr().lock(), "{line}"));
 }
 
+/// What a command-line mode tells a person beside its output, as it is: no
+/// record. As best effort as one, so that a command whose words cannot be
+/// written still exits with the status of what it did.
+pub(crate) fn tell(text: &str) {
+    drop(writeln!(std::io::stderr().lock(), "{text}"));
+}
+
 /// The record as written: priority prefix in journal mode, level word
 /// otherwise, then subsystem and the escaped, bounded message.
 fn render(level: Level, subsystem: &str, message: fmt::Arguments<'_>, journal: bool) -> String {
@@ -275,5 +282,29 @@ mod tests {
         assert_eq!(t.admit(), None);
         tokio::time::advance(every).await;
         assert_eq!(t.admit(), Some(1));
+    }
+
+    /// Where what a command tells cannot be written it still ends as what it
+    /// did has it, not in a panic: this test runs itself with such a place.
+    #[test]
+    fn what_cannot_be_told_ends_nothing() {
+        const INSIDE: &str = "KVAKK_TEST_TELL";
+        if std::env::var_os(INSIDE).is_some() {
+            tell("nobody reads this");
+            return;
+        }
+        let full = std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .expect("full");
+        let ran = std::process::Command::new(std::env::current_exe().expect("this"))
+            .args(["log::tests::what_cannot_be_told_ends_nothing", "--exact"])
+            .arg("--nocapture")
+            .env(INSIDE, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(full)
+            .status()
+            .expect("run");
+        assert!(ran.success(), "{ran}");
     }
 }

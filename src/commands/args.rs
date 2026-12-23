@@ -20,6 +20,23 @@ pub(super) enum Scope {
     Only(Vec<Pick>),
 }
 
+/// Where the message of a resolution comes from.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Words {
+    Given(String),
+    /// The input.
+    Input,
+    /// The resolution of that name, kept here.
+    Of(String),
+}
+
+/// What is sent again.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Again {
+    Claim(String),
+    Resolution(String),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Args {
     Help,
@@ -50,13 +67,12 @@ pub(super) enum Args {
     Resolve {
         claim: String,
         verdict: String,
-        /// `-` for the input.
-        message: String,
+        words: Words,
         scope: Scope,
         json: bool,
     },
     Retry {
-        claim: String,
+        what: Again,
         forget: bool,
         json: bool,
     },
@@ -69,7 +85,7 @@ pub(super) fn usage(name: &str) -> &'static str {
             "\
 usage: kvakk open [--to http://HOST:PORT] [--json] [KVAKK...]
 Lists the open alerts, or shows all of those named.
-  KVAKK   the 12 digits an alert is listed with, or its whole name
+  KVAKK   the name an alert is listed with, such as 0f3a9c51d27b, or its whole one
   --to    the receiver; can be left out if KVAKK_TO holds it
   --json  one line of JSON for each
 "
@@ -78,7 +94,8 @@ Lists the open alerts, or shows all of those named.
             "\
 usage: kvakk claim [--to http://HOST:PORT] [--by NAME] [--json] KVAKK...
 Takes on every alert named, or none, for 15 minutes, so that nobody else does.
-  KVAKK   the 12 digits an alert is listed with by kvakk open, or its whole name
+It gives the claim a name, such as k7m2qx: the commands that go on with it take that.
+  KVAKK   the name kvakk open lists an alert with, such as 0f3a9c51d27b
   --by    who you are to the others who can claim; your account's name if left out
   --to    the receiver; can be left out if KVAKK_TO holds it
   --json  the receiver's answer as one line of JSON
@@ -87,8 +104,9 @@ Takes on every alert named, or none, for 15 minutes, so that nobody else does.
         "claims" => {
             "\
 usage: kvakk claims [--all] [--json]
-Lists the claims this account made on this machine, as last heard of.
-  --all   those finished or refused too, until a week after their last use
+Lists the claims this account made on this machine, as last heard of, and the
+words of resolutions that were not stored as far as is known.
+  --all   claims finished or refused too, for a week or more
   --json  one line of JSON for each
 "
         }
@@ -96,47 +114,55 @@ Lists the claims this account made on this machine, as last heard of.
             "\
 usage: kvakk renew [--json] CLAIM
 Keeps others off a claim's alerts for 15 minutes from now, and tells how it stands.
-It does nothing within 5 minutes of the last time, and a claim ends after 24 hours.
-A claim that has lapsed can be renewed until someone else takes its alerts.
+It says so if it is too early: a claim is extended at most every 5 minutes, and ends
+24 hours after it was made. One that has lapsed can be renewed until someone else
+takes its alerts. It never takes on an alert the claim did not have.
 "
         }
         "release" => {
             "\
-usage: kvakk release [--json] CLAIM [--only KVAKK[,KVAKK...]]
-Lets go of a claim, or only of some of its alerts, so that others can take them.
+usage: kvakk release [--json] CLAIM [--all | --only KVAKK[,KVAKK...]]
+Lets go of a claim, so that others can take its alerts.
+  --only  these alerts alone
+  --all   everything it holds, as without either
 "
         }
         "resolve" => {
             "\
 usage: kvakk resolve [--json] CLAIM VERDICT MESSAGE [--all | --only KVAKK[,KVAKK...]]
+       kvakk resolve [--json] CLAIM VERDICT --words NAME [--all | --only ...]
 Says for good what became of a claim's alerts, and takes them off the open list.
   VERDICT  harmless   nothing was wrong
            fixed      something was, and has been dealt with
            escalated  you have passed it on: this tells nobody
-  MESSAGE  what you found and did; - reads it from the input
+  MESSAGE  what you found and did, in quotes; - lets you type it or pipe it in
   --all    every alert of the claim, less those you resolved or released before
   --only   these alone. A claim made for one alert needs neither
+  --words  the message of an earlier resolution that was not stored, by its name:
+           kvakk claims lists them
 "
         }
         _ => {
             "\
-usage: kvakk retry [--json] CLAIM [--forget]
-Sends again what of a claim got no answer: how you resolved it, or the claim.
-It is never done twice. A claim that was refused is tried anew, and may be yours then.
-  --forget  sends nothing and forgets the resolution, which does not undo it
+usage: kvakk retry [--json] NAME [--forget]
+Sends again what got no answer. It is never done twice.
+  NAME      of a claim, such as k7m2qx: takes its alerts on if they are free
+            of a resolution, such as d8fr4pz: resolves its alerts, in its words
+  --forget  only stops waiting for a resolution's answer, which does not undo it:
+            it may be stored, or be stored yet. Its words are kept
 "
         }
     }
 }
 
 /// Options and the rest, in order.
-struct Words {
+struct Line {
     options: Vec<(&'static str, String)>,
     flags: Vec<&'static str>,
     rest: Vec<String>,
 }
 
-impl Words {
+impl Line {
     /// Takes `args` apart. Of the options with a value only `--only` can be
     /// given again.
     fn new(
@@ -155,16 +181,33 @@ impl Words {
                 w.rest.extend(args.cloned());
                 break;
             }
-            if let Some(name) = valued.iter().find(|n| *n == a) {
+            let (option, joined) = match a.split_once('=') {
+                Some((o, v)) if a.starts_with("--") => (o, Some(v)),
+                _ => (a.as_str(), None),
+            };
+            if let Some(name) = valued.iter().find(|n| **n == option) {
                 if *name != "--only" && w.options.iter().any(|(n, _)| n == name) {
                     return Err(format!("{name} is given twice"));
                 }
-                let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
-                w.options.push((name, value.clone()));
+                // The next option is never one's value.
+                let next = || args.next().filter(|v| !v.starts_with('-')).cloned();
+                let value = joined.map(str::to_owned).or_else(next);
+                let value = value.ok_or_else(|| {
+                    format!("{name} needs a value; one that begins with a hyphen goes as {name}=-x")
+                })?;
+                w.options.push((name, value));
             } else if let Some(name) = plain.iter().find(|n| *n == a) {
                 w.flags.push(name);
             } else if a.starts_with('-') && a != "-" {
-                return Err(format!("unknown option {}", crate::text::shown(a)));
+                let about = if a == "--help" || a == "-h" {
+                    " here: it goes alone"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "unknown option {}{about}. Put -- before a word that begins with a hyphen and is no option",
+                    given(a)
+                ));
             } else {
                 w.rest.push(a.clone());
             }
@@ -192,8 +235,7 @@ impl Words {
             return Err(format!("{missing} is missing"));
         }
         let rest = std::mem::take(&mut self.rest);
-        <[String; N]>::try_from(rest)
-            .map_err(|rest| format!("{} is one too many", crate::text::shown(&rest[N])))
+        <[String; N]>::try_from(rest).map_err(|rest| format!("{} is one too many", given(&rest[N])))
     }
 
     fn picks(&self) -> Result<Vec<Pick>, String> {
@@ -201,47 +243,81 @@ impl Words {
     }
 }
 
-fn pick(s: &str) -> Result<Pick, String> {
-    if Kvakk::parse(s).is_some() {
-        return Ok(Pick::Whole(s.to_owned()));
+/// A word as it was given, but one that may be a claim's id, which is shown
+/// nowhere.
+fn given(s: &str) -> String {
+    if s.len() >= 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        "what you gave".to_owned()
+    } else {
+        crate::text::shown(s)
     }
-    let digits = s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+}
+
+/// The digits are taken in capitals too: whoever types them means the same.
+fn pick(s: &str) -> Result<Pick, String> {
+    if let Some((id, digits)) = s.split_once('-') {
+        let whole = format!("{id}-{}", digits.to_ascii_lowercase());
+        if Kvakk::parse(&whole).is_some() {
+            return Ok(Pick::Whole(whole));
+        }
+    }
+    let digits = s.bytes().all(|b| b.is_ascii_hexdigit());
     if digits && (show::SHORT..=16).contains(&s.len()) {
-        return Ok(Pick::Digits(s.to_owned()));
+        return Ok(Pick::Digits(s.to_ascii_lowercase()));
     }
     Err(format!(
-        "{} names no alert: that takes the {} digits kvakk open lists it with, or its whole name",
-        crate::text::shown(s),
+        "{} names no alert. An alert's name is the {} characters kvakk open lists it with, such as 0f3a9c51d27b",
+        given(s),
         show::SHORT
     ))
 }
 
-fn claim(s: String) -> Result<String, String> {
-    if kept::is_handle(&s) {
-        return Ok(s);
+fn claim(s: &str) -> Result<String, String> {
+    let lower = s.to_ascii_lowercase();
+    if kept::is_handle(&lower) {
+        return Ok(lower);
+    }
+    if pick(s).is_ok() {
+        return Err(format!(
+            "{s} is an alert, and this takes the name of a claim. To take the alert on: kvakk claim {s}. If you have, kvakk claims shows what your claim is called"
+        ));
     }
     Err(format!(
-        "{} names no claim: kvakk claims shows what yours is called",
-        crate::text::shown(&s)
+        "{} names no claim. A claim's name is six characters, such as k7m2qx: kvakk claims shows what yours is called",
+        given(s)
     ))
+}
+
+/// The claim that stands first, before anything is said of what follows: with
+/// it wrong, that is likely to be right.
+fn claim_first(w: &Line) -> Result<String, String> {
+    claim(w.rest.first().ok_or("CLAIM is missing")?)
+}
+
+fn resolution(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    kept::is_resolution(&lower).then_some(lower)
 }
 
 /// Reads the arguments after `kvakk <name>`.
 pub(super) fn read(name: &str, args: &[String]) -> Result<Args, String> {
-    let before = args.iter().take_while(|a| *a != "--");
-    if before.clone().any(|a| a == "--help" || a == "-h") {
+    // Alone only: a message can be these words, and would then be taken for
+    // resolved with the status of a success.
+    if let [one] = args
+        && (one == "--help" || one == "-h")
+    {
         return Ok(Args::Help);
     }
     let (valued, plain): (&[&str], &[&str]) = match name {
         "open" => (&["--to"], &["--json"]),
         "claim" => (&["--to", "--by"], &["--json"]),
         "claims" => (&[], &["--all", "--json"]),
-        "release" => (&["--only"], &["--json"]),
-        "resolve" => (&["--only"], &["--all", "--json"]),
+        "release" => (&["--only"], &["--all", "--json"]),
+        "resolve" => (&["--only", "--words"], &["--all", "--json"]),
         "retry" => (&[], &["--forget", "--json"]),
         _ => (&[], &["--json"]),
     };
-    let mut w = Words::new(args, valued, plain)?;
+    let mut w = Line::new(args, valued, plain)?;
     let json = w.flag("--json");
     Ok(match name {
         "open" => Args::Open {
@@ -259,38 +335,51 @@ pub(super) fn read(name: &str, args: &[String]) -> Result<Args, String> {
         }
         "release" => {
             let only = w.only()?;
-            let [handle] = w.exactly(["CLAIM"])?;
-            Args::Release {
-                claim: claim(handle)?,
-                only,
-                json,
+            if w.flag("--all") && !only.is_empty() {
+                return Err("it is --all or --only, not both".to_owned());
             }
+            let claim = claim_first(&w)?;
+            if let Some(more) = w.rest.get(1..).filter(|m| !m.is_empty())
+                && more.iter().all(|m| pick(m).is_ok())
+            {
+                return Err(format!(
+                    "to release only some of a claim: kvakk release {claim} --only {}",
+                    more.join(",")
+                ));
+            }
+            w.exactly(["CLAIM"])?;
+            Args::Release { claim, only, json }
         }
-        "resolve" => resolving(&mut w, json)?,
+        "resolve" => resolving(&w, json)?,
         "retry" => {
-            let [handle] = w.exactly(["CLAIM"])?;
+            let [name] = w.exactly(["NAME"])?;
+            let what = match resolution(&name) {
+                Some(r) => Again::Resolution(r),
+                None => Again::Claim(claim(&name)?),
+            };
             Args::Retry {
-                claim: claim(handle)?,
+                what,
                 forget: w.flag("--forget"),
                 json,
             }
         }
         _ => {
-            let [handle] = w.exactly(["CLAIM"])?;
-            Args::Renew {
-                claim: claim(handle)?,
-                json,
-            }
+            let claim = claim_first(&w)?;
+            w.exactly(["CLAIM"])?;
+            Args::Renew { claim, json }
         }
     })
 }
 
-fn claiming(w: &Words, json: bool) -> Result<Args, String> {
+fn claiming(w: &Line, json: bool) -> Result<Args, String> {
     let by = w.option("--by");
     if by.as_ref().is_some_and(|b| !crate::content::valid_id(b)) {
         return Err("--by is 1 to 64 letters, digits, hyphens and underscores".to_owned());
     }
     let picks = w.picks()?;
+    if picks.is_empty() {
+        return Err("KVAKK is missing: kvakk open lists the alerts with their names".to_owned());
+    }
     if !(1..=crate::claims::PER_CLAIM).contains(&picks.len()) {
         return Err(format!(
             "a claim is of 1 to {} alerts",
@@ -305,7 +394,7 @@ fn claiming(w: &Words, json: bool) -> Result<Args, String> {
     })
 }
 
-fn resolving(w: &mut Words, json: bool) -> Result<Args, String> {
+fn resolving(w: &Line, json: bool) -> Result<Args, String> {
     let only = w.only()?;
     let scope = match (w.flag("--all"), only.is_empty()) {
         (true, false) => return Err("it is --all or --only, not both".to_owned()),
@@ -313,17 +402,44 @@ fn resolving(w: &mut Words, json: bool) -> Result<Args, String> {
         (false, false) => Scope::Only(only),
         (false, true) => Scope::Unsaid,
     };
-    let [handle, verdict, message] = w.exactly(["CLAIM", "VERDICT", "MESSAGE"])?;
-    if Verdict::parse(&verdict).is_none() {
+    let claim = claim_first(w)?;
+    let verdict = w.rest.get(1).ok_or(
+        "VERDICT and MESSAGE are missing. The verdict is harmless, fixed or escalated, and the message what you found and did, in quotes",
+    )?;
+    if Verdict::parse(verdict).is_none() {
         return Err(format!(
             "{} is no verdict: harmless, fixed or escalated",
-            crate::text::shown(&verdict)
+            given(verdict)
         ));
     }
+    let verdict = verdict.clone();
+    let words = match (w.option("--words"), &w.rest[2..]) {
+        (Some(_), [_, ..]) => {
+            return Err("it is a message or --words, not both".to_owned());
+        }
+        (Some(name), []) => Words::Of(resolution(&name).ok_or_else(|| {
+            format!(
+                "{} names no resolution: kvakk claims shows those whose words are kept",
+                given(&name)
+            )
+        })?),
+        (None, []) => {
+            return Err(
+                "MESSAGE is missing: what you found and did, in quotes, or - to type it".to_owned(),
+            );
+        }
+        (None, [one]) if one == "-" => Words::Input,
+        (None, [one]) => Words::Given(one.clone()),
+        (None, _) => {
+            return Err(format!(
+                "the message goes in quotes, as one: kvakk resolve {claim} {verdict} \"...\""
+            ));
+        }
+    };
     Ok(Args::Resolve {
-        claim: claim(handle)?,
+        claim,
         verdict,
-        message,
+        words,
         scope,
         json,
     })
@@ -349,10 +465,13 @@ mod tests {
         assert_eq!(pick(K), Ok(Pick::Whole(K.to_owned())));
         assert_eq!(pick(D), Ok(digits()));
         assert_eq!(pick(&K[13..]), Ok(Pick::Digits(K[13..].to_owned())));
+        assert_eq!(pick(&D.to_uppercase()), Ok(digits()));
+        let whole = format!("{}{}", &K[..13], K[13..].to_uppercase());
+        assert_eq!(pick(&whole), Ok(Pick::Whole(K.to_owned())));
         for bad in [
             "",
             &D[..11],
-            "0F3A9C51D27B",
+            "0F3A9C51D27G",
             "cDW7KRTryIis",
             &K[..25],
             "x\u{1b}",
@@ -367,7 +486,7 @@ mod tests {
         let resolve = |scope| Args::Resolve {
             claim: "k7m2qx".to_owned(),
             verdict: "fixed".to_owned(),
-            message: "- done".to_owned(),
+            words: Words::Given("- done".to_owned()),
             scope,
             json: false,
         };
@@ -437,15 +556,106 @@ mod tests {
         assert!(args("renew", &["k7m2qx", "--to", "http://h:1"]).is_err());
         assert!(matches!(
             args("retry", &["k7m2qx", "--forget"]),
-            Ok(Args::Retry { forget: true, .. })
+            Ok(Args::Retry { what: Again::Claim(c), forget: true, .. }) if c == "k7m2qx"
+        ));
+        assert!(matches!(
+            args("retry", &["d8fr4pz"]),
+            Ok(Args::Retry { what: Again::Resolution(r), forget: false, .. }) if r == "d8fr4pz"
         ));
         for name in super::super::COMMANDS {
             assert_eq!(args(name, &["-h"]), Ok(Args::Help));
+            assert_eq!(args(name, &["--help"]), Ok(Args::Help));
             let usage = usage(name);
             assert!(
                 usage.starts_with(&format!("usage: kvakk {name} ")),
                 "{usage}"
             );
         }
+    }
+
+    /// What a script puts in the place of a message, a claim or a name is
+    /// never a question that ends well, nor the next option a value.
+    #[test]
+    fn nothing_is_taken_for_help_or_for_a_value() {
+        for (name, line) in [
+            ("resolve", &["k7m2qx", "fixed", "--help"][..]),
+            ("resolve", &["k7m2qx", "fixed", "-h"]),
+            ("resolve", &["--help", "k7m2qx", "fixed", "m"]),
+            ("claim", &[D, "--help"]),
+            ("claim", &[D, "--by", "--json"]),
+            ("claim", &[D, "--to", "--json"]),
+            ("claim", &["--by"]),
+            ("resolve", &["k7m2qx", "fixed", "m", "--only", "--json"]),
+            ("resolve", &["k7m2qx", "fixed", "--words", "--json"]),
+            ("resolve", &["k7m2qx", "fixed", "--words", "k7m2qx"]),
+            ("resolve", &["k7m2qx", "fixed", "m", "--words", "d8fr4pz"]),
+        ] {
+            assert!(args(name, line).is_err(), "{line:?}");
+        }
+        assert!(matches!(
+            args("claim", &[D, "--by=-x"]),
+            Ok(Args::Claim { by: Some(by), .. }) if by == "-x"
+        ));
+        assert!(matches!(
+            args("resolve", &["k7m2qx", "fixed", "--", "--help"]),
+            Ok(Args::Resolve { words: Words::Given(m), .. }) if m == "--help"
+        ));
+        assert!(matches!(
+            args("resolve", &["k7m2qx", "fixed", "--words", "d8fr4pz"]),
+            Ok(Args::Resolve { words: Words::Of(r), .. }) if r == "d8fr4pz"
+        ));
+        assert!(matches!(
+            args("resolve", &["k7m2qx", "fixed", "-"]),
+            Ok(Args::Resolve {
+                words: Words::Input,
+                ..
+            })
+        ));
+    }
+
+    /// A line that is nearly right is told what to type.
+    #[test]
+    fn a_near_miss_is_told_what_was_meant() {
+        for (name, line, want) in [
+            (
+                "resolve",
+                &["k7m2qx", "fixed", "Removed", "the", "task"][..],
+                "in quotes, as one: kvakk resolve k7m2qx fixed \"",
+            ),
+            (
+                "release",
+                &["k7m2qx", D],
+                "kvakk release k7m2qx --only 0f3a9c51d27b",
+            ),
+            ("resolve", &[D, "fixed", "m"], "kvakk claim 0f3a9c51d27b"),
+            ("resolve", &[K], "kvakk claim cDW7KRTryIis-"),
+            ("renew", &[D], "kvakk claims shows"),
+            ("resolve", &["k7m2qx"], "harmless, fixed or escalated"),
+            ("resolve", &["k7m2qx", "all fine"], "is no verdict"),
+            ("claim", &[], "kvakk open lists"),
+        ] {
+            let e = args(name, line).expect_err("wrong");
+            assert!(e.contains(want), "{e}");
+        }
+        let id = "0f".repeat(16);
+        for name in ["renew", "open", "retry"] {
+            let e = args(name, &[&id]).expect_err("an id");
+            assert!(!e.contains("0f0f"), "{e}");
+        }
+        for line in [
+            &["k7m2qx", "fixed", "--words", &id][..],
+            &["k7m2qx", &id, "m"],
+            &["k7m2qx", "fixed", "m", "--only", &id],
+        ] {
+            let e = args("resolve", line).expect_err("an id");
+            assert!(!e.contains("0f0f"), "{e}");
+        }
+        let e = args("renew", &["k7m2qx", &id]).expect_err("an id");
+        assert!(!e.contains("0f0f"), "{e}");
+        assert!(matches!(
+            args("release", &["k7m2qx", "--all"]),
+            Ok(Args::Release { only, .. }) if only.is_empty()
+        ));
+        assert!(args("release", &["k7m2qx", "--all", "--only", D]).is_err());
     }
 }

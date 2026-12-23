@@ -105,12 +105,22 @@ fn every_field_is_read_as_the_contract_has_it() {
     ] {
         assert!(change(Route::Release, &unclear).is_err(), "{unclear}");
     }
+    // Both that are wrong are named.
+    let both = json!({"claim": ID, "all": false, "kvakks": ["x"]});
+    let why = change(Route::Release, &both).expect_err("wrong");
+    assert_eq!(
+        why,
+        "the request is invalid: all is not true, or is beside kvakks; \
+         kvakks is not a list of 1 to 100 kvakks' names, each once"
+    );
     // As many as a claim may name.
     let many =
         |n: usize| -> Vec<String> { (0..n).map(|i| format!("cDW7KRTryIis-{i:016x}")).collect() };
     let named = |n| change(Route::Claim, &json!({"claim": ID, "kvakks": many(n)}));
-    assert!(named(100).is_ok());
-    assert!(named(101).is_err());
+    let most = super::super::PER_CLAIM;
+    assert!(named(most).is_ok());
+    let why = named(most + 1).expect_err("too many");
+    assert!(why.contains(&format!("a list of 1 to {most} ")), "{why}");
 }
 
 #[test]
@@ -284,7 +294,14 @@ async fn every_answer_has_the_contracts_status_and_members() {
     ] {
         let (got, mut body) = told(answer(&a)).await;
         let words = body["refused"].take();
-        assert!(words.as_str().is_some_and(|w| !w.is_empty()));
+        let words = words.as_str().expect("words");
+        assert!(!words.is_empty());
+        // The figure a machine is held to is the one it is told.
+        match a {
+            Answer::Busy(Limit::Budget) => assert!(words.contains(&format!(" {BUDGET} "))),
+            Answer::Busy(Limit::Live) => assert!(words.contains(&format!(" {LIVE} "))),
+            _ => {}
+        }
         assert_eq!(
             (got, body),
             (code, json!({"ok": false, "refused": null, "why": why}))
@@ -394,4 +411,57 @@ async fn a_page_shows_each_message_as_the_phone_gets_it() {
         told(listing(Listing::Unavailable)).await,
         (503, Value::Null)
     );
+}
+
+/// Every figure of "Claims" in the contract is the one kvakk goes by.
+#[test]
+fn the_contract_states_the_numbers_of_the_claims() {
+    use super::super::{board, service};
+    use crate::{
+        publish::doc::{minutes, seconds},
+        time::duration_from_ticks,
+    };
+    let doc = include_str!("../../../reference/protocol.md")
+        .split_once("\n## Claims\n")
+        .expect("the section")
+        .1
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let span = |t: crate::time::Ticks| minutes(duration_from_ticks(t.unsigned_abs()));
+    let (term, after) = (span(board::TERM), span(board::RENEW_AFTER));
+    let day = board::LIFE / crate::time::TICKS_PER_HOUR;
+    let budget = format!("{},{:03}", BUDGET / 1000, BUDGET % 1000);
+    let most = super::super::PER_CLAIM;
+    let budget_wait = seconds(crate::ingest::REQUEST_BUDGET);
+    for phrase in [
+        format!("keeps others off for {term} minutes"),
+        format!("extended at most every {after} minutes"),
+        format!("{day} hours after its grant a claim can only be released"),
+        format!("at most {budget} kvakks in {day} hours, {most} in one claim"),
+        format!("at most {LIVE} claims at once that have not lapsed"),
+        format!("array of 1 to {most} strings"),
+        format!("at most {} KiB", BODY_MAX / 1024),
+        format!("one of {CONNECTIONS} of its machine's own"),
+        format!("one of its machine's {PLACES} places"),
+        format!("waits up to {} seconds", seconds(ADMIT)),
+        format!(
+            "end {} seconds before the {budget_wait}-second deadline",
+            seconds(ANSWER_ROOM)
+        ),
+        format!("at most {} kvakks and 1 MiB", service::ROWS),
+        format!("less than {} MiB free", service::RESERVE >> 20),
+        format!("at most once every {} seconds", seconds(service::RETRY)),
+        format!(
+            "\"lapses_in\": {}",
+            seconds(duration_from_ticks(board::TERM.unsigned_abs()))
+        ),
+        "\"at\": \"2026-12-23T10:00:00.0000000Z\"".to_owned(),
+    ] {
+        assert!(
+            doc.contains(&phrase),
+            "protocol.md no longer says: {phrase}"
+        );
+    }
+    assert_eq!(service::PAGE_BYTES, 1 << 20);
 }

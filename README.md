@@ -378,7 +378,7 @@ kvakk resolve k7m2qx fixed "Removed the task and changed the password"
 ```
 
 `kvakk release` gives a claim up, `kvakk claims` lists those made here, and `kvakk
-retry` finds out what became of one when the answer was lost. Each explains
+retry` sends again what got no answer. `kvakk --help` lists them all and each explains
 itself with `--help`; all of it is in
 [The claim commands](reference/protocol.md#the-claim-commands).
 

@@ -54,8 +54,8 @@ struct Resolution {
 pub(crate) enum Form {
     /// One line for each resolution.
     Json,
-    /// For a person, on a terminal of that width if on one.
-    Text(Option<usize>),
+    /// For a person, in lines of that many columns.
+    Text(usize),
 }
 
 /// Runs the mode with the arguments after `--verdicts`.
@@ -235,25 +235,25 @@ fn line(r: &Resolution, alerts: &HashMap<Kvakk, Publication>) -> Value {
 
 /// A resolution for a person: what was said first, behind a bar like
 /// everything someone else wrote, then the alerts.
-fn text(r: &Resolution, alerts: &HashMap<Kvakk, Publication>, width: Option<usize>) -> String {
-    let mut out = format!(
-        "{}  {}, by {} on {}\n",
+fn text(r: &Resolution, alerts: &HashMap<Kvakk, Publication>, width: usize) -> String {
+    let first = format!(
+        "{}  {}, by {} on {}",
         show(r.at),
         r.verdict.wire(),
-        r.by.as_ref().map_or("someone", Label::as_str),
+        visible(r.by.as_ref().map_or("someone", Label::as_str)),
         visible(&r.machine)
     );
+    let mut out = crate::commands::lines(&first, 6, width);
     out.push_str(&crate::commands::quoted(&r.message, 2, width));
     for (k, p) in told(r, alerts) {
         match p {
             Some(p) => {
-                writeln!(
-                    out,
+                let line = format!(
                     "  {k}  {}  {}",
                     show(ticks_from_seconds(p.time)),
                     visible(&p.title)
-                )
-                .ok();
+                );
+                out.push_str(&crate::commands::lines(&line, 6, width));
                 out.push_str(&crate::commands::quoted(&p.message, 6, width));
             }
             None => {

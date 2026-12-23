@@ -181,7 +181,6 @@ fn of_two_at_once_exactly_one_wins() {
         ClaimId(id)
     };
     let mut won = Vec::new();
-    let mut wins = [0, 0];
     for (round, three) in all.chunks(3).enumerate() {
         let gate = std::sync::Barrier::new(2);
         let ask = |side: u8, of: [Kvakk; 2]| {
@@ -212,7 +211,6 @@ fn of_two_at_once_exactly_one_wins() {
             matches!(&lost[..], [(k, Why::Held(h))] if *k == three[1] && h.machine == format!("ops-{winner}")),
             "{lost:?}"
         );
-        wins[usize::from(winner) - 1] += 1;
         won.push((three[1], winner));
         // All or none: what only the loser asked for is free.
         let left = if winner == 1 { three[2] } else { three[0] };
@@ -222,7 +220,7 @@ fn of_two_at_once_exactly_one_wins() {
         };
         assert_eq!((p.rows[0].kvakk, &p.rows[0].state), (left, &State::Free));
     }
-    assert_eq!(wins[0] + wins[1], ROUNDS);
+    assert_eq!(won.len(), ROUNDS);
     drop(handle);
     // A new process holds the same: the winner again, for every one.
     let mut s = Service::new(b.setup());
@@ -465,7 +463,7 @@ fn a_ledger_refuses_a_store_without_the_history_it_began_on() {
 }
 
 #[test]
-fn no_room_refuses_for_now_and_a_broken_journal_until_restart() {
+fn no_room_and_a_broken_journal_refuse_for_now() {
     let mut b = Bench::new("claims-faults");
     let mut s = b.start();
     b.put(silence("qa"));
@@ -481,13 +479,7 @@ fn no_room_refuses_for_now_and_a_broken_journal_until_restart() {
     refuse(&mut s, libc::ENOSPC);
     assert_eq!(s.ask(&who(1), &claim(1, &all)), Answer::Unavailable);
     assert!(matches!(s.ask(&who(1), &claim(1, &all)), Answer::Holds(_)));
-    // An unknown outcome ends the claims, not the store.
-    refuse(&mut s, libc::EIO);
-    assert_eq!(s.ask(&who(1), &resolve(1, &all)), Answer::Unavailable);
-    assert_eq!(s.ask(&who(1), &resolve(1, &all)), Answer::Unavailable);
-    assert_eq!(s.list(None), Listing::Unavailable);
     b.put(silence("qa"));
-    let mut s = b.start();
     assert_eq!(open(&mut s).len(), 2);
     assert_eq!(s.ask(&who(1), &resolve(1, &all)), Answer::Done);
     drop(s);
@@ -719,4 +711,404 @@ fn a_stored_frame_keeps_its_kvakks() {
         assert_eq!(one.rows, std::slice::from_ref(want));
         before = Some(want.kvakk);
     }
+}
+
+/// An append nobody can tell the outcome of, its write or its sync having
+/// failed: nothing is decided until the very same entry is stored, and it is
+/// what counts then, once.
+#[test]
+fn an_entry_in_doubt_is_settled_before_anything_is_decided() {
+    for sync in [false, true] {
+        let mut b = Bench::new("claims-doubt");
+        let mut s = b.start();
+        b.put(silence("qa"));
+        let all = open(&mut s);
+        let fail = |s: &mut Service| {
+            let journal = &mut s.running.as_mut().expect("running").journal;
+            if sync {
+                journal.fail_sync = Some(libc::EIO);
+            } else {
+                journal.refuse_next = Some(libc::EIO);
+            }
+        };
+        let refuse = |s: &mut Service, errno| {
+            s.running.as_mut().expect("running").journal.refuse_next = Some(errno);
+        };
+        fail(&mut s);
+        assert_eq!(s.ask(&who(1), &claim(1, &all)), Answer::Unavailable);
+        // Another would get it if the entry were forgotten; and one try to
+        // settle that finds no room, or fails, leaves it owed.
+        for errno in [libc::ENOSPC, libc::EIO] {
+            refuse(&mut s, errno);
+            assert_eq!(s.ask(&who(2), &claim(2, &all)), Answer::Unavailable);
+            refuse(&mut s, errno);
+            assert_eq!(s.list(None), Listing::Unavailable);
+        }
+        // Nor does it take the room kept for the store.
+        s.room = Box::new(|_| Ok(0));
+        s.reserve = 1;
+        assert_eq!(s.ask(&who(2), &claim(2, &all)), Answer::Unavailable);
+        s.reserve = 0;
+        // Emptied as the room is asked for, nothing is written into the hole.
+        let path = in_dir(&b.dir, DataFile::Claims);
+        let whole = std::fs::read(&path).expect("read");
+        let empty = path.clone();
+        s.room = Box::new(move |_| {
+            std::fs::write(&empty, b"").expect("empty");
+            Ok(1)
+        });
+        assert_eq!(s.ask(&who(2), &claim(2, &all)), Answer::Unavailable);
+        assert_eq!(std::fs::read(&path).expect("read"), b"");
+        std::fs::write(&path, &whole).expect("write");
+        s.room = Box::new(|_| Ok(1));
+        // Not at every request.
+        s.next_try = Some(Instant::now() + RETRY);
+        assert_eq!(s.ask(&who(2), &claim(2, &all)), Answer::Unavailable);
+        s.next_try = None;
+        assert!(matches!(
+            s.ask(&who(2), &claim(2, &all)),
+            Answer::Refused(w) if matches!(&w[..], [(_, Why::Held(h))] if h.machine == "ops-1")
+        ));
+        assert!(matches!(s.ask(&who(1), &claim(1, &all)), Answer::Holds(_)));
+        assert_eq!(s.ask(&who(1), &resolve(1, &all)), Answer::Done);
+        drop(s);
+        let kinds: Vec<&str> = entries(&b)
+            .iter()
+            .map(crate::journal::Stored::kind)
+            .collect();
+        assert_eq!(kinds, ["claims begun", "boot", "claim", "resolution"]);
+    }
+}
+
+/// A process that dies after a sync failed leaves an entry the next one can
+/// read and the disk may lack. It is written again before it counts.
+#[test]
+fn a_start_writes_the_last_entry_again() {
+    // Bytes this thread has handed to write calls.
+    let written = || -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io").expect("io");
+        let line = io.lines().find_map(|l| l.strip_prefix("wchar: "));
+        line.expect("wchar").parse().expect("a number")
+    };
+    let b = Bench::new("claims-again");
+    drop(b.start());
+    let path = in_dir(&b.dir, DataFile::Claims);
+    let before = std::fs::read(&path).expect("read");
+    let last = {
+        // The boot entry is the last: a format byte, three numbers, a tag
+        // and an id, behind a header.
+        12 + 1 + 24 + 1 + 16
+    };
+    let at = written();
+    drop(Framed::open(&path, |_: Entry| Ok(())).expect("open"));
+    assert_eq!(written() - at, last);
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    // The alert store is opened as it ever was.
+    let store = in_dir(&b.dir, DataFile::Store);
+    let at = written();
+    drop(Journal::open(&store, |_| Ok(())).expect("open"));
+    assert_eq!(written(), at);
+}
+
+/// Moved, removed, replaced or written to by something else, the journal is
+/// not what a restart would read: nothing is confirmed, stored or not, until
+/// it is back.
+#[test]
+fn a_journal_that_is_not_at_its_path_confirms_nothing() {
+    let mut b = Bench::new("claims-moved");
+    let mut s = b.start();
+    b.put(silence("qa"));
+    b.put(silence("qa"));
+    let all = open(&mut s);
+    assert!(matches!(
+        s.ask(&who(1), &claim(1, &all[..1])),
+        Answer::Holds(_)
+    ));
+    let path = in_dir(&b.dir, DataFile::Claims);
+    let away = b.dir.join("claims.away");
+    let refuses = |s: &mut Service| {
+        // A copy of what is stored, something new, and a list.
+        assert_eq!(s.ask(&who(1), &claim(1, &all[..1])), Answer::Unavailable);
+        assert_eq!(s.ask(&who(2), &claim(2, &all[1..])), Answer::Unavailable);
+        assert_eq!(s.list(None), Listing::Unavailable);
+    };
+    let works = |s: &mut Service| {
+        assert!(matches!(
+            s.ask(&who(1), &claim(1, &all[..1])),
+            Answer::Holds(_)
+        ));
+    };
+    std::fs::rename(&path, &away).expect("move");
+    refuses(&mut s);
+    assert!(
+        !path.exists(),
+        "a new ledger was begun beside a running one"
+    );
+    std::fs::copy(&away, &path).expect("copy");
+    refuses(&mut s);
+    std::fs::rename(&away, &path).expect("back");
+    works(&mut s);
+    // The same file, longer or shorter than it was left.
+    let whole = std::fs::read(&path).expect("read");
+    for other in [[&whole[..], b"x"].concat(), Vec::new()] {
+        std::fs::write(&path, &other).expect("write");
+        refuses(&mut s);
+        std::fs::write(&path, &whole).expect("write");
+        works(&mut s);
+    }
+    // At one reading of the clocks from here on, something becomes of it.
+    let at_reading = |s: &mut Service, nth: i64, does: Box<dyn Fn() + Send>| {
+        let up = Arc::clone(&b.up);
+        let mut n = 0;
+        s.clocks = Box::new(move || {
+            n += 1;
+            if n == nth {
+                does();
+            }
+            let up = up.load(Ordering::Relaxed);
+            Ok(Reading { at: up, up })
+        });
+    };
+    let moves = || -> Box<dyn Fn() + Send> {
+        let (from, to) = (path.clone(), away.clone());
+        Box::new(move || std::fs::rename(&from, &to).expect("move"))
+    };
+    // The second reading is the last thing before a decision: what was stored
+    // before is not confirmed, nor listed.
+    at_reading(&mut s, 2, moves());
+    assert_eq!(s.ask(&who(1), &claim(1, &all[..1])), Answer::Unavailable);
+    std::fs::rename(&away, &path).expect("back");
+    at_reading(&mut s, 2, moves());
+    assert_eq!(s.list(None), Listing::Unavailable);
+    std::fs::rename(&away, &path).expect("back");
+    // Emptied then, nothing is written into the hole.
+    let empty = path.clone();
+    at_reading(
+        &mut s,
+        2,
+        Box::new(move || std::fs::write(&empty, b"").expect("empty")),
+    );
+    assert_eq!(s.ask(&who(2), &claim(2, &all[1..])), Answer::Unavailable);
+    assert_eq!(std::fs::read(&path).expect("read"), b"");
+    std::fs::write(&path, &whole).expect("write");
+    // The third is after an entry is stored.
+    at_reading(&mut s, 3, moves());
+    assert_eq!(s.ask(&who(2), &claim(2, &all[1..])), Answer::Unavailable);
+    std::fs::rename(&away, &path).expect("back");
+    let last = entries(&b);
+    assert!(matches!(
+        last.last().map(|e| &e.event),
+        Some(Event::Granted(_))
+    ));
+    // It was, and its asker finds it once the file is back.
+    assert!(matches!(
+        s.ask(&who(2), &claim(2, &all[1..])),
+        Answer::Holds(_)
+    ));
+    assert_eq!(entries(&b).len(), last.len());
+}
+
+/// What cannot be read for a while pauses the claims, and they go on from
+/// where they were: no frame of the store is passed over, none taken twice.
+#[test]
+fn a_failed_reading_is_made_again() {
+    let mut b = Bench::new("claims-reads");
+    let mut s = b.start();
+    b.put(silence("qa"));
+    let first = open(&mut s);
+    // The second alert's frame reads wrong, then right.
+    let path = in_dir(&b.dir, DataFile::Store);
+    b.put(silence("qa"));
+    b.put(silence("qa"));
+    let good = std::fs::read(&path).expect("read");
+    let mut bad = good.clone();
+    let at = good.len() / 4 * 3;
+    bad[at] ^= 1;
+    std::fs::write(&path, &bad).expect("write");
+    assert_eq!(s.list(None), Listing::Unavailable);
+    assert_eq!(s.ask(&who(1), &claim(1, &first)), Answer::Unavailable);
+    std::fs::write(&path, &good).expect("write");
+    let all = open(&mut s);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2], first[0]);
+    // One read whole, but which cannot be taken in: it is not stepped over.
+    let last = path.metadata().expect("metadata").len();
+    b.put(silence("qa"));
+    let good = std::fs::read(&path).expect("read");
+    let mut bad = good.clone();
+    let frame = usize::try_from(last).expect("small");
+    bad[frame + 12] = 0;
+    let crc = crc32fast::hash(&bad[frame + 12..]).to_le_bytes();
+    bad[frame + 8..frame + 12].copy_from_slice(&crc);
+    std::fs::write(&path, &bad).expect("write");
+    assert_eq!(s.list(None), Listing::Unavailable);
+    assert_eq!(s.list(None), Listing::Unavailable);
+    std::fs::write(&path, &good).expect("write");
+    let all = open(&mut s);
+    assert_eq!(all.len(), 4);
+    let mut bad = good.clone();
+    bad[at] ^= 1;
+    // A page's own reading.
+    std::fs::write(&path, &bad).expect("write");
+    assert_eq!(s.list(None), Listing::Unavailable);
+    std::fs::write(&path, &good).expect("write");
+    assert_eq!(open(&mut s), all);
+    // The clocks: before a decision nothing is decided, after it the entry
+    // counts though its asker is told nothing.
+    for (fails, stored) in [(0, false), (1, false), (2, true)] {
+        let before = entries(&b).len();
+        let up = Arc::clone(&b.up);
+        let mut n = 0;
+        s.clocks = Box::new(move || {
+            n += 1;
+            if n == fails + 1 {
+                return Err("no clock".to_owned());
+            }
+            let up = up.load(Ordering::Relaxed);
+            Ok(Reading { at: up, up })
+        });
+        let ask = claim(10 + fails, &all[usize::from(fails)..=usize::from(fails)]);
+        assert_eq!(s.ask(&who(1), &ask), Answer::Unavailable);
+        assert_eq!(entries(&b).len() > before, stored);
+        assert!(matches!(s.ask(&who(1), &ask), Answer::Holds(_)));
+        assert_eq!(entries(&b).len(), before + 1);
+    }
+}
+
+/// A virtual machine's memory resumed over a newer disk: the same boot, run
+/// for less time. A claim still lapses, and changes still go through.
+#[test]
+fn time_since_boot_going_back_does_not_stop_the_claims() {
+    let mut b = Bench::new("claims-resumed");
+    let mut s = b.start();
+    b.put(silence("qa"));
+    let all = open(&mut s);
+    assert!(matches!(s.ask(&who(1), &claim(1, &all)), Answer::Holds(_)));
+    b.pass(-50 * TICKS_PER_MINUTE);
+    assert!(matches!(
+        s.ask(&who(2), &claim(2, &all)),
+        Answer::Refused(_)
+    ));
+    b.pass(15 * TICKS_PER_MINUTE);
+    assert!(matches!(s.ask(&who(2), &claim(2, &all)), Answer::Holds(_)));
+    // After a restart too.
+    b.pass(-20 * TICKS_PER_MINUTE);
+    let mut s = b.start();
+    assert_eq!(s.ask(&who(2), &resolve(2, &all)), Answer::Done);
+}
+
+/// The room left to the store is what the contract says, and a page is not
+/// read on past its bound.
+#[test]
+fn the_real_reserve_and_the_most_read_for_a_page() {
+    let mut b = Bench::new("claims-bounds");
+    let mut s = b.start();
+    b.put(silence("qa"));
+    b.put(silence("qa"));
+    let all = open(&mut s);
+    s.reserve = Service::new(b.setup()).reserve;
+    for (free, held) in [(RESERVE - 1, false), (RESERVE, true)] {
+        s.room = Box::new(move |_| Ok(free));
+        let got = s.ask(&who(1), &claim(1, &all));
+        assert_eq!(matches!(got, Answer::Holds(_)), held, "{free}");
+    }
+    assert_eq!(s.page_read, PAGE_READ);
+    // Past it once the first frame is read, and still that one is given.
+    s.page_read = 1;
+    let one = page(&mut s, None);
+    assert_eq!((one.rows.len(), one.more), (1, true));
+    assert_eq!(page(&mut s, Some(all[0])).rows[0].kvakk, all[1]);
+}
+
+/// A panic ends the claims and nothing else: whoever waits, and everyone
+/// after, is told they are not served.
+#[test]
+fn a_panic_ends_the_claims_alone() {
+    let b = Bench::new("claims-panic");
+    let setup = b.setup();
+    let handle = run_on_thread(move || {
+        let mut read = 0;
+        let clocks = move || {
+            read += 1;
+            assert!(read < 3, "a clock that panics");
+            Ok(Reading { at: 1, up: 1 })
+        };
+        let mut s = Service::with_host(setup, Box::new(clocks), Box::new(|| Ok([1; 16])));
+        s.reserve = 0;
+        s
+    })
+    .expect("spawn");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let until = Instant::now() + RETRY;
+    for _ in 0..2 {
+        let got = rt.block_on(handle.ask(who(1), claim(1, &[KVAKK]), until));
+        assert_eq!(got, Some(Answer::Unavailable));
+    }
+}
+
+/// The same for a frame of every other kind that alerts, each stored as
+/// this kvakk stores it: which messages it makes, how many alerts are in
+/// each, and what those that can be claimed are named.
+#[test]
+fn stored_frames_of_every_kind_keep_their_kvakks() {
+    use base64::Engine as _;
+    type Named = &'static [(usize, &'static str)];
+    let want: [(&str, &[usize], Named); 13] = [
+        // "Back", nine findings and two rules reported cleared.
+        (
+            "heartbeat",
+            &[8, 4],
+            &[
+                (0, "5mXyJGbJAjoG-cba3fb93fd1db972"),
+                (1, "uUcCHZkPGGrf-daef69d031e36c2f"),
+            ],
+        ),
+        // The clearing has a message of its own, which nobody claims.
+        ("tail", &[8, 1], &[(0, "5mXyJGbJAjoG-6ffecef20c7066c3")]),
+        ("good-news", &[2], &[]),
+        // Of two hosts and the ntfy token, the first host's two apart.
+        (
+            "summaries",
+            &[2, 1, 1],
+            &[
+                (0, "5mXyJGbJAjoG-87b6b17f56dd1ec1"),
+                (1, "1nNnpYsqSG1B-202342a3ff79c279"),
+                (2, "hkwg9feTF8pf-af33f65f55063c71"),
+            ],
+        ),
+        ("path", &[1], &[(0, "xXpHimRIyw4h-dbf982b220acbbff")]),
+        ("host", &[1], &[(0, "5mXyJGbJAjoG-c4b1c315901fae52")]),
+        ("peer", &[1], &[(0, "LXBbq3C7ygGc-b10538705febd22d")]),
+        ("address", &[1], &[(0, "mg4hTuurRc81-25b5961cdad53b4a")]),
+        ("envelope", &[1], &[(0, "5mXyJGbJAjoG-0f4a406c3cd260f5")]),
+        // The new host, and what its first heartbeat found.
+        ("enrollment", &[2], &[(0, "R1JeBxAJxGm9-af17effabc6cb5e9")]),
+        ("class", &[1], &[(0, "R1JeBxAJxGm9-7d653612dc180e1e")]),
+        ("silence", &[1], &[(0, "5mXyJGbJAjoG-26d55c686e436aea")]),
+        ("gap", &[1], &[(0, "5mXyJGbJAjoG-1c09f269caa2b5d7")]),
+    ];
+    let mut lines = include_str!("frozen.txt").lines();
+    for (kind, messages, named) in want {
+        let (name, bytes) = lines
+            .next()
+            .and_then(|l| l.split_once(' '))
+            .expect("a frame");
+        assert_eq!(name, kind);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(bytes)
+            .expect("base64");
+        let f = Frame::decode(&bytes).expect("an old frame still decodes");
+        let made: Vec<usize> = publish::events(&f).iter().map(Vec::len).collect();
+        assert_eq!(made, messages, "{kind}");
+        let got: Vec<(usize, String)> = names(&bytes, &f, &[7; 16])
+            .into_iter()
+            .map(|(at, k)| (at, k.expect("a name").to_string()))
+            .collect();
+        let named: Vec<(usize, String)> = named.iter().map(|&(at, k)| (at, k.to_owned())).collect();
+        assert_eq!(got, named, "{kind}");
+    }
+    assert_eq!(lines.next(), None);
 }

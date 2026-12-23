@@ -39,8 +39,7 @@ pub(crate) fn run() -> Result<(), String> {
         data::Probe::Error(e) => return Err(format!("cannot probe the writer lock: {e}")),
     };
     let (last_seq, rows) = read(&root.file(DataFile::Store))?;
-    print(&document(lock, last_seq, &rows));
-    Ok(())
+    crate::commands::print(&format!("{:#}\n", document(lock, last_seq, &rows)))
 }
 
 /// The roster of the store at `path`, folded from one complete read, with
@@ -84,12 +83,6 @@ fn row(r: &Row) -> Value {
         },
         "last_fresh": r.last_fresh.map(unix_seconds),
     })
-}
-
-/// Its stdout is the command's output, read by a script or a person.
-#[allow(clippy::print_stdout)]
-fn print(document: &Value) {
-    println!("{document:#}");
 }
 
 #[cfg(test)]

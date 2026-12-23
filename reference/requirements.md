@@ -645,7 +645,9 @@ that report to it.
       priority. Claims depend on the store and the store on no claim: they
       have a journal, a thread and limits of their own, nothing kvakk
       decides about a post reads them, and when they fail kvakk alerts as
-      before. What is left shared is the machine kvakk runs on, its process
+      before. A machine that reads its answers slowly takes no connection
+      or place of another's. What is left
+      shared is the machine kvakk runs on, its process
       and its log, and the tailnet listener until it knows that a request is
       an allowed one for these paths.
     - Resolving takes a kvakk off the open list and nothing more. A machine
@@ -657,7 +659,8 @@ that report to it.
       --verdicts` (`delivery.md`, "Verdicts").
     - Commands on the machine do all of this (`protocol.md`, "The claim
       commands"), for a person at a terminal and for a script. A claim whose
-      answer was lost can still be used, no command picks a claim for
+      answer was lost can still be used, what someone wrote about an alert is
+      never lost with it, no command picks a claim for
       whoever runs it, since they may share an account, and a shortened
       name never stands for another alert than the one it was read off.
 

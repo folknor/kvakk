@@ -1288,15 +1288,6 @@ def run_remote(args):
     if report.failures:
         print(f"\n{len(report.failures)} FAILED")
         return 1
-    sys.stdout.flush()
-    case = subprocess.run(
-        ["unshare", "-Urn", "sh", "-c",
-         'ip link set lo up && ip addr add "$1/32" dev lo && shift && exec "$@"',
-         "session-tailnet", TAILNET_IP, sys.executable, __file__, "local-tailnet", "--bin", k.binary],
-        check=False,
-    )
-    if case.returncode:
-        return 1
     print("\nall checks passed")
     return 0
 

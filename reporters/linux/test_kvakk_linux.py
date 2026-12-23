@@ -429,18 +429,21 @@ class Delivery(Base):
         self.assertEqual((len(self.rx.requests), self.queued()), (1, []))
 
     def test_handoff_picks_up_a_post_written_during_the_run(self):
-        """A post written while the holder sends gets its first try from the
-        holder after it releases the lock."""
-        written = []
+        """A post written after the holder's last look at the queue, while it
+        still has the lock, gets its first try from that holder once it has
+        released it: whoever wrote it found the lock taken and left."""
+        deliver_once = kl._deliver_once
+        locked = []
 
-        def answer(endpoint, body):
-            if not written:
-                written.append(self.spool.add(
-                    "linux", kl.encode(kl.envelope(self.cfg, events=[{"source": "zed"}]))))
-            return stored(endpoint, body["id"])
+        def then_one_more(*args):
+            deliver_once(*args)
+            if not locked:
+                locked.append(self.spool.send_lock(0) is None)
+                self.spool.add("linux", kl.encode(kl.envelope(self.cfg, events=[{"source": "zed"}])))
 
-        self.rx.answer = answer
-        kl.hook(self.cfg, kl.zed_event(ZED_ENV))
+        with patch.object(kl, "_deliver_once", then_one_more):
+            kl.hook(self.cfg, kl.zed_event(ZED_ENV))
+        self.assertEqual(locked, [True])
         self.assertEqual((len(self.rx.requests), self.queued()), (2, []))
 
     def test_concurrent_hooks_lose_nothing_and_send_each_once(self):

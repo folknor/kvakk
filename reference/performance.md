@@ -75,6 +75,19 @@ index of gigabytes outlasted the 1-second stop window. It now signals once
 its command loop has returned and frees the writer afterwards; the stop
 takes 65 ms.
 
+### The claims' start, 2026-12-23
+
+With `claims = true` in the config the claims read the store once more, on a
+thread of their own after the receiver listens (`src/claims/service.rs`), from
+where their ledger began. Same machine and generator, the `year` case
+(1,788,239,312 bytes), the ledger begun at its first frame, release build at
+commit `363a5ac`: 0.87 to 0.88 s over three runs with the page cache the
+receiver's own replay leaves, and 2 ms for a page of the 256 open alerts.
+Timed in a test that ran the service's own start on that store. Until it is
+over a request waits, for up to 13 s, and a command sends it four times. The
+receiver's own replay takes twice as long and has to end within 30 s, so nothing was
+done about it: an index kept for claims would be one more thing to fit to the store.
+
 ### What it means for the receiver host
 
 The receiver host has 7.9 GB RAM, about 7 GB of it available, and no swap.

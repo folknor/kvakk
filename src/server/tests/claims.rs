@@ -741,6 +741,11 @@ async fn claims_never_fill_the_listener() {
         p.drops.tailnet.crowded.load(Ordering::Relaxed),
         TAILNET_CONNECTIONS as u64 + 1
     );
+    // None of that is another machine's: it has places of its own, and its
+    // request is at the thread at once.
+    let other = p.request(2, &raw(LIST, "")).await;
+    settle().await;
+    assert_eq!(p.claims.len(), 5);
     // The thread answers nobody: 503 to those without a place after ten
     // seconds, and to those with one two seconds before the cut.
     let mut waited = Vec::new();
@@ -756,6 +761,7 @@ async fn claims_never_fill_the_listener() {
         let off = waited.abs_diff(Duration::from_secs(want));
         assert!(off < Duration::from_millis(50), "{waited:?}, not {want} s");
     }
+    assert_eq!(parsed(&other.await.expect("other").0).0, 503);
     assert!(p.parts.ingest.claims_idle());
     assert!(p.writer.try_recv().is_err(), "something was stored");
     drop(p.next().await);

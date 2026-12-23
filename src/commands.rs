@@ -6,8 +6,9 @@
 //! The receiver decides everything. What is kept here ([`kept`]) is what it
 //! takes to go on after a lost answer: a claim's id, from before it is
 //! sent, and the exact words of a resolution. No answer has one remedy,
-//! `kvakk retry`, and only that sends a claim again; nothing is asked for
-//! that was not said.
+//! `kvakk retry` with the name of what got none, and only that sends it
+//! again; nothing is asked for that was not said. Whether a claim is there
+//! is asked with `kvakk renew`, which never takes on an alert.
 //!
 //! Who runs a command cannot be told from anyone else with the same
 //! account, so a claim is always named, by a handle nobody else's comes
@@ -16,7 +17,8 @@
 //!
 //! What a person reads goes to stdout when it was done and to the other
 //! stream when it was not. With `--json` stdout has the receiver's own
-//! answer instead.
+//! answer instead. That nothing was done is said only where it is known:
+//! an earlier sending of the same that got no answer may have been.
 
 mod args;
 mod ask;
@@ -25,7 +27,9 @@ mod show;
 
 use std::{
     fmt::Write as _,
-    io::{self, Read, Write},
+    fs::File,
+    io::{self, IsTerminal as _, Read, Write},
+    os::fd::AsRawFd as _,
     path::PathBuf,
     process::ExitCode,
     time::Duration,
@@ -33,13 +37,13 @@ use std::{
 
 use serde_json::{Value, json};
 
-use args::{Args, Pick, Scope};
-use ask::{Asked, Open, Receiver, Row};
-use kept::{Kept, Named, Pending, Secret, Shelf, State};
+use args::{Again, Args, Pick, Scope, Words};
+use ask::{Asked, Open, Receiver, Row, Why};
+use kept::{Kept, Named, Resolution, Said, Secret, Sending, Shelf, State, Until};
 
 /// Refused as things stand, or nothing left to do it to.
 const REFUSED: u8 = 1;
-/// A command line that is wrong, or names no or several alerts or claims.
+/// A command line that is wrong for certain, or names several alerts.
 const USAGE: u8 = 2;
 /// The output or what is kept could not be written. sysexits' `EX_IOERR`.
 const CANNOT: u8 = 74;
@@ -49,6 +53,16 @@ const LATER: u8 = 75;
 /// Below this many seconds left a renewal is due (`reference/protocol.md`,
 /// "The ledger"): a term of 15 minutes less the 5 it is not extended for.
 const DUE: i64 = 600;
+/// The longest a claim keeps others off, in seconds.
+const TERM: i64 = 900;
+
+/// The most of a message read from the input: well over what one may be, so
+/// that one too long can be given back.
+const INPUT_MAX: u64 = 1 << 20;
+
+/// What is known where the last sending was turned away and one before it got
+/// no answer.
+const AGAIN: &str = "Nothing was done this time, but it was sent before without an answer, and that one may have been stored";
 
 const COMMANDS: [&str; 7] = [
     "open", "claim", "claims", "renew", "release", "resolve", "retry",
@@ -67,8 +81,12 @@ pub(crate) struct Host<'a> {
     pub(crate) user: Option<String>,
     /// The folder the claims made here are kept in.
     pub(crate) kept: Result<PathBuf, String>,
-    /// The terminal's width; none for no terminal.
-    pub(crate) width: Option<usize>,
+    /// The columns to break lines at.
+    pub(crate) width: usize,
+    /// Whether the output goes to a terminal.
+    pub(crate) terminal: bool,
+    /// Whether the input comes from one.
+    pub(crate) typed: bool,
     /// The pauses before each time a request is sent again.
     pub(crate) pauses: &'a [Duration],
     pub(crate) input: &'a mut dyn Read,
@@ -80,15 +98,18 @@ pub(crate) struct Host<'a> {
 pub(crate) fn run(name: &str, args: &[String]) -> ExitCode {
     let var = |name: &str| std::env::var(name).ok();
     let out = io::stdout();
+    let input = io::stdin();
     let mut host = Host {
         to: var(crate::client::TO),
         user: var("USER"),
         kept: folder(var("XDG_STATE_HOME"), var("HOME")),
-        width: show::width(&out),
+        width: width(),
+        terminal: out.is_terminal(),
+        typed: input.is_terminal(),
         pauses: &crate::client::BACKOFF,
-        input: &mut io::stdin().lock(),
+        input: &mut input.lock(),
         out: &mut out.lock(),
-        tell: &mut tell,
+        tell: &mut crate::log::tell,
     };
     ExitCode::from(with(&mut host, name, args))
 }
@@ -96,24 +117,35 @@ pub(crate) fn run(name: &str, args: &[String]) -> ExitCode {
 /// Prints `text` for a command-line mode whose reader may leave before the
 /// end, as `head` does: that is no failure.
 pub(crate) fn print(text: &str) -> Result<(), String> {
+    print_on(text).map(drop)
+}
+
+/// The same, and whether the reader is still there.
+pub(crate) fn print_on(text: &str) -> Result<bool, String> {
     let mut out = io::stdout().lock();
     put(&mut out, text).map_err(|e| e.text)
 }
 
 /// Someone else's text for [`print()`], behind an indent and a bar and broken
-/// to the terminal's `width`.
-pub(crate) fn quoted(text: &str, indent: usize, width: Option<usize>) -> String {
+/// at `width`.
+pub(crate) fn quoted(text: &str, indent: usize, width: usize) -> String {
     show::quoted(text, indent, width, true)
 }
 
-/// The width of the terminal [`print()`] prints to, if it is one.
-pub(crate) fn width() -> Option<usize> {
-    show::width(&io::stdout())
+/// A line for [`print()`] that has some of someone else's text in it, broken at
+/// `width`, its rest under `indent`.
+pub(crate) fn lines(line: &str, indent: usize, width: usize) -> String {
+    show::lines(line, indent, width)
 }
 
-#[allow(clippy::print_stderr)]
-fn tell(text: &str) {
-    eprintln!("{text}");
+/// The columns a command-line mode breaks lines at: its output's terminal, or a
+/// usual one's where that goes elsewhere, or the narrower one that what it
+/// tells beside goes to.
+pub(crate) fn width() -> usize {
+    let out = show::width(io::stdout().as_raw_fd()).unwrap_or(show::WIDTH);
+    let told = show::width(libc::STDERR_FILENO).unwrap_or(out);
+    // On less, no line has room for what it stands behind.
+    out.min(told).max(20)
 }
 
 /// `kvakk` in the folder the account keeps programs' state in.
@@ -139,12 +171,19 @@ impl Stop {
             text: text.to_owned(),
         }
     }
+
+    /// With one more line.
+    fn and(mut self, line: &str) -> Self {
+        self.text.push('\n');
+        self.text.push_str(line);
+        self
+    }
 }
 
 /// As [`run`], with everything given; the exit status.
 pub(crate) fn with(host: &mut Host<'_>, name: &str, args: &[String]) -> u8 {
     let done = match args::read(name, args) {
-        Ok(Args::Help) => put(host.out, args::usage(name)),
+        Ok(Args::Help) => put(host.out, args::usage(name)).map(drop),
         Ok(args) => Command { host, name }.run(args),
         Err(e) => Err(Stop {
             code: USAGE,
@@ -154,24 +193,34 @@ pub(crate) fn with(host: &mut Host<'_>, name: &str, args: &[String]) -> u8 {
     match done {
         Ok(()) => 0,
         Err(stop) => {
-            (host.tell)(&format!("kvakk {name}: {}", stop.text));
+            (host.tell)(&format!("kvakk {name}: {}", stop.text.trim_end()));
             stop.code
         }
     }
 }
 
-fn put(out: &mut dyn Write, text: &str) -> Result<(), Stop> {
+/// Writes `text`; false if its reader has left.
+fn put(out: &mut dyn Write, text: &str) -> Result<bool, Stop> {
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
-            Err(Stop::new(CANNOT, &format!("cannot write the output: {e}")))
-        }
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(Stop::new(CANNOT, &format!("cannot write the output: {e}"))),
     }
 }
 
 /// This machine's clock, in Unix seconds: for what is kept and shown.
 fn now() -> i64 {
     crate::time::unix_seconds(crate::time::now())
+}
+
+/// What a request about a claim came to, and which of its requests it was.
+struct Answered {
+    asked: Asked,
+    ask: u64,
+    /// Whether an earlier sending of the same got no answer, by an earlier
+    /// command or this one: that one may have been stored, whatever became of
+    /// the last.
+    earlier: bool,
 }
 
 struct Command<'a, 'h> {
@@ -196,15 +245,29 @@ impl Command<'_, '_> {
             Args::Resolve {
                 claim,
                 verdict,
-                message,
+                words,
                 scope,
                 json,
-            } => self.resolve(&claim, (verdict, message), &scope, json),
+            } => self.resolve(&claim, &verdict, words, &scope, json),
             Args::Retry {
-                claim,
-                forget,
+                what: Again::Claim(claim),
+                forget: false,
                 json,
-            } => self.retry(&claim, forget, json),
+            } => self.retry_claim(&claim, json),
+            Args::Retry {
+                what: Again::Claim(claim),
+                ..
+            } => self.nothing_to_forget(&claim),
+            Args::Retry {
+                what: Again::Resolution(name),
+                forget: false,
+                json,
+            } => self.retry_resolution(&name, json),
+            Args::Retry {
+                what: Again::Resolution(name),
+                json,
+                ..
+            } => self.forget(&name, json),
         }
     }
 
@@ -222,19 +285,43 @@ impl Command<'_, '_> {
     }
 
     fn say(&mut self, text: &str) -> Result<(), Stop> {
-        put(self.host.out, text)
+        put(self.host.out, text).map(drop)
+    }
+
+    /// `why` as a sentence, or a line and the receiver's own words behind a
+    /// bar, for what follows to begin after either.
+    fn told(&self, why: &Why) -> String {
+        match why.said.as_deref().filter(|s| !s.is_empty()) {
+            None => format!("{}. ", why.text),
+            Some(said) => format!(
+                "{}:\n{}",
+                why.text,
+                show::quoted(said, 2, self.host.width, true)
+            ),
+        }
+    }
+
+    /// One alert of `claim` on a line of its own.
+    fn alert(&self, claim: &Kept, kvakk: &str) -> String {
+        show::alert(claim.call(kvakk), claim.title(kvakk), self.host.width)
     }
 
     fn list(&mut self, to: &str) -> Result<Vec<Row>, Stop> {
         let receiver = self.receiver(to);
-        match receiver.open(self.host.tell) {
-            Open::All(rows) => Ok(rows),
-            Open::Refused(why) => Err(Stop::new(REFUSED, &why)),
-            Open::Later(why) => Err(Stop::new(
-                LATER,
-                &format!("{why}. The open alerts could not be read, and nothing else was asked"),
-            )),
-        }
+        let (code, why) = match receiver.open(self.host.tell) {
+            Open::All(rows) => return Ok(rows),
+            Open::Refused(why) => (REFUSED, why),
+            Open::Later(why) => (LATER, why),
+        };
+        let what = match self.name {
+            "claim" => "The open alerts could not be read, so nothing was claimed",
+            _ => "The open alerts could not be read",
+        };
+        let text = format!(
+            "{}{what}. The receiver asked was {to}: if that is right, try again in a minute",
+            self.told(&why)
+        );
+        Err(Stop { code, text })
     }
 
     fn open(&mut self, to: Option<&str>, picks: &[Pick], json: bool) -> Result<(), Stop> {
@@ -244,10 +331,10 @@ impl Command<'_, '_> {
             rows.iter().collect()
         } else {
             let names: Vec<&str> = rows.iter().map(|r| r.kvakk.as_str()).collect();
-            let picked = complete(picks, &names, "open alert").map_err(|e| missed(&e))?;
+            let picked = complete(picks, &names, "open alert").map_err(Miss::of_open)?;
             let one = |k: &String| rows.iter().find(|r| r.kvakk == *k);
             if let Some(gone) = picked.iter().find(|k| one(k).is_none()) {
-                return Err(missed(&format!("no open alert is {gone}")));
+                return Err(Miss::none("open alert", gone).of_open());
             }
             picked.iter().filter_map(one).collect()
         };
@@ -262,32 +349,45 @@ impl Command<'_, '_> {
             text.push_str(&self.row(row, &rows, !picks.is_empty()));
         }
         if picks.is_empty() {
-            text.push_str(&footer(&rows, self.host.width.is_some()));
+            text.push_str(&footer(&rows, self.host.terminal));
         }
         self.say(&text)
     }
 
     /// One open alert: a line of its own, and its text behind a bar.
     fn row(&self, row: &Row, all: &[Row], whole: bool) -> String {
-        let alike = |r: &&Row| show::short(&r.kvakk) == show::short(&row.kvakk);
         // The whole name where the short one is not one alert's alone.
-        let name = if whole || all.iter().filter(alike).count() > 1 {
-            &*row.kvakk
-        } else {
-            show::short(&row.kvakk)
-        };
+        let name = if whole { &*row.kvakk } else { call(row, all) };
         let held = match &row.holder {
             None => String::new(),
             Some(h) if h.lapsed => format!("  (free, lapsed from {})", h.who),
-            Some(h) => format!("  ({}, {} left)", h.who, show::left(h.lapses_in)),
+            Some(h) => {
+                let left = h.left(Until::now().as_ref());
+                format!("  ({}, {} left)", h.who, show::left(left))
+            }
         };
-        let mut out = format!(
-            "{name}  {}  {}{held}\n",
-            crate::time::show(crate::time::ticks_from_seconds(row.time)),
+        let line = format!(
+            "{name}  {}  {}{held}",
+            stamp(row.time),
             crate::text::visible(&row.title)
         );
+        let mut out = show::lines(&line, 2 + show::SHORT, self.host.width);
         out.push_str(&show::quoted(&row.message, 4, self.host.width, whole));
         out
+    }
+
+    /// Who a claim is by if `--by` does not say: the account's name, with a
+    /// hyphen for what a claimer's name may not hold.
+    fn by(&self) -> Option<String> {
+        let user = self.host.user.as_ref()?;
+        let fits = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let by: String = user
+            .chars()
+            .map(|c| if fits(c) { c } else { '-' })
+            .take(64)
+            .collect();
+        let named = by.bytes().any(|b| b.is_ascii_alphanumeric());
+        (named && crate::content::valid_id(&by)).then_some(by)
     }
 
     fn claim(
@@ -300,10 +400,10 @@ impl Command<'_, '_> {
         let to = self.origin(to)?;
         let shelf = self.shelf()?;
         // Before anything is asked: what cannot be kept is not sent.
-        shelf.claims()?;
+        shelf.book()?;
         let rows = self.list(&to)?;
         let names: Vec<&str> = rows.iter().map(|r| r.kvakk.as_str()).collect();
-        let picked = complete(picks, &names, "open alert").map_err(|e| missed(&e))?;
+        let picked = complete(picks, &names, "open alert").map_err(Miss::of_open)?;
         let titled = |kvakk: String| Named {
             title: rows
                 .iter()
@@ -311,15 +411,11 @@ impl Command<'_, '_> {
                 .map(|r| r.title.clone()),
             kvakk,
         };
-        let by = by.or_else(|| {
-            let user = self.host.user.clone();
-            user.filter(|u| crate::content::valid_id(u))
-        });
         let claim = shelf.add(Kept {
             handle: String::new(),
             to: to.clone(),
             id: Secret(crate::entropy::hex().map_err(|e| Stop::new(CANNOT, &e))?),
-            by,
+            by: by.or_else(|| self.by()),
             made: now(),
             noted: now(),
             alerts: picked.into_iter().map(titled).collect(),
@@ -328,43 +424,67 @@ impl Command<'_, '_> {
             lapses: None,
             done: Vec::new(),
             missing: Vec::new(),
+            asks: 0,
+            claimed: 0,
             heard: 0,
-            sends: 1,
             ended: false,
-            pending: None,
         })?;
+        let sending = shelf.sending(&claim.handle, Sending::Claim)?;
         // Now, so that whoever is cut off here knows which one was theirs.
         (self.host.tell)(&format!(
-            "claiming {} as claim {}",
+            "claiming {} as claim {}, {}",
             show::count(claim.alerts.len(), "alert"),
-            claim.handle
+            claim.handle,
+            claim.by.as_ref().map_or_else(
+                || "by someone: --by NAME would say who".to_owned(),
+                |by| format!("by {by}")
+            )
         ));
-        self.grant(&shelf, &claim, json)
+        self.grant(&shelf, &claim, (&sending, false), json)
     }
 
-    /// Sends the claim itself, for the first time or again.
-    fn grant(&mut self, shelf: &Shelf, claim: &Kept, json: bool) -> Result<(), Stop> {
+    /// Sends the claim itself, for the first time or again. `earlier` is
+    /// whether a sending before got no answer. The lock is held until what
+    /// came of it is noted.
+    fn grant(
+        &mut self,
+        shelf: &Shelf,
+        claim: &Kept,
+        (_sending, earlier): (&File, bool),
+        json: bool,
+    ) -> Result<(), Stop> {
         let mut body = json!({"claim": claim.id.0, "kvakks": claim.names()});
         if let Some(by) = &claim.by {
             body["by"] = json!(by);
         }
-        let asked = self.ask(claim, "claim", &body, true);
-        match &asked {
-            Asked::Done { .. } => {}
-            // Both are said only of a claim that was granted.
-            Asked::Refused { why, sent, .. } if why == "over" || why == "ended" => {
-                self.keep(shelf, claim, |c| gone(c, why, *sent));
-            }
-            Asked::Refused { .. } => self.keep(shelf, claim, |c| {
-                // Another command may have found it granted meanwhile, or
-                // sent it again.
-                if c.state == State::Asked && c.sends == claim.sends {
-                    c.state = State::Refused;
-                }
-            }),
-            Asked::Later { .. } => {}
+        let mut a = self.ask(shelf, claim, "claim", &body, true);
+        a.earlier |= earlier;
+        // The receiver looks the id up first, so what it then says of the
+        // alerts, or of how much the machine has claimed, it says of a claim
+        // it never granted, whenever that was sent.
+        let never = match &a.asked {
+            Asked::Refused { why, .. } => why == "kvakks",
+            Asked::Later {
+                status: Some(429),
+                answer,
+                ..
+            } => answer["why"] == "budget" || answer["why"] == "live",
+            Asked::Later { .. } => false,
+            Asked::Done { .. } => false,
+        };
+        if never {
+            a.earlier = false;
         }
-        self.standing(shelf, claim, &asked, json)
+        match &a.asked {
+            Asked::Refused { why, .. } if why == "over" || why == "ended" => {
+                self.keep(shelf, claim, |c| gone(c, why, a.ask));
+            }
+            Asked::Refused { .. } | Asked::Later { turned: true, .. } if !a.earlier => {
+                self.keep(shelf, claim, |c| c.state = State::Refused);
+            }
+            _ => {}
+        }
+        self.standing(shelf, claim, &a, true, json)
     }
 
     fn renew(&mut self, handle: &str, json: bool) -> Result<(), Stop> {
@@ -374,90 +494,125 @@ impl Command<'_, '_> {
         // Three at the most: one that finds the count is behind, or ahead
         // of a restored ledger, and the one that then extends the claim.
         let mut tries = 0;
-        let asked = loop {
+        let a = loop {
             tries += 1;
             let body = json!({"claim": claim.id.0, "renewals": renewals});
-            let asked = self.ask(&claim, "renew", &body, true);
-            match &asked {
+            let a = self.ask(&shelf, &claim, "renew", &body, true);
+            match &a.asked {
                 Asked::Done {
                     standing: Some(s), ..
                 } if tries < 3 && s.renewals > renewals && s.lapses_in <= DUE => {
                     renewals = s.renewals;
                     // The next may get no such answer.
-                    self.keep(&shelf, &claim, |c| c.stands(s));
+                    self.keep(&shelf, &claim, |c| c.stands(s, a.ask));
                 }
                 Asked::Refused { why, .. } if tries < 3 && why == "ahead" && renewals > 0 => {
                     renewals = 0;
                     self.keep(&shelf, &claim, |c| {
-                        c.renewals = 0;
-                        c.lapses = None;
+                        // Unless something later has been heard since.
+                        if a.ask >= c.heard {
+                            c.renewals = 0;
+                            c.lapses = None;
+                        }
                     });
                 }
-                _ => break asked,
+                _ => break a,
             }
         };
-        if let Asked::Refused { why, sent, .. } = &asked
-            && (why == "over" || why == "ended")
-        {
-            self.keep(&shelf, &claim, |c| gone(c, why, *sent));
+        let mut extended = false;
+        match &a.asked {
+            Asked::Done {
+                standing: Some(s), ..
+            } => extended = s.renewals > renewals,
+            Asked::Refused { why, .. } if why == "over" || why == "ended" => {
+                self.keep(&shelf, &claim, |c| gone(c, why, a.ask));
+            }
+            Asked::Refused { why, .. } if why == "no-claim" => {
+                self.keep(&shelf, &claim, |c| absent(c, a.ask));
+            }
+            // Said only of a claim that is there and has lapsed.
+            Asked::Later {
+                status: Some(429),
+                answer,
+                ..
+            } if answer["why"] == "live" => {
+                self.keep(&shelf, &claim, |c| c.state = State::Granted);
+                if json {
+                    self.say(&line(&claim, None, &a.asked))?;
+                }
+                return Err(Stop::new(
+                    LATER,
+                    &format!(
+                        "claim {handle} is there but has lapsed, so others can take its alerts, and this machine has as many other claims as it may at once. Release one, or wait until one lapses, and run the same command again"
+                    ),
+                ));
+            }
+            _ => {}
         }
-        self.standing(&shelf, &claim, &asked, json)
+        self.standing(&shelf, &claim, &a, extended, json)
     }
 
-    /// Tells how a claim stands after it was sent or renewed.
+    /// Tells how a claim stands after it was sent or renewed: `fresh`, if
+    /// that gave it the time it has.
     fn standing(
         &mut self,
         shelf: &Shelf,
         claim: &Kept,
-        asked: &Asked,
+        a: &Answered,
+        fresh: bool,
         json: bool,
     ) -> Result<(), Stop> {
         let Asked::Done {
             standing: Some(s), ..
-        } = asked
+        } = &a.asked
         else {
-            return self.stopped(shelf, claim, asked, json);
+            return self.stopped(shelf, claim, a, json);
         };
-        let claim = self.keep_and_read(shelf, claim, |c| c.stands(s));
+        let claim = self.keep_and_read(shelf, claim, |c| c.stands(s, a.ask));
         if json {
-            self.say(&line(&claim, asked))?;
+            self.say(&line(&claim, None, &a.asked))?;
         }
-        if s.lapses_in <= 0 {
+        let h = &claim.handle;
+        // What is left now, not when it was answered.
+        let left = s.left();
+        // Another command here can have finished some meanwhile.
+        let names = claim.left();
+        if !names.iter().any(|k| s.kvakks.contains(k)) {
+            return Err(Stop::new(REFUSED, &over(h)));
+        }
+        if left <= 0 {
             return Err(Stop::new(
                 REFUSED,
                 &format!(
-                    "claim {} has lapsed: others can take its alerts",
-                    claim.handle
+                    "claim {h} has lapsed, or is about to: others can take its alerts. To keep them off again: kvakk renew {h}. A claim more than 24 hours old cannot: kvakk release {h}, and claim them anew"
                 ),
             ));
         }
         if json {
             return Ok(());
         }
-        // Another command here can have finished some meanwhile.
-        let names = claim.left();
-        // As far as it is known when this is read.
-        let left = crate::time::unix_seconds(s.sent) + s.lapses_in - now();
-        let mut text = if left > 0 {
+        let mut text = if fresh {
+            format!("Claim {h} holds these for {}:\n", show::left(left))
+        } else if s.lapses_in > DUE {
             format!(
-                "Claim {} holds these for {}:\n",
-                claim.handle,
+                "Not extended, as less than 5 minutes have passed since the last time. It can be in {}.\nClaim {h} holds these for {}:\n",
+                show::left(s.lapses_in - DUE),
                 show::left(left)
             )
         } else {
             format!(
-                "Claim {} held these when it was asked, but others may take them by now: renew it before you go on.\n",
-                claim.handle
+                "Not extended: a claim ends 24 hours after it was made.\nClaim {h} holds these for {}:\n",
+                show::left(left)
             )
         };
         for k in names.iter().filter(|k| s.kvakks.contains(k)) {
-            text.push_str(&show::alert(claim.call(k), claim.title(k)));
+            text.push_str(&self.alert(&claim, k));
         }
         let lost: Vec<&String> = names.iter().filter(|k| !s.kvakks.contains(k)).collect();
         if !lost.is_empty() {
-            text.push_str("It does not hold these any more:\n");
+            text.push_str("It does not hold these any more; kvakk open shows who does:\n");
             for k in lost {
-                text.push_str(&show::alert(claim.call(k), claim.title(k)));
+                text.push_str(&self.alert(&claim, k));
             }
         }
         // Everything would be refused for what is lost.
@@ -466,17 +621,14 @@ impl Command<'_, '_> {
         } else if names.iter().all(|k| s.kvakks.contains(k)) {
             " --all".to_owned()
         } else {
-            let held: Vec<&str> = names
-                .iter()
-                .filter(|k| s.kvakks.contains(k))
-                .map(|k| claim.call(k))
-                .collect();
-            format!(" --only {}", held.join(","))
+            format!(" --only {}", called(&claim, &s.kvakks))
         };
+        if fresh {
+            writeln!(text, "To keep it longer: kvakk renew {h}").ok();
+        }
         writeln!(
             text,
-            "Keep it longer with: kvakk renew {0}\nWhen you know: kvakk resolve {0} VERDICT \"MESSAGE\"{of}, the verdict being harmless, fixed or escalated",
-            claim.handle
+            "When you know: kvakk resolve {h} VERDICT \"MESSAGE\"{of}, the verdict being harmless, fixed or escalated"
         )
         .ok();
         self.say(&text)
@@ -491,269 +643,411 @@ impl Command<'_, '_> {
             let names = among(&claim, only)?;
             (json!({"claim": claim.id.0, "kvakks": names}), names)
         };
-        let asked = self.ask(&claim, "release", &body, false);
-        if !matches!(asked, Asked::Done { .. }) {
-            return self.stopped(&shelf, &claim, &asked, json);
+        let a = self.ask(&shelf, &claim, "release", &body, false);
+        if !matches!(a.asked, Asked::Done { .. }) {
+            if matches!(&a.asked, Asked::Refused { why, .. } if why == "no-claim") {
+                self.keep(&shelf, &claim, |c| absent(c, a.ask));
+            }
+            return self.stopped(&shelf, &claim, &a, json);
         }
-        let claim = self.keep_and_read(&shelf, &claim, |c| c.finish(&names));
+        let claim = self.keep_and_read(&shelf, &claim, |c| c.finish(&names, a.ask));
         if json {
-            return self.say(&line(&claim, &asked));
+            return self.say(&line(&claim, None, &a.asked));
         }
-        let mut text = format!("Claim {} holds none of these now:\n", claim.handle);
+        let h = &claim.handle;
+        let mut text = if names.is_empty() {
+            format!("Claim {h} holds nothing: you had resolved or released all of it.\n")
+        } else {
+            format!("Claim {h} does not hold these any more:\n")
+        };
         for k in &names {
-            text.push_str(&show::alert(claim.call(k), claim.title(k)));
+            text.push_str(&self.alert(&claim, k));
         }
-        if let Some(p) = &claim.pending
-            && p.kvakks.iter().any(|k| names.contains(k))
+        let book = shelf.book();
+        if let Some(r) = book.as_ref().ok().and_then(|b| b.waiting(h))
+            && r.kvakks.iter().any(|k| names.contains(k))
         {
             writeln!(
                 text,
-                "Your resolution of {} as {} never got an answer and may have been stored, in which case they are resolved and not open. To find out: kvakk retry {}",
-                show::count(p.kvakks.len(), "alert"),
-                p.verdict,
-                claim.handle
+                "Your resolution {0} of {1} as {2} never got an answer. If it was stored, they are resolved and not open. To find out: kvakk retry {0}",
+                r.name,
+                show::count(r.kvakks.len(), "alert"),
+                r.verdict
             )
             .ok();
+        } else {
+            text.push_str("What is open, and who is on it: kvakk open\n");
         }
         self.say(&text)
     }
 
+    /// Everything that can be refused here is looked at before the input is
+    /// read, and again once it is: it can take someone minutes to write.
     fn resolve(
         &mut self,
         handle: &str,
-        (verdict, message): (String, String),
+        verdict: &str,
+        words: Words,
         scope: &Scope,
         json: bool,
     ) -> Result<(), Stop> {
-        let message = self.message(message)?;
         let shelf = self.shelf()?;
         let claim = shelf.find(handle)?;
-        let kvakks = scoped(&claim, scope)?;
-        let new = Pending {
-            kvakks,
-            verdict,
-            message,
-            at: now(),
+        scoped(&claim, scope)?;
+        // Held to the end, so whoever finds one waiting with nobody at it
+        // knows that its answer was lost.
+        let _sending = shelf.sending(handle, Sending::Resolution)?;
+        let book = shelf.book()?;
+        let claim = book.claim(handle)?;
+        let kvakks = scoped(claim, scope)?;
+        let same = |r: &Resolution, message: &str| {
+            (&r.kvakks, &*r.verdict, &*r.message) == (&kvakks, verdict, message)
         };
-        // Decided under the lock, so of two at once the second sees the
-        // first.
-        let mut first = false;
-        let claim = shelf.change(handle, |c| {
-            match &c.pending {
-                Some(p) if !p.same(&new) => return Err(waiting(c, p)),
-                Some(_) => {}
-                None => {
-                    first = true;
-                    c.pending = Some(new.clone());
-                }
+        let mut from = None;
+        let message = match words {
+            Words::Given(message) => {
+                sayable(&message).map_err(|e| Stop::new(USAGE, &e))?;
+                message
             }
-            c.sends += 1;
-            Ok(())
-        })?;
-        self.settle(&shelf, &claim, (&new, first), json)
+            Words::Of(name) => {
+                let r = book.resolution(&name)?;
+                from = Some(name);
+                r.message.clone()
+            }
+            Words::Input => {
+                if let Some(r) = book.waiting(handle) {
+                    return Err(waiting(r));
+                }
+                self.input()?
+            }
+        };
+        if let Some(r) = book.waiting(handle) {
+            if !same(r, &message) {
+                return Err(waiting(r));
+            }
+            // The very same, so it is that one sent again.
+            return self.settle(&shelf, claim, r, true, json);
+        }
+        let new = Resolution {
+            name: String::new(),
+            claim: handle.to_owned(),
+            kvakks,
+            verdict: verdict.to_owned(),
+            message,
+            from,
+            at: now(),
+            noted: now(),
+            state: Said::Waiting,
+        };
+        let message = new.message.clone();
+        let r = match shelf.say(new, &claim.done) {
+            Ok(r) => r,
+            Err(stop) => return Err(self.given_back(stop, &message)),
+        };
+        if r.state != Said::Waiting {
+            return Err(Stop::new(
+                REFUSED,
+                &format!(
+                    "nothing was sent: some of these alerts were resolved or released since you began. Your words are kept. To resolve with them: kvakk resolve {handle} {verdict} --words {}, and --all or --only",
+                    r.name
+                ),
+            ));
+        }
+        self.settle(&shelf, claim, &r, false, json)
     }
 
-    /// Sends a resolution that is kept, and forgets it once answered. `new`
-    /// is whether it was never sent before.
+    /// `stop`, and the message that could not be kept, for whoever wrote it.
+    fn given_back(&self, stop: Stop, message: &str) -> Stop {
+        let words = show::quoted(message, 2, self.host.width, true);
+        stop.and(&format!(
+            "Your message could not be kept either. This was it:\n{words}"
+        ))
+    }
+
+    /// Sends the resolution `r`, for the first time or again, and notes what
+    /// became of it.
     fn settle(
         &mut self,
         shelf: &Shelf,
         claim: &Kept,
-        (p, new): (&Pending, bool),
+        r: &Resolution,
+        again: bool,
         json: bool,
     ) -> Result<(), Stop> {
         let body = json!({
             "claim": claim.id.0,
-            "kvakks": p.kvakks,
-            "verdict": p.verdict,
-            "message": p.message,
+            "kvakks": r.kvakks,
+            "verdict": r.verdict,
+            "message": r.message,
         });
-        let asked = self.ask(claim, "resolve", &body, false);
-        let settled = |c: &mut Kept| {
-            if c.pending.as_ref().is_some_and(|now| now.same(p)) {
-                c.pending = None;
+        let mut a = self.ask(shelf, claim, "resolve", &body, false);
+        a.earlier |= again;
+        // A machine under another node, or a ledger begun anew, knows no claim
+        // that was granted, and a refusal before the ledger knows nothing of what
+        // it stored, be it that a later kvakk takes less in one message. That
+        // can be put right, and then the same words still find out whether
+        // the earlier one was stored. Any other refusal settles that not all of
+        // it was: what is resolved in these very words is passed over.
+        let waits = match &a.asked {
+            Asked::Done { .. } => false,
+            Asked::Refused { status, why, .. } => {
+                a.earlier && (*status != 409 || why == "no-claim")
             }
+            Asked::Later { turned, .. } => !turned || a.earlier,
         };
-        // A machine under another node, or a ledger restored, knows no claim
-        // that was granted. That can be put right, and then the same words
-        // still find out whether one sent before was stored.
-        let waits = matches!(
-            &asked,
-            Asked::Refused { why, unsure, .. } if why == "no-claim" && (*unsure || !new)
-        );
-        match &asked {
-            Asked::Done { .. } => self.keep(shelf, claim, |c| {
-                settled(c);
-                c.finish(&p.kvakks);
-            }),
-            Asked::Refused {
-                why, blocked, sent, ..
-            } => self.keep(shelf, claim, |c| {
-                if !waits && c.sends == claim.sends {
-                    settled(c);
-                }
-                match why.as_str() {
-                    "over" | "ended" => gone(c, why, *sent),
+        if !waits {
+            let state = if matches!(a.asked, Asked::Done { .. }) {
+                Said::Stored
+            } else {
+                Said::Unused
+            };
+            if let Err(stop) = shelf.settle(&r.name, state) {
+                self.unnoted(&stop);
+            }
+        }
+        match &a.asked {
+            Asked::Done { .. } => self.keep(shelf, claim, |c| c.finish(&r.kvakks, a.ask)),
+            Asked::Refused { why, blocked, .. } => {
+                self.keep(shelf, claim, |c| match why.as_str() {
+                    "over" | "ended" => gone(c, why, a.ask),
+                    "no-claim" => absent(c, a.ask),
                     // Alerts are looked at only once the claim is found.
                     "kvakks" => {
                         let names: Vec<String> = blocked.iter().map(|b| b.kvakk.clone()).collect();
-                        c.lost(Some(&names), *sent);
+                        c.lost(Some(&names), a.ask);
                     }
                     _ => {}
-                }
-            }),
+                });
+            }
             Asked::Later { .. } => {}
         }
-        if !matches!(asked, Asked::Done { .. }) {
-            let told = self.unresolved(shelf, claim, &asked, p, json);
-            return told.map_err(|mut stop| {
-                if waits {
-                    write!(
-                        stop.text,
-                        ". The resolution is kept, in case that is put right. To give it up: kvakk retry {} --forget",
-                        claim.handle
-                    )
-                    .ok();
-                }
-                stop
-            });
+        if json {
+            self.say(&line(claim, Some(r), &a.asked))?;
+        }
+        if !matches!(a.asked, Asked::Done { .. }) {
+            return Err(self.unresolved(shelf, claim, &a, r, waits));
         }
         if json {
-            return self.say(&line(claim, &asked));
+            return Ok(());
         }
-        let mut text = format!("Resolved as {}:\n", p.verdict);
-        for k in &p.kvakks {
-            text.push_str(&show::alert(claim.call(k), claim.title(k)));
+        let mut text = format!("Resolved as {}:\n", r.verdict);
+        for k in &r.kvakks {
+            text.push_str(&self.alert(claim, k));
         }
         self.say(&text)
     }
 
-    /// As [`Self::stopped`], and how to resolve what nothing was said
-    /// against.
+    /// Why a resolution was not done as far as is known, and how to go on in
+    /// the same words.
     fn unresolved(
         &mut self,
         shelf: &Shelf,
         claim: &Kept,
-        asked: &Asked,
-        p: &Pending,
-        json: bool,
-    ) -> Result<(), Stop> {
-        let stopped = self.stopped(shelf, claim, asked, json);
-        let Asked::Refused { blocked, .. } = asked else {
-            return stopped;
-        };
-        let rest: Vec<&str> = p
+        a: &Answered,
+        r: &Resolution,
+        waits: bool,
+    ) -> Stop {
+        let stop = self.why(shelf, claim, a);
+        let (h, name) = (&claim.handle, &r.name);
+        if waits {
+            return stop.and(&format!(
+                "Your resolution is kept as {name}, words and all. To send it again, which resolves the alerts if it is not done yet: kvakk retry {name}\nTo stop waiting for it: kvakk retry {name} --forget"
+            ));
+        }
+        let (verdict, blocked) = (&r.verdict, blocked_of(&a.asked));
+        let rest: Vec<String> = r
             .kvakks
             .iter()
             .filter(|k| !blocked.iter().any(|b| b.kvakk == **k))
-            .map(|k| claim.call(k))
+            .cloned()
             .collect();
-        stopped.map_err(|mut stop| {
-            if !blocked.is_empty() && !rest.is_empty() {
-                write!(
-                    stop.text,
-                    "\nFor the others: kvakk resolve {} {} MESSAGE --only {}",
-                    claim.handle,
-                    p.verdict,
-                    rest.join(",")
-                )
-                .ok();
-            }
-            stop
-        })
-    }
-
-    fn retry(&mut self, handle: &str, forget: bool, json: bool) -> Result<(), Stop> {
-        let shelf = self.shelf()?;
-        let claim = shelf.find(handle)?;
-        if forget {
-            let Some(p) = &claim.pending else {
-                return Err(Stop::new(
-                    REFUSED,
-                    &format!("claim {handle} has no resolution without an answer to forget"),
-                ));
-            };
-            shelf.change(handle, |c| {
-                if !c.pending.as_ref().is_some_and(|now| now.same(p)) {
-                    return Err(Stop::new(
-                        REFUSED,
-                        "another command has just settled or replaced that resolution: nothing was forgotten",
-                    ));
-                }
-                c.pending = None;
-                Ok(())
-            })?;
-            let text = format!(
-                "Forgot the resolution of {} as {}. Nothing was sent, and nothing undone: it may have been stored before.\n",
-                show::count(p.kvakks.len(), "alert"),
-                p.verdict
-            );
-            return if json { Ok(()) } else { self.say(&text) };
-        }
-        if let Some(p) = &claim.pending {
-            // Never another one, or the claim instead: that is not what was
-            // asked for.
-            let claim = shelf.change(handle, |c| {
-                if !c.pending.as_ref().is_some_and(|now| now.same(p)) {
-                    return Err(Stop::new(
-                        REFUSED,
-                        "another command has just settled or replaced that resolution: nothing was sent",
-                    ));
-                }
-                c.sends += 1;
-                Ok(())
-            })?;
-            return self.settle(&shelf, &claim, (p, false), json);
-        }
-        if claim.state != State::Granted {
-            // Noted first, so that one of long ago is kept once granted.
-            let claim = shelf.change(handle, |c| {
-                if c.state == State::Refused {
-                    c.state = State::Asked;
-                }
-                c.sends += 1;
-                Ok(())
-            })?;
-            return self.grant(&shelf, &claim, json);
-        }
-        if json {
-            return self.say(&format!(
-                "{}\n",
-                json!({"claim": claim.handle, "status": null, "answer": null})
+        let ended = matches!(&a.asked, Asked::Refused { why, .. } if why == "ended" || why == "over" || why == "no-claim");
+        if ended || rest.is_empty() {
+            return stop.and(&format!(
+                "Your words are kept. Once a claim holds the alerts: kvakk resolve CLAIM {verdict} --words {name}"
             ));
         }
-        self.say(&format!(
-            "Everything of claim {handle} that is kept for sending again got its answer. To see how it stands: kvakk renew {handle}\n"
+        let what = if blocked.is_empty() {
+            "Your words are kept. To try again"
+        } else {
+            "For the others, in the same words"
+        };
+        stop.and(&format!(
+            "{what}: kvakk resolve {h} {verdict} --words {name} --only {}",
+            called(claim, &rest)
         ))
     }
 
-    /// The message as given, or from the input for `-`.
-    fn message(&mut self, given: String) -> Result<String, Stop> {
-        let message = if given == "-" {
-            let mut bytes = Vec::new();
-            let max = crate::note::MESSAGE_MAX as u64 + 1;
-            (&mut *self.host.input)
-                .take(max)
-                .read_to_end(&mut bytes)
-                .map_err(|e| Stop::new(USAGE, &format!("cannot read the message: {e}")))?;
-            String::from_utf8(bytes)
-                .map_err(|_| Stop::new(USAGE, "the message is not UTF-8, or is over 4096 bytes"))?
+    /// Sends a claim again that got no answer or was refused, and never
+    /// anything else.
+    fn retry_claim(&mut self, handle: &str, json: bool) -> Result<(), Stop> {
+        let shelf = self.shelf()?;
+        shelf.find(handle)?;
+        let sending = shelf.sending(handle, Sending::Claim)?;
+        let book = shelf.book()?;
+        let claim = book.claim(handle)?;
+        if claim.state != State::Granted {
+            let earlier = claim.state == State::Asked;
+            // Noted first: cut off, it may have been granted.
+            let claim = shelf.change(handle, |c| {
+                c.state = State::Asked;
+                Ok(())
+            })?;
+            return self.grant(&shelf, &claim, (&sending, earlier), json);
+        }
+        if json {
+            self.say(&format!(
+                "{}\n",
+                json!({"claim": claim.handle, "status": null, "answer": null})
+            ))?;
+        }
+        if let Some(r) = book.waiting(handle) {
+            return Err(Stop::new(
+                REFUSED,
+                &format!(
+                    "nothing was sent: claim {handle} got its answer, but your resolution {0} of it did not. To send that again: kvakk retry {0}",
+                    r.name
+                ),
+            ));
+        }
+        if json {
+            return Ok(());
+        }
+        let next = if claim.held().is_empty() {
+            "It holds nothing any more. What is open: kvakk open".to_owned()
         } else {
-            given
+            format!("To see how it stands, and keep it: kvakk renew {handle}")
         };
-        if crate::note::message_ok(&message) {
-            Ok(message)
-        } else {
-            Err(Stop::new(
-                USAGE,
-                "the message is blank, over 4096 bytes, or holds a control character other than a newline or tab",
-            ))
+        self.say(&format!(
+            "Nothing to send again: claim {handle} got its answer. {next}\n"
+        ))
+    }
+
+    /// Sends a resolution again that got no answer, and never anything else.
+    fn retry_resolution(&mut self, name: &str, json: bool) -> Result<(), Stop> {
+        let shelf = self.shelf()?;
+        let handle = shelf.book()?.resolution(name)?.claim.clone();
+        let _sending = shelf.sending(&handle, Sending::Resolution)?;
+        // Another may have settled it before the lock was free.
+        let book = shelf.book()?;
+        let (claim, r) = (book.claim(&handle)?, book.resolution(name)?);
+        match r.state {
+            Said::Waiting => self.settle(&shelf, claim, r, true, json),
+            Said::Stored if json => self.say(&format!(
+                "{}\n",
+                json!({"claim": handle, "resolution": name, "status": null, "answer": null})
+            )),
+            Said::Stored => self.say(&format!(
+                "Nothing to send again: resolution {name} of claim {handle} was stored, as {}.\n",
+                r.verdict
+            )),
+            Said::Unused | Said::Used => Err(Stop::new(
+                REFUSED,
+                &format!(
+                    "nothing was sent: resolution {name} waits for no answer. To resolve in its words: kvakk resolve {handle} {} --words {name}, and --all or --only",
+                    r.verdict
+                ),
+            )),
         }
     }
 
-    fn ask(&mut self, claim: &Kept, path: &str, body: &Value, stands: bool) -> Asked {
+    fn nothing_to_forget(&self, handle: &str) -> Result<(), Stop> {
+        let book = self.shelf()?.book()?;
+        book.claim(handle)?;
+        let text = match book.waiting(handle) {
+            Some(r) => format!(
+                "nothing was forgotten: a claim cannot be, only a resolution. The one of claim {handle} without an answer is {0}: kvakk retry {0} --forget",
+                r.name
+            ),
+            None => format!(
+                "nothing to forget: no resolution of claim {handle} waits for an answer. To let go of the claim: kvakk release {handle}"
+            ),
+        };
+        Err(Stop::new(REFUSED, &text))
+    }
+
+    fn forget(&mut self, name: &str, json: bool) -> Result<(), Stop> {
+        let shelf = self.shelf()?;
+        let handle = shelf.book()?.resolution(name)?.claim.clone();
+        let _sending = shelf.sending(&handle, Sending::Resolution)?;
+        let book = shelf.book()?;
+        let r = book.resolution(name)?;
+        if r.state != Said::Waiting {
+            return Err(Stop::new(
+                REFUSED,
+                &format!("nothing to forget: resolution {name} waits for no answer"),
+            ));
+        }
+        shelf.settle(name, Said::Unused)?;
+        if json {
+            return Ok(());
+        }
+        self.say(&format!(
+            "No longer waiting for resolution {name}, of {} as {}. Nothing was sent and nothing undone: it may be stored, or be stored yet. Its words are kept: kvakk resolve {handle} VERDICT --words {name}, and --all or --only\n",
+            show::count(r.kvakks.len(), "alert"),
+            r.verdict
+        ))
+    }
+
+    /// The message from the input. One that cannot be sent is given back.
+    fn input(&mut self) -> Result<String, Stop> {
+        if self.host.typed {
+            (self.host.tell)(
+                "Write what you found and did. End it with Ctrl-D on a line of its own; Ctrl-C gives up.",
+            );
+        }
+        let mut bytes = Vec::new();
+        let read = (&mut *self.host.input)
+            .take(INPUT_MAX)
+            .read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if let Err(e) = read {
+            let stop = Stop::new(USAGE, &format!("cannot read the message: {e}"));
+            return Err(self.given_back(stop, &text));
+        }
+        let why = match String::from_utf8(bytes) {
+            Ok(message) => match sayable(&message) {
+                Ok(()) => return Ok(message),
+                Err(why) => why,
+            },
+            Err(_) => "the message is not UTF-8".to_owned(),
+        };
+        let stop = Stop::new(USAGE, &format!("{why}. Nothing was sent"));
+        if text.trim().is_empty() {
+            return Err(stop);
+        }
+        Err(self.given_back(stop, &text))
+    }
+
+    fn ask(
+        &mut self,
+        shelf: &Shelf,
+        claim: &Kept,
+        path: &str,
+        body: &Value,
+        stands: bool,
+    ) -> Answered {
+        // Counted before it is sent. Where that cannot be written the answer
+        // cannot be noted either, which is told then.
+        let counted = shelf.change(&claim.handle, |c| {
+            c.asks += 1;
+            if path == "claim" {
+                c.claimed = c.asks;
+            }
+            Ok(())
+        });
+        let ask = counted.map_or(claim.asks, |c| c.asks);
         let receiver = self.receiver(&claim.to);
-        receiver.change(path, body, &claim.names(), stands, self.host.tell)
+        let asked = receiver.change(path, body, &claim.names(), stands, self.host.tell);
+        let earlier = match &asked {
+            Asked::Refused { unsure, .. } | Asked::Later { unsure, .. } => *unsure,
+            Asked::Done { .. } => false,
+        };
+        Answered {
+            asked,
+            ask,
+            earlier,
+        }
     }
 
     /// Keeps what an answer told. What was asked is done either way, so a
@@ -768,136 +1062,214 @@ impl Command<'_, '_> {
             Ok(())
         });
         changed.unwrap_or_else(|stop| {
-            (self.host.tell)(&format!(
-                "kvakk {}: the receiver answered, but that could not be noted here: {}",
-                self.name, stop.text
-            ));
+            self.unnoted(&stop);
             claim.clone()
         })
     }
 
-    /// What a claim's request came to that was not done, and what to do.
+    fn unnoted(&mut self, stop: &Stop) {
+        (self.host.tell)(&format!(
+            "kvakk {}: the receiver answered, but that could not be noted here: {}",
+            self.name, stop.text
+        ));
+    }
+
+    /// Ends a command whose claim, renewal or release was not done as far as
+    /// is known.
     fn stopped(
         &mut self,
         shelf: &Shelf,
         claim: &Kept,
-        asked: &Asked,
+        a: &Answered,
         json: bool,
     ) -> Result<(), Stop> {
         if json {
-            self.say(&line(claim, asked))?;
+            self.say(&line(claim, None, &a.asked))?;
         }
-        let handle = &claim.handle;
-        match asked {
-            Asked::Done { .. } => Ok(()),
-            Asked::Later {
-                why, undone: true, ..
-            } => {
-                let again = match self.name {
-                    "renew" | "release" => "Nothing was done".to_owned(),
-                    _ => format!(
-                        "Nothing was done. To send it again later: kvakk {} {handle}",
-                        again(shelf, claim)
-                    ),
-                };
-                Err(Stop::new(LATER, &format!("{why}. {again}")))
+        let stop = self.why(shelf, claim, a);
+        let sent = matches!(self.name, "claim" | "retry");
+        let text = match &a.asked {
+            Asked::Done { .. } => return Ok(()),
+            Asked::Refused { .. } if sent => self.advice(shelf, claim, blocked_of(&a.asked)),
+            Asked::Later { turned: true, .. } if sent && !a.earlier => {
+                format!("To send it again later: kvakk retry {}", claim.handle)
             }
-            Asked::Later { why, .. } => {
-                let again = match self.name {
-                    "renew" | "release" => "Run the same command again to find out".to_owned(),
-                    _ => format!("To find out: kvakk {} {handle}", again(shelf, claim)),
-                };
-                Err(Stop::new(
-                    LATER,
-                    &format!("{why}. It is not known whether it was done. {again}"),
-                ))
+            Asked::Later { .. } if sent => format!(
+                "To find out, and keep it if it was: kvakk renew {0}\nTo send it again, which takes the alerts on if it was not: kvakk retry {0}",
+                claim.handle
+            ),
+            Asked::Later { turned: false, .. } => {
+                "To find out, run the same command again".to_owned()
             }
+            _ => String::new(),
+        };
+        if text.is_empty() {
+            return Err(stop);
+        }
+        Err(stop.and(&text))
+    }
+
+    /// What is known of a request that was not answered with a success, in
+    /// words.
+    fn why(&self, shelf: &Shelf, claim: &Kept, a: &Answered) -> Stop {
+        let h = &claim.handle;
+        let known = |turned: bool| match (turned, a.earlier) {
+            (true, false) => "Nothing was done",
+            (true, true) => AGAIN,
+            (false, _) => "It is not known whether it was done",
+        };
+        match &a.asked {
+            Asked::Done { .. } => Stop::new(0, ""),
+            Asked::Later { why, turned, .. } => Stop {
+                code: LATER,
+                text: format!("{}{}", self.told(why), known(*turned)),
+            },
             Asked::Refused {
-                words,
-                why,
-                blocked,
-                ..
+                told, why, blocked, ..
             } => {
-                let mut text = match why.as_str() {
-                    "over" => format!("claim {handle} holds nothing any more"),
+                let text = match why.as_str() {
+                    "over" => over(h),
                     "ended" => format!(
-                        "claim {handle} is more than 24 hours old and can only be released: kvakk release {handle}, then claim again"
+                        "claim {h} is more than 24 hours old and can only be released. To go on with its alerts: kvakk release {h}, then kvakk claim {}{}",
+                        named(claim),
+                        self.same(claim)
                     ),
-                    "no-claim" => format!(
-                        "nothing was done: the receiver knows no claim {handle} of this machine. Claim the alerts again"
+                    "no-claim" => self.unknown(shelf, claim, a),
+                    "kvakks" => {
+                        let mut text =
+                            format!("nothing was done, because of {}:\n", these(blocked.len()));
+                        for b in blocked {
+                            text.push_str(&self.alert(claim, &b.kvakk));
+                            let words = format!("      {}", b.words);
+                            text.push_str(&show::lines(&words, 8, self.host.width));
+                        }
+                        text.trim_end().to_owned()
+                    }
+                    "conflict" => format!(
+                        "the receiver has claim {h} for another request, or for another machine, as this one may have been before. {}",
+                        known(true)
                     ),
-                    "kvakks" => format!("nothing was done, because of {}:", these(blocked.len())),
-                    _ => words.clone(),
+                    _ => format!("{}{}", self.told(told), known(true)),
                 };
-                for b in blocked {
-                    text.push('\n');
-                    text.push_str(
-                        show::alert(claim.call(&b.kvakk), claim.title(&b.kvakk)).trim_end(),
-                    );
-                    write!(text, "\n      {}", b.words).ok();
+                Stop {
+                    code: REFUSED,
+                    text,
                 }
-                if self.name == "claim" || self.name == "retry" {
-                    text.push_str(&self.advice(shelf, claim, blocked));
-                }
-                Err(Stop::new(REFUSED, &text))
             }
         }
     }
 
-    /// What a command about `claim`'s alerts has to add to ask its receiver.
-    fn to(&self, claim: &Kept) -> String {
-        match self.origin(None) {
-            Ok(to) if to == claim.to => String::new(),
-            _ => format!(" --to {}", claim.to),
+    /// The receiver knows no such claim: what that means depends on whether it
+    /// ever said that it did.
+    fn unknown(&self, shelf: &Shelf, claim: &Kept, a: &Answered) -> String {
+        let h = &claim.handle;
+        // As noted before this answer.
+        let was = if claim.state == State::Granted {
+            format!(
+                "the receiver knows no claim {h} of this machine any more, though it granted it: the machine or the receiver's claims have changed since"
+            )
+        } else {
+            format!(
+                "the receiver knows no claim {h} of this machine, and no answer ever said that it was granted"
+            )
+        };
+        let next = match self.name {
+            "release" => "There is nothing to release. What is open: kvakk open".to_owned(),
+            _ if claim.state == State::Granted => {
+                format!(
+                    "To take the alerts on again: kvakk claim {}{}",
+                    named(claim),
+                    self.same(claim)
+                )
+            }
+            _ => format!("To take the alerts on after all: kvakk retry {h}"),
+        };
+        let resolving = matches!(self.name, "resolve" | "retry");
+        let waits = resolving && a.earlier && shelf.book().is_ok_and(|b| b.waiting(h).is_some());
+        if waits {
+            return format!("{was}. {AGAIN}");
         }
+        format!("{was}. {next}")
+    }
+
+    /// What a command about `claim`'s alerts has to add to ask the same
+    /// receiver as the same claimer.
+    fn same(&self, claim: &Kept) -> String {
+        let mut text = String::new();
+        if let Some(by) = &claim.by
+            && self.by().as_ref() != Some(by)
+        {
+            text.push_str(&format!(" --by={by}"));
+        }
+        match self.origin(None) {
+            Ok(to) if to == claim.to => {}
+            _ => text.push_str(&format!(" --to {}", claim.to)),
+        }
+        text
     }
 
     /// After a claim was refused: what of it is still to be had, and which
     /// claim made here may be the one in the way.
     fn advice(&self, shelf: &Shelf, claim: &Kept, blocked: &[ask::Blocked]) -> String {
-        let mut text = String::new();
+        let mut text = Vec::new();
         let names = claim.names();
         let free: Vec<&str> = names
             .iter()
             .filter(|k| !blocked.iter().any(|b| b.kvakk == **k))
             .map(|k| claim.call(k))
             .collect();
-        if !blocked.is_empty() && !free.is_empty() && claim.pending.is_none() {
-            write!(
-                text,
-                "\nFor the others: kvakk claim {}{}",
+        if !blocked.is_empty() && !free.is_empty() {
+            text.push(format!(
+                "For the others: kvakk claim {}{}",
                 free.join(" "),
-                self.to(claim)
-            )
-            .ok();
+                self.same(claim)
+            ));
         }
-        let unanswered = |c: &&Kept| {
-            c.state == State::Asked
-                && c.handle != claim.handle
+        // Of several that had it one can have it still: not one whose time was
+        // over, and the last made of the others.
+        let claims = shelf.book().map(|b| b.claims).unwrap_or_default();
+        let up = Until::now();
+        let lapsed = |c: &Kept| {
+            let left = c.lapses.as_ref().and_then(|l| l.left(up.as_ref()));
+            left.is_some_and(|l| l <= 0)
+        };
+        let theirs = |c: &&Kept| {
+            let holds = c.held();
+            c.handle != claim.handle
                 && c.to == claim.to
+                && c.state != State::Refused
+                && !lapsed(c)
                 && blocked
                     .iter()
-                    .any(|b| b.held && c.alerts.iter().any(|a| a.kvakk == b.kvakk))
+                    .any(|b| b.held.as_ref() == Some(&c.by) && holds.contains(&b.kvakk))
         };
-        for c in shelf.claims().unwrap_or_default().iter().filter(unanswered) {
-            write!(
-                text,
-                "\nClaim {0}, made by this account at {1}, never got an answer and may be what holds it. If that one is yours: kvakk {2} {0}",
-                c.handle,
-                stamp(c.made),
-                find_out(c)
-            )
-            .ok();
+        if let Some(c) = claims.iter().rev().find(theirs) {
+            let (h, made) = (&c.handle, stamp(c.made));
+            text.push(if c.state == State::Granted {
+                format!(
+                    "That is claim {h}, made by this account {made}, as far as is known here. If it is yours, you have the alert already: kvakk renew {h}"
+                )
+            } else {
+                format!(
+                    "Claim {h}, made by this account {made}, never got an answer and may be what holds it. If it is yours: kvakk renew {h}"
+                )
+            });
         }
-        text
+        text.join("\n")
     }
 
     fn claims(&mut self, all: bool, json: bool) -> Result<(), Stop> {
-        let mut claims = self.shelf()?.claims()?;
-        let kept = claims.len();
+        let mut book = self.shelf()?.book()?;
+        let kept = book.claims.len();
+        let waiting: Vec<String> = book
+            .resolutions
+            .iter()
+            .filter(|r| r.state == Said::Waiting)
+            .map(|r| r.claim.clone())
+            .collect();
         if !all {
-            claims.retain(|c| {
-                c.pending.is_some()
+            book.claims.retain(|c| {
+                waiting.contains(&c.handle)
                     || match c.state {
                         State::Asked => true,
                         State::Granted => !c.held().is_empty(),
@@ -905,63 +1277,133 @@ impl Command<'_, '_> {
                     }
             });
         }
+        let up = Until::now();
         let mut text = String::new();
-        for c in &claims {
+        for c in &book.claims {
+            let mut of = book.resolutions.iter().filter(|r| r.claim == c.handle);
             if json {
-                writeln!(text, "{}", crate::text::json(&kept_json(c))).ok();
+                let line = kept_json(c, &mut of, up.as_ref());
+                writeln!(text, "{}", crate::text::json(&line)).ok();
             } else {
-                text.push_str(&kept_text(c, now()));
+                text.push_str(&self.kept(c, up.as_ref()));
+                for r in of.filter(|r| r.state == Said::Waiting) {
+                    writeln!(
+                        text,
+                        "  Resolving {} as {} got no answer yet: kvakk retry {}",
+                        show::count(r.kvakks.len(), "alert"),
+                        r.verdict,
+                        r.name
+                    )
+                    .ok();
+                    text.push_str(&show::quoted(&r.message, 4, self.host.width, true));
+                }
             }
         }
-        if !json {
-            if claims.is_empty() {
-                text.push_str("No claim made here is known to hold anything.\n");
-            } else {
-                text.push_str("This is as last heard. How things stand now: kvakk open\n");
-            }
-            if kept > claims.len() {
-                writeln!(
-                    text,
-                    "{} more, finished or refused: kvakk claims --all",
-                    kept - claims.len()
-                )
-                .ok();
-            }
+        if json {
+            return self.say(&text);
+        }
+        if book.claims.is_empty() {
+            text.push_str("No claim made here is known to hold anything.\n");
+        }
+        for r in book.resolutions.iter().filter(|r| r.state == Said::Unused) {
+            writeln!(
+                text,
+                "Words not used, for {} of claim {}, {}: kvakk resolve CLAIM {} --words {}",
+                show::count(r.kvakks.len(), "alert"),
+                r.claim,
+                stamp(r.at),
+                r.verdict,
+                r.name
+            )
+            .ok();
+            text.push_str(&show::quoted(&r.message, 4, self.host.width, true));
+        }
+        text.push_str("This is as last heard. How things stand now: kvakk open\n");
+        if kept > book.claims.len() {
+            writeln!(
+                text,
+                "{} more, finished or refused: kvakk claims --all",
+                kept - book.claims.len()
+            )
+            .ok();
         }
         self.say(&text)
     }
-}
 
-/// The command that finds out whether a claim without an answer was granted:
-/// not a retry if that would send a resolution instead.
-const fn find_out(c: &Kept) -> &'static str {
-    if c.pending.is_some() {
-        "renew"
-    } else {
-        "retry"
+    fn kept(&self, c: &Kept, up: Option<&Until>) -> String {
+        let held = c.held();
+        let h = &c.handle;
+        let how = match (c.state, &c.lapses) {
+            (State::Asked, _) => {
+                format!("no answer yet, so it may hold these: kvakk renew {h} finds out")
+            }
+            (State::Refused, _) => "not granted when the receiver was last asked".to_owned(),
+            _ if held.is_empty() => "holds nothing any more".to_owned(),
+            _ if c.ended => format!(
+                "more than 24 hours old, so others can take these and it can only be released: kvakk release {h}"
+            ),
+            (_, Some(until)) => match until.left(up) {
+                Some(left) if left > 0 => format!("{} left", show::left(left)),
+                Some(_) => {
+                    format!("lapsed, so others can take these: kvakk renew {h} if none has")
+                }
+                // This machine has booted since.
+                None => format!("granted; for how long still: kvakk renew {h}"),
+            },
+            // Known to be granted and no more, as after a release of some.
+            (_, None) => format!("granted; for how long still: kvakk renew {h}"),
+        };
+        let mut text = format!("Claim {h}, made {}, at {}: {how}\n", stamp(c.made), c.to);
+        let shown = if held.is_empty() { c.names() } else { held };
+        for k in &shown {
+            text.push_str(&self.alert(c, k));
+        }
+        text
     }
 }
 
-/// What to run for a claim or a resolution sent as `claim` had it: a retry,
-/// unless that would send something else by now.
-fn again(shelf: &Shelf, claim: &Kept) -> &'static str {
-    let Ok(now) = shelf.find(&claim.handle) else {
-        return "retry";
-    };
-    match (&claim.pending, &now.pending) {
-        (Some(sent), Some(waits)) if sent.same(waits) => "retry",
-        (Some(_), _) => "renew",
-        (None, _) => find_out(&now),
+fn blocked_of(asked: &Asked) -> &[ask::Blocked] {
+    match asked {
+        Asked::Refused { blocked, .. } => blocked,
+        _ => &[],
     }
+}
+
+/// `kvakks` as `--only` takes them.
+fn called(claim: &Kept, kvakks: &[String]) -> String {
+    let mut names = claim.names();
+    names.retain(|k| kvakks.contains(k));
+    let called: Vec<&str> = names.iter().map(|k| claim.call(k)).collect();
+    called.join(",")
+}
+
+/// What is left of a claim's alerts, as `kvakk claim` takes them.
+fn named(claim: &Kept) -> String {
+    called(claim, &claim.held()).replace(',', " ")
+}
+
+fn over(handle: &str) -> String {
+    format!(
+        "claim {handle} holds nothing any more: its alerts are resolved, released or taken over. What is open: kvakk open"
+    )
 }
 
 /// Notes a refusal said only of a claim that was granted.
-fn gone(c: &mut Kept, why: &str, sent: crate::time::Ticks) {
+fn gone(c: &mut Kept, why: &str, ask: u64) {
     if why == "over" {
-        c.lost(None, sent);
+        c.lost(None, ask);
     } else {
         c.state = State::Granted;
         c.ended = true;
+    }
+}
+
+/// Notes that the receiver knows no such claim. One it granted before can be
+/// known again, to the machine it was.
+fn absent(c: &mut Kept, ask: u64) {
+    // One that was sent since may be there by now.
+    if c.state == State::Asked && ask > c.claimed {
+        c.state = State::Refused;
     }
 }
 
@@ -969,34 +1411,77 @@ fn these(n: usize) -> &'static str {
     if n == 1 { "this one" } else { "these" }
 }
 
+/// A time as it is shown: by UTC, which the alerts go by, and how long ago.
 fn stamp(seconds: i64) -> String {
-    crate::time::show(crate::time::ticks_from_seconds(seconds))
-}
-
-fn missed(why: &str) -> Stop {
-    Stop::new(
-        USAGE,
-        &format!("{why}. It may have been resolved since: kvakk open shows those that are open"),
-    )
+    let at = crate::time::show(crate::time::ticks_from_seconds(seconds));
+    show::ago(now().saturating_sub(seconds)).map_or(at.clone(), |ago| format!("{at} ({ago})"))
 }
 
 /// Refuses a resolution while another has no answer: sent both, which of
 /// them a retry should send again could only be guessed.
-fn waiting(claim: &Kept, p: &Pending) -> Stop {
+fn waiting(r: &Resolution) -> Stop {
     Stop::new(
         REFUSED,
         &format!(
-            "nothing was sent, as the resolution of {} as {} from {} has no answer yet. To send it again and find out: kvakk retry {h}. To give it up, which does not undo it: kvakk retry {h} --forget",
-            show::count(p.kvakks.len(), "alert"),
-            p.verdict,
-            stamp(p.at),
-            h = claim.handle
+            "nothing was sent: your resolution {n} of {} as {}, from {}, has no answer yet. To send that again, which resolves its alerts if it is not done yet: kvakk retry {n}. To stop waiting for it: kvakk retry {n} --forget",
+            show::count(r.kvakks.len(), "alert"),
+            r.verdict,
+            stamp(r.at),
+            n = r.name
         ),
     )
 }
 
+/// Whether `message` can be sent, or what is wrong with it.
+fn sayable(message: &str) -> Result<(), String> {
+    if crate::note::message_ok(message) {
+        return Ok(());
+    }
+    let max = crate::note::MESSAGE_MAX;
+    Err(if message.trim().is_empty() {
+        "the message is blank".to_owned()
+    } else if message.len() > max {
+        format!(
+            "the message has {} bytes, and at most {max} can be sent",
+            message.len()
+        )
+    } else {
+        "the message holds a control character other than a newline or tab, perhaps a colour copied from a terminal".to_owned()
+    })
+}
+
+/// A name that stands for no alert, or for several.
+struct Miss {
+    several: bool,
+    text: String,
+}
+
+impl Miss {
+    fn none(what: &str, name: &str) -> Self {
+        Self {
+            several: false,
+            text: format!("no {what} is {name}"),
+        }
+    }
+
+    /// Of the open alerts: one that is not there may have been until now, so
+    /// that is as things stand and no mistake of the command line.
+    fn of_open(self) -> Stop {
+        if self.several {
+            return Stop::new(USAGE, &self.text);
+        }
+        Stop::new(
+            REFUSED,
+            &format!(
+                "{}. It may have been resolved since you read its name: kvakk open shows those that are open",
+                self.text
+            ),
+        )
+    }
+}
+
 /// The whole names `picks` stand for among `names`, each once.
-fn complete(picks: &[Pick], names: &[&str], what: &str) -> Result<Vec<String>, String> {
+fn complete(picks: &[Pick], names: &[&str], what: &str) -> Result<Vec<String>, Miss> {
     let mut out: Vec<String> = Vec::new();
     for pick in picks {
         let name = match pick {
@@ -1009,13 +1494,16 @@ fn complete(picks: &[Pick], names: &[&str], what: &str) -> Result<Vec<String>, S
                     .collect();
                 match fits.as_slice() {
                     [one] => (**one).to_owned(),
-                    [] => return Err(format!("no {what} is {digits}")),
+                    [] => return Err(Miss::none(what, digits)),
                     several => {
                         let several: Vec<&str> = several.iter().map(|n| **n).collect();
-                        return Err(format!(
-                            "{digits} fits more than one {what}: {}",
-                            several.join(", ")
-                        ));
+                        return Err(Miss {
+                            several: true,
+                            text: format!(
+                                "{digits} fits more than one {what}. Give the whole name: {}",
+                                several.join(" or ")
+                            ),
+                        });
                     }
                 }
             }
@@ -1033,9 +1521,9 @@ fn among(claim: &Kept, only: &[Pick]) -> Result<Vec<String>, Stop> {
     let names = claim.names();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let what = format!("alert of claim {}", claim.handle);
-    let picked = complete(only, &refs, &what).map_err(|e| Stop::new(USAGE, &e))?;
+    let picked = complete(only, &refs, &what).map_err(|e| Stop::new(USAGE, &e.text))?;
     match picked.iter().find(|k| !names.contains(k)) {
-        Some(k) => Err(Stop::new(USAGE, &format!("no {what} is {k}"))),
+        Some(k) => Err(Stop::new(USAGE, &Miss::none(&what, k).text)),
         None => Ok(picked),
     }
 }
@@ -1050,8 +1538,9 @@ fn scoped(claim: &Kept, scope: &Scope) -> Result<Vec<String>, Stop> {
             return Err(Stop::new(
                 USAGE,
                 &format!(
-                    "claim {h} was made for {}: say --all, or --only KVAKK,...",
-                    show::count(claim.alerts.len(), "alert")
+                    "claim {h} was made for {}: say --all, or --only {}",
+                    show::count(claim.alerts.len(), "alert"),
+                    called(claim, &claim.left())
                 ),
             ));
         }
@@ -1062,23 +1551,39 @@ fn scoped(claim: &Kept, scope: &Scope) -> Result<Vec<String>, Stop> {
     if names.is_empty() {
         return Err(Stop::new(
             REFUSED,
-            &format!("everything claim {h} was made for is resolved or released already"),
+            &format!(
+                "nothing was sent: everything claim {h} was made for is resolved or released already. What is open: kvakk open"
+            ),
         ));
     }
     Ok(names)
 }
 
 /// The line `--json` prints of an answer.
-fn line(claim: &Kept, asked: &Asked) -> String {
+fn line(claim: &Kept, r: Option<&Resolution>, asked: &Asked) -> String {
     let (status, answer) = asked.told();
-    let line = json!({"claim": claim.handle, "status": status, "answer": answer});
+    let mut line = json!({"claim": claim.handle, "status": status, "answer": answer});
+    if let Some(r) = r {
+        line["resolution"] = json!(r.name);
+    }
     format!("{}\n", crate::text::json(&line))
 }
 
-fn footer(rows: &[Row], terminal: bool) -> String {
-    if rows.is_empty() {
-        return "No open alerts.\n".to_owned();
+/// What a list calls an alert: the whole name where the short one is not its
+/// alone.
+fn call<'a>(row: &'a Row, all: &[Row]) -> &'a str {
+    let alike = |r: &&Row| show::short(&r.kvakk) == show::short(&row.kvakk);
+    if all.iter().filter(alike).count() > 1 {
+        &row.kvakk
+    } else {
+        show::short(&row.kvakk)
     }
+}
+
+fn footer(rows: &[Row], terminal: bool) -> String {
+    let Some(newest) = rows.last() else {
+        return "No open alerts.\n".to_owned();
+    };
     let held = |r: &&Row| r.holder.as_ref().is_some_and(|h| !h.lapsed);
     let mut text = format!("{} open", show::count(rows.len(), "alert"));
     match rows.iter().filter(held).count() {
@@ -1090,14 +1595,17 @@ fn footer(rows: &[Row], terminal: bool) -> String {
     }
     text.push('\n');
     if terminal {
-        text.push_str(
-            "By those 12 digits kvakk open shows all of one, and kvakk claim takes it on.\n",
-        );
+        // One nobody is on, if there is any.
+        let free = rows.iter().rev().find(|r| !held(r));
+        let name = call(free.unwrap_or(newest), rows);
+        text.push_str(&format!(
+            "To read all of one: kvakk open {name}\nTo take it on:      kvakk claim {name}\n"
+        ));
     }
     text
 }
 
-fn kept_json(c: &Kept) -> Value {
+fn kept_json(c: &Kept, of: &mut dyn Iterator<Item = &Resolution>, up: Option<&Until>) -> Value {
     let held = c.held();
     let alerts: Vec<Value> = c
         .alerts
@@ -1111,6 +1619,23 @@ fn kept_json(c: &Kept) -> Value {
         })
         .collect();
     let utc = |s: i64| crate::time::rfc3339(crate::time::ticks_from_seconds(s));
+    let resolutions: Vec<Value> = of
+        .map(|r| {
+            json!({
+                "resolution": r.name,
+                "state": match r.state {
+                    Said::Waiting => "unanswered",
+                    Said::Unused => "unused",
+                    Said::Used => "used",
+                    Said::Stored => "stored",
+                },
+                "kvakks": r.kvakks,
+                "verdict": r.verdict,
+                "message": r.message,
+                "at": utc(r.at),
+            })
+        })
+        .collect();
     json!({
         "claim": c.handle,
         "to": c.to,
@@ -1121,53 +1646,38 @@ fn kept_json(c: &Kept) -> Value {
             State::Granted => "granted",
             State::Refused => "refused",
         },
-        "lapses": c.lapses.map(utc),
+        "lapses_in": c.lapses.as_ref().and_then(|l| l.left(up)).map(|l| l.max(0)),
         "kvakks": alerts,
-        "unanswered": c.pending.as_ref().map(|p| json!({
-            "kvakks": p.kvakks,
-            "verdict": p.verdict,
-            "message": p.message,
-            "at": utc(p.at),
-        })),
+        "resolutions": resolutions,
     })
 }
 
-fn kept_text(c: &Kept, now: i64) -> String {
-    let held = c.held();
-    let h = &c.handle;
-    let how = match (c.state, c.lapses) {
-        (State::Asked, _) => {
-            format!(
-                "no answer yet, so it may hold these: kvakk {} {h}",
-                find_out(c)
-            )
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fails(io::ErrorKind);
+
+    impl Write for Fails {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
         }
-        (State::Refused, _) => "refused".to_owned(),
-        _ if held.is_empty() => "holds nothing any more".to_owned(),
-        _ if c.ended => {
-            "more than 24 hours old, so others can take these and it can only be released"
-                .to_owned()
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
-        (_, Some(at)) if at > now => format!("{} left", show::left(at - now)),
-        (_, Some(_)) => {
-            format!("lapsed, so others can take these: kvakk renew {h} if none has")
-        }
-        // Known to be granted and no more, as after a release of some.
-        (_, None) => format!("granted; for how long: kvakk renew {h}"),
-    };
-    let mut text = format!("Claim {h}, {}, at {}: {how}\n", stamp(c.made), c.to);
-    let shown = if held.is_empty() { c.names() } else { held };
-    for k in &shown {
-        text.push_str(&show::alert(c.call(k), c.title(k)));
     }
-    if let Some(p) = &c.pending {
-        writeln!(
-            text,
-            "  Resolving {} as {} got no answer yet: kvakk retry {h}",
-            show::count(p.kvakks.len(), "alert"),
-            p.verdict
-        )
-        .ok();
+
+    /// A reader who leaves early, as `head` does, is no failure, and known: a
+    /// long list stops there. A full disk is one.
+    #[test]
+    fn a_reader_who_leaves_is_no_failure() {
+        let put = |kind| put(&mut Fails(kind), "x").map_err(|e| e.code);
+        assert_eq!(put(io::ErrorKind::BrokenPipe), Ok(false));
+        assert_eq!(put(io::ErrorKind::StorageFull), Err(CANNOT));
+        assert_eq!(
+            super::put(&mut Vec::new(), "x").map_err(|e| e.code),
+            Ok(true)
+        );
     }
-    text
 }

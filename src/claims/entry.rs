@@ -4,8 +4,10 @@
 //!
 //! An entry holds decisions, never their reasons: a takeover names the
 //! claims it took from, so replay does not judge again whether they had
-//! lapsed, and limits and terms can change without making a journal
-//! unreadable.
+//! lapsed. Decoding asks for the structure alone, never for what a request
+//! may hold today ([`super::PER_CLAIM`], a label's or a message's length):
+//! so limits, spellings and terms can change, either way, without making a
+//! journal unreadable. Whoever shows what was stored escapes it.
 
 use super::{Actor, ClaimId, Kvakk, Kvakks, Label, Message, Verdict};
 use crate::{
@@ -86,6 +88,9 @@ pub(super) struct Granted {
 }
 
 impl Stored for Entry {
+    const JOURNAL: &'static str = "claims";
+    const REWRITE_LAST: bool = true;
+
     fn seq(&self) -> u64 {
         self.seq
     }
@@ -186,7 +191,7 @@ impl Stored for Entry {
                 claim: ClaimId(array(&mut d)?),
                 kvakks: decode_kvakks(&mut d)?,
                 verdict: Verdict::from_code(d.u8()?)?,
-                message: Message::new(&d.str()?)?,
+                message: Message(filled(&mut d)?),
             },
         };
         (d.0.is_empty() && up >= 0).then_some(Self { seq, at, up, event })
@@ -205,6 +210,12 @@ fn array<const N: usize>(d: &mut Dec<'_>) -> Option<[u8; N]> {
     d.take(N)?.try_into().ok()
 }
 
+/// A string that is there; what else it holds was for its request to be
+/// judged by.
+fn filled(d: &mut Dec<'_>) -> Option<String> {
+    d.str().filter(|s| !s.is_empty())
+}
+
 /// A list as [`Kvakks`] keeps it: any other order is not one kvakk wrote.
 fn decode_kvakks(d: &mut Dec<'_>) -> Option<Kvakks> {
     let n = d.u32()?;
@@ -217,15 +228,18 @@ fn decode_kvakks(d: &mut Dec<'_>) -> Option<Kvakks> {
                 .then_some(Kvakk { id, tag })
         })
         .collect::<Option<_>>()?;
-    let kept = Kvakks::new(list.clone())?;
+    let kept = Kvakks::of(list.clone())?;
     (kept.0 == list).then_some(kept)
 }
 
 fn granted(d: &mut Dec<'_>) -> Option<Granted> {
-    let actor = Actor::new(&d.str()?, &d.str()?)?;
+    let actor = Actor {
+        node: filled(d)?,
+        name: filled(d)?,
+    };
     let claim = ClaimId(array(d)?);
     let by = match d.opt_str()? {
-        Some(s) => Some(Label::parse(&s)?),
+        Some(s) => Some(Label((!s.is_empty()).then_some(s)?)),
         None => None,
     };
     let kvakks = decode_kvakks(d)?;
@@ -380,10 +394,49 @@ mod tests {
                 claim,
                 kvakks: list(&[1]),
                 verdict: Verdict::Fixed,
-                message: Message("a\u{0}b".to_owned()),
+                message: Message(String::new()),
             },
         ] {
             assert_eq!(Entry::decode(&encoded(bad)), None);
+        }
+    }
+
+    /// What today's requests may not hold still reads, so that a limit can
+    /// be lowered, or raised and kvakk then gone back to an older one.
+    #[test]
+    fn no_limit_of_a_request_is_one_of_the_journal() {
+        let claim = ClaimId([9; 16]);
+        let many: Vec<Kvakk> = (0..1000u64)
+            .map(|n| Kvakk {
+                id: *b"aB3dE6gH9jK2",
+                tag: n.to_be_bytes(),
+            })
+            .collect();
+        let many = Kvakks::of(many).expect("list");
+        assert!(Kvakks::new(many.0.clone()).is_none());
+        for event in [
+            Event::Granted(Box::new(Granted {
+                actor: Actor {
+                    node: "n-old id".to_owned(),
+                    name: "a name with spaces".repeat(9),
+                },
+                claim,
+                by: Some(Label("john.doe ".repeat(20))),
+                kvakks: many.clone(),
+                from: Vec::new(),
+            })),
+            Event::Resolved {
+                claim,
+                kvakks: many,
+                verdict: Verdict::Fixed,
+                message: Message("\u{0}x".repeat(9000)),
+            },
+        ] {
+            let e = entry(event);
+            assert_eq!(
+                Entry::decode(&e.encode(usize::MAX).expect("encode")),
+                Some(e)
+            );
         }
     }
 

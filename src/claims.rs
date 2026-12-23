@@ -35,6 +35,12 @@ use crate::record::stored_codes;
 pub(crate) use service::Command;
 pub(crate) use service::{Handle, Setup, spawn};
 
+/// This host's boot, by its id, and the ticks since then: for what has to be
+/// told apart whatever becomes of the wall clock. None if it cannot be read.
+pub(crate) fn uptime() -> Option<([u8; 16], crate::time::Ticks)> {
+    Some((host::boot().ok()?, host::read().ok()?.up))
+}
+
 /// The most kvakks one claim names.
 pub(crate) const PER_CLAIM: usize = 100;
 
@@ -130,10 +136,16 @@ fn hex<const N: usize>(s: &str) -> Option<[u8; N]> {
 pub(crate) struct Kvakks(Vec<Kvakk>);
 
 impl Kvakks {
-    pub(crate) fn new(mut list: Vec<Kvakk>) -> Option<Self> {
+    pub(crate) fn new(list: Vec<Kvakk>) -> Option<Self> {
+        Self::of(list).filter(|k| k.0.len() <= PER_CLAIM)
+    }
+
+    /// However many: what a claim holds or a journal names can be of a time
+    /// with another [`PER_CLAIM`].
+    fn of(mut list: Vec<Kvakk>) -> Option<Self> {
         list.sort_unstable();
         let once = list.windows(2).all(|w| w[0] != w[1]);
-        (once && !list.is_empty() && list.len() <= PER_CLAIM).then_some(Self(list))
+        (once && !list.is_empty()).then_some(Self(list))
     }
 
     fn iter(&self) -> impl Iterator<Item = &Kvakk> {
@@ -204,7 +216,7 @@ pub(crate) struct Actor {
 
 impl Actor {
     /// The machine `name` on the node `node`, each spelled as the config
-    /// takes it; none otherwise, so that whoever is stored reads back.
+    /// takes it; none otherwise.
     pub(crate) fn new(node: &str, name: &str) -> Option<Self> {
         let ok = crate::tailnet::is_stable_id(node) && crate::contract::is_host_name(name);
         ok.then(|| Self {

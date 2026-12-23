@@ -110,6 +110,10 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => cli_error(&format!("kvakk deploy: {e}"), ExitCode::FAILURE),
         },
+        [a] if a == "--help" || a == "-h" || a == "help" => match commands::print(HELP) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => cli_error(&format!("kvakk: {e}"), ExitCode::FAILURE),
+        },
         [a, rest @ ..] if a == "note" => send::run(rest),
         [a, rest @ ..] if commands::is(a) => commands::run(a, rest),
         [a, rest @ ..] if a == "--verdicts" => claims::verdicts::run(rest),
@@ -126,7 +130,7 @@ fn main() -> ExitCode {
             }
         }
         _ => cli_error(
-            "usage: kvakk [--watcher | --status [--watcher] | --history [SINCE] | --hosts | --verdicts [SINCE] [--json] | deploy | note ... |\n       open | claim | claims | renew | release | resolve | retry]\nkvakk open --help, and so for each of the last line",
+            &format!("kvakk: this is no command, or not how it is used.\n\n{HELP}"),
             ExitCode::from(2),
         ),
     }
@@ -183,11 +187,38 @@ impl Role {
 }
 
 /// A command-line mode's error, as plain stderr text: not a log record.
-#[allow(clippy::print_stderr)]
 fn cli_error(text: &str, code: ExitCode) -> ExitCode {
-    eprintln!("{text}");
+    log::tell(text);
     code
 }
+
+/// What `kvakk --help` prints.
+const HELP: &str = "\
+kvakk gets security alerts from servers to their owner's phone.
+
+On a machine that may share out the alerts:
+  kvakk open      lists the open alerts, or shows some in full
+  kvakk claim     takes alerts on, so that nobody else does
+  kvakk claims    lists the claims made here
+  kvakk renew     keeps a claim for longer, and tells how it stands
+  kvakk release   lets go of a claim, for others to take
+  kvakk resolve   says what became of alerts and takes them off the list
+  kvakk retry     sends again what got no answer
+On a machine that may write to the owner's phone:
+  kvakk note      sends a message there
+Each of these explains itself: kvakk open --help
+
+On the receiver, in its directory:
+  kvakk                                 runs the receiver
+  kvakk --status                        its config, and whether it runs
+  kvakk --history [SINCE]               every message to the phone so far
+  kvakk --hosts                         the hosts it watches
+  kvakk --verdicts [SINCE] [--json]     how alerts were resolved
+On the watcher's host:
+  kvakk --watcher                       runs the watcher
+  kvakk --status --watcher              its config, and whether it runs
+  kvakk deploy                          restarts it after an install
+";
 
 /// Wakes the store thread so the dead-man's deadlines are checked while no
 /// post arrives. A tick already queued is enough, so a busy writer never

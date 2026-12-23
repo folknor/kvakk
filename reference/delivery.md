@@ -252,7 +252,9 @@ is kept in three places, each with its own readers:
   committed just before a crash) and a record whose
   append is still in flight. It checks frames as recovery does but not
   the stored decisions' consistency, which only startup checks. A
-  failed run can leave a valid prefix of its output and exits nonzero.
+  failed run can leave a valid prefix of its output and exits nonzero. A
+  reader that closes the output early, as `head` does, ends it, which is no
+  failure.
   A repeat of a state rule absorbed by its open episode
   (`requirements.md`, point 5) renders no message here either: it is
   kept only in its stored post.
@@ -296,7 +298,8 @@ then what was said; then each alert with its name,
 when it arrived, its title and its text, in today's words and host names. An
 alert that the store lacks, as after it was restored from a backup, is given by
 its name alone, never by another alert under the same message id. Text
-that someone else wrote stands behind a `|` and is escaped for the terminal.
+that someone else wrote stands behind a `|` and is escaped and broken for the
+terminal, as `protocol.md`, "The claim commands" has it.
 
 With `--json` it is one line for each resolution:
 
@@ -310,7 +313,8 @@ With `--json` it is one line for each resolution:
 alert the store lacks, and `by` is `null` if none was given.
 
 It shows whole entries as recovery would keep them, and so perhaps one whose
-append is still in flight. It checks them as `--history` does. A ledger that
+append is still in flight, or that kvakk is still trying to store after a
+write that failed. It checks them as `--history` does. A ledger that
 was moved away is not read. Without `data/claims` it fails. A failure exits
 nonzero, and one to read has printed nothing on stdout.
 

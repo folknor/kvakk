@@ -58,33 +58,33 @@ pub(crate) fn run(since: i64) -> Result<(), String> {
         }
     })?;
     let mut missing = false;
-    snapshot.frames(|frame| {
+    let mut written = Ok(true);
+    snapshot.frames_while(|frame| {
         if missing || unix_seconds(frame.arrival) < since {
-            return;
+            return true;
         }
         let drafts = publish::drafts(&frame, &name);
         // The receiver stores its identity before it serves, and startup
         // gives every record the first one stored, wherever it is.
         let Some(identity) = &identity else {
             missing = !drafts.is_empty();
-            return;
+            return true;
         };
-        for d in drafts {
-            print(&d.finish(identity).line());
-        }
+        let lines: String = drafts
+            .into_iter()
+            .map(|d| d.finish(identity).line())
+            .collect();
+        written = crate::commands::print_on(&lines);
+        // On to the end only for a reader who is still there.
+        matches!(written, Ok(true))
     })?;
+    written?;
     if missing {
         return Err(
             "the store has no publication identity, so nothing it holds was published".to_owned(),
         );
     }
     Ok(())
-}
-
-/// Its stdout is the command's output, read by a person or a script.
-#[allow(clippy::print_stdout)]
-fn print(line: &str) {
-    print!("{line}");
 }
 
 #[cfg(test)]

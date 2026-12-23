@@ -22,10 +22,12 @@ install_feature_check = "always"
 
 # Clippy and the tests over every member. The workspace's default member is
 # the receiver alone, so that deploy's plain build at the root builds only
-# it; the check names all three.
+# it; the check names all three. The compiled sender's binary is built before
+# the tests, for the windows-sender script check below.
 [[check]]
 name = "workspace"
 packages = ["kvakk", "kvakk-sender", "wmi-bindgen"]
+build_packages = ["kvakk-sender"]
 harness = "nextest"
 
 # Rustdoc is the one compiler pass clippy and the tests never run, so a broken
@@ -202,12 +204,14 @@ message = "read the wall clock through crate::time"
 
 # The stages. The source scans, windows-compat and doc-links, cost about a
 # second and run before clippy, so a mistake they see fails the check at once.
-# The reporter and sender suites start at the same time but run in the
-# background, beside clippy, rustdoc and the builds, and are joined before the
-# Rust tests, so no Rust test shares the machine with them. Beside each other
-# and the builds they share nothing but the CPU: each case has a receiver on a
-# port the kernel picks and a folder of its own under .test-scratch/, which Git
-# ignores, and no suite writes a source or a target directory the check uses.
+# The two reporter suites start at the same time but run in the background,
+# beside clippy, rustdoc and the builds, and are joined before the Rust tests.
+# The compiled sender's suite needs the binary the check builds, so it runs
+# after the Rust tests. No Rust test therefore shares the machine with a suite.
+# Beside each other and the builds the background suites share nothing but the
+# CPU: each case has a receiver on a port the kernel picks and a folder of its
+# own under .test-scratch/, which Git ignores, and no suite writes a source or
+# a target directory.
 # A background entry has brokkr's five-minute ceiling to itself, where entries
 # before clippy share one.
 
@@ -231,16 +235,15 @@ match = "last-line"
 stage = "background"
 
 # The compiled Windows sender through the same cases as the reference one
-# above: the script builds it with cargo into target/sender-suite, a target
-# directory of its own, so it runs in the background beside clippy and the
-# builds. Off Windows the sender answers the event log and Defender from
-# the same scenario files as the PowerShell stub module.
+# above, run against the binary the workspace check's build_packages built.
+# Off Windows the sender answers the event log and Defender from the same
+# scenario files as the PowerShell stub module.
 [[script_check]]
 name = "windows-sender"
 command = "python3 -B reporters/windows/test_kvakk_sender.py --exe"
 expect = "windows sender tests ok"
 match = "last-line"
-stage = "background"
+stage = "post-test"
 
 # The Windows reporter's PowerShell kept to the oldest accepted line, the one
 # the servers run: a static scan for what powershell-lines.psd1 lists as new

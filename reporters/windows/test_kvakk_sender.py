@@ -13,9 +13,8 @@ the run and in its Defender child pwsh alike. HTTP, JSON, the queue, the
 state file and the locks are the sender's own. scripts/session.py local
 runs the same script against kvakk itself.
 
-With --exe the script builds the compiled sender with cargo into a target
-directory of its own (SENDER_TARGET), as brokkr asks of a script check that
-drives cargo, and runs it as `kvakk-sender <mode>`. Off Windows it answers
+With --exe the script runs the compiled sender that `brokkr check` built
+(SENDER_EXE) as `kvakk-sender <mode>`; it builds nothing itself. Off Windows it answers
 the event log and Defender's WMI classes from the same scenario files as
 the stub module (`sender/src/stand_in.rs`), so the same cases drive it. The
 cases about files rather than behaviour (the PowerShell version line, the
@@ -70,7 +69,6 @@ ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
 PS_VERSION = "3.11.0"
 EXE = "--exe" in sys.argv[1:]
-SENDER_TARGET = os.path.join(ROOT, "target", "sender-suite")
 
 
 def exe_version():
@@ -81,7 +79,7 @@ def exe_version():
 
 
 REPORTER_VERSION = exe_version() if EXE else PS_VERSION
-SENDER_EXE = os.path.join(SENDER_TARGET, "debug", "kvakk-sender")
+SENDER_EXE = os.path.join(ROOT, "target", "debug", "kvakk-sender")
 
 
 def sender_cmd(mode):
@@ -1490,22 +1488,13 @@ def strace_kills():
         shutil.rmtree(root)
 
 
-def build_exe():
-    """The compiled sender, built into SENDER_TARGET with the workspace's
-    lockfile as it stands. Returns what is wrong, "" if nothing."""
-    r = subprocess.run(["cargo", "build", "--locked", "-p", "kvakk-sender", "--bin", "kvakk-sender",
-                        "--target-dir", SENDER_TARGET],
-                       cwd=ROOT, capture_output=True, text=True, timeout=1200, check=False)
-    if r.returncode != 0 or not os.access(SENDER_EXE, os.X_OK):
-        return r.stdout + r.stderr + "the compiled sender did not build"
-    return ""
-
-
 def runnable():
     """What the cases cannot start without: this pass's sender. Returns what
     is wrong, "" if nothing."""
     if EXE:
-        return build_exe()
+        if not os.access(SENDER_EXE, os.X_OK):
+            return f"{SENDER_EXE} not found: brokkr check builds it before this suite"
+        return ""
     if not os.access(PWSH, os.X_OK):
         return (f"{PWSH} not found: install a release of a PowerShell line that "
                 "reporters/windows/powershell-lines.psd1 accepts there")

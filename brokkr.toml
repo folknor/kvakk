@@ -160,14 +160,16 @@ message = "the daemon's stderr belongs to src/log.rs; use its error!, warning! o
 
 # The command-line modes write stdout through println!, which the print
 # lint allows where they write it; nothing takes the raw handle but
-# kvakk note, whose stdout carries the bytes to resend and so must report a
-# failed write rather than panic in println!.
+# kvakk note, whose stdout carries the bytes to resend, and the claim commands,
+# whose output a person cuts short with head: they report a failed write or
+# take it calmly, where println! would panic. kvakk --verdicts prints through
+# the latter's.
 [[textlint]]
 name = "no stdout handle"
 pattern = '\bstdout\b'
 except = ['\.stdout\b']
 paths = ["src/**/*.rs"]
-exclude = ["src/send.rs"]
+exclude = ["src/send.rs", "src/commands.rs"]
 region = "code"
 require_live_paths = true
 must_scan = ["src/status.rs", "src/deploy.rs"]
@@ -179,7 +181,7 @@ message = "the daemon has no stdout; a command-line mode prints its interface wi
 name = "print lint escapes have owners"
 pattern = '\bclippy::print_std(?:out|err)\b'
 paths = ["src/**/*.rs"]
-exclude = ["src/log.rs", "src/main.rs", "src/status.rs", "src/deploy.rs", "src/history.rs", "src/hosts.rs", "src/send.rs"]
+exclude = ["src/log.rs", "src/main.rs", "src/status.rs", "src/deploy.rs", "src/history.rs", "src/hosts.rs", "src/send.rs", "src/commands.rs"]
 region = "code"
 require_live_paths = true
 must_scan = ["src/server.rs", "src/ledger.rs"]

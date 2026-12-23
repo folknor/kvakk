@@ -272,7 +272,47 @@ is kept in three places, each with its own readers:
 A machine whose pin says `claims = true` can read the messages of the alerts
 that are open, over the tailnet (`protocol.md`, "Claims"). `data/claims`
 holds no alert text, but what was said of the alerts as they were resolved.
-`kvakk --history` does not print it.
+`kvakk --history` does not print it; `kvakk --verdicts` does.
+
+## Verdicts
+
+`kvakk --verdicts [SINCE] [--json]`, run in the receiver's directory as its
+user, prints every resolution of claimed alerts (`protocol.md`, "Claims")
+made at or after `SINCE` (Unix seconds), or all of them, in the order they were
+stored. Like `--history` it needs no token, serves nothing, and reads the
+store and `data/claims` without writing to them, alongside a running kvakk or
+without one.
+
+```
+2026-12-23 10:14 UTC  harmless, by kim on ops
+  | The monthly restore test. The task is ours.
+  cDW7KRTryIis-0f3a9c51d27be486  2026-12-23 10:01 UTC  server-01: critical
+      | Security log cleared, SubjectUserName "backup"
+```
+
+First when, the verdict, what they who claimed called themselves
+(`someone` if they gave no name) and the machine by its name as it claimed;
+then what was said; then each alert with its name,
+when it arrived, its title and its text, in today's words and host names. An
+alert that the store lacks, as after it was restored from a backup, is given by
+its name alone, never by another alert under the same message id. Text
+that someone else wrote stands behind a `|` and is escaped for the terminal.
+
+With `--json` it is one line for each resolution:
+
+```json
+{"at": "2026-12-23T10:14:07.0000000Z", "verdict": "harmless", "machine": "ops",
+ "by": "kim", "message": "The monthly restore test. The task is ours.",
+ "kvakks": [{"kvakk": "cDW7KRTryIis-0f3a9c51d27be486", "message": {"id": "cDW7KRTryIis"}}]}
+```
+
+`message` in a kvakk is the whole object the subscriber gets, or `null` for an
+alert the store lacks, and `by` is `null` if none was given.
+
+It shows whole entries as recovery would keep them, and so perhaps one whose
+append is still in flight. It checks them as `--history` does. A ledger that
+was moved away is not read. Without `data/claims` it fails. A failure exits
+nonzero, and one to read has printed nothing on stdout.
 
 ## Watched hosts
 

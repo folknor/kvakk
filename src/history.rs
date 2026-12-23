@@ -52,7 +52,7 @@ pub(crate) fn run(since: i64) -> Result<(), String> {
         .collect();
     let name = |key: &str| names.get(key).copied().unwrap_or(key).to_owned();
     let mut identity = None;
-    let snapshot = Snapshot::open(&root.file(DataFile::Store), |f| {
+    let snapshot = Snapshot::open(&root.file(DataFile::Store), |f: &crate::record::Frame| {
         if let Record::Identity(id) = &f.record {
             identity.get_or_insert(*id);
         }

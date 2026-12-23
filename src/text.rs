@@ -104,9 +104,27 @@ fn unquoted(c: char) -> String {
     }
 }
 
-/// A whole value, each character [`unquoted`].
-fn visible(s: &str) -> String {
+/// A whole value, each character [`unquoted`]: what a terminal may be handed
+/// of a line someone else wrote.
+pub(crate) fn visible(s: &str) -> String {
     s.chars().map(unquoted).collect()
+}
+
+/// JSON as a line for a terminal or a program: what [`deceptive`] finds in its
+/// strings is spelled as JSON escapes, so it reads back the same and none of
+/// it reaches the terminal.
+pub(crate) fn json(value: &Value) -> String {
+    let mut out = String::new();
+    for c in value.to_string().chars() {
+        if deceptive(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A sender-controlled value as a push shows it in running text: no quotes
@@ -2624,6 +2642,17 @@ mod tests {
         assert!(shown(&"x".repeat(500)).ends_with("..."));
         // One `Debug` escapes, and one it takes for a letter.
         assert_eq!(shown("å\u{202e}\u{3164}"), r#""å\u{202e}\u{3164}""#);
+    }
+
+    #[test]
+    fn json_reads_back_and_holds_nothing_deceptive() {
+        let value = serde_json::json!({"a": "x\u{9b}2J\u{202e}\u{7f}\n\u{e0001}\u{e6}\u{a0}"});
+        let line = json(&value);
+        assert_eq!(
+            line,
+            "{\"a\":\"x\\u009b2J\\u202e\\u007f\\n\\udb40\\udc01\u{e6}\\u00a0\"}"
+        );
+        assert_eq!(serde_json::from_str::<Value>(&line).expect("JSON"), value);
     }
 
     #[test]

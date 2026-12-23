@@ -43,10 +43,12 @@ src/
   auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
   tailnet.rs                                         # WhoIs of tailnet peers over tailscaled's socket
   note.rs                                            # a pinned machine's note: its body, bounds and budget
+  client.rs                                          # what the commands that ask a receiver share
   send.rs                                            # kvakk note: posts a note from a pinned machine
+  commands.rs, commands/                             # kvakk open, claim, resolve and the rest, and what they keep
   identity.rs                                        # tailnet node classes, bindings and names
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
-  claims.rs, claims/                                 # who has which alert: a journal, thread and HTTP paths of its own
+  claims.rs, claims/                                 # who has which alert: a journal, thread and HTTP paths of its own, and kvakk --verdicts
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
   unlocks.rs                                         # which session reconnects a known logon quiets
   asr.rs                                             # attack surface reduction blocks and known LSASS accesses

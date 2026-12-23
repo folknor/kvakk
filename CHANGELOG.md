@@ -36,11 +36,17 @@ All notable changes to kvakk are recorded here. The format follows
   that whoever uses such a machine can list, claim and resolve, so no two
   take on the same one (kvakk#57). The requests are `GET open`,
   `POST claim`, `POST renew`, `POST release` and `POST resolve` on the
-  tailnet listener ("Claims" in `reference/protocol.md`); the commands that send them are not built yet.
-  It is stored apart, in `data/claims`, and the store
+  tailnet listener ("Claims" in `reference/protocol.md`). It is stored apart, in `data/claims`, and the store
   gets nothing new, so an older kvakk reads the store as before and ignores
   that file. It refuses the config key: remove it before going back to one.
   No sender change.
+- `kvakk open`, `claim`, `claims`, `renew`, `release`, `resolve` and `retry`,
+  run on such a machine, list the open alerts, take some on and resolve them
+  (kvakk#57). Each has `--help`, and `--json` for a script.
+- `kvakk --verdicts [SINCE] [--json]`, run on the receiver beside the running
+  kvakk, prints how alerts were resolved, by whom and with what words.
+- The environment variable `KVAKK_TO` stands in for `--to` in `kvakk open`,
+  `kvakk claim` and a new `kvakk note`. Unset, `kvakk note` is as before.
 
 ### Changed
 

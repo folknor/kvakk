@@ -537,16 +537,9 @@ impl Running {
     /// ledger, up to `end`.
     fn follow(&mut self, end: u64) -> Result<(), String> {
         while let Some(raw) = self.store.next(end)? {
-            let made = publish::claimable(&decode(&raw)?, &self.identity);
-            if made.is_empty() {
-                continue;
-            }
             let seq = self.store.next_seq() - 1;
-            let mut payload = Sha256::new();
-            payload.update(&raw.payload);
-            for (at, id) in made {
-                let kvakk = name(&payload, at, &id)
-                    .filter(|k| self.board.publication(*k, (seq, at), raw.offset));
+            for (at, kvakk) in names(&raw.payload, &decode(&raw)?, &self.identity) {
+                let kvakk = kvakk.filter(|k| self.board.publication(*k, (seq, at), raw.offset));
                 if kvakk.is_none() {
                     return Err(format!(
                         "store frame {seq} makes a message with no name of its own"
@@ -556,6 +549,24 @@ impl Running {
         }
         Ok(())
     }
+}
+
+/// The claimable publications of a stored frame, each by its place among all
+/// the frame makes, and named; none for a name that could not be made.
+pub(super) fn names(
+    payload: &[u8],
+    frame: &Frame,
+    identity: &[u8; 16],
+) -> Vec<(usize, Option<Kvakk>)> {
+    let made = publish::claimable(frame, identity);
+    if made.is_empty() {
+        return Vec::new();
+    }
+    let mut stored = Sha256::new();
+    stored.update(payload);
+    made.into_iter()
+        .map(|(at, id)| (at, name(&stored, at, &id)))
+        .collect()
 }
 
 /// A publication's [`Kvakk`]: `id`, and the first bytes of SHA-256 over its

@@ -354,28 +354,35 @@ const SNAPSHOT_TRIES: usize = 3;
 ///
 /// Its checks are the structural ones recovery makes (header, CRCs,
 /// decoding, sequence), not the stored decisions' consistency, which
-/// only startup replay checks.
-pub(crate) struct Snapshot {
+/// only startup replay checks. It reads the claims' journal as well.
+pub(crate) struct Snapshot<F = Frame> {
     file: File,
     end: u64,
+    payload: PhantomData<fn() -> F>,
 }
 
-impl Snapshot {
+impl<F: Stored> Snapshot<F> {
     /// Opens the store at `path` and reads it once, handing `first` each
     /// frame. After a failure met while the store shrank (a refused append
     /// cut back, a restart's recovery) it reads again from the start, so
     /// `first` can see a frame more than once.
-    pub(crate) fn open(path: &Path, mut first: impl FnMut(&Frame)) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path, mut first: impl FnMut(&F)) -> Result<Self, String> {
         let shown = path.display();
         let file = File::open(path).map_err(|e| format!("{shown}: cannot open: {e}"))?;
         for _ in 0..SNAPSHOT_TRIES {
             let before = size(&file).map_err(|e| format!("{shown}: {e}"))?;
-            let scanned = scan(&file, before, &mut |f: Frame| {
+            let scanned = scan(&file, before, &mut |f: F| {
                 first(&f);
                 Ok(())
             });
             match scanned {
-                Ok((end, _)) => return Ok(Self { file, end }),
+                Ok((end, _)) => {
+                    return Ok(Self {
+                        file,
+                        end,
+                        payload: PhantomData,
+                    });
+                }
                 Err(e) => {
                     // Only a cut that reaches the failed frame's bytes can
                     // have caused the failure; a frame is at most a header
@@ -393,8 +400,8 @@ impl Snapshot {
     }
 
     /// Reads the view's frames again, in order, checking each as before.
-    pub(crate) fn frames(&self, mut each: impl FnMut(Frame)) -> Result<(), String> {
-        let (end, _) = scan(&self.file, self.end, &mut |f| {
+    pub(crate) fn frames(&self, mut each: impl FnMut(F)) -> Result<(), String> {
+        let (end, _) = scan(&self.file, self.end, &mut |f: F| {
             each(f);
             Ok(())
         })
@@ -407,6 +414,27 @@ impl Snapshot {
                 self.end
             ))
         }
+    }
+
+    /// Hands `each` the view's payloads in order, as stored: a payload
+    /// decoded and encoded again need not be the same bytes.
+    pub(crate) fn payloads(
+        &self,
+        mut each: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|e| format!("cannot read the store again: {e}"))?;
+        let mut frames = Prefix {
+            file,
+            at: 0,
+            next_seq: 1,
+        };
+        while let Some(raw) = frames.next(self.end)? {
+            each(&raw.payload)?;
+        }
+        Ok(())
     }
 }
 
@@ -792,17 +820,24 @@ pub(crate) mod tests {
             .expect("partial");
         let torn = std::fs::read(&path).expect("read");
         let mut first = Vec::new();
-        let s = Snapshot::open(&path, |f| first.push(f.seq)).expect("snapshot");
+        let s = Snapshot::open(&path, |f: &Frame| first.push(f.seq)).expect("snapshot");
         assert_eq!(first, vec![1, 2]);
         let mut again = Vec::new();
         s.frames(|f| again.push(f)).expect("frames");
         assert_eq!(again, vec![frame(1, 10), frame(2, 11)]);
+        let mut payloads = Vec::new();
+        s.payloads(|p| {
+            payloads.extend(Frame::decode(p));
+            Ok(())
+        })
+        .expect("payloads");
+        assert_eq!(payloads, again);
         assert_eq!(std::fs::read(&path).expect("read"), torn, "nothing is cut");
         // Damage is still an error.
         let mut bad = torn;
         bad[HEADER + 3] ^= 1;
         std::fs::write(&path, &bad).expect("write");
-        assert!(Snapshot::open(&path, |_| ()).is_err());
+        assert!(Snapshot::open(&path, |_: &Frame| ()).is_err());
     }
 
     #[test]

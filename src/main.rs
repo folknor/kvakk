@@ -12,13 +12,17 @@
 //! `kvakk --status` is deploy's `status_command` ([`status`]), and
 //! `kvakk --history` prints every publication the store renders, beyond
 //! what the phone's replay keeps ([`history`]), and `kvakk --hosts` the
-//! hosts and nodes the store watches and has bound ([`hosts`]).
+//! hosts and nodes the store watches and has bound ([`hosts`]), and
+//! `kvakk --verdicts` how the claimed alerts were resolved
+//! ([`claims::verdicts`]).
 //!
 //! The same binary is the watcher on another host (requirements R9) as `kvakk
 //! --watcher`, rooted in [`watcher::dir`] rather than the working directory
 //! ([`watcher`]); `kvakk deploy` restarts that watcher after the installer
 //! installs a new build ([`deploy`]). `kvakk note` posts a
-//! note to the receiver from another machine ([`send`]). The command line names the role and
+//! note to the receiver from another machine ([`send`]), and `kvakk open`,
+//! `claim` and the others share out the open alerts there ([`commands`]).
+//! The command line names the role and
 //! with it the root ([`data::Root`]); a config of the other role there is
 //! refused before anything is locked or opened.
 
@@ -30,6 +34,8 @@ compile_error!("kvakk runs only on Linux");
 mod asr;
 mod auth;
 mod claims;
+mod client;
+mod commands;
 mod config;
 mod conn;
 mod content;
@@ -105,6 +111,8 @@ fn main() -> ExitCode {
             Err(e) => cli_error(&format!("kvakk deploy: {e}"), ExitCode::FAILURE),
         },
         [a, rest @ ..] if a == "note" => send::run(rest),
+        [a, rest @ ..] if commands::is(a) => commands::run(a, rest),
+        [a, rest @ ..] if a == "--verdicts" => claims::verdicts::run(rest),
         [a, rest @ ..] if a == "--history" && rest.len() <= 1 => {
             match history::since(rest.first().map(String::as_str)) {
                 Some(since) => match history::run(since) {
@@ -118,7 +126,7 @@ fn main() -> ExitCode {
             }
         }
         _ => cli_error(
-            "usage: kvakk [--watcher | --status [--watcher] | --history [SINCE] | --hosts | deploy | note ...]",
+            "usage: kvakk [--watcher | --status [--watcher] | --history [SINCE] | --hosts | --verdicts [SINCE] [--json] | deploy | note ... |\n       open | claim | claims | renew | release | resolve | retry]\nkvakk open --help, and so for each of the last line",
             ExitCode::from(2),
         ),
     }

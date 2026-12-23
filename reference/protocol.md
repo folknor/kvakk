@@ -2465,6 +2465,9 @@ count against it for less than their time in the window.
 `kvakk note --to http://HOST:PORT [--title TITLE] [--priority 1-5]
 [--] MESSAGE` posts a note from the machine it runs on to the tailnet
 listener at that origin; MESSAGE `-` reads it from stdin, as written.
+Without `--to` the origin is what the environment variable `KVAKK_TO`
+holds. A resend (below) has to be given `--to`: a saved body does not say
+where it was going, and the variable can have changed.
 It draws a new `id`, takes `sent` from its clock, sends `sender` as
 `kvakk-note <version>`, and refuses a note this section would refuse
 before it leaves. A transport failure, a timeout, a 503, or a 200 that
@@ -2516,9 +2519,6 @@ Someone on a pinned machine ("Machines and notes") lists the open ones,
 claims those they take on, and resolves them with a verdict. An event is
 often many kvakks; one claim takes them together. Whether that someone is a
 person or a program is nothing kvakk knows or asks.
-
-The ledger and the paths are served. The commands at the end of this section
-are specified here and not built yet.
 
 ### The ledger
 
@@ -2754,69 +2754,119 @@ no list any more.
 
 ### The claim commands
 
-Run on a pinned machine, each that asks kvakk something with `--to
-http://HOST:PORT` as `kvakk note` has it, sending again as `kvakk note`
-does. They are made for a terminal and do for a script too: nobody types a
-claim id or a count of renewals. They need no path but those above.
+Run on a pinned machine. They are made for a terminal and do for a script too:
+nobody types a claim id or a count of renewals. They need no path but those
+above.
 
-- `kvakk open [--before KVAKK]` shows the open kvakks.
-- `kvakk claim [--by NAME] KVAKK...` always makes a new claim, and gives it a
-  short number, such as `37`, that it shows before it sends anything.
-- `kvakk retry CLAIM` sends the claim's pending request again, byte for
-  byte. `kvakk retry CLAIM --abandon` sends nothing and forgets it.
-- `kvakk claims` shows the claims made here as last known, when that was,
-  and what is pending. It asks kvakk nothing.
-- `kvakk renew CLAIM`
-- `kvakk release CLAIM KVAKK...`, or `kvakk release CLAIM --all`.
-- `kvakk resolve CLAIM KVAKK... --verdict VERDICT --message MESSAGE`, with
-  MESSAGE `-` for stdin.
+| Command | Does |
+|---|---|
+| `kvakk open [KVAKK...]` | Lists the open kvakks, oldest first, or shows all of those named |
+| `kvakk claim [--by NAME] KVAKK...` | Claims all those named, or none, always as a new claim |
+| `kvakk claims [--all]` | Lists the claims made here, as last heard of. It asks kvakk nothing |
+| `kvakk renew CLAIM` | Renews the claim and tells how it stands |
+| `kvakk release CLAIM [--only KVAKK[,KVAKK...]]` | Releases the claim, or only those named |
+| `kvakk resolve CLAIM VERDICT MESSAGE [--all \| --only KVAKK[,KVAKK...]]` | Resolves with that verdict; MESSAGE `-` reads it from stdin, as written |
+| `kvakk retry CLAIM [--forget]` | Sends again what of the claim got no answer, or a claim that was refused |
 
-**CLAIM** is that number: a name in a folder of the user who runs the
-command, never sent, and never given to another claim. It is always given.
-A command does not guess the claim from a kvakk: someone whose claim lapsed
-could then resolve with another's on the same machine, made since.
+`open` and `claim` ask the receiver at `--to http://HOST:PORT`, or without it
+the one the environment variable `KVAKK_TO` holds. The others take neither:
+a claim is used with the receiver it was made at and no other. `--by` is
+the account's name (`USER`) if it is not given and that is a valid one. Each
+command takes `--help`, and `--` before what begins with a hyphen. A request
+is sent again as `kvakk note` sends one again.
 
-**KVAKK** is a whole name, or the beginning of one that fits a single kvakk,
-case and all. `release` and `resolve` complete it from the names their claim
-was made with, never from what is open now, where a kvakk already resolved
-is missing. `claim` completes it from all the pages of `GET open`, then
-shows the whole names and the titles and asks before it goes on, since after
-a restored store the beginning of an old name can fit another alert; with no
-terminal to ask on it takes whole names only. So does `--before`.
+**CLAIM** is six letters and digits, such as `k7m2qx`, that `kvakk claim`
+draws and shows before it sends anything: a name in a folder of the account
+that runs the command, never sent. It is always given. No command finds the
+claim from a kvakk: several people can share an account, and someone whose
+claim lapsed would then resolve with another's, made since. It is drawn and
+not counted, since a count begins again when its file is lost, and
+no two kept there differ in one character alone.
 
-**What is kept.** For each claim, before anything of it is sent: its number,
-where to, the claim id, and the names and `by` it was made with. A claim is
-used with the `--to` it was made with and no other. Before each request, its
-path and exact bytes, which are pending until an answer settles what became
-of them. What cannot be kept is not sent, and an answer that cannot be kept
-leaves the request pending. A claim has at most one request pending, and
-takes no other until that is settled or abandoned; commands run at once take
-turns. So no older answer replaces a newer. Abandoning undoes nothing: what
-was sent may be stored, or still come to be.
+**KVAKK** is a whole name, or its short one: the first 12 or more of the 16
+digits after the hyphen. Those are made of the very record stored, so that
+in a restored store another alert does not have them, as it can have the
+message id before the hyphen. 12 are 48 bits: that an old one fits another
+open kvakk is no likelier than one in 10^12 with 100 open. Fewer are
+refused. A short name is completed by `open` and `claim` from all that is
+open, and by `release` and `resolve` from the names the claim was made with;
+one that fits none or several is refused, and those are listed. `claim`
+sends a whole name whether it is listed or not, and kvakk says what became
+of it.
 
-An answer to `claim` or `renew` is the whole of what the claim holds and its
-count of renewals, and is kept with its time. One to `release` or `resolve`
-only takes the kvakks named off what was last known, since kvakk does not
-say there whether another claim has taken more. A claim whose file is lost
-can only lapse. Whoever can read the folder can act for its claims, as anyone
-who knows a claim id can.
+**How much is resolved** is said, since it is for good: `--only`, or `--all`,
+which is all the claim was made with but what a command here has already
+resolved or released. What the claim has lost to others is not left out: then
+kvakk refuses the lot, and the command shows who has it and how to resolve
+the rest. A claim made for one kvakk needs neither. A bare `release` is
+of all the claim holds.
 
-**What is shown.** With `--json`, one line on stdout: an object with the
-claim's number as `number`, if there is one, the HTTP status as `status` and
-kvakk's answer as it came, a refusal's too, as `answer`, the last two `null`
-where there is none. The number of a new claim goes to stderr before it is
-sent. `kvakk claims` gives what is kept without the claim ids, and so
-without the bytes of a pending request. A
-claim sent again, or renewed, can have lost some of its kvakks to another:
-the command names those, though it exits 0. As `lapses_in` is rounded up and
-counts from the sending, its last seconds are not to be relied on. An answer
-of `GET open` can be 1 MiB.
+**A lost answer.** The command then exits 75 and names what to do.
 
-Exit status: 0 answered 200, and for `claim` and `renew` with `lapses_in`
-above 0, or `kvakk claims` or an abandoning done; 1
-refused by kvakk with its refusal body, 400, 409 or 413, or answered with a
-claim that has lapsed; 2 a wrong command line or an ambiguous name, nothing
-sent but perhaps `GET open` to find that out; 74 the output or what is kept
-could not be written; 75 not known to be stored, or refused for now (403,
-429, 503, no answer, or one that is not kvakk's, such as a 400, 409, 413 or
-200 without the body above).
+- `renew` and `release` can be run again as they were.
+- A claim, if no resolution of it waits for an answer too: `kvakk retry CLAIM` sends the very same claim again, which grants
+  it now or finds it granted. One that was refused is so tried anew, and may be
+  granted by then. Nothing else ever sends one again. But the
+  claim can be renewed, resolved and released at once, without that, and that
+  works if it was granted. Running `kvakk claim` again makes another
+  claim; if the first one stands in its way, the command says that it may.
+- A resolution: `kvakk retry CLAIM` sends the very same one again, words and
+  all, which proves it stored or stores it. Until it is answered no other
+  resolution is sent for the claim, as a retry could not tell which was
+  meant; it can be renewed and released meanwhile. If the claim itself has
+  no answer either, `kvakk renew CLAIM` finds out about that. A resolution
+  sent before without an answer goes on waiting if kvakk then says that it
+  knows no such claim, as it does to a machine moved to another node: put
+  right, the same words still find out. `--forget` gives it up,
+  sending nothing and undoing nothing: it may have been stored.
+
+A release says that the claim holds the kvakks no longer. It cannot say
+whether they were resolved before that by a resolution whose answer was
+lost, and points to the retry if there is one.
+
+**Kept claims.** In `$XDG_STATE_HOME/kvakk`, or `~/.local/state/kvakk`: a
+folder made with mode 0700, `claims.json` in it with mode 0600, replaced whole, and a
+lock held only while it is changed and never while anything is asked. Before a
+claim is sent it holds what it takes to use it: the claim id, the receiver,
+the names with their titles, and `by`. Before a resolution is sent it holds
+its words. What cannot be kept is not sent. The rest is what
+answers told: which kvakks the claim holds, until when, how many renewals. It
+decides nothing but what is shown and what `--all` leaves out, so answers can
+be taken in as they come: the most renewals tell until when, and the answer to
+what was sent last which are held. If one cannot be noted, the command says
+so and exits as the answer has it. A damaged file is never written over: the
+command names it, and moved away it costs the use of the claims in it, which
+lapse. A claim nothing was noted of for a week is dropped as another is made. Whoever can read
+the file can act for its claims, as anyone who knows a claim id can.
+
+**What is shown.** Text of an alert, a title or a name is escaped as an
+alert's values are (`delivery.md`, "Messages"), and an alert's lines stand
+behind an indent and a `|` that no line of the command's own has, broken or
+cut to the terminal's width, so none can pass for one. A claim id is never an
+argument, and no command shows one; kvakk's answers hold none. What a command did is on stdout; why it
+did not, and what it is waiting for, on stderr. A claim
+sent again or renewed can have lost some of its kvakks to others: they are
+listed, though the command exits 0. Times left are to the nearest minute.
+
+With `--json` stdout has instead, what a terminal would act on or not show
+spelled as JSON escapes,
+
+- of `claim`, `renew`, `release`, `resolve` and `retry` one line, an object
+  with the claim's name as `claim`, the HTTP status as `status` and kvakk's
+  answer as it came, a refusal's too, as `answer`, the last two `null` where
+  there is none. A command stopped before it asks about a claim prints none;
+- of `open` a line for each kvakk, as `GET open` gives it;
+- of `claims` a line for each: `claim`, `to`, `by`, `made`, `state`
+  (`unanswered`, `granted` or `refused`), `lapses`, `kvakks` (each with
+  `kvakk`, `title` and whether it is `held` as last heard), and as
+  `unanswered` the resolution without an answer, or `null`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Done: answered 200, and of `claim`, `renew` and a retried claim with `lapses_in` above 0. Also a list shown, a resolution forgotten, or nothing left to retry |
+| 1 | Refused by kvakk with its refusal body, 400, 409 or 413, or a claim that has lapsed. Also nothing sent, since another resolution has no answer or nothing is left to resolve |
+| 2 | A wrong command line, or a claim or kvakk that is not known here or fits several. Nothing was sent but `GET open` |
+| 74 | What is kept could not be read or written, and nothing was sent; or the output could not be written, and what was asked may well be done. A reader that closes the output early is no failure |
+| 75 | Not known to be done, or refused for now: 403, 429, 503, no answer, or one that is not kvakk's, as one that speaks of other kvakks than were asked about |
+
+The verdicts are read on the receiver (`delivery.md`, "Verdicts").

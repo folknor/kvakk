@@ -1,7 +1,9 @@
 //! `kvakk note`: the command line for `POST note`
 //! (`reference/protocol.md`, "Machines and notes"). It runs on a
 //! pinned machine and posts to the receiver's tailnet listener, where
-//! the machine's node is its credential: no token, no config, no state.
+//! the machine's node is its credential: no token, no config, no state. Where
+//! that is comes from `--to`, or for a new note from `KVAKK_TO`
+//! ([`crate::client`]).
 //!
 //! A fresh send builds the body once (a new `id`, `sent` now) and checks it
 //! with [`crate::note::read`] before it leaves, so a note the receiver
@@ -19,7 +21,7 @@
 //! A kill or crash between the post and the exit can lose the bytes; a
 //! caller that needs more keeps its own queue.
 
-use std::{io::Read, io::Write, process::ExitCode, time::Duration};
+use std::{io::Read, io::Write, process::ExitCode};
 
 use serde_json::{Map, Value};
 
@@ -41,22 +43,14 @@ const BODY_MAX: u64 = crate::contract::BODY_MAX as u64;
 /// The most of an answer read.
 const ANSWER_MAX: u64 = 64 * 1024;
 
-/// One request's bound, connection to answer.
-const REQUEST_BOUND: Duration = Duration::from_secs(15);
-
-/// The pauses before each resend after a failure that may pass.
-const BACKOFF: [Duration; 3] = [
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-];
-
-pub(crate) const USAGE: &str = "usage: kvakk note --to http://HOST:PORT [--title TITLE] [--priority 1-5] [--] MESSAGE|-\n       kvakk note --to http://HOST:PORT --resend FILE|-";
+pub(crate) const USAGE: &str = "usage: kvakk note [--to http://HOST:PORT] [--title TITLE] [--priority 1-5] [--] MESSAGE|-\n       kvakk note --to http://HOST:PORT --resend FILE|-\n--to can be left out of a new note if KVAKK_TO holds it";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
-    to: String,
+    /// Always given for a resend: a saved body does not say where it was
+    /// going, and what the environment says can have changed.
+    to: Option<String>,
     what: What,
 }
 
@@ -78,7 +72,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         Ok(args) => args,
         Err(e) => return fail(&format!("kvakk note: {e}\n{USAGE}"), ExitCode::from(2)),
     };
-    let url = match note_url(&args.to) {
+    let set = std::env::var(crate::client::TO).ok();
+    let url = match note_url(args.to.as_deref(), set.as_deref()) {
         Ok(url) => url,
         Err(e) => return fail(&format!("kvakk note: {e}"), ExitCode::from(2)),
     };
@@ -165,7 +160,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("one message only".to_owned()),
         }
     }
-    let to = to.ok_or("--to is required")?;
     let what = match (resend, message) {
         (Some(file), None) if title.is_none() && priority.is_none() => What::Resend(file),
         (Some(_), _) => {
@@ -178,45 +172,20 @@ fn parse(args: &[String]) -> Result<Args, String> {
         },
         (None, None) => return Err("a message is required".to_owned()),
     };
+    if to.is_none() && matches!(what, What::Resend(_)) {
+        return Err("--to is required with --resend".to_owned());
+    }
     Ok(Args { to, what })
 }
 
-/// The note URL under an origin `http://HOST[:PORT]`, a trailing slash
-/// allowed. Plain HTTP only: the tailnet listener is the one that serves
-/// notes, and it is plain HTTP.
-fn note_url(origin: &str) -> Result<String, String> {
-    let bad = || {
-        format!(
-            "--to is an origin, http://HOST:PORT, not {}",
-            crate::text::shown(origin)
-        )
-    };
-    let authority = origin.strip_prefix("http://").ok_or_else(bad)?;
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    if authority.is_empty()
-        || authority.contains(['/', '?', '#', '@', ' '])
-        || authority.chars().any(char::is_control)
-    {
-        return Err(bad());
-    }
-    let uri = format!(
-        "http://{authority}{}{}",
+/// The note URL under `--to`, or else under what the environment says.
+fn note_url(given: Option<&str>, set: Option<&str>) -> Result<String, String> {
+    Ok(format!(
+        "{}{}{}",
+        crate::client::origin(given, set)?,
         crate::contract::API_PREFIX,
         crate::ingest::NOTE
-    );
-    match uri.parse::<hyper::Uri>() {
-        Ok(u) if u.host().is_some_and(|h| !h.is_empty()) && port_ok(authority) => Ok(uri),
-        _ => Err(bad()),
-    }
-}
-
-/// An authority's port, if it names one after its host (an IPv6 host is
-/// bracketed), is 1 to 65535.
-fn port_ok(authority: &str) -> bool {
-    let after_host = authority.rsplit_once(']').map_or(authority, |(_, p)| p);
-    after_host
-        .rsplit_once(':')
-        .is_none_or(|(_, p)| p.parse::<u16>().is_ok_and(|n| n != 0))
+    ))
 }
 
 /// The bytes to post, and whether they are a fresh note's.
@@ -321,47 +290,14 @@ enum Verdict {
 }
 
 fn send(url: &str, body: &[u8], id: &str) -> Outcome {
-    let agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(REQUEST_BOUND))
-        .build()
-        .new_agent();
-    let mut pauses = BACKOFF.iter();
+    let client = crate::client::Client::new();
+    let mut pauses = crate::client::BACKOFF.iter();
     loop {
-        // A fresh connection for every post, as the contract asks of a
-        // sender, whatever the peer keeps open.
-        let verdict = match agent
-            .post(url)
-            .header("Content-Type", "application/json")
-            .header("Connection", "close")
-            .send(body)
-        {
-            Err(e) => Verdict::Retry(format!("the receiver could not be reached ({e})")),
-            Ok(mut r) => {
-                let status = r.status().as_u16();
-                match by_status(status) {
-                    Some(verdict) => verdict,
-                    None => {
-                        let mut text = Vec::new();
-                        match r
-                            .body_mut()
-                            .as_reader()
-                            .take(ANSWER_MAX + 1)
-                            .read_to_end(&mut text)
-                        {
-                            Ok(n) if n as u64 > ANSWER_MAX => Verdict::Retry(format!(
-                                "the receiver's HTTP {status} answer is over {ANSWER_MAX} bytes"
-                            )),
-                            Ok(_) => judge(status, &text, id),
-                            Err(e) => Verdict::Retry(format!(
-                                "the receiver's HTTP {status} answer could not be read ({})",
-                                e.kind()
-                            )),
-                        }
-                    }
-                }
+        let reads = |status| by_status(status).is_none();
+        let verdict = match client.once(url, Some(body), ANSWER_MAX, reads) {
+            Err(why) => Verdict::Retry(why),
+            Ok((status, text)) => {
+                by_status(status).unwrap_or_else(|| judge(status, &text.unwrap_or_default(), id))
             }
         };
         match verdict {
@@ -447,7 +383,7 @@ mod tests {
                 "On it!"
             ]),
             Ok(Args {
-                to: "http://h:1".to_owned(),
+                to: Some("http://h:1".to_owned()),
                 what: What::Fresh {
                     message: "On it!".to_owned(),
                     title: Some("t".to_owned()),
@@ -467,7 +403,9 @@ mod tests {
             args(&["--resend", "-", "--to", "http://h:1"]).map(|a| a.what),
             Ok(What::Resend("-".to_owned()))
         );
-        assert!(args(&["m"]).is_err());
+        // Where to can come from the environment, but not for a saved body.
+        assert_eq!(args(&["m"]).map(|a| a.to), Ok(None));
+        assert!(args(&["--resend", "f"]).is_err());
         assert!(args(&["--to", "http://h:1"]).is_err());
         assert!(args(&["--to", "http://h:1", "a", "b"]).is_err());
         assert!(args(&["--to", "http://h:1", "--priority", "6", "m"]).is_err());
@@ -479,27 +417,12 @@ mod tests {
     }
 
     #[test]
-    fn the_origin_is_plain_http_and_bare() {
-        assert_eq!(
-            note_url("http://100.64.0.1:8080").as_deref(),
-            Ok("http://100.64.0.1:8080/v1/note")
-        );
-        assert_eq!(
-            note_url("http://[fd7a::1]:8080/").as_deref(),
-            Ok("http://[fd7a::1]:8080/v1/note")
-        );
-        for bad in [
-            "https://h:1",
-            "h:1",
-            "http://",
-            "http://h:1/v1",
-            "http://u@h:1",
-            "http://h:1?x",
-            "http://h:1#x",
-            "http://h:x",
-        ] {
-            assert!(note_url(bad).is_err(), "{bad}");
-        }
+    fn a_note_goes_to_the_note_path() {
+        let want = Ok("http://100.64.0.1:8080/v1/note");
+        let to = "http://100.64.0.1:8080/";
+        assert_eq!(note_url(Some(to), None).as_deref(), want);
+        assert_eq!(note_url(None, Some(to)).as_deref(), want);
+        assert!(note_url(None, None).is_err());
     }
 
     #[test]

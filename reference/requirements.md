@@ -653,7 +653,13 @@ that report to it.
       whose user is talked into it by text in an alert, can resolve what it
       likes. The phone has every alert all the same, and each resolution is
       stored for good with its machine, when it was, the verdict and what
-      was said.
+      was said. The owner reads them on the receiver with `kvakk
+      --verdicts` (`delivery.md`, "Verdicts").
+    - Commands on the machine do all of this (`protocol.md`, "The claim
+      commands"), for a person at a terminal and for a script. A claim whose
+      answer was lost can still be used, no command picks a claim for
+      whoever runs it, since they may share an account, and a shortened
+      name never stands for another alert than the one it was read off.
 
 The watcher (point 9) needs no change: it stays a pinned server
 (`[[host]]` with its token and `defender = false`) posting to the public

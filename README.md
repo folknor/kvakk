@@ -354,6 +354,9 @@ PORT=8080 kvakk
   nodes it has bound, as one JSON document: each host's key, node,
   class, watch state and last fresh heartbeat. Run it the same way
   (`reference/delivery.md`, "Watched hosts").
+- `kvakk --verdicts [SINCE] [--json]` prints how the claimed alerts were
+  resolved, by whom and with what words. Run it the same way
+  (`reference/delivery.md`, "Verdicts").
 
 A `[[machine]]` pin allows only `POST /v1/note`, unless it says `claims = true`
 ([Claims](reference/protocol.md#claims)). From that node, run
@@ -362,6 +365,22 @@ receiver's tailnet address. Check `kvakk --hosts` before adding a pin.
 A node already reporting as a host cannot also be pinned as a machine. See
 [Machines and notes](reference/protocol.md#machines-and-notes) for the
 binding rules, delivery budget and retry command.
+
+With `claims = true` whoever uses the machine can also share out the open
+alerts, so that no two take on the same one:
+
+```sh
+export KVAKK_TO=http://HOST:PORT    # the receiver's tailnet listener
+kvakk open                          # what is open, and who is on it
+kvakk claim 0f3a9c51d27b            # take it on for 15 minutes; shows the claim's name
+kvakk renew k7m2qx                  # 15 minutes from now
+kvakk resolve k7m2qx fixed "Removed the task and changed the password"
+```
+
+`kvakk release` gives a claim up, `kvakk claims` lists those made here, and `kvakk
+retry` finds out what became of one when the answer was lost. Each explains
+itself with `--help`; all of it is in
+[The claim commands](reference/protocol.md#the-claim-commands).
 
 For a laptop you are deploying yourself, pin it before enabling its
 sender. Add a `[[host]]` to the receiver's `config.toml` with the laptop's

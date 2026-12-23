@@ -25,6 +25,7 @@ mod entry;
 mod host;
 pub(crate) mod http;
 mod service;
+pub(crate) mod verdicts;
 
 use std::fmt;
 
@@ -35,7 +36,7 @@ pub(crate) use service::Command;
 pub(crate) use service::{Handle, Setup, spawn};
 
 /// The most kvakks one claim names.
-const PER_CLAIM: usize = 100;
+pub(crate) const PER_CLAIM: usize = 100;
 
 /// A kvakk as claims name it: its publication's id, which the phone shows
 /// nothing of but holds, and a tag of the exact stored frame and place in

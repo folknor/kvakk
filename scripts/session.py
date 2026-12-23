@@ -14,6 +14,15 @@ library only, so it runs on any host that has python3.
       case uses Linux unshare and ip in a private network namespace. Exits 1 on
       any failed check. The scratch root is left for inspection.
 
+  scripts/session.py claims [--bin target/debug/kvakk] [--alerts 3]
+      Opens a shell on a machine that may claim, to try kvakk open, claim,
+      resolve and the rest by hand, with no tailnet: kvakk runs in a fresh
+      scratch root in a private network namespace (Linux unshare and ip), a
+      stand-in for tailscaled knows the shell's side as the pinned machine
+      "ops", and a few alerts are posted. KVAKK_TO, HOME and PATH are set in
+      the shell, which starts in the receiver's directory, so kvakk
+      --verdicts works there too. Leaving the shell stops kvakk.
+
   scripts/session.py remote --url https://kvakk.example.org --host server-01 \
       --token-file F [--ntfy-token-file F] [--alerting]
       Stage 2. A heartbeat over HTTPS, then a table of probes: no token gets
@@ -227,6 +236,8 @@ class Local:
 
     def write_config(self, tailnet):
         lines = []
+        if tailnet == "claims":
+            lines += ["[[machine]]", 'name = "ops"', 'node = "session-node"', "claims = true", ""]
         for name, (defender, tamper) in self.HOSTS.items():
             lines += ["[[host]]", f'name = "{name}"', f'token = "{self.tokens[name]}"']
             if not defender:
@@ -903,6 +914,50 @@ def run_local_tailnet(args):
     return int(bool(r.failures))
 
 
+def run_claims(args):
+    """The namespace, and in it run_claims_shell."""
+    return subprocess.run(
+        ["unshare", "-Urn", "sh", "-c",
+         'ip link set lo up && ip addr add "$1/32" dev lo && shift && exec "$@"',
+         "session-claims", TAILNET_IP, sys.executable, __file__, "claims-shell",
+         "--bin", args.bin, "--alerts", str(args.alerts)],
+        check=False,
+    ).returncode
+
+
+def run_claims_shell(args):
+    k = Local(args.bin, Report(), tailnet="claims")
+    home = os.path.join(k.root, "home")
+    os.mkdir(home)
+    with socketserver.UnixStreamServer(os.path.join(k.root, "whois.sock"), SessionWhoIs) as whois:
+        worker = threading.Thread(target=whois.serve_forever)
+        worker.start()
+        try:
+            k.start()
+            if not k.wait_journal("tailnet listener on", 10):
+                raise Failed(f"tailnet listener did not bind; see {k.log_path}")
+            for n in range(args.alerts):
+                k.post("/v1/events", events_post(("qa", "lab-02")[n % 2], [
+                    event(DEFENDER, DEFENDER_P, 1116, [
+                        ("Threat Name", f"Trojan:Win32/Session.{n}"),
+                        ("Path", f"file:_C:\\Users\\alice\\Downloads\\{n}.exe")], level=3)]))
+            env = k.env()
+            env.update(HOME=home, KVAKK_TO=f"http://{TAILNET_IP}:{k.port}", PS1="ops$ ",
+                       PATH=os.path.dirname(k.binary) + os.pathsep + env.get("PATH", ""),
+                       USER=os.environ.get("USER", ""), TERM=os.environ.get("TERM", "dumb"))
+            print("kvakk is running; try kvakk open. Leave with exit.", flush=True)
+            subprocess.run(["sh"], cwd=k.root, env=env, check=False)
+        finally:
+            try:
+                if k.proc is not None and k.proc.poll() is None:
+                    k.stop()
+            finally:
+                whois.shutdown()
+                worker.join()
+    print(f"scratch root kept: {k.root}")
+    return 0
+
+
 REPORTER = os.path.join(ROOT, "reporters", "linux", "kvakk_linux.py")
 
 
@@ -1268,6 +1323,10 @@ def main():
     lo.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "kvakk"))
     tailnet = sub.add_parser("local-tailnet")
     tailnet.add_argument("--bin", required=True)
+    for name in ("claims", "claims-shell"):
+        cl = sub.add_parser(name)
+        cl.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "kvakk"))
+        cl.add_argument("--alerts", type=int, default=3)
     re_ = sub.add_parser("remote")
     re_.add_argument("--url", required=True)
     re_.add_argument("--host", required=True)
@@ -1283,6 +1342,7 @@ def main():
     be.add_argument("--no-defender", action="store_true")
     args = ap.parse_args()
     return {"local": run_local, "local-tailnet": run_local_tailnet,
+            "claims": run_claims, "claims-shell": run_claims_shell,
             "remote": run_remote, "beat": run_beat}[args.cmd](args)
 
 

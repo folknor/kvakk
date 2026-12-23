@@ -11,6 +11,8 @@ use tokio::{
     time::Instant,
 };
 
+mod commands;
+
 use super::*;
 use crate::{
     claims::{self, Listing},

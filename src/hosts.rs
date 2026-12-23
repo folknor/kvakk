@@ -48,7 +48,7 @@ pub(crate) fn run() -> Result<(), String> {
 pub(crate) fn read(path: &std::path::Path) -> Result<(Option<u64>, Vec<Row>), String> {
     // The first read can see frames more than once, if the store shrinks
     // under it; the roster is folded from the checked second one alone.
-    let snapshot = Snapshot::open(path, |_| {})?;
+    let snapshot = Snapshot::open(path, |_: &crate::record::Frame| {})?;
     let mut roster = Roster::new(Deadman::default());
     let mut last_seq = None;
     snapshot.frames(|frame| {

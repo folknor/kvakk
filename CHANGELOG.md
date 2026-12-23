@@ -53,6 +53,12 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- The watcher's HTTPS client and its mail use straumr-tls, which is pure
+  Rust, instead of rustls with graviola and OpenSSL (kvakk#39). Building
+  kvakk no longer needs OpenSSL, and the watcher's host no particular CPU
+  features. Trust is the system's root certificates as before. A mail relay
+  that speaks only TLS 1.2 without Extended Master Secret, or whose
+  certificate has an Ed25519 or P-521 key, is now refused.
 - The config table `[[agent]]` is now `[[machine]]`, and so are the words of
   the documentation, config errors, logs and the alert for a path a pinned
   machine may not use: kvakk knows the machine and nothing of who uses it.

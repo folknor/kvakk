@@ -1,5 +1,5 @@
 //! Mail to the owner through bifrost-smtp: SMTP over implicit TLS
-//! (native-tls) to the configured relay, using the watcher's SMTP login
+//! (straumr-tls) to the configured relay, using the watcher's SMTP login
 //! (`reference/requirements.md`, Decisions and point 10).
 //!
 //! Each send and each login check ([`Mailer::check`]) opens its own

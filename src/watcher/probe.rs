@@ -13,17 +13,20 @@
 //! never sent again: the next probe, with a new `id`, is fresher evidence,
 //! and it keeps the watcher's heartbeat current for the receiver's dead-man.
 //!
-//! TLS is rustls with graviola as the crypto provider and the system's
+//! TLS is straumr-tls with the system's
 //! roots, as the contract asks of a client. No proxy from the environment
 //! and no redirect: the post carries the watcher's token and goes to the
 //! configured URL only. Every request is bounded as a whole, and so is the
 //! answer read. Failure detail and mail text are separate; neither includes
 //! a URL, a token or a raw response body.
 
-use std::{io::Read, sync::Arc};
+use std::io::{self, Read};
 
 use serde_json::{Value, json};
-use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
+use straumr_tls::{
+    TlsConnector, UreqFailure,
+    tls::{ClientConfig, ClientPolicy, RootCertStore},
+};
 
 use super::{state::Report, tuning::Tuning};
 use crate::{
@@ -65,41 +68,24 @@ pub(crate) enum ProbeResult {
 
 impl Prober {
     pub(super) fn new(config: &config::Watcher, tuning: Tuning) -> Result<Self, String> {
-        let found = rustls_native_certs::load_native_certs();
+        let mut roots = RootCertStore::new();
+        let found = roots.add_native_roots_reporting();
         // The native loader can return usable roots together with errors for
         // other certificates. Keep the roots so one bad entry does not stop
         // monitoring, but make an incomplete load visible in the journal.
-        if !found.errors.is_empty() {
+        if !found.skipped.is_empty() {
             crate::log::warning!(
                 "watcher",
                 "loaded {} system root certificates with {} errors",
-                found.certs.len(),
-                found.errors.len()
+                found.loaded,
+                found.skipped.len()
             );
         }
-        let roots: Vec<Certificate<'static>> = found
-            .certs
-            .iter()
-            .map(|c| Certificate::from_der(c.as_ref()).to_owned())
-            .collect();
         if roots.is_empty() {
             return Err("no root certificates in the system store".to_owned());
         }
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::from(roots))
-            .unversioned_rustls_crypto_provider(Arc::new(rustls_graviola::default_provider()))
-            .build();
-        let agent = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(tuning.probe_request_bound))
-            .build()
-            .new_agent();
         Ok(Self {
-            agent,
+            agent: agent(roots, tuning)?,
             url: config.heartbeat_url(),
             authorization: config.token().bearer_header(),
             host: config.host().to_owned(),
@@ -172,13 +158,41 @@ impl Prober {
                     Err(e) => failed(
                         format!(
                             "the receiver's HTTP {status} answer body could not be read ({})",
-                            e.kind()
+                            unread(&e)
                         ),
                         "the receiver's answer body could not be read",
                     ),
                 }
             }
         }
+    }
+}
+
+/// The client every probe goes through, trusting `roots` alone.
+fn agent(roots: RootCertStore, tuning: Tuning) -> Result<ureq::Agent, String> {
+    // The settings are fixed here, so an error is kvakk's own and names no host.
+    let tls = ClientConfig::builder(ClientPolicy::public())
+        .roots(roots)
+        .build()
+        .and_then(|config| TlsConnector::new(&config))
+        .map_err(|e| format!("TLS could not be set up: {e}"))?;
+    Ok(tls.agent(
+        ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(tuning.probe_request_bound))
+            .build(),
+    ))
+}
+
+/// Why an answer's body could not be read, without the error's own text.
+fn unread(e: &io::Error) -> String {
+    match UreqFailure::of_body(e) {
+        Some(UreqFailure::Timeout(stage)) => format!("timed out during {stage}"),
+        Some(UreqFailure::Connection(e) | UreqFailure::Io(e)) => e.kind().to_string(),
+        Some(UreqFailure::Peer(_) | UreqFailure::Local(_)) => "TLS failed".to_owned(),
+        _ => e.kind().to_string(),
     }
 }
 
@@ -192,22 +206,44 @@ fn failed(what: impl Into<String>, mail: impl Into<String>) -> ProbeResult {
 /// Turns transport errors into useful local detail and a separate safe mail
 /// sentence. Wrapped errors can contain peer names, URLs or response text.
 fn transport(e: &ureq::Error) -> ProbeResult {
-    match e {
-        ureq::Error::Timeout(stage) => failed(
+    // Lookup, connection and TLS failures reach ureq as errors of the
+    // connector's own, which only it can tell apart.
+    match UreqFailure::of(e) {
+        Some(UreqFailure::Timeout(stage)) => failed(
             format!("the heartbeat timed out during {stage}"),
             "the heartbeat timed out",
         ),
-        ureq::Error::HostNotFound => failed(
+        Some(UreqFailure::Lookup(_)) => failed(
             "DNS lookup for the receiver failed",
             "the watcher could not resolve the receiver",
         ),
+        Some(UreqFailure::ServerName) => failed(
+            "the configured receiver's host is not a name a certificate can be checked for",
+            "the configured receiver address is invalid",
+        ),
+        Some(UreqFailure::Connection(error) | UreqFailure::Io(error)) => failed(
+            format!("network I/O failed ({:?})", error.kind()),
+            "a network error prevented the heartbeat response",
+        ),
+        // The detail can include a peer name, so both forms stay generic.
+        Some(UreqFailure::Peer(_)) => failed(
+            "TLS handshake or certificate validation failed",
+            "TLS failed",
+        ),
+        Some(UreqFailure::Local(_)) => failed(
+            "TLS failed on the watcher's own side",
+            "TLS failed on the watcher's own side",
+        ),
+        _ => protocol(e),
+    }
+}
+
+/// The transport errors that are ureq's own: HTTP, addresses and policy.
+fn protocol(e: &ureq::Error) -> ProbeResult {
+    match e {
         ureq::Error::ConnectionFailed => failed(
             "the connection failed without a more specific cause",
             "the receiver could not be reached",
-        ),
-        ureq::Error::Io(error) => failed(
-            format!("network I/O failed ({:?})", error.kind()),
-            "a network error prevented the heartbeat response",
         ),
         ureq::Error::StatusCode(status) => failed(
             format!("the transport returned HTTP status {status}"),
@@ -224,11 +260,6 @@ fn transport(e: &ureq::Error) -> ProbeResult {
         ureq::Error::Protocol(_) => failed(
             "the HTTP response violated protocol framing",
             "the receiver sent an invalid HTTP response",
-        ),
-        // Rustls detail can include a peer name, so both forms stay generic.
-        ureq::Error::Rustls(_) | ureq::Error::Tls(_) => failed(
-            "TLS handshake or certificate validation failed",
-            "TLS failed",
         ),
         ureq::Error::TooManyRedirects => failed(
             "the response exceeded the redirect limit",
@@ -387,7 +418,111 @@ fn problems(problems: &Value, tuning: Tuning) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::Write,
+        net::{TcpListener, TcpStream},
+        thread::JoinHandle,
+        time::Duration,
+    };
+
+    use straumr_tls::{
+        TlsStream,
+        tls::{Connection, Identity, ServerConfig, ServerPolicy, SigningKey},
+        x509::{Certificate, Time, Validity},
+    };
+
     use super::*;
+
+    /// A TLS server on loopback for one connection, which answers one
+    /// request with `answer` if the handshake succeeds, and its certificate.
+    fn tls_server(answer: &'static [u8]) -> (String, Vec<u8>, JoinHandle<()>) {
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2124, 1, 1, 0, 0, 0),
+        );
+        let (cert, key) = Certificate::loopback_server(&validity, &[]).expect("certificate");
+        let der = cert.to_der().to_vec();
+        let identity = Identity::new(vec![der.clone()], SigningKey::Ecdsa(key)).expect("identity");
+        let config = ServerConfig::builder(ServerPolicy::public(), identity)
+            .build()
+            .expect("server config");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let serve = move || {
+            let (tcp, _): (TcpStream, _) = listener.accept().expect("accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("read timeout");
+            let Ok(mut tls) = TlsStream::new(tcp, Connection::server(&config)) else {
+                return;
+            };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                tls.read_exact(&mut byte).expect("request head");
+                head.push(byte[0]);
+            }
+            tls.write_all(answer).expect("answer");
+            tls.close().expect("close");
+        };
+        (
+            format!("https://127.0.0.1:{port}/"),
+            der,
+            std::thread::spawn(serve),
+        )
+    }
+
+    #[test]
+    fn a_server_the_roots_vouch_for_is_reached_and_another_is_a_tls_failure() {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let tuning = super::super::tuning::DEFAULT;
+
+        let (url, der, server) = tls_server(answer);
+        let mut roots = RootCertStore::new();
+        roots.add_der(der).expect("root");
+        let mut answered = agent(roots.clone(), tuning)
+            .expect("agent")
+            .get(&url)
+            .call()
+            .expect("a trusted server");
+        let body = answered.body_mut().read_to_string().expect("body");
+        assert_eq!(body, "ok");
+        server.join().expect("server");
+
+        // The roots hold the first server's certificate, not this one's.
+        let (url, _, server) = tls_server(answer);
+        let error = agent(roots, tuning)
+            .expect("agent")
+            .get(&url)
+            .call()
+            .expect_err("an unknown issuer");
+        assert_eq!(
+            transport(&error),
+            failed(
+                "TLS handshake or certificate validation failed",
+                "TLS failed"
+            )
+        );
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn a_refused_connection_is_a_network_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        drop(listener);
+        let error = agent(RootCertStore::new(), super::super::tuning::DEFAULT)
+            .expect("agent")
+            .get(format!("https://127.0.0.1:{port}/"))
+            .call()
+            .expect_err("nobody listens");
+        assert_eq!(
+            transport(&error),
+            failed(
+                "network I/O failed (ConnectionRefused)",
+                "a network error prevented the heartbeat response"
+            )
+        );
+    }
 
     fn judge_default(status: u16, text: &[u8], id: &str) -> ProbeResult {
         judge(status, text, id, super::super::tuning::DEFAULT)

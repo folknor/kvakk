@@ -159,12 +159,9 @@ kvakk runs only on Linux (Rust edition 2024, Rust 1.97 or later).
 cargo build --release
 ```
 
-The watcher's mail goes through `bifrost-smtp` with `native-tls`, which
-links the system OpenSSL, so every host that builds kvakk needs OpenSSL's
-development headers and `pkg-config` (for example `libssl-dev` on Debian
-and Ubuntu, `openssl-devel` on Fedora). The watcher's HTTPS client uses
-rustls with the graviola provider and the system's root certificates.
-Nothing else is compiled from C.
+The watcher's mail (through `bifrost-smtp`) and its HTTPS client both use
+`straumr-tls`, which is pure Rust, with the system's root certificates.
+Nothing is compiled from C, and building needs no OpenSSL.
 
 ## Configuration
 

@@ -4,12 +4,8 @@ This file records standing rulings from the owner (2026-12-14).
 
 - No axum. HTTP is served without a web framework.
 - No dependency that compiles C or assembly into kvakk: no aws-lc-rs or
-  aws-lc-sys, no ring, no vendored OpenSSL. Where kvakk itself picks the TLS
-  stack, it is rustls with `rustls-graviola` as the crypto provider. The
-  receiver host has every CPU feature graviola needs.
-  native-tls, as bifrost-smtp uses for mail, is fine: it links the system's
-  OpenSSL and builds no C, so the hosts building kvakk need OpenSSL's
-  development headers.
+  aws-lc-sys, no ring, no OpenSSL. The TLS stack is straumr-tls, and kvakk
+  moves to straumr throughout (kvakk#39).
 - kvakk is MIT. If code from `research/ntfy-rs` is ever taken, kvakk takes
   that project's licenses (Apache-2.0 OR GPL-2.0-only) instead.
 - `research/` (gitignored) holds reference clones to read, never to edit:

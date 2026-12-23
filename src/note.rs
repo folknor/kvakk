@@ -41,7 +41,7 @@ pub(crate) struct Note {
 }
 
 /// A character the phone would show escaped: a control or line-separating
-/// one ([`crate::text`] escapes these in every pushed value).
+/// one ([`crate::text::note_message`] escapes the same).
 fn escaped(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}')
 }

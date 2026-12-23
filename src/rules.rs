@@ -444,9 +444,8 @@ fn named_values<'a>(
 }
 
 /// Recognises an event (R2, the contract's "Log-cleared events" and
-/// "Logons") and decides its R5 threat. A logon's kind depends on its fields
-/// and the exclusions ([`crate::logins`]); a known process and IPBan's rule
-/// events on the host's own config ([`crate::site`]).
+/// "Logons") and decides its R5 threat, from the event itself and `rules`,
+/// what the config says of the host that sent it ([`crate::site`]).
 pub(crate) fn classify(
     channel: &str,
     provider: &str,

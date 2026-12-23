@@ -526,8 +526,7 @@ impl Config {
         &self.ntfy
     }
 
-    /// The site's classification rules, per host: logons, known processes
-    /// and IPBan.
+    /// The site's own classification rules, per host ([`crate::site`]).
     pub(crate) const fn rules(&self) -> &SiteRules {
         &self.rules
     }

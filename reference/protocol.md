@@ -501,8 +501,8 @@ kvakk sorts each such event, once, when it is stored:
   more), `TargetDomainName`, `IpAddress`, `WorkstationName`, the logon type
   and the event's own `time`. A logon's or reconnect's values, and a staff
   row's account in the digest, are written as Windows writes them: no
-  quotes, backslashes single, control and line-separating characters
-  escaped, each cut to its first 80 characters and `...`.
+  quotes, backslashes single, deceptive characters escaped (`delivery.md`,
+  "Messages"), each cut to its first 80 characters and `...`.
 - **A program's logon** (a type 2 a program asked for, "Program logons"
   below) notifies as a logon does, but R5 folds its repeats.
 - **An excluded logon** is stored and neither alerts nor counts in the
@@ -624,8 +624,10 @@ another type or logon process, or has a field in doubt.
   summary all of it.
 - An account that is also excluded, or staff on that host, is refused,
   since those come first and the entry would never be read. So are a
-  duplicate, a value no such logon can have, one holding `"`, and an entry
-  whose threat would be stored as a hash, which no such logon has.
+  duplicate, a value the rules above bar (a blank or `-` part, a control or
+  line-separating character, `|`), one holding `"`, and an entry whose
+  threat would be stored as a hash. A value within these rules loads even
+  if it is misspelt, and then matches nothing.
 
 An entry changes only what arrives after kvakk restarts with it. A window
 already open then still ends with one last summary if it counted repeats.
@@ -636,9 +638,11 @@ replaced executable at the same path, one by anybody who can make that
 program log the account on, and one to another account later created under
 the same name (its SID is not compared). Therefore never list a program
 that runs what others give it, such as `powershell.exe`, `svchost.exe` or
-`w3wp.exe`, nor one in a folder ordinary users can write to. The count in
-the digest is what still shows a change: a service that checks every 15
-minutes makes about 96 a day.
+`w3wp.exe`, nor one in a folder ordinary users can write to. Only the count
+in the digest still shows a change, and the digest is never pushed to the
+phone: `kvakk --history` on the receiver prints it (`delivery.md`, "The
+daily digest"). A service that checks every 15 minutes makes about 96 a
+day.
 
 **Session reconnects.** Reconnecting to a disconnected session writes no
 4624 of a logon type that notifies (Windows writes one of `LogonType` 7,
@@ -742,7 +746,8 @@ under this rule reads as a program opening LSASS when
   character, U+2028 or U+2029, and the threat below is stored as it is, not as a hash.
 
 Its alert then says `"<program>" tried to open
-"C:\Windows\System32\lsass.exe" as "<user>"`, each value whole, and the
+"C:\Windows\System32\lsass.exe" as "<user>"`, each value whole, with
+deceptive characters escaped (`delivery.md`, "Messages"), and the
 rule. Its threat is `<rule>|<program>|<user>`, the same in both orders, so
 on a server each program and user warns by itself, and a harmless
 program's block never hides another's within the window. A block under this
@@ -761,10 +766,18 @@ both equal to one entry's byte for byte, letter case included, is kind 51:
 stored, never alerted, and counted in the digest per program and user. Any
 other block keeps the decision it has without the entry: the same program
 blocked by another rule, opening something else or run as another user,
-another program, another host, or a field in doubt. An entry no such block
-can match, or a duplicate, is refused.
+another program, another host, or a field in doubt.
 
-Copy both values from the alert. An entry changes only what arrives after
+A config is refused for a `program` or `user` that breaks the last two
+conditions above, a `program` that is `lsass.exe` itself, an entry whose
+threat would be stored as a hash, and a duplicate. Nothing else is
+checked: any other value loads, and one that differs from what Defender
+writes, if only by a space at the end, matches nothing, so the blocks go on
+warning.
+
+Copy both values from the alert. Where it shows an escape such as
+`\u{202e}`, the value holds that character, not the text of the escape:
+look at the program before listing it at all. An entry changes only what arrives after
 kvakk restarts with it. A window already open then still ends with one last
 summary if it counted repeats.
 
@@ -775,8 +788,9 @@ Defender reports, not by its file or signature, so an entry also accepts a
 replaced executable at that path and code injected into that program.
 Therefore never list a program that runs what others give it, such as
 `powershell.exe`, `rundll32.exe` or `svchost.exe`, nor one in a folder
-ordinary users can write to. The digest's count is what still shows a
-change.
+ordinary users can write to. Only the digest's count still shows a change,
+and the digest is never pushed to the phone: `kvakk --history` on the
+receiver prints it (`delivery.md`, "The daily digest").
 
 No other rule has such a list, since its blocks do not say which path did
 it.
@@ -1116,8 +1130,8 @@ another value, `new` for an empty one). A new `Default\` side is shown
 with its key whole, `Default\` included. An exclusion entry flipping
 between its full and `Default\` forms reads `Defender exclusion
 changed`. A weakening ends `; check who changed it`. Values are written as
-Windows writes them, backslashes single and without quotes, control and
-line-separating characters escaped, each cut to its last 80 characters
+Windows writes them, backslashes single and without quotes, deceptive
+characters escaped (`delivery.md`, "Messages"), each cut to its last 80 characters
 behind `...`. If the sides cannot be read one way, both are shown raw, as
 for an unreadable one. For example: `Defender protection weakened:
 Real-Time Protection\DisableRealtimeMonitoring = 1 (was 0); check who
@@ -1162,8 +1176,8 @@ kvakk decides:
 
 A rule event's line shows each of those fields that is present once and
 non-empty, a repeated one as `<name> repeated`, each value as Windows
-writes it: no quotes, backslashes single, control and line-separating
-characters escaped, cut to its first 80 characters and `...`. The
+writes it: no quotes, backslashes single, deceptive characters escaped
+(`delivery.md`, "Messages"), cut to its first 80 characters and `...`. The
 properties it leaves out are still hashed, so a change to any of them is
 still a new threat, and the store keeps them all. In an R5 summary a rule
 threat of that form shows as `rule <RuleId>`, without its hash, so two

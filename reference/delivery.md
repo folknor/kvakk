@@ -122,7 +122,18 @@ stored pages without an error keep their original wording on replay.
 
 Each value an alert shows is cut to 200 characters, except where
 `protocol.md` says otherwise (a 5007's setting, a logon's values and a
-firewall rule's, at 80). An alert, or a digest line, longer than 16 KiB
+firewall rule's, at 80). In the values of alerts, summaries and digest
+lines, kvakk escapes each deceptive character, one that would let a value
+read as another: a control or line-separating character, any whitespace
+but the plain space, and what Unicode shows as nothing or uses to turn text
+around, such as U+202E, shown as `\u{202e}`, and zero-width characters.
+Letters of every script show as written, so look-alike letters, and the
+reordering right-to-left letters bring by themselves, are not marked. A
+value shown in quotes and cut at 200 also has its quotes, backslashes and
+combining marks escaped. The cuts count a value's own characters, before escaping. Only
+the text is escaped: what is stored, matched and used as an R5 key is the
+value as sent. An agent's note is not a value here, and is published as
+written. An alert, or a digest line, longer than 16 KiB
 of UTF-8 as rendered is cut at a character boundary to fit
 and ends in ` [alert cut at 16 KiB]`. The cut changes only the text: the
 alert stays in its message under the same id, and its R5 key was decided
@@ -373,8 +384,9 @@ wording; `--history` shows every stored digest in this form.
   layout of its own. So is one with known programs blocked from opening
   LSASS (`protocol.md`, "Attack surface reduction blocks"), which get a
   line for each program and user, whole, with how many times, at most 32
-  per host and 256 across all hosts, allocated as log clears are, with a
-  count of the rest. A host whose Defender installed a new
+  per host, the first 32 that host's window met, in byte order of the
+  stored threat, and at most 256 across all hosts, allocated as log clears
+  are, with a count of the attempts beyond the rows. A host whose Defender installed a new
   platform reads "Defender updated to" and each version once, instead of
   a count of platform updates, followed by the counts of Defender's own
   firewall rule rewrites and of the network sensor flags it set while

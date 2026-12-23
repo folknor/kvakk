@@ -688,8 +688,10 @@ pub(crate) fn stored_whole(threat: &str) -> bool {
 }
 
 /// Whether a part of such a threat says who or what it is: not blank or
-/// `-`, none of `barred`, and no character a summary would show escaped, as
-/// another value may read.
+/// `-`, none of `barred`, and no control or line-separating character. This
+/// decides kinds, stored threats and which config entries load, so it stays
+/// as it is: other characters that could make a value read as another are
+/// escaped where it is shown ([`crate::text`]).
 pub(crate) fn readable(v: &str, barred: &[char]) -> bool {
     !matches!(v.trim(), "" | "-")
         && !v.contains(barred)

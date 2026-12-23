@@ -92,7 +92,7 @@ pub(crate) const PER: usize = 8;
 /// included. An alert can accumulate many individually bounded fields,
 /// including repeated event fields. The stored event and the threat used
 /// to decide its R5 key stay whole.
-const LINE_MAX: usize = 16 * 1024;
+pub(crate) const LINE_MAX: usize = 16 * 1024;
 
 /// Ends a line cut at [`LINE_MAX`].
 const CUT: &str = " [alert cut at 16 KiB]";

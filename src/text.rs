@@ -47,21 +47,66 @@ const _: () = assert!(SHOWN < digest::KEPT);
 pub(crate) fn shown(s: &str) -> String {
     let cut: String = s.chars().take(SHOWN).collect();
     if cut.len() < s.len() {
-        format!("{cut:?}...")
+        format!("{}...", quoted(&cut))
     } else {
-        format!("{cut:?}")
+        quoted(&cut)
     }
 }
 
+/// A value in quotes as `Debug` escapes it, and [`visible`] for the few
+/// characters `Debug` takes for printable that show as nothing.
+fn quoted(s: &str) -> String {
+    visible(&format!("{s:?}"))
+}
+
+/// Whether a character would let a value read as another one: it shows as
+/// nothing, as a plain space, or reorders or breaks the text around it.
+/// Controls, every whitespace but the space itself, Unicode's
+/// `Default_Ignorable_Code_Point` (bidirectional controls, zero-width
+/// characters, fillers, variation selectors and tags), interlinear
+/// annotation marks and the blank Braille pattern. Letters and combining
+/// marks of any script are not among them.
+fn deceptive(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
 /// One character of a value as a push shows it in running text: as
-/// written, unless it is a control or line-separating character, which is
-/// escaped so the value stays on its line.
+/// written, unless it is [`deceptive`], which is escaped so the value stays
+/// on its line and reads as what it is. Display only: what a value matches
+/// or is stored as never depends on this.
 fn unquoted(c: char) -> String {
-    if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}') {
+    if deceptive(c) {
         c.escape_default().collect()
     } else {
         c.to_string()
     }
+}
+
+/// A whole value, each character [`unquoted`].
+fn visible(s: &str) -> String {
+    s.chars().map(unquoted).collect()
 }
 
 /// A sender-controlled value as a push shows it in running text: no quotes
@@ -862,8 +907,7 @@ fn event_headline(
         }
         // Whole, so no two programs read alike; the threat is bounded.
         (Kind::ProgramLogon, Some(t)) if let Some(parts) = logins::program_parts(t) => {
-            let [account, program, caller] =
-                parts.map(|p| p.chars().map(unquoted).collect::<String>());
+            let [account, program, caller] = parts.map(visible);
             text.push_str(&format!(": {account} by {program} as {caller}"));
         }
         (Kind::AsrBlock, Some(t)) => text.push_str(&asr_threat(t)),
@@ -887,20 +931,21 @@ fn asr_threat(threat: &str) -> String {
     };
     let mut text = format!(", rule \"{name}\"");
     if !fields.is_empty() {
-        let fields: String = fields.chars().map(unquoted).collect();
-        text.push_str(&format!(", {} {fields}", asr::FIELDS.join(", ")));
+        text.push_str(&format!(", {} {}", asr::FIELDS.join(", "), visible(fields)));
     }
     text
 }
 
-/// Who tried to open LSASS, each value whole and as written, so it can be
-/// copied into the config; none holds a quote. `None` for a threat that
-/// names no program.
+/// Who tried to open LSASS, each value whole and, unless a character in it
+/// had to be escaped, as written, so it can be copied into the config; none
+/// holds a quote. `None` for a threat that names no program.
 fn lsass_access(threat: &str) -> Option<String> {
     let (program, user) = asr::access_parts(threat)?;
     Some(format!(
-        "\"{program}\" tried to open \"{}\" as \"{user}\"",
-        asr::LSASS
+        "\"{}\" tried to open \"{}\" as \"{}\"",
+        visible(program),
+        asr::LSASS,
+        visible(user)
     ))
 }
 
@@ -1285,8 +1330,11 @@ fn shown_field(kind: Kind, name: &str, value: &str) -> String {
 fn shown_tail(value: &str) -> String {
     match value.char_indices().rev().nth(SHOWN) {
         // The index follows a char, so `get` always succeeds.
-        Some((i, c)) => format!("...{:?}", value.get(i + c.len_utf8()..).unwrap_or(value)),
-        None => format!("{value:?}"),
+        Some((i, c)) => format!(
+            "...{}",
+            quoted(value.get(i + c.len_utf8()..).unwrap_or(value))
+        ),
+        None => quoted(value),
     }
 }
 
@@ -1564,20 +1612,20 @@ pub(crate) fn who(subject: &Principal, name: &impl Fn(&str) -> String) -> String
 /// pass for one of kvakk's own titles, which begin with a host's name (a
 /// label, never with a space) or a refused principal's (`agent <name>:
 /// critical` for an agent's own path refusal); then the note's own title.
-/// Ingest takes no character in it that [`unquoted`] would escape; it is
+/// Ingest takes no character in it that [`noted`] would escape; it is
 /// escaped all the same.
 pub(crate) fn note_title(name: &str, title: Option<&str>) -> String {
     match title {
         Some(t) => format!(
             "note from {name}: {}",
-            t.chars().map(unquoted).collect::<String>()
+            t.chars().map(noted).collect::<String>()
         ),
         None => format!("note from {name}"),
     }
 }
 
 /// A note's message as the agent wrote it: ingest takes no character
-/// [`unquoted`] would escape but a newline or a tab, which are kept, so it
+/// [`noted`] would escape but a newline or a tab, which are kept, so it
 /// is published as received; any other is escaped all the same.
 pub(crate) fn note_message(message: &str) -> String {
     message
@@ -1586,10 +1634,21 @@ pub(crate) fn note_message(message: &str) -> String {
             if matches!(c, '\n' | '\t') {
                 c.to_string()
             } else {
-                unquoted(c)
+                noted(c)
             }
         })
         .collect()
+}
+
+/// One character of a note: only a control or line-separating one is
+/// escaped. A note is an agent's own prose, published as written, and an
+/// emoji in it can hold characters [`unquoted`] escapes.
+fn noted(c: char) -> String {
+    if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+        c.escape_default().collect()
+    } else {
+        c.to_string()
+    }
 }
 
 /// The title of a group of alerts about `who`, by its worst severity.
@@ -1725,10 +1784,11 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     lines.extend(staff_line(h));
     // A line each, whole: a label can be long and its end tells it from
     // another, and a line is cut at the publication's byte bound.
-    lines.extend(h.known.iter().map(|k| {
-        let label: String = k.account.chars().map(unquoted).collect();
-        format!("known logon: {label} {}", logon_counts(k))
-    }));
+    lines.extend(
+        h.known
+            .iter()
+            .map(|k| format!("known logon: {} {}", visible(&k.account), logon_counts(k))),
+    );
     lines.extend(gaps_line(h));
     lines.extend(lag_line(&h.lag));
     for c in &h.clears {
@@ -2353,6 +2413,21 @@ mod tests {
             "{alert}"
         );
         assert!(alert.contains("\\a|b.exe, SubjectDomainName"), "{alert}");
+        // Letters read as they are; what would show as nothing, or turn the
+        // text around, is escaped, in the alert and the summary alike.
+        for name in [
+            "TargetDomainName",
+            "TargetUserName",
+            "ProcessName",
+            "SubjectDomainName",
+            "SubjectUserName",
+        ] {
+            let (alert, summary) = text(&program_with(name, "Blåbær\u{202e}\u{200b}\u{a0}x"));
+            for t in [alert, summary] {
+                assert!(t.contains(r"Blåbær\u{202e}\u{200b}\u{a0}x"), "{name}: {t}");
+                assert!(!t.chars().any(deceptive), "{name}: {t}");
+            }
+        }
         // A sign-in at the console.
         let (alert, _) = text(&program_with("LogonProcessName", "User32 "));
         assert!(
@@ -2547,6 +2622,65 @@ mod tests {
     fn shown_escapes_and_bounds() {
         assert_eq!(shown("a\"b\n"), "\"a\\\"b\\n\"");
         assert!(shown(&"x".repeat(500)).ends_with("..."));
+        // One `Debug` escapes, and one it takes for a letter.
+        assert_eq!(shown("å\u{202e}\u{3164}"), r#""å\u{202e}\u{3164}""#);
+    }
+
+    #[test]
+    fn letters_and_marks_of_any_script_read_as_written() {
+        // The last is a decomposed letter: a ring over an a.
+        for s in [
+            "C:\\Blåbær Øst\\ÆØÅ.exe",
+            "Ελλάς",
+            "日本語",
+            "नमस्ते",
+            "a\u{30a}",
+        ] {
+            assert_eq!(visible(s), s);
+        }
+        // An emoji's joiner and variation selector stay in a note alone.
+        let emoji = "\u{1f468}\u{200d}\u{1f4bb} \u{2764}\u{fe0f}";
+        assert_eq!(note_message(emoji), emoji);
+        assert_eq!(
+            visible(emoji),
+            "\u{1f468}\\u{200d}\u{1f4bb} \u{2764}\\u{fe0f}"
+        );
+    }
+
+    /// A stored threat holds the characters as the event has them; only
+    /// what the owner reads escapes them, within a line's bound.
+    #[test]
+    fn invisible_characters_show_in_every_text_about_an_lsass_block() {
+        use asr::tests::block_with;
+        let raw = "C:\\Blåbær\\s\u{202e}v\u{200b}c.exe";
+        let escaped = r"C:\Blåbær\s\u{202e}v\u{200b}c.exe";
+        for (field, value, read) in [
+            ("Path", raw, true),
+            ("User", raw, true),
+            // Another target: the fields as they are, not a program.
+            ("Process Name", raw, false),
+        ] {
+            let block = block_with(field, value);
+            let threat = asr::threat(Fields(&block));
+            assert_eq!(asr::access_parts(&threat).is_some(), read, "{field}");
+            assert!(threat.contains("\u{202e}v\u{200b}c.exe"), "{field}");
+            let alert = asr_block(Fields(&block));
+            for t in [&alert, &asr_threat(&threat)] {
+                assert!(t.contains(r"\u{202e}v\u{200b}c.exe"), "{field}: {t}");
+                assert!(t.contains("Blåbær"), "{field}: {t}");
+                assert!(!t.chars().any(deceptive), "{field}: {t}");
+            }
+            assert_eq!(alert.contains(&format!("\"{escaped}\"")), read, "{field}");
+        }
+        // The longest threat stored whole, of what grows most when escaped
+        // among the characters one can hold.
+        let long = format!("C:\\{}", "\u{34f}".repeat(460));
+        let block = block_with("Path", &long);
+        let threat = asr::threat(Fields(&block));
+        assert!(asr::access_parts(&threat).is_some());
+        for t in [asr_block(Fields(&block)), asr_threat(&threat)] {
+            assert!(t.len() < crate::publish::LINE_MAX / 2, "{}", t.len());
+        }
     }
 
     fn keys(v: &[&str]) -> Vec<crate::record::Watched> {
@@ -2940,17 +3074,19 @@ mod tests {
                 row(program("a"), 96, 0),
                 row(program("b"), 1, 0),
                 row("TESTDOMAIN1\\adm from 192.0.2.5".to_owned(), 1, 2),
+                row(program("å\u{202e}\u{200b}"), 1, 0),
             ],
             ..h.clone()
         };
         let lines = host_lines(&known, 0);
         assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert_eq!(
-            lines[1..4],
+            lines[1..5],
             [
                 format!("known logon: {} 96 logons", program("a")),
                 format!("known logon: {} 1 logon", program("b")),
                 r"known logon: TESTDOMAIN1\adm from 192.0.2.5 1 logon, 2 reconnects".to_owned(),
+                format!("known logon: {} 1 logon", program(r"å\u{202e}\u{200b}")),
             ]
         );
     }
@@ -2958,10 +3094,19 @@ mod tests {
     fn known_lsass_accesses_are_listed_and_quiet(h: &HostDigest) {
         let known = HostDigest {
             events: vec![(Kind::KnownLsassAccess, 6)],
-            lsass: vec![crate::record::LsassRow {
-                access: asr::threat(Fields(&asr::tests::BLOCK)),
-                count: 4,
-            }],
+            lsass: vec![
+                crate::record::LsassRow {
+                    access: asr::threat(Fields(&asr::tests::BLOCK)),
+                    count: 4,
+                },
+                crate::record::LsassRow {
+                    access: asr::threat(Fields(&asr::tests::block_with(
+                        "Path",
+                        "C:\\Blå\u{202e}\u{200b}.exe",
+                    ))),
+                    count: 1,
+                },
+            ],
             more_lsass: 2,
             ..h.clone()
         };
@@ -2975,6 +3120,7 @@ mod tests {
             lines[1..],
             [
                 r#"known LSASS access blocked (4 times): "C:\Program Files\BackupClient\DeviceLock\DLPService.exe" tried to open "C:\Windows\System32\lsass.exe" as "NT AUTHORITY\SYSTEM""#,
+                r#"known LSASS access blocked (1 time): "C:\Blå\u{202e}\u{200b}.exe" tried to open "C:\Windows\System32\lsass.exe" as "NT AUTHORITY\SYSTEM""#,
                 "and 2 more attempts by known programs to open LSASS",
             ]
         );

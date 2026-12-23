@@ -2903,6 +2903,131 @@ mod tests {
         );
     }
 
+    /// A post of 1121s with these fields, their record numbers from `record`
+    /// on, prepared under `rules`.
+    fn asr_post(
+        record: usize,
+        blocks: &[Vec<(&str, &str)>],
+        rules: &crate::site::HostRules,
+    ) -> (Vec<u8>, Prepared) {
+        let events: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, fields)| {
+                serde_json::json!({
+                    "channel": crate::contract::channels::DEFENDER_CHANNEL,
+                    "provider": crate::contract::channels::DEFENDER_PROVIDER,
+                    "id": 1121, "record": record + i, "time": "2026-12-14T12:00:03Z",
+                    "level": 3, "fields": fields,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "id": format!("b{record}"), "host": "qa", "sent": "2026-12-14T12:00:05Z",
+            "sender": "s", "events": events,
+        })
+        .to_string()
+        .into_bytes();
+        let prepared = content::prepare(
+            Endpoint::Events,
+            &parse_object(&body).expect("object"),
+            rules,
+        );
+        (body, prepared)
+    }
+
+    fn post_asr(w: &mut Writer, (body, prepared): (Vec<u8>, Prepared)) {
+        let answer = w.post(
+            "qa".to_owned(),
+            Endpoint::Events,
+            body,
+            prepared,
+            &Via::Token,
+        );
+        assert!(matches!(answer, Answer::Stored { .. }));
+    }
+
+    /// A window opened while the LSASS rule's threat was the rule alone
+    /// neither holds back a block stored since nor counts it, and ends with
+    /// its own summary.
+    #[test]
+    fn a_window_from_before_lsass_threats_named_programs_ends_on_its_own() {
+        use crate::asr::tests::{BLOCK, PROGRAM};
+        const RULE: &str = "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2";
+        let d = dir("ledger-lsass-upgrade");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let rules = crate::site::HostRules::default();
+        // The first two as a kvakk before the change stored them.
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        for record in 0..2 {
+            let (body, mut prepared) = asr_post(record, &[BLOCK.to_vec()], &rules);
+            let Prepared::Accepted(a) = &mut prepared else {
+                panic!("accepted expected");
+            };
+            a.events[0].as_mut().expect("conforms").threat = Some(RULE.to_owned());
+            post_asr(&mut w, (body, prepared));
+        }
+        drop(w);
+        clock.store(noon() + TICKS_PER_MINUTE, Ordering::Relaxed);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        for record in 2..4 {
+            post_asr(&mut w, asr_post(record, &[BLOCK.to_vec()], &rules));
+        }
+        drop(w);
+        let heard: Vec<usize> = frames(&d)
+            .iter()
+            .filter(|f| matches!(f.record, Record::Post(_)))
+            .map(|f| crate::text::alerts(f).len())
+            .collect();
+        assert_eq!(heard, [1, 0, 1, 0]);
+
+        clock.store(noon() + 2 * crate::time::TICKS_PER_HOUR, Ordering::Relaxed);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.settle();
+        drop(w);
+        let summaries: Vec<String> = frames(&d)
+            .iter()
+            .filter(|f| matches!(f.record, Record::Summaries(_)))
+            .flat_map(crate::text::alerts)
+            .map(|a| a.text)
+            .collect();
+        // One repeat each: the old window's names only the rule.
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        assert!(
+            summaries.iter().all(|s| s.starts_with("1 more")),
+            "{summaries:?}"
+        );
+        assert!(
+            summaries[0].contains("credential stealing") && !summaries[0].contains(PROGRAM),
+            "{summaries:?}"
+        );
+        assert!(summaries[1].contains(PROGRAM), "{summaries:?}");
+    }
+
+    #[test]
+    fn one_post_counts_a_listed_lsass_block_and_notifies_an_unlisted_one() {
+        use crate::asr::tests::{BLOCK, PROGRAM, USER, block_with, listing};
+        let rules = crate::site::HostRules::default()
+            .with_lsass(listing(&[(PROGRAM, USER)]).expect("valid"));
+        let (mut w, d) = writer("ledger-lsass-mixed");
+        let blocks = [
+            BLOCK.to_vec(),
+            block_with("Path", "C:\\Users\\Public\\d.exe"),
+        ];
+        post_asr(&mut w, asr_post(0, &blocks, &rules));
+        drop(w);
+        let stored = frames(&d);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            new_kinds(&stored[0]),
+            [Kind::KnownLsassAccess, Kind::AsrBlock]
+        );
+        let alerts = crate::text::alerts(&stored[0]);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].event, Some(1));
+        assert!(alerts[0].text.contains("d.exe"), "{alerts:?}");
+    }
+
     #[test]
     fn a_reused_id_stores_each_distinct_body_once() {
         let (mut w, d) = writer("ledger-reuse");

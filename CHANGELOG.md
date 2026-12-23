@@ -29,8 +29,9 @@ All notable changes to kvakk are recorded here. The format follows
   same program blocked by another rule, opening something else or run as
   another user is judged as without the entry. Read "Attack surface reduction blocks" in
   `reference/protocol.md` before adding one. New kind 51 and digest record
-  tag 29; an older kvakk cannot read a store holding either, and refuses
-  the config table. No sender change.
+  tag 29; an older kvakk cannot read a store holding either. It refuses the
+  config table too: to go back to one while the store holds neither,
+  remove the table first. No sender change.
 
 ### Changed
 
@@ -40,7 +41,12 @@ All notable changes to kvakk are recorded here. The format follows
   where its fields tell (kvakk#56). Warnings under that rule now have a
   dedup window per program and user, where one program's block hid every
   other's. No sender change.
-
+- Characters that show as nothing, look like a space or turn the text
+  around, such as U+202E and zero-width ones, are escaped (`\u{202e}`) in
+  the values alerts, summaries and the digest show, so they cannot make a
+  program's path or an account read as another one. Letters of any script read as
+  before, an agent's note is still published as written, and nothing
+  stored or matched changes.
 - A type 2 logon that a program asked Windows for, such as a service
   checking a password, no longer reads "console": the alert names the
   program and the account it ran as. Its repeats within the dedup window

@@ -71,9 +71,8 @@ tooling and stay out of this repository.
 
 `reporters/windows/test_kvakk_sender.py` is the conformance suite of both:
 every case of the sender's behaviour runs against the PowerShell sender
-(the `windows-reporter` check) and against the compiled one (`--exe`, the
-`windows-sender` check), whose binary `brokkr check` builds before its
-tests. Off Windows the compiled sender answers the event
+and against the compiled one (`--exe`), whose binary `brokkr check` builds
+before its tests; the `windows-senders` check runs both at once. Off Windows the compiled sender answers the event
 log and Defender's classes from the same scenario files as the
 PowerShell stand-in module (`sender/src/stand_in.rs`, never in the
 Windows build). Its Windows code is linted from Linux by brokkr's

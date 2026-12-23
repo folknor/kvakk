@@ -1072,7 +1072,7 @@ PWSH = "/opt/microsoft/powershell/7/pwsh"
 def windows_reporter_cases(k, r):
     """The Windows sender itself, run as its scheduled task runs it, under
     the installed pwsh, against this kvakk. Its version is not checked
-    here; the windows-reporter gate refuses one outside the accepted lines. Only Get-WinEvent and
+    here; the windows-senders gate refuses one outside the accepted lines. Only Get-WinEvent and
     Get-CimInstance are stood in for (reporters/windows/stub), with raw
     event XML and CIM-shaped Defender state."""
     data = os.path.join(k.root, "win-programdata")

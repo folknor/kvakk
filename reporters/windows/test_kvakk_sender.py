@@ -40,7 +40,8 @@ says nothing about what that line lacks. The windows-compat script check
 (test/compat.ps1) covers what of that shows in the source. Scratch files
 live under .test-scratch/ at the repository root. Prints "windows reporter
 tests ok" (with --exe "windows sender tests ok") as its last line when
-everything passed.
+everything passed. --both runs the two passes at the same time and prints
+"windows reporter and sender tests ok" if both passed.
 """
 
 import concurrent.futures
@@ -1568,7 +1569,26 @@ if EXE:
     del OperatorContract, Subscription
 
 
+def both():
+    """The two passes beside each other, each in a process of its own: they
+    share nothing, and each mostly waits. What both print follows, one pass
+    after the other."""
+    script = [sys.executable, "-B", os.path.abspath(__file__)]
+    passes = [subprocess.Popen(script + extra, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              for extra in ([], ["--exe"])]
+    with concurrent.futures.ThreadPoolExecutor(len(passes)) as pool:
+        outputs = list(pool.map(lambda p: p.communicate()[0], passes))
+    for output in outputs:
+        print(output, end="")
+    if any(p.returncode != 0 for p in passes):
+        return 1
+    print("windows reporter and sender tests ok")
+    return 0
+
+
 def main():
+    if "--both" in sys.argv[1:]:
+        return both()
     problem = runnable()
     if problem:
         print(problem)

@@ -23,7 +23,7 @@ install_feature_check = "always"
 # Clippy and the tests over every member. The workspace's default member is
 # the receiver alone, so that deploy's plain build at the root builds only
 # it; the check names all three. The compiled sender's binary is built before
-# the tests, for the windows-sender script check below.
+# the tests, for the windows-senders script check below.
 [[check]]
 name = "workspace"
 packages = ["kvakk", "kvakk-sender", "wmi-bindgen"]
@@ -204,16 +204,15 @@ message = "read the wall clock through crate::time"
 
 # The stages. The source scans, windows-compat and doc-links, cost about a
 # second and run before clippy, so a mistake they see fails the check at once.
-# The two reporter suites start at the same time but run in the background,
-# beside clippy, rustdoc and the builds, and are joined before the Rust tests.
-# The compiled sender's suite needs the binary the check builds, so it runs
-# after the Rust tests. No Rust test therefore shares the machine with a suite.
-# Beside each other and the builds the background suites share nothing but the
-# CPU: each case has a receiver on a port the kernel picks and a folder of its
-# own under .test-scratch/, which Git ignores, and no suite writes a source or
-# a target directory.
-# A background entry has brokkr's five-minute ceiling to itself, where entries
-# before clippy share one.
+# The Linux reporter's suite starts at the same time but runs in the background,
+# beside clippy, rustdoc and the builds, and is joined before the Rust tests.
+# The two Windows suites run after the Rust tests, since the compiled sender's
+# needs the binary the check builds, and beside each other, since both spend
+# half a minute in waits the senders really wait out. No Rust test therefore
+# shares the machine with a suite. The suites share nothing but the CPU: each
+# case has a receiver on a port the kernel picks and a folder of its own under
+# .test-scratch/, which Git ignores, and no suite writes a source or a target
+# directory.
 
 # The reference Linux reporter's tests, against a test receiver on loopback.
 [[script_check]]
@@ -226,22 +225,15 @@ stage = "background"
 # The reference Windows reporter under the installed pwsh, which must be a
 # release of a line reporters/windows/powershell-lines.psd1 accepts, with
 # PSScriptAnalyzer pinned; a missing or other version fails, never skips.
-# The script's docstring says what it needs.
+# Beside it the compiled Windows sender through the same cases, run against
+# the binary the workspace check's build_packages built. Off Windows the
+# sender answers the event log and Defender from the same scenario files as
+# the PowerShell stub module. The script's docstring says what it needs, and
+# how to run one of the two alone.
 [[script_check]]
-name = "windows-reporter"
-command = "python3 -B reporters/windows/test_kvakk_sender.py"
-expect = "windows reporter tests ok"
-match = "last-line"
-stage = "background"
-
-# The compiled Windows sender through the same cases as the reference one
-# above, run against the binary the workspace check's build_packages built.
-# Off Windows the sender answers the event log and Defender from the same
-# scenario files as the PowerShell stub module.
-[[script_check]]
-name = "windows-sender"
-command = "python3 -B reporters/windows/test_kvakk_sender.py --exe"
-expect = "windows sender tests ok"
+name = "windows-senders"
+command = "python3 -B reporters/windows/test_kvakk_sender.py --both"
+expect = "windows reporter and sender tests ok"
 match = "last-line"
 stage = "post-test"
 

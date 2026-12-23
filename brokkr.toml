@@ -197,13 +197,24 @@ require_live_paths = true
 must_scan = ["src/ledger.rs", "src/watcher.rs"]
 message = "read the wall clock through crate::time"
 
+# The stages. The source scans, windows-compat and doc-links, cost about a
+# second and run before clippy, so a mistake they see fails the check at once.
+# The reporter and sender suites start at the same time but run in the
+# background, beside clippy, rustdoc and the builds, and are joined before the
+# Rust tests, so no Rust test shares the machine with them. Beside each other
+# and the builds they share nothing but the CPU: each case has a receiver on a
+# port the kernel picks and a folder of its own under .test-scratch/, which Git
+# ignores, and no suite writes a source or a target directory the check uses.
+# A background entry has brokkr's five-minute ceiling to itself, where entries
+# before clippy share one.
+
 # The reference Linux reporter's tests, against a test receiver on loopback.
 [[script_check]]
 name = "linux-reporter"
 command = "python3 -B reporters/linux/test_kvakk_linux.py"
 expect = "linux reporter tests ok"
 match = "last-line"
-stage = "pre-clippy"
+stage = "background"
 
 # The reference Windows reporter under the installed pwsh, which must be a
 # release of a line reporters/windows/powershell-lines.psd1 accepts, with
@@ -214,7 +225,7 @@ name = "windows-reporter"
 command = "python3 -B reporters/windows/test_kvakk_sender.py"
 expect = "windows reporter tests ok"
 match = "last-line"
-stage = "pre-clippy"
+stage = "background"
 
 # The compiled Windows sender through the same cases as the reference one
 # above: the script builds it with cargo into target/sender-suite, a target

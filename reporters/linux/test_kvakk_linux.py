@@ -81,7 +81,10 @@ class Receiver:
         self.server.daemon_threads = True
         self.server.block_on_close = False
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        # shutdown() waits out the poll interval, whose default of half a
+        # second was most of this suite's time, once per test.
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01},
+                         daemon=True).start()
 
     def close(self):
         self.server.shutdown()

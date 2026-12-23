@@ -1,0 +1,13 @@
+#!/bin/sh
+# The Tailscale CLI's stand-in for test_kvakk_sender.py. Each case links its
+# own tailscale.exe to this file and writes the answers beside the link:
+# tailscale.exe.out for `version`, tailscale.exe.status for `status`, which
+# fails when that file is absent. Linked, never written by a case: a script
+# still open for writing in a process another case is just forking cannot be
+# executed (ETXTBSY).
+case "$1" in
+    status) answer=$0.status ;;
+    *) answer=$0.out ;;
+esac
+[ -f "$answer" ] || exit 1
+exec cat "$answer"

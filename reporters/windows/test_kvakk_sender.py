@@ -21,8 +21,17 @@ the stub module (`sender/src/stand_in.rs`), so the same cases drive it. The
 cases about files rather than behaviour (the PowerShell version line, the
 trigger query) run only in the PowerShell pass.
 
-Before any case of the PowerShell pass, test/preflight.ps1 checks four
-things; the --exe pass needs only the strace check. pwsh at PWSH must
+Cases run concurrently (Concurrent), since nearly all their time is waiting:
+for a process to start, or for a bound the senders really wait out. A case
+therefore shares nothing with another: each has its own scratch folder,
+receiver port and environment, writes no file outside them, and changes
+nothing of this process. A case that waits out a long bound says so with
+@waits and starts first, so the longest such wait, not their sum, is the
+least the suite can take.
+
+Beside the cases of the PowerShell pass, test/preflight.ps1 checks four
+things, and the pass fails if any does not hold, whatever the cases say; the
+--exe pass needs only the strace check. pwsh at PWSH must
 be a release of a line that powershell-lines.psd1 accepts. PSScriptAnalyzer
 must be exactly ANALYZER_VERSION. Every PowerShell file must parse and pass
 the analyzer with PSScriptAnalyzerSettings.psd1. strace must be able to kill
@@ -35,6 +44,7 @@ tests ok" (with --exe "windows sender tests ok") as its last line when
 everything passed.
 """
 
+import concurrent.futures
 import datetime
 import http.server
 import json
@@ -54,6 +64,7 @@ SENDER = os.path.join(HERE, "kvakk-sender.ps1")
 STUB = os.path.join(HERE, "stub")
 PREFLIGHT = os.path.join(HERE, "test", "preflight.ps1")
 SUBSCRIPTION = os.path.join(HERE, "test", "subscription.ps1")
+TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
@@ -78,6 +89,8 @@ def sender_cmd(mode):
     if EXE:
         return [SENDER_EXE, mode]
     return [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", mode]
+
+
 STRACE = "strace"
 KILLED = (-9, 128 + 9)    # strace dies by its tracee's SIGKILL, or exits with it
 
@@ -92,6 +105,15 @@ PROVIDERS = {
     FIREWALL: "Microsoft-Windows-Windows Firewall With Advanced Security",
 }
 NS = "http://schemas.microsoft.com/win/2004/08/events/event"
+
+
+def waits(seconds):
+    """Marks a case that waits out about this long in real time, whatever
+    the machine's speed: the longest start first."""
+    def mark(case):
+        case.waits = seconds
+        return case
+    return mark
 
 
 def esc(s):
@@ -135,12 +157,14 @@ def refused(status):
 class Receiver:
     """Answers each request with `answer(endpoint, body)`: (status, bytes),
     (status, bytes, content_length), ("chunked", status, bytes, complete),
-    "drop" (close with no answer) or "stall" (headers, then nothing)."""
+    "drop" (close with no answer) or "stall" (headers, then nothing until
+    the receiver closes: only the sender's own bound ends it)."""
 
     def __init__(self):
         self.requests = []
         self.answer = lambda endpoint, body: stored(endpoint, body["id"])
         self.lock = threading.Lock()
+        self.closed = threading.Event()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -175,7 +199,7 @@ class Receiver:
                     self.send_header("Content-Length", "100")
                     self.end_headers()
                     self.wfile.flush()
-                    time.sleep(40)
+                    outer.closed.wait()
                     self.close_connection = True
                     return
                 status, answer, *length = a
@@ -195,9 +219,11 @@ class Receiver:
         self.server.daemon_threads = True
         self.server.block_on_close = False
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        # shutdown() waits for the next poll, 0.5 s apart by default.
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
     def close(self):
+        self.closed.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -226,6 +252,7 @@ class Base(unittest.TestCase):
         self.files = os.path.join(self.root, "programfiles")
         for d in (self.state, self.stub, os.path.join(self.files, "Tailscale")):
             os.makedirs(d)
+        self.started = []
         self.rx = Receiver()
         self.config()
         with open(os.path.join(self.state, "token"), "w") as f:
@@ -236,6 +263,12 @@ class Base(unittest.TestCase):
         self.tailscale("1.80.3\n  tailscale commit: x\n")
 
     def tearDown(self):
+        # A failed case can leave a run held or waiting: it must not outlive
+        # the case.
+        for p in self.started:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
         self.rx.close()
         shutil.rmtree(self.root)
 
@@ -258,23 +291,23 @@ class Base(unittest.TestCase):
         self.scenario["channels"][channel] = {"records": recs}
         self.save()
 
-    def tailscale(self, output, code=0, status=None):
-        """The stand-in CLI: `version` prints `output`, `status` prints
-        `status` (exit 1 when None)."""
+    def tailscale(self, output, status=None):
+        """The stand-in CLI (test/tailscale): `version` prints `output`,
+        `status` prints `status` (exit 1 when None); not installed when
+        `output` is None."""
         path = os.path.join(self.files, "Tailscale", "tailscale.exe")
+        if os.path.lexists(path):
+            os.remove(path)
         if output is None:
-            if os.path.exists(path):
-                os.remove(path)
             return
         with open(path + ".out", "w") as f:
             f.write(output)
-        with open(path + ".status", "w") as f:
-            f.write("" if status is None else status)
-        status_code = 1 if status is None else 0
-        with open(path, "w") as f:
-            f.write(f"#!/bin/sh\nif [ \"$1\" = status ]; then cat '{path}.status'; exit {status_code}; fi\n"
-                    f"cat '{path}.out'\nexit {code}\n")
-        os.chmod(path, 0o755)
+        if status is not None:
+            with open(path + ".status", "w") as f:
+                f.write(status)
+        elif os.path.exists(path + ".status"):
+            os.remove(path + ".status")
+        os.symlink(TAILSCALE, path)
 
     def tailnet_name(self, dns_name):
         self.tailscale("1.80.3\n", status=json.dumps({"Self": {"DNSName": dns_name}}))
@@ -288,9 +321,11 @@ class Base(unittest.TestCase):
 
     def start(self, mode="periodic", out=subprocess.DEVNULL):
         """A run left going; its failures show in sender.log."""
-        return subprocess.Popen(sender_cmd(mode),
-                                env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
-                                stdout=out, stderr=out, text=True)
+        p = subprocess.Popen(sender_cmd(mode),
+                             env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=out, text=True)
+        self.started.append(p)
+        return p
 
     def run_sender(self, mode="periodic", code=0):
         p = self.start(mode, subprocess.PIPE)
@@ -385,16 +420,17 @@ class Heartbeat(Base):
         self.run_sender()
         self.assertIn("IsActive", self.rx.bodies("heartbeat")[2]["defender"]["error"])
 
+    @waits(8)
     def test_defender_read_failing_once_is_read_again(self):
         # Just after a resume from sleep the first read fails and the next
         # one works (kvakk#40): the heartbeat carries the state, not the
         # error.
-        self.config(defender_retry_seconds=3)
+        self.config(defender_retry_seconds=8)
         self.scenario["defender"] = {"error": "Invalid namespace"}
         self.save()
         p = self.start()
         deadline = time.monotonic() + 60
-        while "retrying in 3 s" not in self.log():
+        while "retrying in 8 s" not in self.log():
             self.assertLess(time.monotonic(), deadline, "no retry logged")
             time.sleep(0.05)
         self.assertEqual(self.rx.bodies("heartbeat"), [], "the heartbeat waits for the retry")
@@ -453,6 +489,11 @@ class Heartbeat(Base):
         self.assertEqual((self.rx.requests, len(self.queued())), ([], 1))
 
 
+# A stalled request ends at the sender's 30 s; well short of the 100 s that
+# is .NET's own default, and with room for a loaded machine.
+STALL_LIMIT = 80
+
+
 class Answers(Base):
     """Every answer but kvakk's own leaves the post queued, and the next run
     sends it again, byte for byte."""
@@ -499,8 +540,15 @@ class Answers(Base):
         self.run_sender()
         self.assertEqual(len(self.queued()), 1)
 
+    @waits(30)
     def test_stalled_answer_is_cut_off_and_kept(self):
-        self.kept_then_resent(lambda e, b: "stall")
+        # Only the fresh heartbeat's: the same run then tries it from the
+        # queue, and that stall is Queue's case, so that the two 30 s
+        # bounds pass side by side.
+        answers = iter(["stall", (503, b"")])
+        started = time.monotonic()
+        self.kept_then_resent(lambda e, b: next(answers))
+        self.assertLess(time.monotonic() - started, STALL_LIMIT)
 
 
 class Capture(Base):
@@ -612,9 +660,11 @@ class ReadTimes(Base):
         self.assertEqual(st["anchors"]["Security"]["record"], 2501)
         self.assertNotEqual(st["read"]["Security"], seeded)
 
+    @waits(15)
     def test_run_budget_stops_after_a_full_slice_and_leaves_read_time(self):
         seeded = "2025-01-01T00:00:00.0000000Z"
-        self.config(run_budget_seconds=2)
+        # Long enough that a run on a loaded machine starts the read in it.
+        self.config(run_budget_seconds=15)
         self.records("Security", [event("Security", r, 4688) for r in range(1, 4502)])
         self.write_state({"anchors": {"Security": {"record": 1, "time": rtime(1)}},
                           "counts": {}, "read": {"Security": seeded}})
@@ -622,7 +672,7 @@ class ReadTimes(Base):
         self.save()
         p = self.start("events")
         self.wait_held("range", 1)
-        time.sleep(2.5)
+        time.sleep(15.5)
         self.release("range", 1)
         self.assertEqual(p.wait(timeout=120), 0, self.log())
         st = self.read_state()
@@ -1107,6 +1157,21 @@ class Queue(Base):
             f.write(str(name_no))
         return post
 
+    @waits(30)
+    def test_stalled_answer_to_a_queued_post_is_cut_off_and_kept(self):
+        self.queue_post(1)
+        name, = self.queued()
+        self.rx.answer = lambda e, b: "stall"
+        started = time.monotonic()
+        self.run_sender("events")
+        self.assertLess(time.monotonic() - started, STALL_LIMIT)
+        self.assertEqual((len(self.rx.requests), self.queued()), (1, [name]))
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.run_sender("events")
+        first, again = (d for _, d, _ in self.rx.requests)
+        self.assertEqual(again, first)
+        self.assertEqual(self.queued(), [])
+
     def test_split_on_413_and_reject_on_400(self):
         self.queue_post(5)
         self.rx.answer = lambda e, b: (refused(413) if e == "events" and len(b["events"]) > 2
@@ -1181,12 +1246,17 @@ class Queue(Base):
 
         def answer(e, b):
             if b["id"] == post["id"]:
-                gate.wait(10)
+                gate.wait(60)
                 return refused(413)
             return stored(e, b["id"])
         self.rx.answer = answer
         runs = [self.start("events") for _ in range(3)]
-        time.sleep(3)
+        # Answered only once the two runs without the claim have come and
+        # gone, so the drains did overlap. The holder's request is cut off
+        # after 30 s; then it is no holder, and the count below fails.
+        deadline = time.monotonic() + 60
+        while sum(p.poll() is not None for p in runs) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
         gate.set()
         for p in runs:
             self.assertEqual(p.wait(timeout=120), 0, self.log())
@@ -1217,6 +1287,7 @@ class Queue(Base):
         self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 6)
         self.assertIn(6, [e["record"] for e in self.rx.events()])
 
+    @waits(32)
     def test_lock_contention_waits_and_gives_up(self):
         """A capture lock held elsewhere (EWOULDBLOCK here, a sharing
         violation on Windows) is contention, not an error: the periodic
@@ -1381,19 +1452,15 @@ class Subscription(unittest.TestCase):
 def preflight():
     """pwsh of an accepted line, the analyzer at its pinned version, every
     file parsed and analysed (test/preflight.ps1), and strace able to kill.
-    Any failure here fails the gate; nothing is skipped."""
-    if not os.access(PWSH, os.X_OK):
-        print(f"{PWSH} not found: install a release of a PowerShell line that "
-              "reporters/windows/powershell-lines.psd1 accepts there")
-        return False
+    Returns what is wrong, "" if nothing. Any failure here fails the gate;
+    nothing is skipped."""
     env = dict(os.environ, POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
     env.update(NO_COLOR="1", KVAKK_ANALYZER=ANALYZER_VERSION)
     r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", PREFLIGHT],
                        capture_output=True, text=True, timeout=600, check=False, env=env)
     lines = r.stdout.strip().splitlines()
     if r.returncode != 0 or not lines or not lines[-1].startswith("preflight ok"):
-        print(r.stdout + r.stderr)
-        return False
+        return f"preflight failed, exit {r.returncode}\n{r.stdout}{r.stderr}"
     return strace_kills()
 
 
@@ -1402,7 +1469,8 @@ def strace_kills():
     signal injection: strace must be on PATH and able to do it here. The
     probe's victim unlinks by full path, as .NET's File.Delete does; not
     rm, since uutils rm unlinks relative to the parent directory's fd,
-    which strace's -P filter does not match."""
+    which strace's -P filter does not match. Returns what is wrong, "" if
+    nothing."""
     root = os.path.join(ROOT, ".test-scratch", f"windows-strace-{uuid.uuid4().hex}")
     os.makedirs(root)
     try:
@@ -1414,27 +1482,96 @@ def strace_kills():
                                 sys.executable, "-I", "-c", "import os, sys; os.unlink(sys.argv[1])", victim],
                                capture_output=True, text=True, timeout=60, check=False)
         except FileNotFoundError:
-            print("strace not found: the split-kill case needs it on PATH")
-            return False
+            return "strace not found: the split-kill case needs it on PATH"
         if r.returncode not in KILLED or not os.path.exists(victim):
-            print(f"strace cannot kill at an unlink here: exit {r.returncode} {r.stderr}")
-            return False
-        return True
+            return f"strace cannot kill at an unlink here: exit {r.returncode} {r.stderr}"
+        return ""
     finally:
         shutil.rmtree(root)
 
 
 def build_exe():
     """The compiled sender, built into SENDER_TARGET with the workspace's
-    lockfile as it stands."""
+    lockfile as it stands. Returns what is wrong, "" if nothing."""
     r = subprocess.run(["cargo", "build", "--locked", "-p", "kvakk-sender", "--bin", "kvakk-sender",
                         "--target-dir", SENDER_TARGET],
                        cwd=ROOT, capture_output=True, text=True, timeout=1200, check=False)
     if r.returncode != 0 or not os.access(SENDER_EXE, os.X_OK):
-        print(r.stdout + r.stderr)
-        print("the compiled sender did not build")
-        return False
-    return True
+        return r.stdout + r.stderr + "the compiled sender did not build"
+    return ""
+
+
+def runnable():
+    """What the cases cannot start without: this pass's sender. Returns what
+    is wrong, "" if nothing."""
+    if EXE:
+        return build_exe()
+    if not os.access(PWSH, os.X_OK):
+        return (f"{PWSH} not found: install a release of a PowerShell line that "
+                "reporters/windows/powershell-lines.psd1 accepts there")
+    return ""
+
+
+class Recording(unittest.TestResult):
+    """What one case reported, kept to be told to the real result in one
+    piece, since unittest's results are not made for several threads."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def replay(self, result):
+        for name, args in self.calls:
+            getattr(result, name)(*args)
+
+
+def recorder(name):
+    return lambda self, *args: self.calls.append((name, args))
+
+
+for _name in ("startTest", "stopTest", "addSuccess", "addFailure", "addError", "addSkip", "addExpectedFailure",
+              "addUnexpectedSuccess", "addSubTest", "addDuration"):
+    setattr(Recording, _name, recorder(_name))
+
+
+class Concurrent(unittest.TestSuite):
+    """Every case below this suite, each in a thread of its own: one for every
+    second processor, which leaves room for what else a check runs and still
+    ends well inside the longest wait, and one more for each case that mostly
+    waits. Class and module fixtures are not run; the cases have none,
+    sharing nothing."""
+
+    def cases(self):
+        for t in self:
+            if isinstance(t, Concurrent):
+                yield from t.cases()
+            else:
+                yield t
+
+    @staticmethod
+    def one(case):
+        recording = Recording()
+        case.run(recording)
+        return recording
+
+    def run(self, result, debug=False):
+        def wait(case):
+            return getattr(getattr(case, case._testMethodName), "waits", 0)
+        cases = sorted(self.cases(), key=wait, reverse=True)
+        width = max(4, (os.process_cpu_count() or 1) // 2) + sum(wait(c) > 0 for c in cases)
+        pool = concurrent.futures.ThreadPoolExecutor(width)
+        try:
+            for done in concurrent.futures.as_completed([pool.submit(self.one, c) for c in cases]):
+                done.result().replay(result)
+                if result.shouldStop:
+                    break
+        finally:
+            pool.shutdown(cancel_futures=True)
+        return result
+
+
+class Loader(unittest.TestLoader):
+    suiteClass = Concurrent
 
 
 if EXE:
@@ -1442,13 +1579,24 @@ if EXE:
     del OperatorContract, Subscription
 
 
-if __name__ == "__main__":
-    ready = build_exe() and strace_kills() if EXE else preflight()
-    if not ready:
-        sys.exit(1)
+def main():
+    problem = runnable()
+    if problem:
+        print(problem)
+        return 1
     argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a != "--exe"]
-    result = unittest.main(argv=argv, exit=False, verbosity=1).result
-    if result.wasSuccessful() and result.testsRun > 0:
-        print("windows sender tests ok" if EXE else "windows reporter tests ok")
-        sys.exit(0)
-    sys.exit(1)
+    with concurrent.futures.ThreadPoolExecutor(1) as beside:
+        gate = beside.submit(strace_kills if EXE else preflight)
+        result = unittest.main(argv=argv, exit=False, verbosity=1, testLoader=Loader()).result
+        problem = gate.result()
+    if problem:
+        print(problem)
+        return 1
+    if not result.wasSuccessful() or result.testsRun == 0:
+        return 1
+    print("windows sender tests ok" if EXE else "windows reporter tests ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

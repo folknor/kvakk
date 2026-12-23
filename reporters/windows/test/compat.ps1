@@ -59,11 +59,8 @@ function Test-TypeName([string]$FullName, [string[]]$Names) {
     $false
 }
 
+# Does $Command, a use of a command $Entry names, have the parameters it asks for?
 function Test-CommandUse([Management.Automation.Language.CommandAst]$Command, [hashtable]$Entry) {
-    $name = $Command.GetCommandName()
-    if (-not $name) { return $false }
-    $name = $name.Substring($name.LastIndexOf('\') + 1)    # Module\Name
-    if ($name -notin @($Entry.Command)) { return $false }
     $params = @($Command.CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] })
     if ($Entry.Explicit) { $params = @($params | Where-Object { $null -ne $_.Argument }) }
     if ($Entry.Contains('AllOf')) {
@@ -79,20 +76,58 @@ function Test-CommandUse([Management.Automation.Language.CommandAst]$Command, [h
     $true
 }
 
-# The nodes of $Ast that use what $Entry names.
-function Find-Use([Management.Automation.Language.Ast]$Ast, [hashtable]$Entry) {
-    if ($Entry.Contains('Command')) {
-        $Ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true) |
-            Where-Object { Test-CommandUse $_ $Entry }
-    } elseif ($Entry.Contains('Member')) {
-        $Ast.FindAll({ param($n) $n -is [Management.Automation.Language.MemberExpressionAst] }, $true) |
-            Where-Object { $_.Member -is [Management.Automation.Language.StringConstantExpressionAst] -and $_.Member.Value -in @($Entry.Member) }
-    } elseif ($Entry.Contains('Variable')) {
-        $Ast.FindAll({ param($n) $n -is [Management.Automation.Language.VariableExpressionAst] }, $true) |
-            Where-Object { $p = $_.VariablePath.UserPath; $p.Substring($p.LastIndexOf(':') + 1) -in @($Entry.Variable) }
-    } else {
-        $Ast.FindAll({ param($n) $n -is [Management.Automation.Language.TypeExpressionAst] -or $n -is [Management.Automation.Language.TypeConstraintAst] }, $true) |
-            Where-Object { Test-TypeName $_.TypeName.FullName @($Entry.Type) }
+# Every node of $Ast that an entry could name, by kind and then by name, case
+# ignored. One walk of the tree serves all entries: a walk calls back into
+# script for every node, so a walk per entry would dominate this check.
+function Get-Uses([Management.Automation.Language.Ast]$Ast) {
+    $uses = @{ Command = @{}; Member = @{}; Variable = @{}; Type = @{} }
+    $nodes = $Ast.FindAll({
+            param($n)
+            $n -is [Management.Automation.Language.CommandAst] -or
+            $n -is [Management.Automation.Language.MemberExpressionAst] -or
+            $n -is [Management.Automation.Language.VariableExpressionAst] -or
+            $n -is [Management.Automation.Language.TypeExpressionAst] -or
+            $n -is [Management.Automation.Language.TypeConstraintAst]
+        }, $true)
+    foreach ($n in $nodes) {
+        $name = $null
+        if ($n -is [Management.Automation.Language.CommandAst]) {
+            $kind = 'Command'
+            $name = $n.GetCommandName()
+            if ($name) { $name = $name.Substring($name.LastIndexOf('\') + 1) }    # Module\Name
+        } elseif ($n -is [Management.Automation.Language.MemberExpressionAst]) {
+            $kind = 'Member'
+            if ($n.Member -is [Management.Automation.Language.StringConstantExpressionAst]) { $name = $n.Member.Value }
+        } elseif ($n -is [Management.Automation.Language.VariableExpressionAst]) {
+            $kind = 'Variable'
+            $name = $n.VariablePath.UserPath
+            $name = $name.Substring($name.LastIndexOf(':') + 1)
+        } else {
+            $kind = 'Type'
+            $name = $n.TypeName.FullName
+        }
+        if (-not $name) { continue }    # named only at run time
+        $byName = $uses[$kind]
+        if (-not $byName.Contains($name)) { $byName[$name] = [Collections.Generic.List[object]]::new() }
+        $byName[$name].Add($n)
+    }
+    $uses
+}
+
+# The nodes among $Uses (from Get-Uses) that use what $Entry names.
+function Find-Use([hashtable]$Uses, [hashtable]$Entry) {
+    if ($Entry.Contains('Type')) {
+        foreach ($t in $Uses['Type'].GetEnumerator()) {
+            if (Test-TypeName $t.Key @($Entry.Type)) { foreach ($n in $t.Value) { $n } }
+        }
+        return
+    }
+    foreach ($kind in 'Command', 'Member', 'Variable') {
+        foreach ($name in $Entry[$kind]) {
+            foreach ($n in $Uses[$kind][$name]) {
+                if ($kind -ne 'Command' -or (Test-CommandUse $n $Entry)) { $n }
+            }
+        }
     }
 }
 
@@ -114,7 +149,7 @@ for ($i = 0; $i -lt $Entries.Count; $i++) {
     $errs = $null
     $ast = [Management.Automation.Language.Parser]::ParseInput($e.Example, [ref]$null, [ref]$errs)
     if ($errs) { throw "${at}: its Example does not parse: $($errs[0].Message)" }
-    if (-not @(Find-Use $ast $e).Count) { throw "${at}: its Example is not flagged, so the entry matches nothing" }
+    if (-not @(Find-Use (Get-Uses $ast) $e).Count) { throw "${at}: its Example is not flagged, so the entry matches nothing" }
 }
 
 $Active = @($Entries | Where-Object { [version]$_.Since -gt [version]$Oldest })
@@ -129,8 +164,9 @@ foreach ($f in $Files) {
     $errs = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs)
     foreach ($x in $errs) { "${rel}:$($x.Extent.StartLineNumber): does not parse: $($x.Message)"; $bad++ }
+    $uses = Get-Uses $ast
     foreach ($e in $Active) {
-        foreach ($hit in @(Find-Use $ast $e)) {
+        foreach ($hit in @(Find-Use $uses $e)) {
             "${rel}:$($hit.Extent.StartLineNumber): differs from PowerShell $Oldest, the oldest accepted line: $($e.Why)"
             $bad++
         }

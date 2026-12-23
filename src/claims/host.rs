@@ -1,4 +1,4 @@
-//! What the claims ask the machine: which boot this is, how long it has
+//! What the claims ask kvakk's own host: which boot this is, how long it has
 //! run, and how much room the disk has.
 
 use std::{fs::File, os::fd::AsRawFd};
@@ -10,7 +10,7 @@ use crate::time::{Ticks, ticks_from_seconds};
 pub(super) struct Reading {
     /// The wall clock.
     pub(super) at: Ticks,
-    /// Time since the machine booted, its sleep included.
+    /// Time since the host booted, its sleep included.
     pub(super) up: Ticks,
 }
 

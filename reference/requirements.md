@@ -246,7 +246,7 @@ Requirements, not design; how it's built is this project's business.
    only other API reachable from outside is the ntfy subscription the
    owner's phone reads alerts through (point 6), behind its own token,
    which can read and nothing else. (On the tailnet a node's identity
-   takes a token's place, point 14, and an agent's node may publish
+   takes a token's place, point 14, and a pinned machine may publish
    notes, point 20, and with the owner's leave read and claim open
    alerts, point 21.)
 2. **Alert at once** on the events the senders send. Severity at least
@@ -331,7 +331,7 @@ Requirements, not design; how it's built is this project's business.
    connection to each server it subscribes to, so no push relay is
    involved.
 7. **Storage**: every post kept (append-only) for later reading; it is a
-   second, independent record next to any log archive. An agent's note
+   second, independent record next to any log archive. A note
    is kept once it conforms; one refused before that is not (point 20). Retention at least
    as long as the archive's interval plus margin.
 8. **Log-cleared events**: every 1102 and 104 is critical, without
@@ -603,52 +603,57 @@ that report to it.
     it is committed (`protocol.md`, "Heartbeat additions"); a lag never
     pages and never denies "all quiet".
 
-20. **Agent notes.** An agent the owner runs on a tailnet machine (to
-    say "On it!" when it takes up an alert, then its verdict) publishes
-    notes to the owner's phone through kvakk. An agent is a
-    `[[agent]]` in the config, pinned by its node's stable ID, which is
+20. **Notes from a machine.** Whoever uses a machine the owner has pinned
+    (to say "On it!" on taking up an alert, then their verdict) publishes
+    notes to the owner's phone through kvakk. Such a machine is a
+    `[[machine]]` in the config, pinned by its node's stable ID, which is
     its only credential, and is no host: nothing of it is watched,
-    classed, enrolled or counted in the digest. It posts on the tailnet
+    classed, enrolled or counted in the digest. kvakk knows the machine and
+    not who uses it: nothing it does depends on that being a person or a
+    program. The machine posts on the tailnet
     listener only, so R1's public surface is unchanged, and it may use
     `POST note`, and point 21's paths if its pin allows them, and nothing
-    else; any other path from it, and an agent's path from any other
+    else; any other path from it, and a machine's path from any other
     principal that authenticates, is a path refusal that alerts. A conforming note is
     stored (R7) and published as a message of its own, titled with the
-    agent's name so it never reads as kvakk's own alert, at the ntfy
-    priority the agent gives, up to 5: an agent may interrupt the owner as
+    machine's name so it never reads as kvakk's own alert, at the ntfy
+    priority its sender gives, up to 5: a note may interrupt the owner as
     a critical alert does. A note that does not conform is refused and
-    not stored. An agent has a budget of 100 notes in 24 hours, so it
-    cannot crowd the phone's replay window. `protocol.md` "Agents and
+    not stored. A machine has a budget of 100 notes in 24 hours, so it
+    cannot crowd the phone's replay window. `protocol.md` "Machines and
     notes" is the contract.
 
-21. **Claims.** A kvakk is one alert message as the phone gets it. An
-    agent whose pin says `claims = true` can list the kvakks that are
-    open, claim one or more of them, and resolve them with a verdict
-    (kvakk#57), so that two agents do not take on the same one. Reading the
+21. **Claims.** A kvakk is one alert message as the phone gets it. Whoever
+    uses a machine whose pin says `claims = true` can list the kvakks that
+    are open, claim one or more of them, and resolve them with a verdict
+    (kvakk#57), so that no two take on the same one. Reading the
     alerts of every host and closing them is far more than publishing a
     note, so a pin allows it only when it says so. `protocol.md` "Claims"
     is the contract. What must hold:
-    - However close together two agents ask, exactly one gets a kvakk, and
+    - However close together two ask, exactly one gets a kvakk, and
       the other learns who has it. A claim names one or more kvakks and
       takes all or none, since one event is often many. It lapses 15
       minutes after it was made or last renewed: others may then take
-      over, so a crashed agent holds nothing up. A claim that lost a kvakk
+      over, so whoever is gone holds nothing up. A claim that lost a kvakk
       to another never acts on it again, and one resolved stays resolved.
     - Open is every kvakk since the ledger began that is not resolved,
       claimed or not. A message of good news alone (a host that is back, a
       rule that cleared) asks for nothing and is not on the ledger; a
-      summary of repeats is. The digest and agents' notes are no alerts
+      summary of repeats is. The digest and notes are no alerts
       and cannot be claimed.
     - Nothing here silences, delays or changes an alert, its dedup or its
       priority. Claims depend on the store and the store on no claim: they
       have a journal, a thread and limits of their own, nothing kvakk
       decides about a post reads them, and when they fail kvakk alerts as
-      before. What is left shared is the machine, the process and its log.
-    - Resolving takes a kvakk off the open list and nothing more. An agent
+      before. What is left shared is the machine kvakk runs on, its process
+      and its log, and the tailnet listener until it knows that a request is
+      an allowed one for these paths.
+    - Resolving takes a kvakk off the open list and nothing more. A machine
       allowed to claim is trusted with that: one that is compromised, or
-      talked into it by text in an alert, can resolve what it likes. The
-      phone has every alert all the same, and each resolution is stored
-      for good with who made it, when, the verdict and what it said.
+      whose user is talked into it by text in an alert, can resolve what it
+      likes. The phone has every alert all the same, and each resolution is
+      stored for good with its machine, when it was, the verdict and what
+      was said.
 
 The watcher (point 9) needs no change: it stays a pinned server
 (`[[host]]` with its token and `defender = false`) posting to the public

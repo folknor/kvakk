@@ -1,14 +1,15 @@
-//! `POST /v1/note`: a message an agent publishes to the owner's phone
-//! (`reference/protocol.md`, "Agents and notes"). An agent is a configured
-//! `[[agent]]`, a tailnet node pinned by its stable ID; it is no host, so
-//! kvakk watches nothing of it, and it may use this path and no other.
+//! `POST /v1/note`: a message published to the owner's phone from a machine
+//! (`reference/protocol.md`, "Machines and notes"). A machine is a configured
+//! `[[machine]]`, a tailnet node pinned by its stable ID; it is no host, so
+//! kvakk watches nothing of it, and it may use this path and, if its pin
+//! allows it, the claims' ([`crate::claims::http`]), and no other.
 //!
 //! This module reads a note's body: a pure function of the bytes. The
 //! ordered decisions (retries, a reused `id`, the budget) are
 //! [`crate::ledger`]'s, and what the phone shows is [`crate::publish`]'s.
 //! A body that does not conform is refused with a 400 and stored nowhere:
 //! a note is a request to publish one exact message, so kvakk publishes it
-//! whole or not at all, and the agent reads the refusal.
+//! whole or not at all, and the sender reads the refusal.
 //!
 //! A stored note decodes only if [`read`] reads its body as the very note
 //! stored beside it ([`crate::record`]), so these rules may grow more
@@ -25,7 +26,7 @@ pub(crate) const MESSAGE_MAX: usize = 4096;
 pub(crate) const TITLE_MAX: usize = 256;
 /// The ntfy priority a note without one is published at.
 pub(crate) const PRIORITY_DEFAULT: u8 = 3;
-/// The most notes one agent may have stored within [`BUDGET_WINDOW`].
+/// The most notes one machine may have stored within [`BUDGET_WINDOW`].
 pub(crate) const BUDGET: usize = 100;
 /// The span [`BUDGET`] counts over, by arrival.
 pub(crate) const BUDGET_WINDOW: time::Ticks = time::TICKS_PER_DAY;
@@ -62,8 +63,8 @@ pub(crate) fn title_ok(t: &str) -> bool {
     !t.trim().is_empty() && t.len() <= TITLE_MAX && !t.chars().any(escaped)
 }
 
-/// An agent's key as stored: a configured name lowercased.
-pub(crate) fn is_agent_key(k: &str) -> bool {
+/// A machine's key as stored: a configured name lowercased.
+pub(crate) fn is_machine_key(k: &str) -> bool {
     crate::contract::is_host_name(k) && !k.bytes().any(|b| b.is_ascii_uppercase())
 }
 
@@ -192,9 +193,9 @@ mod tests {
         assert!(with(r#""message":"a\rb""#).is_err());
         assert!(with(r#""message":"m","title":"a\nb""#).is_err());
         assert!(with(r#""message":"m","title":"a\tb""#).is_err());
-        assert!(is_agent_key("ops-1"));
-        assert!(!is_agent_key("Ops"));
-        assert!(!is_agent_key("o.ps"));
+        assert!(is_machine_key("ops-1"));
+        assert!(!is_machine_key("Ops"));
+        assert!(!is_machine_key("o.ps"));
         for bad in ["0", "6", "2.5", "\"5\"", "-1"] {
             let e = with(&format!(r#""message":"m","priority":{bad}"#)).expect_err(bad);
             assert_eq!(e, "the note is invalid: priority is not an integer 1 to 5");

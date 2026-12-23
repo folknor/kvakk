@@ -111,11 +111,11 @@ event names its channel and number). A line starts with its severity
 (`critical: `) only in a message that mixes severities. A post that is
 refused or breaks the contract still names its route (`/v1/events: ...`).
 
-An agent's note (`protocol.md`, "Agents and notes") is a message of its
+A machine's note (`protocol.md`, "Machines and notes") is a message of its
 own too, never grouped: titled `note from <name>` or `note from <name>:
 <title>`, its message the note's as written, with `robot` and the
 priority the note asked for, all four as stored with the note. Its id is
-derived as below, with the agent in place of the host, in a namespace no
+derived as below, with the machine in place of the host, in a namespace no
 group shares. Notes
 count against the retention's message limit like any other message.
 
@@ -135,7 +135,7 @@ reordering right-to-left letters bring by themselves, are not marked. A
 value shown in quotes and cut at 200 also has its quotes, backslashes and
 combining marks escaped. The cuts count a value's own characters, before escaping. Only
 the text is escaped: what is stored, matched and used as an R5 key is the
-value as sent. An agent's note is not a value here, and is published as
+value as sent. A note is not a value here, and is published as
 written. An alert, or a digest line, longer than 16 KiB
 of UTF-8 as rendered is cut at a character boundary to fit
 and ends in ` [alert cut at 16 KiB]`. The cut changes only the text: the
@@ -265,13 +265,13 @@ is kept in three places, each with its own readers:
   by id, priority, record sequence number and part only, enough to find it
   in the store. Stream lifecycle lines carry route, stream id and
   positions. A collision line names both messages' subjects, which are
-  host names, agent names, `ntfy`, or a refused node's ID or peer's
+  host names, machine names, `ntfy`, or a refused node's ID or peer's
   address (and, for a logon, the event's place in its post), not alert
   text.
 
-An agent whose pin says `claims = true` can read the messages of the alerts
+A machine whose pin says `claims = true` can read the messages of the alerts
 that are open, over the tailnet (`protocol.md`, "Claims"). `data/claims`
-holds no alert text, but what agents said of the alerts they resolved.
+holds no alert text, but what was said of the alerts as they were resolved.
 `kvakk --history` does not print it.
 
 ## Watched hosts

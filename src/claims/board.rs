@@ -9,7 +9,7 @@
 //! a claim that lost it, and replay never judges time again.
 //!
 //! Time itself is the ledger's own ([`Board::now`]): it starts at 0, grows
-//! by the machine's time since boot between entries of one boot, and across
+//! by its host's time since boot between entries of one boot, and across
 //! a boot by the wall clock's difference, never less than the new boot has
 //! run. It is a function of the stored entries, so every process computes
 //! the same, and no step of the wall clock moves it but one taken across a
@@ -38,9 +38,9 @@ pub(super) const TERM: Ticks = 15 * TICKS_PER_MINUTE;
 pub(super) const RENEW_AFTER: Ticks = 5 * TICKS_PER_MINUTE;
 /// How long after its grant a claim can do anything but release.
 pub(super) const LIFE: Ticks = TICKS_PER_DAY;
-/// The most kvakks one agent is granted in [`LIFE`].
+/// The most kvakks one machine is granted in [`LIFE`].
 pub(super) const BUDGET: usize = 1000;
-/// The most claims of one agent that are not lapsed, at once.
+/// The most claims of one machine that are not lapsed, at once.
 pub(super) const LIVE: usize = 50;
 
 /// Where a kvakk is in the store: its frame's sequence number and its place
@@ -451,7 +451,7 @@ impl Board {
         }
     }
 
-    /// Whose claim an id is: authority is the node's, whatever its agent is
+    /// Whose claim an id is: authority is the node's, whatever the machine is
     /// called now.
     fn owns(&self, who: &Actor, actor: ActorAt) -> bool {
         self.actor_at(actor).is_some_and(|a| a.node == who.node)
@@ -572,7 +572,7 @@ impl Board {
 
     fn show(&self, c: &Active, now: Ticks) -> Holder {
         Holder {
-            agent: self.name(c.actor),
+            machine: self.name(c.actor),
             by: c.by.clone(),
             at: c.at,
             lapses_in: c.lapses_in(now),
@@ -588,7 +588,7 @@ impl Board {
         }
         if let Some(r) = self.resolved.get(k) {
             return Why::Resolved {
-                agent: self.name(r.actor),
+                machine: self.name(r.actor),
                 verdict: r.verdict,
                 at: r.at,
             };

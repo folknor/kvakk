@@ -32,17 +32,25 @@ All notable changes to kvakk are recorded here. The format follows
   tag 29; an older kvakk cannot read a store holding either. It refuses the
   config table too: to go back to one while the store holds neither,
   remove the table first. No sender change.
-- `claims = true` in an `[[agent]]`: kvakk keeps a ledger of open alerts
-  that such an agent will be able to claim and resolve, so two agents do
-  not take on the same one (kvakk#57). This version begins the ledger and holds
-  its rules; the requests and commands ("Claims" in `reference/protocol.md`)
-  are not served yet. It is stored apart, in `data/claims`, and the store
+- `claims = true` in a `[[machine]]`: kvakk keeps a ledger of open alerts
+  that whoever uses such a machine can list, claim and resolve, so no two
+  take on the same one (kvakk#57). The requests are `GET open`,
+  `POST claim`, `POST renew`, `POST release` and `POST resolve` on the
+  tailnet listener ("Claims" in `reference/protocol.md`); the commands that send them are not built yet.
+  It is stored apart, in `data/claims`, and the store
   gets nothing new, so an older kvakk reads the store as before and ignores
   that file. It refuses the config key: remove it before going back to one.
   No sender change.
 
 ### Changed
 
+- The config table `[[agent]]` is now `[[machine]]`, and so are the words of
+  the documentation, config errors, logs and the alert for a path a pinned
+  machine may not use: kvakk knows the machine and nothing of who uses it.
+  `[[agent]]` is still accepted, beside the new name too, so a config needs
+  no change. An older kvakk refuses `[[machine]]`: name it `[[agent]]` again
+  before going back to one. Notes, what is stored and message ids are as
+  before.
 - An attack surface reduction block (Defender 1121) names its rule, where
   Microsoft's list has it, instead of giving a GUID, and one under the rule
   that guards LSASS says which program tried to open it, as which user,
@@ -53,7 +61,7 @@ All notable changes to kvakk are recorded here. The format follows
   around, such as U+202E and zero-width ones, are escaped (`\u{202e}`) in
   the values alerts, summaries and the digest show, so they cannot make a
   program's path or an account read as another one. Letters of any script read as
-  before, an agent's note is still published as written, and nothing
+  before, a note is still published as written, and nothing
   stored or matched changes.
 - A type 2 logon that a program asked Windows for, such as a service
   checking a password, no longer reads "console": the alert names the

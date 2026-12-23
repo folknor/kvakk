@@ -36,17 +36,17 @@ src/
   main.rs, config.rs, data.rs, status.rs, deploy.rs   # startup, config, data dir, --status, kvakk deploy
   history.rs                                         # stored publications for kvakk --history
   hosts.rs, roster.rs                                # kvakk --hosts, and the watch and bindings fold it shares
-  server.rs, shutdown.rs                             # HTTP listener, stopping
+  server.rs, conn.rs, shutdown.rs                    # HTTP listener, a connection's permits, stopping
   log.rs                                             # the daemon's one stderr owner
   contract.rs                                        # API constants and response types
   wire.rs                                            # wire values the compiled sender shares, by path
   auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
   tailnet.rs                                         # WhoIs of tailnet peers over tailscaled's socket
-  note.rs                                            # an agent's note: its body, bounds and budget
-  send.rs                                            # kvakk note: an agent posts a note from its machine
+  note.rs                                            # a pinned machine's note: its body, bounds and budget
+  send.rs                                            # kvakk note: posts a note from a pinned machine
   identity.rs                                        # tailnet node classes, bindings and names
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
-  claims.rs, claims/                                 # which agent has which alert: a journal and thread of its own
+  claims.rs, claims/                                 # who has which alert: a journal, thread and HTTP paths of its own
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
   unlocks.rs                                         # which session reconnects a known logon quiets
   asr.rs                                             # attack surface reduction blocks and known LSASS accesses
@@ -99,7 +99,7 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
 - Listens on both 127.0.0.1 and ::1 at `$PORT` (required); Caddy terminates
   TLS and forwards every path, so every path kvakk serves is public.
   With a `[tailnet]` table it also listens, plain HTTP, on the host's
-  tailnet address for host posts only, and reads tailscaled's local API
+  tailnet address for hosts and pinned machines, and reads tailscaled's local API
   socket, so kvakk's user needs read access to it.
 - Shuts down cleanly when `~/.restart-requested` appears or on SIGTERM.
 - Runtime data lives in `./data` (a `local_dirs` entry), never elsewhere in
@@ -122,15 +122,18 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
   tailnet node becomes a new host only by its stable ID, with a class
   from the owner's pin, tags or devices, under a name with no past, and
   that enrollment alerts once; a name never attaches a node.
-- An agent's note is the one post bound to no host: it comes only from
-  the tailnet node an `[[agent]]` pins by stable ID, and only on `POST
+- A note is the one post bound to no host: it comes only from
+  the tailnet node a `[[machine]]` pins by stable ID, and only on `POST
   note`. It is stored before it is published, and one that does not
   conform is refused unstored.
-- A pinned agent may post notes and nothing else, unless its pin says
+- A pinned machine may post notes and nothing else, unless its pin says
   `claims = true`: it may then also list, claim and resolve open alerts.
+- kvakk knows which machine is allowed what, never who uses it: nothing in
+  it depends on, or speaks of, that being a person or a program.
 - Claims never touch an alert. They read the store's synced frames and have
   a journal, a thread and limits of their own; nothing that decides, stores
-  or publishes an alert reads a claim or waits for one, and no error or
+  or publishes an alert reads a claim or waits for one, a claims
+  request holds nothing a post waits for once it is known as one, and no error or
   panic of theirs stops kvakk. At most one claim holds a kvakk, decided and synced
   by that one thread.
 - The messages a stored frame makes (ids, order, which alerts each holds)

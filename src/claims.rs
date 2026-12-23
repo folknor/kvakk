@@ -1,5 +1,7 @@
-//! Claims (`reference/protocol.md`, "Claims"): which agent is on which
+//! Claims (`reference/protocol.md`, "Claims"): who is on which
 //! kvakk, an alert message as the phone gets it, and what became of it.
+//! What kvakk knows of who that is, is the pinned machine and a claim id;
+//! person or program is nothing to it.
 //!
 //! The dependency runs one way. Claims read the store's synced frames and
 //! are decided from them; nothing on the alert path reads a claim, waits
@@ -15,17 +17,21 @@
 //! answered and before the next is looked at, is what makes exactly one of
 //! two competing claims win. That thread's state is [`board::Board`], a
 //! pure fold of the claims journal ([`entry`]) and of which publications
-//! the store's frames make ([`crate::publish::claimable`]).
+//! the store's frames make ([`crate::publish::claimable`]). What is asked
+//! and answered over the tailnet is [`http`].
 
 mod board;
 mod entry;
 mod host;
+pub(crate) mod http;
 mod service;
 
 use std::fmt;
 
 use crate::record::stored_codes;
 
+#[cfg(test)]
+pub(crate) use service::Command;
 pub(crate) use service::{Handle, Setup, spawn};
 
 /// The most kvakks one claim names.
@@ -35,7 +41,7 @@ const PER_CLAIM: usize = 100;
 /// nothing of but holds, and a tag of the exact stored frame and place in
 /// it that the publication came from. The id alone would not do: it is made
 /// of a sequence number, a subject and a chunk, so a store restored from a
-/// backup gives another alert the same one, and an agent's verdict on the
+/// backup gives another alert the same one, and a verdict on the
 /// first would then close the second.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Kvakk {
@@ -49,10 +55,6 @@ const TAG: usize = 8;
 impl Kvakk {
     /// `id-tag`, the tag in lowercase hexadecimal; any other spelling is
     /// none.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the tailnet endpoints, not built yet")
-    )]
     pub(crate) fn parse(s: &str) -> Option<Self> {
         let (id, tag) = s.split_once('-')?;
         if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -84,7 +86,7 @@ impl fmt::Debug for Kvakk {
     }
 }
 
-/// A claim's id, 16 random bytes its agent draws: with the agent's node,
+/// A claim's id, 16 random bytes the claimer draws: with the machine's node,
 /// what renewing, releasing and resolving take. Never shown by `Debug`,
 /// logged, or told to anyone but who sent it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -92,10 +94,6 @@ pub(crate) struct ClaimId([u8; 16]);
 
 impl ClaimId {
     /// 32 lowercase hexadecimal digits; any other spelling is none.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the tailnet endpoints, not built yet")
-    )]
     pub(crate) fn parse(s: &str) -> Option<Self> {
         hex(s).map(Self)
     }
@@ -142,8 +140,8 @@ impl Kvakks {
     }
 }
 
-/// The agent process's own name for itself, in the envelope `id`'s grammar:
-/// shown to other agents, so it can hold no prose.
+/// What a claimer calls itself, in the envelope `id`'s grammar: shown to
+/// everyone who may claim, so it can hold no prose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Label(String);
 
@@ -157,7 +155,7 @@ impl Label {
     }
 }
 
-/// What an agent says of a kvakk it resolves, by the note's own rule for a
+/// What is said of a kvakk as it is resolved, by the note's own rule for a
 /// message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Message(String);
@@ -175,7 +173,8 @@ enum Verdict: u8, inventory VERDICTS, cfg(all()) {
     Harmless = 1,
     /// Something was wrong and has been dealt with.
     Fixed = 2,
-    /// Left to the owner, who has been told.
+    /// Passed on to someone who has been told of it already: resolving tells
+    /// nobody.
     Escalated = 3,
 }
 }
@@ -189,16 +188,12 @@ impl Verdict {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the tailnet endpoints, not built yet")
-    )]
     pub(crate) fn parse(s: &str) -> Option<Self> {
         VERDICTS.iter().copied().find(|v| v.wire() == s)
     }
 }
 
-/// Who asks: a pinned agent that may use the claims. Its node is its
+/// Who asks: a pinned machine that may use the claims. Its node is its
 /// authority, its name what is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Actor {
@@ -207,7 +202,7 @@ pub(crate) struct Actor {
 }
 
 impl Actor {
-    /// The agent `name` on the node `node`, each spelled as the config
+    /// The machine `name` on the node `node`, each spelled as the config
     /// takes it; none otherwise, so that whoever is stored reads back.
     pub(crate) fn new(node: &str, name: &str) -> Option<Self> {
         let ok = crate::tailnet::is_stable_id(node) && crate::contract::is_host_name(name);
@@ -218,19 +213,15 @@ impl Actor {
     }
 }
 
-/// What an agent asks to change.
+/// What is asked to change.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "made by the tailnet endpoints, not built yet")
-)]
 pub(crate) enum Request {
     Claim {
         claim: ClaimId,
         by: Option<Label>,
         kvakks: Kvakks,
     },
-    /// `renewals` is the count the agent last saw, so a copy of a renewal
+    /// `renewals` is the count last answered, so a copy of a renewal
     /// already made extends nothing.
     Renew { claim: ClaimId, renewals: u32 },
     /// Everything the claim holds without `kvakks`.
@@ -259,7 +250,7 @@ pub(crate) enum Answer {
     Over,
     /// The claim's [`board::LIFE`] is past: it can only release.
     Ended,
-    /// No claim of this agent has this id.
+    /// No claim of this machine has this id.
     NoClaim,
     /// The claim's id was used before for another request.
     Conflict,
@@ -267,7 +258,7 @@ pub(crate) enum Answer {
     Ahead,
     /// Nothing was done, because of each of these kvakks.
     Refused(Vec<(Kvakk, Why)>),
-    /// The agent has spent what it may claim for now.
+    /// The machine has spent what it may claim for now.
     Busy(Limit),
     /// Not known to be stored: the claims cannot be served now.
     Unavailable,
@@ -293,7 +284,7 @@ pub(crate) enum Why {
     /// Nobody holds it, so this claim cannot act on it.
     Free,
     Resolved {
-        agent: String,
+        machine: String,
         verdict: Verdict,
         /// When, by kvakk's clock.
         at: crate::time::Ticks,
@@ -303,7 +294,7 @@ pub(crate) enum Why {
 /// Who holds a kvakk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Holder {
-    pub(crate) agent: String,
+    pub(crate) machine: String,
     pub(crate) by: Option<Label>,
     /// When it was claimed, by kvakk's clock.
     pub(crate) at: crate::time::Ticks,

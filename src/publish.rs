@@ -277,7 +277,7 @@ pub(crate) enum Presentation {
         priority: u8,
     },
     Digest,
-    /// An agent's note, at the priority it asked for.
+    /// A machine's note, at the priority it asked for.
     Note {
         priority: u8,
     },
@@ -330,11 +330,21 @@ pub(crate) struct Origin {
     chunk: usize,
 }
 
+impl Origin {
+    /// The subject for a log line: a machine's is stored under an older word.
+    fn shown(&self) -> std::borrow::Cow<'_, str> {
+        self.subject.strip_prefix("agent ").map_or_else(
+            || (&*self.subject).into(),
+            |k| format!("machine {k}").into(),
+        )
+    }
+}
+
 impl Publication<String> {
-    /// The ntfy JSON line, newline included.
-    pub(crate) fn line(&self) -> String {
+    /// The message as ntfy's JSON has it.
+    pub(crate) fn value(&self) -> serde_json::Value {
         let (priority, tag) = self.presentation.ntfy();
-        let mut s = json!({
+        json!({
             "id": self.id,
             "time": self.time,
             "event": EventKind::Message.name(),
@@ -344,7 +354,11 @@ impl Publication<String> {
             "priority": priority,
             "tags": [tag],
         })
-        .to_string();
+    }
+
+    /// The ntfy JSON line, newline included.
+    pub(crate) fn line(&self) -> String {
+        let mut s = self.value().to_string();
         s.push('\n');
         s
     }
@@ -516,7 +530,7 @@ fn note_draft(frame: &Frame, n: &crate::record::Note) -> Draft {
             },
             origin: Origin {
                 seq: frame.seq,
-                subject: format!("note {}", n.agent),
+                subject: format!("note {}", n.machine),
                 chunk: 0,
             },
         },
@@ -638,7 +652,8 @@ fn layout<'a>(alerts: impl Iterator<Item = (&'a Principal, bool, Option<u32>)>) 
             Principal::Ntfy => "ntfy".to_owned(),
             Principal::Node(id) => format!("node {id}"),
             Principal::Address(ip) => format!("peer {ip}"),
-            Principal::Agent(key) => format!("agent {key}"),
+            // The word is of an older kvakk, and stays: ids are made of it.
+            Principal::Machine(key) => format!("agent {key}"),
         };
         // A logon is a message of its own (the owner's ruling: every logon
         // notifies), under a subject no group or digest can take, so its id
@@ -674,7 +689,7 @@ fn layout<'a>(alerts: impl Iterator<Item = (&'a Principal, bool, Option<u32>)>) 
     out
 }
 
-/// The publications of `frame` an agent may claim ([`crate::claims`]), each
+/// The publications of `frame` a machine may claim ([`crate::claims`]), each
 /// with its position among all of the frame's ([`drafts`]) and its id: every
 /// alert message but one that is good news alone. Never a digest or a note.
 /// Words nothing, so it costs what the stored decisions cost to read.
@@ -1282,10 +1297,10 @@ async fn log_from(outbox: Arc<Outbox>, mut changes: watch::Receiver<u64>, mut po
                 "id {id} collided: seq {} part {} subject {:?}, then seq {} part {} subject {:?}",
                 earlier.seq,
                 earlier.chunk,
-                earlier.subject,
+                earlier.shown(),
                 later.seq,
                 later.chunk,
-                later.subject
+                later.shown()
             );
         }
         if skipped_collisions != 0 {

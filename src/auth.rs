@@ -100,7 +100,7 @@ fn equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// for the digest, logged at most once a minute while serving, with any
 /// pending batch logged at shutdown. Each line describes one batch: how
 /// many, from which addresses, with what `Authorization`, the latest
-/// request and the latest on a sender or agent path, so a scanner's
+/// request and the latest on a sender or machine path, so a scanner's
 /// probing cannot hide a misconfigured sender. The digest's total counts
 /// them all and starts at zero with each process.
 ///
@@ -140,7 +140,9 @@ impl Unauthorized {
     pub(crate) fn note(&self, method: &Method, path: &str, headers: &HeaderMap) {
         self.total.fetch_add(1, Ordering::Relaxed);
         let sample = Sample::of(method, path, headers);
-        let sender_path = route(&Method::POST, path).is_some() || is_note(&Method::POST, path);
+        let sender_path = route(&Method::POST, path).is_some()
+            || is_note(&Method::POST, path)
+            || crate::claims::http::named(path).is_some();
         let due = {
             let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             p.batch.add(sample, sender_path);
@@ -345,7 +347,7 @@ impl Batch {
             out.push_str(&format!("; latest: {s}"));
         }
         if let Some(s) = &self.latest_sender_path {
-            out.push_str(&format!("; latest on a sender or agent path: {s}"));
+            out.push_str(&format!("; latest on a sender or machine path: {s}"));
         }
         out
     }
@@ -480,8 +482,24 @@ mod tests {
              by address: 198.51.100.2 1, 192.0.2.1 2, 192.0.2.2 1, 192.0.2.3 1, other 2, unknown 1; \
              Authorization: none 6, Bearer 1, other 1; \
              latest: \"GET\" \"/\" from unknown, Authorization none; \
-             latest on a sender or agent path: \"POST\" \"/v1/events\" from 198.51.100.2, Authorization Bearer"
+             latest on a sender or machine path: \"POST\" \"/v1/events\" from 198.51.100.2, Authorization Bearer"
         );
+    }
+
+    /// A pinned machine that uses the public address by mistake is not lost
+    /// in the noise, on any of its paths and with any method.
+    #[test]
+    fn a_machines_path_is_kept_beside_the_noise() {
+        for name in ["note", "open", "claim", "renew", "release", "resolve"] {
+            let u = Unauthorized::default();
+            let path = format!("/v1/{name}");
+            for path in ["/", &path, "/"] {
+                u.note(&Method::GET, path, &HeaderMap::new());
+            }
+            let line = u.pending.lock().expect("lock").batch.line();
+            let kept = format!("latest on a sender or machine path: \"GET\" \"{path}\"");
+            assert!(line.contains(&kept), "{line}");
+        }
     }
 
     #[test]

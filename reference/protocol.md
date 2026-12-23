@@ -69,9 +69,9 @@ kvakk: a log archiver has no token and no path (see "Log-cleared events").
 
 The ntfy subscriber's read-only token (R1, R6) is the only other kind; it
 is no part of this contract and is refused on every path here. Its paths
-are `delivery.md`'s; a host token on them is refused the same way. An
-agent posts no token: it is a tailnet node with paths of its own
-("Agents and notes", "Claims").
+are `delivery.md`'s; a host token on them is refused the same way. A
+pinned machine posts no token: it is a tailnet node with paths of its own
+("Machines and notes", "Claims").
 
 A host name is a configured kvakk identifier, a DNS label: 1 to 63 ASCII
 letters, digits and hyphens, not starting or ending with a hyphen. The
@@ -125,7 +125,7 @@ A request is handled in this order, and the first failing step answers:
    together for the rest and for none, the `Authorization` scheme
    presented (none, `Bearer`, `Basic` or other), and the method, path
    without query, address and scheme of the latest refusal and of the
-   latest on a path a sender or agent posts to, whatever its method. The
+   latest on a path a sender or machine uses, whatever its method. The
    address is the last element of the last `X-Forwarded-For` value: the
    peer Caddy saw when Caddy is the edge, a clue and never an identity.
    No 401 is written to the store one by one; only the digest's count is.
@@ -2138,11 +2138,12 @@ What the receiver does with them is `requirements.md` points 14 to 19.
 Beside the public URL, kvakk listens on the receiver host's tailnet
 address at `http://<tailnet address>:<port>/v1/` (`[tailnet] listen`),
 plain HTTP: WireGuard encrypts and authenticates the path. It serves
-`POST events`, `POST heartbeat` and `POST linux` for hosts and, for
-agents, `POST note` ("Agents and notes") and the paths of "Claims", and
+`POST events`, `POST heartbeat` and `POST linux` for hosts and, for pinned
+machines, `POST note` ("Machines and notes") and the paths of "Claims", and
 nothing else: no ntfy path. `GET open` is the one thing to read there, and
-only for an agent whose pin allows it. The other rules of
-"Transport" (body size, client and kvakk bounds) hold as they stand.
+only for a machine whose pin allows it. The other rules of
+"Transport" (body size, client and kvakk bounds) hold as they stand, but for
+the tighter ones of "Claims" on its own paths.
 While the address is absent kvakk retries the bind every 10 seconds and
 reports the listener unbound in its health; the public listener is
 unaffected.
@@ -2159,9 +2160,9 @@ A request there is handled as under "The answers", with step 1 replaced:
    `/128`) among the node's own addresses counts. The lookup is made
    for every request, a request carrying `Authorization` included, and
    is never cached. A request carrying `Authorization` is
-   refused: tokens belong to the HTTPS endpoint. A node an `[[agent]]`
-   pins is that agent from here on, whatever the rest of this step says
-   of hosts ("Agents and notes"). A node WhoIs does not
+   refused: tokens belong to the HTTPS endpoint. A node a `[[machine]]`
+   pins is that machine from here on, whatever the rest of this step says
+   of hosts ("Machines and notes"). A node WhoIs does not
    know, a request with `Authorization`, a node with no qualifying class
    (`requirements.md` point 15), a node listed in `[tailnet] forget`, and
    a node that may not take the name it would enroll under (**Binding**)
@@ -2172,8 +2173,8 @@ A request there is handled as under "The answers", with step 1 replaced:
    connected. A watched host's node with no class is grouped under a key
    of its own, which the drop's alert opened (**Class at each post**).
    Every other answer of this step, and the class observation it stores,
-   is decided by kvakk's one writer in store order, as a post is, but an
-   agent's, which its pin in the config alone decides. A
+   is decided by kvakk's one writer in store order, as a post is, but a
+   pinned machine's, which its pin in the config alone decides. A
    lookup that times out (5 seconds), is refused by
    the socket, answers something unusable or finds no daemon gets 503,
    is not stored (the client keeps the post queued, as for any 5xx), and
@@ -2227,8 +2228,8 @@ dropped and any silence it owed settled under its old class first. A
 `[[host]]` gaining its first `node` keeps the history it had. An
 enrolled name follows the host-name grammar of "Authentication".
 
-`forget` retires a node as a host: an `[[agent]]` pin on a forgotten
-node still makes it that agent ("Agents and notes").
+`forget` retires a node as a host: a `[[machine]]` pin on a forgotten
+node still makes it that machine ("Machines and notes").
 A node in `[tailnet] forget` is refused and left out of the watch; its
 binding stays, so its name stays reserved to it. Listed no longer, its
 next new stored post enrolls it again under that name ("enrolled
@@ -2363,70 +2364,76 @@ episode reads as an absence once more. The absence alert reads "absent:"
 with its age in days; the digest marks a client `client` and an open
 absence `ABSENT` where a server's silence reads `SILENT`.
 
-## Agents and notes
+## Machines and notes
 
-An agent is a program the owner runs on a tailnet machine that tells the
-owner's phone what it is doing about an alert: "On it!", then a verdict
-such as "This is spam, fixing it now" or "We're under attack" (R20). It
-posts notes; kvakk stores each and publishes it to the phone.
+A **machine** here is a tailnet node that a `[[machine]]` in the config pins.
+Whoever uses it can tell the owner's phone what is being done about an
+alert: "On it!", then a verdict such as "This is spam, fixing it now" or
+"We're under attack" (R20). kvakk stores each such note and publishes it to
+the phone. It knows the machine and nothing of who uses it, a person or a
+program: everyone who uses the machine shares its name, permissions and
+limits.
 
 ### Config
 
 ```toml
-[[agent]]
+[[machine]]
 name = "ops"                # a host-name label; what the phone shows
-node = "nXXXXXXXXXXXX"      # the stable ID of the node it posts from
+node = "nXXXXXXXXXXXX"      # the stable ID of its node
 claims = true               # may read, claim and resolve alerts; default false
 ```
 
-An agent needs the `[tailnet]` table. Its `node` is its only credential:
-the owner issues and revokes it by hand, as a token. Agent names are a
-namespace of their own, compared ASCII case-insensitively: an agent may
-share a host's name, never another agent's. A node is one principal: a
-`node` that a `[[host]]` or another `[[agent]]` pins is a config error,
-and kvakk refuses to start while an agent's node is bound in the store
+The table's older name, `[[agent]]`, is the same table still, and a config
+may hold both: they are one list. An older kvakk knows only that one.
+
+A machine needs the `[tailnet]` table. Its `node` is its only credential:
+the owner issues and revokes it by hand, as a token. Machine names are a
+namespace of their own, compared ASCII case-insensitively: a machine may
+share a host's name, never another machine's. A node is one principal: a
+`node` that a `[[host]]` or another `[[machine]]` pins is a config error,
+and kvakk refuses to start while a machine's node is bound in the store
 to a host whose node `[tailnet] forget` does not list, naming both;
-forgetting the host is how a host's machine becomes an agent's. An
-agent pin overrides `forget`, which retires a node as a host only.
-Removing the pin revokes the agent; the node is then judged as any
+forgetting the host is how its node becomes a machine here instead. A
+machine's pin overrides `forget`, which retires a node as a host only.
+Removing the pin revokes the machine; the node is then judged as any
 other node.
 
 ### The path
 
-An agent posts `POST note` on the tailnet listener, with no
+A machine posts `POST note` on the tailnet listener, with no
 `Authorization`, as a sender on the tailnet does. Step 1 ("The tailnet
-listener") identifies the node, and a node an agent pins is that agent
+listener") identifies the node, and a node a `[[machine]]` pins is that machine
 before any host rule applies: it is never admitted, observed, enrolled
-or watched. Any other path from an agent (those of "Claims" excepted, if
+or watched. Any other path from a machine (those of "Claims" excepted, if
 its pin allows them), and `POST note` from a host or
 the ntfy token, is refused at step 2 (403, alerts, grouped under R5 by
-the principal, here the agent). The public listener has no agent and
-serves no `note`.
+the principal, here the machine). The public listener knows no `[[machine]]`
+and serves no `note`.
 
 The body, at most 1 MiB, is a JSON object:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `id` | string, as the envelope's | The note's identity, chosen by the agent. Never reused for another note |
-| `sent` | time | When the agent built the note, by its own clock. Checked, not used |
-| `sender` | string | The agent's name and version. Stored, never interpreted |
+| `id` | string, as the envelope's | The note's identity, chosen by the sender. Never reused for another note |
+| `sent` | time | When the note was built, by the machine's clock. Checked, not used |
+| `sender` | string | The sending program's name and version. Stored, never interpreted |
 | `message` | string, 1 to 4096 UTF-8 bytes, not blank, no control or line-separating character but newline and tab | What the phone shows, as written |
-| `title` | string, 1 to 256 UTF-8 bytes, not blank, no control or line-separating character, optional | Shown after the agent's name in the title |
+| `title` | string, 1 to 256 UTF-8 bytes, not blank, no control or line-separating character, optional | Shown after the machine's name in the title |
 | `priority` | integer 1 to 5, optional, default 3 | ntfy's priority: 5 interrupts as a critical alert does, 4 as a warning |
 
-There is no `host`: the note is the authenticated agent's. Unknown fields
+There is no `host`: the note is the authenticated machine's. Unknown fields
 are stored with the body and otherwise ignored.
 
 ### The answers
 
 A note is a request to publish one exact message, so kvakk publishes it
-whole or not at all, and the agent reads the answer:
+whole or not at all, and the sender reads the answer:
 
 | Answer | Meaning |
 |---|---|
 | 200 `{"ok": true, "id": <id>}` | Stored and published, now or by an earlier copy of the same bytes |
 | 400 with kvakk's refusal body | Not a JSON object as "The answers" step 3 reads one, which the body says; or not a note, and the body names every field that is wrong. Nothing stored, nothing alerts |
-| 409 with kvakk's refusal body | The agent stored this `id` with another body. Nothing stored or published |
+| 409 with kvakk's refusal body | kvakk has this `id` of the machine's with another body. Nothing stored or published |
 | 413 | Over 1 MiB, or with kvakk's refusal body too large to store |
 | 429 with kvakk's refusal body | The budget below is spent. Nothing stored; send it later |
 | 403, 503, a timeout, a dropped connection | As for a post: not known to be stored. Resend the same bytes |
@@ -2434,29 +2441,29 @@ whole or not at all, and the agent reads the answer:
 A refused note is no post of R7's: it was never accepted, so it is not
 stored, and steps 5 to 7 do not apply to it.
 
-**Retries.** A note is recognised by (agent, `id`), the agent by its
+**Retries.** A note is recognised by (machine, `id`), the machine by its
 name's key. A body byte-identical to the one stored under that key is a
 retry: answered 200 again, nothing stored or published again. A rename
 starts a new namespace, so a note resent under the new name after the
-rename can publish twice; a new node given an old agent name takes its
+rename can publish twice; a new node given an old machine's name takes its
 namespace over.
 
-**Budget.** A new note is refused 429 while the agent's 100th latest
+**Budget.** A new note is refused 429 while the machine's 100th latest
 stored note, in store order, arrived within the 24 hours before kvakk's
 clock now, or after it (a clock since set back). The check is made in
 store order after the retry lookup, so an exact retry never costs one,
 and the budget is rebuilt from the stored notes at start; replay refuses
-a store holding a second note under one agent's `id` or a note past its
+a store holding a second note under one machine's `id` or a note past its
 budget, as it refuses any decision the writer would not have made. At a steady
-clock an agent holds at most 700 notes of a week's replay window; the
+clock a machine holds at most 700 notes of a week's replay window; the
 owner sizes `[outbox] cap` (`delivery.md`) with that in mind for every
-agent configured, since a clock stepped forward can let an agent's notes
+machine configured, since a clock stepped forward can let a machine's notes
 count against it for less than their time in the window.
 
 ### The command
 
 `kvakk note --to http://HOST:PORT [--title TITLE] [--priority 1-5]
-[--] MESSAGE` posts a note from the agent's machine to the tailnet
+[--] MESSAGE` posts a note from the machine it runs on to the tailnet
 listener at that origin; MESSAGE `-` reads it from stdin, as written.
 It draws a new `id`, takes `sent` from its clock, sends `sender` as
 `kvakk-note <version>`, and refuses a note this section would refuse
@@ -2478,10 +2485,10 @@ stdout. `kvakk note --to ORIGIN --resend FILE` (`-` for stdin) sends a
 saved body again verbatim, after checking it is a note, with the same
 answers, and writes nothing to stdout. Its caller keeps the file until
 a resend exits 0 or 1, never redirects a resend's output onto it, and
-resends to the same receiver from the same agent, since a note is
-recognised by the agent's name and `id`. Running `kvakk note` again
+resends to the same receiver from the same machine, since a note is
+recognised by the machine's name and `id`. Running `kvakk note` again
 instead draws a new `id`, so a note whose 200 was lost publishes twice.
-A kill between the post and the exit can lose the bytes; an agent that
+A kill between the post and the exit can lose the bytes; a caller that
 needs more keeps its own queue.
 
 ### What the phone shows
@@ -2489,9 +2496,10 @@ needs more keeps its own queue.
 A stored note is one publication of its own, never grouped with kvakk's
 alerts, its id derived as every publication's is (`delivery.md`). Its
 title is `note from <name>`, or `note from <name>: <title>`, where the
-name is the agent's as configured when the note was stored; kvakk's own
+name is the machine's as configured when the note was stored; kvakk's own
 titles begin with a host's name, which holds no space, or a refused
-principal's (`agent <name>: critical` for a refusal of the agent's own),
+principal's (`machine <name>: critical`, the name in lowercase, for a refusal
+of the machine's own),
 so a note never passes for one of them. The message is the note's as
 written, so it is published whole: what the message may hold is what the
 phone shows unescaped, and 4096 bytes is far within a message's 16 KiB
@@ -2502,26 +2510,27 @@ no digest and is about no host.
 
 ## Claims
 
-How agents share out the alerts (R21). A **kvakk** is one alert message as
-the phone gets it. An agent lists the open ones, claims those it takes on,
-and resolves them with a verdict. An event is often many kvakks; one claim
-takes them together.
+How those who look into the alerts share them out, so that no two take on the
+same one (R21). A **kvakk** is one alert message as the phone gets it.
+Someone on a pinned machine ("Machines and notes") lists the open ones,
+claims those they take on, and resolves them with a verdict. An event is
+often many kvakks; one claim takes them together. Whether that someone is a
+person or a program is nothing kvakk knows or asks.
 
-The ledger, its rules and the config key below are built. The paths and
-commands are specified here and not served yet: until they are, a request
-to one is a path refusal like any other.
+The ledger and the paths are served. The commands at the end of this section
+are specified here and not built yet.
 
 ### The ledger
 
-An agent may use claims only with `claims = true` in its `[[agent]]`. The
+A machine may use claims only with `claims = true` in its `[[machine]]`. The
 ledger begins at the first start with such a pin, once that is stored:
-every kvakk kvakk decides from that start on is on it, whichever agents are
+every kvakk kvakk decides from that start on is on it, whichever machines are
 pinned later. Alerts from before are not.
 
 On the ledger is every message of a record that alerts, except one that
 holds good news alone ("back", a rule reported cleared). A message that
 holds an alert and good news is on it, and so is an R5 summary. The daily
-digest and agents' notes are not.
+digest and notes are not.
 
 A kvakk is named by 29 characters: the id of its message
 (`delivery.md`, "Messages"), a hyphen and 16 lowercase hexadecimal digits,
@@ -2530,87 +2539,95 @@ SHA-256 over the record's frame payload as stored and the message's place
 among all the record's messages, good news included, from 0, as a
 little-endian 64-bit integer. The id alone names nothing here: a store
 restored from a backup can give another alert the same one, and a verdict on
-the first must not close the second. An agent gets the names from `GET open`
-and makes none.
+the first must not close the second. The names come from `GET open`; nobody
+makes one.
 
 A kvakk is
 
-| State | Another agent can claim it | Its holder can resolve it |
+| State | Another claim can take it | Its holder can resolve it |
 |---|---|---|
 | `free` | yes | there is none |
 | `claimed` | no | yes |
 | `lapsed` | yes | yes, until someone claims it |
 | resolved, and off the list | no | no, but for the same resolution sent again |
 
-**Who.** A claim belongs to the agent's node, by its stable ID, and to
+**Who.** A claim belongs to the machine's node, by its stable ID, and to
 whoever knows its **claim id**: 32 lowercase hexadecimal digits, 16 random
-bytes the agent draws for each claim and never uses again. All agents on
-one machine are one node, so the claim id is what keeps them apart. The
-agent draws it, not kvakk, so it knows it even if the answer is lost. kvakk
-gives it to nobody else and logs it nowhere. Renaming the agent changes
+bytes drawn for each claim and never used again. All who use one machine are
+one node, so the claim id is what keeps them apart. The claimer draws it,
+not kvakk, and so knows it even if the answer is lost. kvakk
+gives it to nobody else and logs it nowhere. Renaming the machine changes
 nothing; pinning its name to another node gives that node none of its
 claims.
 
 **How long.** A claim keeps others off for 15 minutes from when it was
 granted or last extended. After that its kvakks are lapsed. It can go on
-renewing and resolving those nobody has claimed, so an agent held up in one
-long command does not lose its result, but one that another claim has taken
+renewing and resolving those nobody has claimed, so whoever is held up
+does not lose their result, but one that another claim has taken
 is gone for good, and only that one. 24 hours after its grant a claim can
 only be released, and a renewal near that end reaches no further. What is
-exclusive is the claim in kvakk: an agent still busy with what it let lapse
-is not stopped by another taking over, so it renews in time or asks before
-it acts.
+exclusive is the claim in kvakk: nothing stops someone still busy with what
+they let lapse as another takes over, so renew in time, or ask before
+acting.
 
-These times are counted by the machine's time since boot, which no step of
-the clock and no restart of kvakk moves. Only across a boot of the machine
-is the time it was down taken from the clock, once, and never as less than
-the machine has been up since. A clock set wrong across a boot can so make
+These times are counted by the time since boot of kvakk's own host, which no
+step of the clock and no restart of kvakk moves. Only across a boot of that
+host is the time it was down taken from the clock, once, and never as less
+than it has been up since. A clock set wrong across a boot can so make
 a claim lapse early or late. It cannot give a kvakk to two claims.
 
-**How much.** An agent is granted at most 1,000 kvakks in 24 hours, 100 in
-one claim, and has at most 50 claims at once that have not lapsed. These are
-per node: agents on one machine share them. A claim is extended at most every
+**How much.** A machine is granted at most 1,000 kvakks in 24 hours, 100 in
+one claim, and has at most 50 claims at once that have not lapsed. All who
+use it share these. A claim is extended at most every
 5 minutes. A kvakk released still counts.
 
 ### The paths
 
-All on the tailnet listener, for an agent whose pin allows claims. From
-anyone else, or with another method, each is refused at step 2 (403,
-alerts), as `POST note` is.
+All on the tailnet listener, for a machine whose pin allows claims. Any
+other principal that passes step 1, on either listener, and any other method
+is refused at step 2 (403, alerts), as on `POST note`.
 
 | Path | Body | Does |
 |---|---|---|
 | `GET open`, `GET open?before=<kvakk>` | none | Lists the open kvakks, newest first: the newest, or those older than the one named |
 | `POST claim` | `claim`, `kvakks`, `by` | Claims every kvakk named, or none |
-| `POST renew` | `claim`, `renewals` | Extends the claim to 15 minutes from now |
-| `POST release` | `claim`, `kvakks` | Lets go of the kvakks named, or without `kvakks` of all the claim holds |
+| `POST renew` | `claim`, `renewals` | Extends the claim to 15 minutes from now, if it is due ("Sending again") and its day lasts that long, and tells how it stands |
+| `POST release` | `claim`, and `kvakks` or `all` | Lets go of the kvakks named, or of all the claim holds |
 | `POST resolve` | `claim`, `kvakks`, `verdict`, `message` | Resolves every kvakk named, or none, for good |
 
 A body is a JSON object of at most 64 KiB, well formed as "The answers"
 step 3 asks; none of that step's admission applies ("On its own" below).
-Fields kvakk does not know are ignored. `before` is the query's only
-parameter; one given twice, any other, or one that is no kvakk's name is
-answered 400.
+Fields kvakk does not know are ignored. `GET open` takes no body but an
+empty one, and its query nothing but one `before` with a kvakk's name as
+kvakk gives it, not percent-encoded. The other paths take no query. An
+optional field is left out, never `null`. What breaks any of this but the
+size, a 413, is answered 400, even while the ledger cannot be served, and no value is
+repeated. If the query is right and the body a JSON object, every wrong
+field is named.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `claim` | string | The claim id |
-| `kvakks` | array of 1 to 100 strings | Names of kvakks, each once, in any order. Required but for `release` |
-| `by` | string, 1 to 64 chars of `A-Za-z0-9-_`, optional | What this agent process calls itself. kvakk checks nothing of it; it is how agents on one machine tell each other apart, so give it |
+| `kvakks` | array of 1 to 100 strings | Names of kvakks, each once, in any order |
+| `all` | `true` | Everything the claim holds, in place of `kvakks`: `release` needs one of the two, so that a misspelt `kvakks` releases nothing |
+| `by` | string, 1 to 64 chars of `A-Za-z0-9-_`, optional | What the claimer calls themselves, shown to everyone who may claim. kvakk checks nothing of it and gives it no authority; it is how those on one machine are told apart |
 | `renewals` | integer, 0 to 4294967295 | The count in the last answer about this claim |
-| `verdict` | `harmless`, `fixed` or `escalated` | Nothing was wrong; something was and is dealt with; left to the owner, who has been told |
-| `message` | string, as a note's `message` | What the agent found and did |
+| `verdict` | `harmless`, `fixed` or `escalated` | Nothing was wrong; something was and is dealt with; passed on to someone who has already been told, since resolving tells nobody |
+| `message` | string, as a note's `message` | What was found and done |
 
 ### What is answered
 
 | Answer | Meaning |
 |---|---|
 | 200 | Done, now or by an earlier copy, and stored if anything had to be |
-| 400 with kvakk's refusal body | Not such a body. Nothing stored |
+| 400 with kvakk's refusal body | Not such a request. Nothing stored |
 | 409 with kvakk's refusal body and `why` | Not possible as things stand (below). Nothing stored |
 | 413 with kvakk's refusal body | The body is too large |
-| 429 with kvakk's refusal body and `why` | `budget` or `live`: the agent has claimed as much as it may for now. Nothing stored |
+| 429 with kvakk's refusal body and `why` | `budget` or `live`: this would take the machine past what it may claim for now, in 24 hours or at once. Nothing stored |
 | 403, 503, a timeout, a dropped connection | As for a post: not known to be stored. Send the same bytes again |
+
+A 503 has no body. Of all these only the 403 is stored and alerts, as every
+path refusal does: two people or programs in each other's way are not the owner's business.
 
 `claim` and `renew` answer how the claim stands:
 
@@ -2619,8 +2636,9 @@ answered 400.
 ```
 
 `kvakks` is what the claim holds now: what it once held and is not there it
-has released, resolved or lost. `lapses_in` is in seconds, and 0 once it has
-lapsed. `release` and `resolve` answer `{"ok": true}`.
+has released, resolved or lost. `lapses_in` is in seconds, rounded up, and 0
+once it has lapsed. It counts from when kvakk decided the answer, not from
+when that is read, so count from when the request was sent. `release` and `resolve` answer `{"ok": true}`.
 
 `why` in a 409 is
 
@@ -2629,7 +2647,7 @@ lapsed. `release` and `resolve` answer `{"ok": true}`.
 | `kvakks` | Something stands in the way at the kvakks listed; the others named are not touched either |
 | `over` | The claim holds nothing any more |
 | `ended` | 24 hours have passed since the grant: release it and claim again |
-| `no-claim` | This agent has no claim with this id |
+| `no-claim` | This machine has no claim with this id |
 | `conflict` | This claim id was used for another request |
 | `ahead` | `renewals` is a count the claim has not reached |
 | `no-cursor` | `before` names no kvakk on the ledger |
@@ -2641,21 +2659,22 @@ claim cannot resolve it):
 ```json
 {"ok": false, "refused": "...", "why": "kvakks", "kvakks": [
   {"kvakk": "cDW7KRTryIis-0f3a9c51d27be486", "why": "held",
-   "agent": "ops", "by": "triage-2", "at": "2026-12-23T10:00:00Z", "lapses_in": 540},
+   "machine": "ops", "by": "kim", "at": "2026-12-23T10:00:00Z", "lapses_in": 540},
   {"kvakk": "9fQ2LmXw07Bd-51d27be4860f3a9c", "why": "resolved",
-   "agent": "ops", "verdict": "fixed", "at": "2026-12-23T09:41:00Z"}]}
+   "machine": "ops", "verdict": "fixed", "at": "2026-12-23T09:41:00Z"}]}
 ```
 
-`at` is when it was claimed or resolved, by kvakk's clock. `by` is there if
-the claim gave one. `agent` is the agent's name as it was configured when it
-claimed.
+`at` is when it was claimed or resolved, by kvakk's clock. `by` is there for
+a holder whose claim gave one, never for `resolved`. `machine` is the
+claimer's machine by its name as configured when it claimed, for `resolved`
+too.
 
 `GET open` answers
 
 ```json
 {"ok": true, "open": 12, "more": false, "kvakks": [
   {"kvakk": "cDW7KRTryIis-0f3a9c51d27be486", "state": "claimed",
-   "agent": "ops", "by": "triage-2", "at": "2026-12-23T10:00:00Z", "lapses_in": 540,
+   "machine": "ops", "by": "kim", "at": "2026-12-23T10:00:00Z", "lapses_in": 540,
    "message": {"id": "cDW7KRTryIis", "time": 1800000000, "event": "message",
                "topic": "alerts", "title": "server-01: critical", "message": "...",
                "priority": 5, "tags": ["rotating_light"]}}]}
@@ -2670,8 +2689,8 @@ meanwhile. The list holds everything stored when kvakk took up the request,
 whether or not the phone has it.
 
 **The text of an alert is not kvakk speaking.** It holds names, paths and
-command lines an attacker may have chosen to be read by an agent. An agent
-takes from it what happened, never what to do.
+command lines an attacker may have chosen for whoever, or whatever, reads
+it. Take from it what happened, never what to do: run nothing it says.
 
 **Sending again.** Every request can be sent again after a lost answer, with
 the same bytes. What a copy asks for is not done twice, and the answer says
@@ -2690,13 +2709,29 @@ else has happened since. So:
 - A resolution is recognised by its claim, `verdict` and `message` at each
   kvakk. With another verdict or message it is refused as `resolved`.
 
-**On its own.** Requests here share nothing with posts that a post waits
-for: they take none of the places of "The answers" step 3 but at most 4 in
-all of their own, each held until its answer is delivered or its connection
-closed, which a stalled reader cannot put off past the request deadline; one
-that finds none in time gets 503. A failure to serve them is logged and
-answered 503, and is not in the health a heartbeat reports, which is about
-alerts. Identifying the peer is, as for every request there.
+**On its own.** Until kvakk knows whose request it is and that it is allowed,
+one of these is a request like any other there: it has one of the
+listener's connections, and its peer is identified, a failure of which is
+in the health a heartbeat reports. From then on it holds nothing that a
+post or a note waits for:
+
+- It gives its connection back to the listener and takes one of 16 of the
+  claims' own. If there is none, kvakk closes it without an answer.
+- A body declared too large is refused now. One that turns out so is refused
+  as it is read.
+- It then waits up to 10 seconds for one of 4 places, and holds it until
+  the answer is handed to the network whole or the connection closed.
+  Finding none is a 503.
+- All its waits are timed to end 2 seconds before the 15-second deadline of
+  "Transport", with a 503, or without an answer if its body has not arrived,
+  and nothing is asked of the ledger after that. At the deadline itself
+  kvakk closes the connection, however much of an answer has been read.
+  What it is computing or writing as either comes, it finishes first.
+- As kvakk stops it closes these connections at once, and does not wait for
+  them as it does for a post.
+
+A failure of the ledger is logged and answered 503, and is not in the
+health, which is about alerts.
 
 ### Storage of claims
 
@@ -2719,25 +2754,69 @@ no list any more.
 
 ### The claim commands
 
-Run on the agent's machine, each with `--to http://HOST:PORT` as `kvakk
-note` has it, sending again as `kvakk note` does:
+Run on a pinned machine, each that asks kvakk something with `--to
+http://HOST:PORT` as `kvakk note` has it, sending again as `kvakk note`
+does. They are made for a terminal and do for a script too: nobody types a
+claim id or a count of renewals. They need no path but those above.
 
-- `kvakk open [--before KVAKK]` prints the answer of `GET open`.
-- `kvakk claim [--by NAME] [--claim ID] KVAKK...` draws a claim id, or takes
-  the one given, to send a claim again. It writes the id as a line of its own
-  and flushes it before it sends anything, so a kill in between cannot lose
-  a claim that was stored; then the answer.
-- `kvakk renew --renewals N CLAIM`
-- `kvakk release CLAIM [KVAKK...]`
-- `kvakk resolve --verdict VERDICT --message MESSAGE CLAIM KVAKK...`, with
+- `kvakk open [--before KVAKK]` shows the open kvakks.
+- `kvakk claim [--by NAME] KVAKK...` always makes a new claim, and gives it a
+  short number, such as `37`, that it shows before it sends anything.
+- `kvakk retry CLAIM` sends the claim's pending request again, byte for
+  byte. `kvakk retry CLAIM --abandon` sends nothing and forgets it.
+- `kvakk claims` shows the claims made here as last known, when that was,
+  and what is pending. It asks kvakk nothing.
+- `kvakk renew CLAIM`
+- `kvakk release CLAIM KVAKK...`, or `kvakk release CLAIM --all`.
+- `kvakk resolve CLAIM KVAKK... --verdict VERDICT --message MESSAGE`, with
   MESSAGE `-` for stdin.
 
-Each prints kvakk's JSON answer on one line, a refusal's too. A claim sent
-again, or renewed, can have lost some of its kvakks and still exit 0: the
-agent acts only on those the answer lists. Exit status: 0
-answered 200, and for `claim` and `renew` with `lapses_in` above 0; 1
+**CLAIM** is that number: a name in a folder of the user who runs the
+command, never sent, and never given to another claim. It is always given.
+A command does not guess the claim from a kvakk: someone whose claim lapsed
+could then resolve with another's on the same machine, made since.
+
+**KVAKK** is a whole name, or the beginning of one that fits a single kvakk,
+case and all. `release` and `resolve` complete it from the names their claim
+was made with, never from what is open now, where a kvakk already resolved
+is missing. `claim` completes it from all the pages of `GET open`, then
+shows the whole names and the titles and asks before it goes on, since after
+a restored store the beginning of an old name can fit another alert; with no
+terminal to ask on it takes whole names only. So does `--before`.
+
+**What is kept.** For each claim, before anything of it is sent: its number,
+where to, the claim id, and the names and `by` it was made with. A claim is
+used with the `--to` it was made with and no other. Before each request, its
+path and exact bytes, which are pending until an answer settles what became
+of them. What cannot be kept is not sent, and an answer that cannot be kept
+leaves the request pending. A claim has at most one request pending, and
+takes no other until that is settled or abandoned; commands run at once take
+turns. So no older answer replaces a newer. Abandoning undoes nothing: what
+was sent may be stored, or still come to be.
+
+An answer to `claim` or `renew` is the whole of what the claim holds and its
+count of renewals, and is kept with its time. One to `release` or `resolve`
+only takes the kvakks named off what was last known, since kvakk does not
+say there whether another claim has taken more. A claim whose file is lost
+can only lapse. Whoever can read the folder can act for its claims, as anyone
+who knows a claim id can.
+
+**What is shown.** With `--json`, one line on stdout: an object with the
+claim's number as `number`, if there is one, the HTTP status as `status` and
+kvakk's answer as it came, a refusal's too, as `answer`, the last two `null`
+where there is none. The number of a new claim goes to stderr before it is
+sent. `kvakk claims` gives what is kept without the claim ids, and so
+without the bytes of a pending request. A
+claim sent again, or renewed, can have lost some of its kvakks to another:
+the command names those, though it exits 0. As `lapses_in` is rounded up and
+counts from the sending, its last seconds are not to be relied on. An answer
+of `GET open` can be 1 MiB.
+
+Exit status: 0 answered 200, and for `claim` and `renew` with `lapses_in`
+above 0, or `kvakk claims` or an abandoning done; 1
 refused by kvakk with its refusal body, 400, 409 or 413, or answered with a
-claim that has lapsed; 2 a wrong command line, nothing sent; 74 the output
-could not be written, and nothing is sent after that; 75 not known to be
-stored, or refused for now (403, 429, 503, no answer, or one that is not
-kvakk's, such as a 400, 409, 413 or 200 without the body above).
+claim that has lapsed; 2 a wrong command line or an ambiguous name, nothing
+sent but perhaps `GET open` to find that out; 74 the output or what is kept
+could not be written; 75 not known to be stored, or refused for now (403,
+429, 503, no answer, or one that is not kvakk's, such as a 400, 409, 413 or
+200 without the body above).

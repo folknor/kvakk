@@ -21,7 +21,9 @@
 //! connection), and gives them the drain ([`Timing`]) before the process exits anyway.
 //! A connection carrying an ntfy subscription stream never finishes on its
 //! own, so it is dropped at once instead; an upgraded WebSocket has left
-//! hyper and ends itself ([`crate::subscribe`]).
+//! hyper and ends itself ([`crate::subscribe`]). A machine's claims request
+//! leaves the general pool too, and is dropped as shutdown begins and, in
+//! any case, at its request deadline ([`crate::claims::http`]).
 
 use std::{
     convert::Infallible,
@@ -31,7 +33,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -47,12 +49,14 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
 
 use crate::{
     auth::Unauthorized,
+    conn::Conn,
     ingest::{Dropped, Ingest, Listener},
     log, shutdown,
     subscribe::Body,
@@ -206,6 +210,7 @@ async fn serve_with(
     let mut drop_report = tokio::time::interval_at(first_report, LOG_EVERY);
     drop_report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let tailnet_failing = log::Throttle::new(LOG_EVERY);
+    let desk = Arc::clone(&ingest);
     let serving = async {
         let public = accept_and_drain(
             listeners,
@@ -234,12 +239,16 @@ async fn serve_with(
                 unauthorized.flush(false);
                 flush_accepts(&failing, false);
             }
-            _ = drop_report.tick() => drops.flush(),
+            _ = drop_report.tick() => {
+                drops.flush();
+                desk.claims().report();
+            }
         }
     };
     unauthorized.flush(true);
     flush_accepts(&failing, true);
     drops.flush();
+    desk.claims().report();
     Ok(clean)
 }
 
@@ -426,8 +435,8 @@ fn flush_accepts(failing: &[(SocketAddr, log::Throttle); 2], stopping: bool) {
     }
 }
 
-async fn connection(
-    stream: TcpStream,
+async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
     permit: OwnedSemaphorePermit,
     ingest: Arc<Ingest>,
     mut stop: watch::Receiver<bool>,
@@ -435,28 +444,27 @@ async fn connection(
     header_read: Duration,
     listener: Listener,
 ) {
-    let streaming = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&streaming);
+    // Declared before hyper's connection, so dropped after it: what it
+    // holds is free only once the connection's buffers are.
+    let link = Conn::new(Some(permit));
+    let service_link = Arc::clone(&link);
     let service_stop = stop.clone();
     let service_drops = Arc::clone(&drops);
-    let connection_permit = Arc::new(Mutex::new(Some(permit)));
-    let service_permit = Arc::clone(&connection_permit);
     let service = service_fn(move |req: Request<Incoming>| {
         let ingest = Arc::clone(&ingest);
-        let flag = Arc::clone(&flag);
+        let link = Arc::clone(&service_link);
         let stop = service_stop.clone();
         let drops = Arc::clone(&service_drops);
-        let connection_permit = Arc::clone(&service_permit);
         // A live JSON response keeps this connection open for its lifetime.
         // Its body already holds one of subscribe's stream permits, taken
         // before the subscription slot, so the connection gives its general
         // permit back and closes when the stream ends.
         async move {
             let mut response = ingest
-                .handle(req, &flag, listener)
+                .handle(req, &link, listener)
                 .await
                 .inspect_err(|error| drops.on(listener).service(error))?;
-            let is_stream = flag.load(Ordering::Relaxed);
+            let is_stream = link.is_streaming();
             if is_stream {
                 response
                     .headers_mut()
@@ -464,11 +472,11 @@ async fn connection(
                 response = response.map(|body| {
                     StreamingBody {
                         body,
-                        flag: Arc::clone(&flag),
+                        link: Arc::clone(&link),
                     }
                     .boxed()
                 });
-                drop(connection_permit.lock().await.take());
+                link.leave_general();
             }
             if !is_stream {
                 return Ok(response);
@@ -485,21 +493,31 @@ async fn connection(
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
     tokio::pin!(conn);
-    let result = tokio::select! {
-        biased;
-        () = shutdown::stopped(&mut stop) => {
-            // A subscription stream is dropped as shutdown begins,
-            // even one stalled writing; other requests drain.
-            if streaming.load(Ordering::Relaxed) {
-                return;
+    let served = async {
+        tokio::select! {
+            biased;
+            () = shutdown::stopped(&mut stop) => {
+                // A subscription stream or a claims request is dropped as
+                // shutdown begins, even one stalled writing; other requests
+                // drain.
+                if link.ends_at_stop() {
+                    return Ok(());
+                }
+                conn.as_mut().graceful_shutdown();
+                conn.await
             }
-            conn.as_mut().graceful_shutdown();
-            conn.await
+            result = conn.as_mut() => result,
         }
-        result = conn.as_mut() => result,
     };
-    if let Err(error) = result {
-        drops.on(listener).hyper(&error);
+    tokio::select! {
+        // First, or a reader that takes some just as the time is up would
+        // be served past it.
+        biased;
+        // Whatever hyper is still writing goes with the connection.
+        () = link.expired() => drops.on(listener).cut(),
+        result = served => if let Err(error) = result {
+            drops.on(listener).hyper(&error);
+        },
     }
 }
 
@@ -554,6 +572,8 @@ struct Counts {
     incomplete: AtomicU64,
     body_timeout: AtomicU64,
     body_read: AtomicU64,
+    crowded: AtomicU64,
+    cut: AtomicU64,
     other: AtomicU64,
 }
 
@@ -562,9 +582,15 @@ impl Counts {
         let count = match error {
             Dropped::BodyTimeout => &self.body_timeout,
             Dropped::BodyRead(_) => &self.body_read,
+            Dropped::Crowded => &self.crowded,
             Dropped::Shutdown => return,
         };
         count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A claims connection cut at its deadline.
+    fn cut(&self) {
+        self.cut.fetch_add(1, Ordering::Relaxed);
     }
 
     fn hyper(&self, error: &hyper::Error) {
@@ -591,6 +617,8 @@ impl Counts {
         let incomplete = self.incomplete.swap(0, Ordering::Relaxed);
         let body_timeout = self.body_timeout.swap(0, Ordering::Relaxed);
         let body_read = self.body_read.swap(0, Ordering::Relaxed);
+        let crowded = self.crowded.swap(0, Ordering::Relaxed);
+        let cut = self.cut.swap(0, Ordering::Relaxed);
         let other = self.other.swap(0, Ordering::Relaxed);
         if [
             header_timeout,
@@ -598,12 +626,14 @@ impl Counts {
             incomplete,
             body_timeout,
             body_read,
+            crowded,
+            cut,
             other,
-        ] != [0; 6]
+        ] != [0; 8]
         {
             log::warning!(
                 "ingress",
-                "HTTP failures on the {listener} listener since the last report: {header_timeout} header timeouts, {reset} resets, {incomplete} incomplete messages, {body_timeout} body timeouts, {body_read} body read failures, {other} other"
+                "HTTP failures on the {listener} listener since the last report: {header_timeout} header timeouts, {reset} resets, {incomplete} incomplete messages, {body_timeout} body timeouts, {body_read} body read failures, {crowded} claims requests too many, {cut} claims requests cut at the deadline, {other} other"
             );
         }
     }
@@ -627,7 +657,7 @@ fn is_reset(error: &hyper::Error) -> bool {
 /// A later request on this connection then gets the normal shutdown drain.
 struct StreamingBody {
     body: Body,
-    flag: Arc<AtomicBool>,
+    link: Arc<Conn>,
 }
 
 impl HttpBody for StreamingBody {
@@ -644,7 +674,7 @@ impl HttpBody for StreamingBody {
 
 impl Drop for StreamingBody {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Relaxed);
+        self.link.streaming().store(false, Ordering::Relaxed);
     }
 }
 
@@ -893,13 +923,87 @@ mod tests {
         assert!(matches!(clean, Ok(true)), "the stop did not end it cleanly");
     }
 
+    /// An ingest on a config with a tailnet listener, and what a test holds
+    /// the other ends of.
+    struct Parts {
+        ingest: Arc<Ingest>,
+        health: Arc<tailnet::Health>,
+        stop: watch::Sender<bool>,
+        whois: Arc<tokio::net::UnixListener>,
+    }
+
+    /// The receiver config of host `H0`, with `pin` in its table, and
+    /// `machines`, whose tailscaled is in `dir`.
+    fn tailnet_config(dir: &std::path::Path, pin: &str, machines: &str) -> crate::config::Config {
+        use crate::ingest::tests::{ntfy_token, token};
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[tailnet]\nlisten = \"100.64.0.1:8443\"\nsocket = \"{}\"\n\
+                 [[host]]\nname = \"H0\"\n{pin}defender = false\ntoken = \"{}\"\n\
+                 {machines}[ntfy]\ntoken = \"{}\"\n",
+                dir.join("whois.sock").display(),
+                token(0),
+                ntfy_token()
+            ),
+        )
+        .expect("write config");
+        let Ok(crate::config::Mode::Receiver(config)) = crate::config::Mode::load(&path) else {
+            panic!("expected receiver");
+        };
+        config
+    }
+
+    fn parts(
+        config: &crate::config::Config,
+        writer: tokio::sync::mpsc::Sender<Command>,
+        links: &crate::ledger::Links,
+        claims: Option<crate::claims::Handle>,
+    ) -> Parts {
+        let socket = &config.tailnet().expect("tailnet").socket;
+        let whois = Arc::new(tokio::net::UnixListener::bind(socket).expect("bind WhoIs"));
+        let (stop, stopping) = watch::channel(false);
+        let (tailnet, listener) = crate::tailnet_parts(config).expect("tailnet");
+        let ingest = Arc::new(Ingest::new(
+            crate::auth::Auth::new(config),
+            crate::ingest::Shared {
+                unauthorized: Arc::clone(&links.unauthorized),
+                writer,
+                health: Arc::clone(&links.health),
+                outbox: Arc::clone(&links.outbox),
+                stop: stopping,
+                rules: crate::site::SiteRules::default(),
+                tailnet: Some(tailnet),
+                claims,
+            },
+        ));
+        Parts {
+            ingest,
+            health: listener.health,
+            stop,
+            whois,
+        }
+    }
+
+    fn links() -> crate::ledger::Links {
+        crate::ledger::Links {
+            health: Arc::new(crate::ledger::StoreHealth::default()),
+            outbox: Arc::new(crate::publish::Outbox::default()),
+            unauthorized: Arc::new(Unauthorized::default()),
+        }
+    }
+
     struct TailnetFixture {
         ingest: Arc<Ingest>,
         health: Arc<tailnet::Health>,
         stop: watch::Sender<bool>,
-        whois: tokio::net::UnixListener,
+        whois: Arc<tokio::net::UnixListener>,
         writer: tokio::task::JoinHandle<()>,
         store: std::path::PathBuf,
+        /// To the store's writer.
+        tx: tokio::sync::mpsc::Sender<Command>,
+        outbox: Arc<crate::publish::Outbox>,
     }
 
     impl TailnetFixture {
@@ -907,98 +1011,56 @@ mod tests {
             Self::with(name, false).await
         }
 
-        /// With `agent`, node `nTest1` is agent `ops` and host `h0` posts
+        /// With `machine`, node `nTest1` is pinned as machine `ops` and host `h0` posts
         /// only with its token.
-        async fn with(name: &str, agent: bool) -> Self {
-            use crate::{
-                auth::Auth,
-                ingest::{
-                    Shared, Tailnet,
-                    tests::{ntfy_token, token},
-                },
-                journal::Journal,
-                ledger::{Index, Links, StoreHealth, Writer},
-                publish::Outbox,
-            };
-            let dir = crate::journal::tests::dir(name);
-            let socket = dir.join("whois.sock");
-            let whois = tokio::net::UnixListener::bind(&socket).expect("bind WhoIs");
-            let path = dir.join("config.toml");
-            let (pin, agents) = if agent {
-                ("", "[[agent]]\nname = \"Ops\"\nnode = \"nTest1\"\n")
+        async fn with(name: &str, machine: bool) -> Self {
+            if machine {
+                Self::of(name, "", "[[machine]]\nname = \"Ops\"\nnode = \"nTest1\"\n").await
             } else {
-                ("node = \"nTest1\"\n", "")
-            };
-            std::fs::write(
-                &path,
-                format!(
-                    "[tailnet]\nlisten = \"100.64.0.1:8443\"\nsocket = \"{}\"\n\
-                 [[host]]\nname = \"h0\"\n{pin}defender = false\ntoken = \"{}\"\n\
-                 {agents}[ntfy]\ntoken = \"{}\"\n",
-                    socket.display(),
-                    token(0),
-                    ntfy_token()
-                ),
-            )
-            .expect("write config");
-            let Ok(crate::config::Mode::Receiver(config)) = crate::config::Mode::load(&path) else {
-                panic!("expected receiver");
-            };
+                Self::of(name, "node = \"nTest1\"\n", "").await
+            }
+        }
+
+        async fn of(name: &str, pin: &str, machines: &str) -> Self {
+            let dir = crate::journal::tests::dir(name);
+            std::fs::create_dir(dir.join("data")).expect("data directory");
+            Self::open(&dir, pin, machines).await
+        }
+
+        /// With the store in `dir`, and claims if a machine may use them, all
+        /// set up as the receiver does it.
+        async fn open(dir: &std::path::Path, pin: &str, machines: &str) -> Self {
+            use crate::{data, ledger};
+            let config = tailnet_config(dir, pin, machines);
+            let root = data::Root::at(dir).expect("root");
+            let store = root.file(data::DataFile::Store);
             let (tx, rx) = tokio::sync::mpsc::channel(4);
-            let (stop, stopping) = watch::channel(false);
-            let health = Arc::new(tailnet::Health::new());
-            let store = dir.join("store");
-            let links = Links {
-                health: Arc::new(StoreHealth::default()),
-                outbox: Arc::new(Outbox::default()),
-                unauthorized: Arc::new(Unauthorized::default()),
+            let links = links();
+            let outbox = Arc::clone(&links.outbox);
+            let shared = ledger::Links {
+                health: Arc::clone(&links.health),
+                outbox: Arc::clone(&links.outbox),
+                unauthorized: Arc::clone(&links.unauthorized),
             };
-            let ingest = Arc::new(Ingest::new(
-                Auth::new(&config),
-                Shared {
-                    unauthorized: Arc::clone(&links.unauthorized),
-                    writer: tx.clone(),
-                    health: Arc::clone(&links.health),
-                    outbox: Arc::clone(&links.outbox),
-                    stop: stopping,
-                    rules: crate::site::SiteRules::default(),
-                    tailnet: Some(Tailnet {
-                        config: config.tailnet().expect("tailnet").clone(),
-                        pins: config
-                            .hosts()
-                            .iter()
-                            .filter_map(|h| {
-                                h.node().map(|n| {
-                                    (n.to_owned(), (h.key().as_str().to_owned(), h.class()))
-                                })
-                            })
-                            .collect(),
-                        agents: config
-                            .agents()
-                            .iter()
-                            .map(|a| (a.node.clone(), a.clone()))
-                            .collect(),
-                        health: Arc::clone(&health),
-                        failing: log::Throttle::new(LOG_EVERY),
-                    }),
-                },
-            ));
-            let writer = Writer::new(
-                Journal::open(&store, |_| Ok(())).expect("open store"),
-                Index::new(config.timing(), config.storage()),
-                links,
-                crate::host_views(&config),
-                Default::default(),
-            );
+            let hosts = crate::host_views(&config);
+            let judging = (config.timing(), config.storage());
+            let (journal, index, retained) =
+                crate::replay(&root, &hosts, judging, config.retention()).expect("open store");
+            let setup = crate::claims_setup(&root, &config, &journal);
+            let writer = ledger::Writer::new(journal, index, links, hosts, retained);
+            let writer = crate::writer_nodes(writer, &config);
             let writer = tokio::task::spawn_blocking(move || {
                 let mut writer = writer;
                 writer.run(rx);
             });
-            let (done, started) = tokio::sync::oneshot::channel();
-            tx.send(Command::Start { done })
-                .await
-                .expect("start writer");
-            started.await.expect("writer answer").expect("start");
+            crate::start_watch(&tx).await.expect("start");
+            let claims = setup.and_then(crate::start_claims);
+            let Parts {
+                ingest,
+                health,
+                stop,
+                whois,
+            } = parts(&config, tx.clone(), &shared, claims);
             Self {
                 ingest,
                 health,
@@ -1006,6 +1068,8 @@ mod tests {
                 whois,
                 writer,
                 store,
+                tx,
+                outbox,
             }
         }
 
@@ -1032,7 +1096,7 @@ mod tests {
         async fn finish(self, tail: tokio::task::JoinHandle<bool>) -> Vec<crate::record::Frame> {
             self.stop.send_replace(true);
             assert!(tail.await.expect("tailnet task"));
-            drop(self.ingest);
+            drop((self.ingest, self.tx));
             self.writer.await.expect("writer task");
             let mut frames = Vec::new();
             crate::journal::Journal::open(&self.store, |frame| {
@@ -1140,8 +1204,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_agent_publishes_notes_and_may_use_no_other_path() {
-        let fixture = TailnetFixture::with("server-tailnet-agent", true).await;
+    async fn a_machine_publishes_notes_and_may_use_no_other_path() {
+        let fixture = TailnetFixture::with("server-tailnet-machine", true).await;
         let socket = test_socket().await;
         let address = socket.local_addr().expect("address");
         drop(socket);
@@ -1182,7 +1246,7 @@ mod tests {
         assert_eq!(notes, 1);
         assert!(frames.iter().any(|f| f.record
             == crate::record::Record::PathRefused(
-                crate::record::Principal::Agent("ops".to_owned()),
+                crate::record::Principal::Machine("ops".to_owned()),
                 Some("/v1/heartbeat".to_owned())
             )));
         assert!(
@@ -1360,4 +1424,6 @@ mod tests {
         drop(held);
         drop(client);
     }
+
+    mod claims;
 }

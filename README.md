@@ -242,10 +242,11 @@ defender = false
 # node = "<the node's stable ID>"
 # defender = false
 
-# An agent on a separate tailnet node. Requires [tailnet].
-# [[agent]]
+# A machine that posts notes, on a tailnet node of its own. Requires
+# [tailnet]. [[agent]] is this table's older name and still works.
+# [[machine]]
 # name = "ops"
-# node = "<the agent node's stable ID>"
+# node = "<its node's stable ID>"
 # claims = true   # may also read, claim and resolve open alerts; default false
 
 [ntfy]
@@ -332,10 +333,10 @@ PORT=8080 kvakk
   terminates TLS and forwards every path, so every path kvakk serves is
   public: the `/v1/` sender API and the `/alerts/` ntfy subscription.
 - With `[tailnet]`, also listens on the host's tailnet address, plain HTTP,
-  for host posts and agent notes, binding once the address is up (health reports
+  for host posts, notes and claims, binding once the address is up (health reports
   it unbound meanwhile). It asks the host's own `tailscaled` who each peer
   is over its local API socket, so kvakk's user needs read access to that
-  socket and must not be a Tailscale operator. A node with no host or agent pin
+  socket and must not be a Tailscale operator. A node with no host or machine pin
   is enrolled under its tailnet name by its first accepted post if its
   tags or owner give it a class, and refused with an alert otherwise.
   Automatic enrollment sends a one-time priority-4 new-host alert,
@@ -354,12 +355,12 @@ PORT=8080 kvakk
   class, watch state and last fresh heartbeat. Run it the same way
   (`reference/delivery.md`, "Watched hosts").
 
-An agent pin allows only `POST /v1/note`, unless it says `claims = true`
+A `[[machine]]` pin allows only `POST /v1/note`, unless it says `claims = true`
 ([Claims](reference/protocol.md#claims)). From that node, run
 `kvakk note --to http://HOST:PORT "Investigation started"` using the
 receiver's tailnet address. Check `kvakk --hosts` before adding a pin.
-A node already reporting as a host cannot also be an agent. See
-[Agents and notes](reference/protocol.md#agents-and-notes) for the
+A node already reporting as a host cannot also be pinned as a machine. See
+[Machines and notes](reference/protocol.md#machines-and-notes) for the
 binding rules, delivery budget and retry command.
 
 For a laptop you are deploying yourself, pin it before enabling its

@@ -70,8 +70,10 @@ use tokio::{
 
 use crate::{
     auth::{Auth, Unauthorized},
+    claims::{self, http::Desk},
+    conn::Conn,
     content::{self, Endpoint},
-    contract::{API_PREFIX, Health, HeartbeatAnswer, health_problem},
+    contract::{API_PREFIX, BODY_MAX, Health, HeartbeatAnswer, health_problem},
     ledger::{Admission, Admitted, Answer, Command, StoreHealth, Via},
     publish::Outbox,
     record::{Claim, PeerRefusal, Principal, Record},
@@ -121,10 +123,11 @@ fn hold_host_slot(
 /// holds a space.
 const PROVISIONAL: &str = "node ";
 
-/// The body gate key prefix of an agent, which may share a host's name.
-const AGENT: &str = "agent ";
+/// The body gate key prefix of a machine, which may share a host's name.
+const MACHINE: &str = "machine ";
 
-/// The note path, `POST /v1/note`, an agent's only one.
+/// The note path, `POST /v1/note`: every machine's, and its only one unless
+/// its pin allows the claims ([`crate::claims::http`]).
 pub(crate) fn is_note(method: &Method, path: &str) -> bool {
     method == Method::POST && path.strip_prefix(API_PREFIX) == Some(NOTE)
 }
@@ -134,7 +137,7 @@ pub(crate) const NOTE: &str = "note";
 
 /// The maximum wait for a buffering permit or writer queue space, subject
 /// to the request deadline.
-const ADMIT: Duration = Duration::from_secs(10);
+pub(crate) const ADMIT: Duration = Duration::from_secs(10);
 /// The shared time budget after Hyper delivers the request headers. The
 /// server's shutdown drain includes it (see [`crate::server`]).
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(15);
@@ -144,8 +147,11 @@ pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(15);
 pub(crate) enum Dropped {
     BodyTimeout,
     BodyRead(Box<dyn std::error::Error + Send + Sync>),
-    /// The server declined to start a subscription during shutdown.
+    /// The server declined to start a subscription or a claims request
+    /// during shutdown.
     Shutdown,
+    /// As many claims requests as kvakk takes have a connection.
+    Crowded,
 }
 
 impl std::fmt::Display for Dropped {
@@ -153,7 +159,8 @@ impl std::fmt::Display for Dropped {
         match self {
             Self::BodyTimeout => f.write_str("request body timed out"),
             Self::BodyRead(_) => f.write_str("request body read failed"),
-            Self::Shutdown => f.write_str("subscription closed during shutdown"),
+            Self::Shutdown => f.write_str("closed during shutdown"),
+            Self::Crowded => f.write_str("too many claims requests"),
         }
     }
 }
@@ -162,7 +169,7 @@ impl std::error::Error for Dropped {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::BodyRead(error) => Some(error.as_ref()),
-            Self::BodyTimeout | Self::Shutdown => None,
+            Self::BodyTimeout | Self::Shutdown | Self::Crowded => None,
         }
     }
 }
@@ -190,6 +197,7 @@ pub(crate) struct Ingest {
     lost_refusal: AtomicBool,
     /// The tailnet listener's lookups, if the config has one.
     tailnet: Option<Tailnet>,
+    claims: Desk,
 }
 
 /// What the tailnet listener's step 1 needs.
@@ -198,8 +206,8 @@ pub(crate) struct Tailnet {
     pub(crate) config: crate::config::Tailnet,
     /// Pinned nodes: stable ID to the pinning host's key and class.
     pub(crate) pins: HashMap<String, (String, crate::rules::Class)>,
-    /// Agents by the stable ID of their node.
-    pub(crate) agents: HashMap<String, crate::config::Agent>,
+    /// Machines by the stable ID of their node.
+    pub(crate) machines: HashMap<String, crate::config::Machine>,
     pub(crate) health: Arc<tailnet::Health>,
     /// At most one failed-lookup line a minute.
     pub(crate) failing: crate::log::Throttle,
@@ -232,12 +240,15 @@ pub(crate) struct Shared {
     pub(crate) stop: watch::Receiver<bool>,
     pub(crate) rules: SiteRules,
     pub(crate) tailnet: Option<Tailnet>,
+    /// The ledger's, if a machine may use it and it started.
+    pub(crate) claims: Option<claims::Handle>,
 }
 
 impl Ingest {
     pub(crate) fn new(auth: Auth, shared: Shared) -> Self {
         Self {
             tailnet: shared.tailnet,
+            claims: Desk::new(shared.claims),
             auth,
             unauthorized: shared.unauthorized,
             writer: shared.writer,
@@ -252,12 +263,28 @@ impl Ingest {
         }
     }
 
-    /// Answers one request. `streaming` is set if it becomes a
-    /// subscription stream ([`crate::subscribe`]).
+    /// The claims' desk, for its report.
+    pub(crate) const fn claims(&self) -> &Desk {
+        &self.claims
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bodies_free(&self) -> usize {
+        self.bodies.available_permits()
+    }
+
+    /// Whether no request holds anything of the claims' own.
+    #[cfg(test)]
+    pub(crate) fn claims_idle(&self) -> bool {
+        self.claims.idle()
+    }
+
+    /// Answers one request. `conn` learns what it becomes: a subscription
+    /// stream ([`crate::subscribe`]) or a claims request.
     pub(crate) async fn handle(
         &self,
         req: Request<Incoming>,
-        streaming: &AtomicBool,
+        conn: &Conn,
         listener: Listener,
     ) -> Reply {
         let deadline = Instant::now() + REQUEST_BUDGET;
@@ -272,21 +299,15 @@ impl Ingest {
                     r,
                     req,
                     &self.stop,
-                    streaming,
+                    conn.streaming(),
                     &self.streams,
                 ));
             }
             return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
         }
-        // An agent has one path, and only an agent has it.
-        if let Principal::Agent(_) = &who {
-            if is_note(req.method(), req.uri().path())
-                && let Via::Node(node) = &via
-                && let Some(agent) = self.tailnet.as_ref().and_then(|t| t.agents.get(node))
-            {
-                return self.note(agent.clone(), req, deadline).await;
-            }
-            return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
+        // A machine has paths of its own, and only a machine has them.
+        if let Principal::Machine(_) = &who {
+            return self.machine(who, &via, req, conn, deadline).await;
         }
         let endpoint = route(req.method(), req.uri().path());
         let (host, endpoint) = match (who, endpoint) {
@@ -295,13 +316,8 @@ impl Ingest {
                 return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
             }
         };
-        let declared = req
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        if declared.is_some_and(|n| n > crate::contract::BODY_MAX as u64) {
-            return Ok(too_large());
+        if declared(&req).is_some_and(|n| n > BODY_MAX as u64) {
+            return Ok(too_large(BODY_MAX));
         }
         let admission = deadline.min(Instant::now() + ADMIT);
         // A node admitted to enroll holds its slots by its stable ID.
@@ -315,8 +331,8 @@ impl Ingest {
         else {
             return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
         };
-        let Some(body) = read(req.into_body(), deadline).await? else {
-            return Ok(too_large());
+        let Some(body) = read_body(req.into_body(), BODY_MAX, deadline).await? else {
+            return Ok(too_large(BODY_MAX));
         };
         let map = match crate::json::parse_object(&body) {
             Ok(m) => m,
@@ -361,34 +377,63 @@ impl Ingest {
         Ok(self.render(endpoint, answer))
     }
 
-    /// `POST /v1/note` from an agent (`reference/protocol.md`, "Agents and
+    /// A request of a machine: a note, or one of the claims' if its pin
+    /// allows them. Anything else is a path refusal, which alerts; nothing
+    /// the claims answer does.
+    async fn machine(
+        &self,
+        who: Principal,
+        via: &Via,
+        req: Request<Incoming>,
+        conn: &Conn,
+        deadline: Instant,
+    ) -> Reply {
+        let path = req.uri().path();
+        if let Via::Node(node) = via
+            && let Some(machine) = self.tailnet.as_ref().and_then(|t| t.machines.get(node))
+        {
+            if is_note(req.method(), path) {
+                return self.note(machine.clone(), req, deadline).await;
+            }
+            if let Some(route) = claims::http::route(req.method(), path)
+                && machine.claims
+            {
+                let who = claims::Actor::new(&machine.node, &machine.name);
+                let stopping = *self.stop.borrow();
+                let asked = self
+                    .claims
+                    .serve((route, who), req, conn, deadline, stopping);
+                return asked.await;
+            }
+        }
+        Ok(self.refuse_path(who, path, deadline).await)
+    }
+
+    /// `POST /v1/note` from a machine (`reference/protocol.md`, "Machines and
     /// notes"): the body is admitted and read as a post's is, then checked
     /// whole; one that does not conform is refused with a 400 and stored
     /// nowhere. A conforming note goes to the writer, which stores and
     /// publishes it, or answers a retry, a conflict or a spent budget.
     async fn note(
         &self,
-        agent: crate::config::Agent,
+        machine: crate::config::Machine,
         req: Request<Incoming>,
         deadline: Instant,
     ) -> Reply {
-        let declared = req
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        if declared.is_some_and(|n| n > crate::contract::BODY_MAX as u64) {
-            return Ok(too_large());
+        if declared(&req).is_some_and(|n| n > BODY_MAX as u64) {
+            return Ok(too_large(BODY_MAX));
         }
         let admission = deadline.min(Instant::now() + ADMIT);
-        let gate = self.host_body_gate(&format!("{AGENT}{}", agent.key)).await;
+        let gate = self
+            .host_body_gate(&format!("{MACHINE}{}", machine.key))
+            .await;
         let Some((host_permit, permit)) =
             acquire_body_slots(Arc::clone(&self.bodies), gate, admission).await
         else {
             return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
         };
-        let Some(body) = read(req.into_body(), deadline).await? else {
-            return Ok(too_large());
+        let Some(body) = read_body(req.into_body(), BODY_MAX, deadline).await? else {
+            return Ok(too_large(BODY_MAX));
         };
         let map = match crate::json::parse_object(&body) {
             Ok(m) => m,
@@ -401,7 +446,7 @@ impl Ingest {
         drop(map);
         let (writer_reply, answer) = hold_host_slot(host_permit);
         let cmd = Command::Note {
-            agent,
+            machine,
             body,
             note,
             permit,
@@ -425,6 +470,7 @@ impl Ingest {
             ),
             Answer::Busy => refusal(
                 StatusCode::TOO_MANY_REQUESTS,
+                // Older than the word machine; a deployed answer, so kept.
                 "the agent has published its 100 notes for the last 24 hours",
             ),
             Answer::TooLarge => refusal(
@@ -549,11 +595,11 @@ impl Ingest {
             } => {
                 if authorization {
                     (Principal::Node(stable_id), PeerRefusal::Authorization, name)
-                } else if let Some(agent) = t.agents.get(&stable_id) {
-                    // An agent before any host rule: `forget` retires a
-                    // node as a host, and an agent is never one.
+                } else if let Some(machine) = t.machines.get(&stable_id) {
+                    // A machine before any host rule: `forget` retires a
+                    // node as a host, and a machine is never one.
                     return Ok(Caller {
-                        who: Principal::Agent(agent.key.clone()),
+                        who: Principal::Machine(machine.key.clone()),
                         via: Via::Node(stable_id),
                         names: Vec::new(),
                     });
@@ -745,16 +791,24 @@ pub(crate) fn route(method: &Method, path: &str) -> Option<Endpoint> {
         .find(|endpoint| endpoint.name() == name)
 }
 
-/// The whole body, or `None` if it is over the limit. A body that breaks
+/// The length a request's headers give its body.
+pub(crate) fn declared(req: &Request<Incoming>) -> Option<u64> {
+    req.headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+}
+
+/// The whole body, or `None` if it is over `limit` bytes. A body that breaks
 /// off or takes too long drops the connection.
-async fn read(body: Incoming, deadline: Instant) -> Result<Option<Vec<u8>>, Dropped> {
-    let collected = timeout_at(
-        deadline,
-        Limited::new(body, crate::contract::BODY_MAX).collect(),
-    )
-    .await;
+pub(crate) async fn read_body(
+    body: Incoming,
+    limit: usize,
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>, Dropped> {
+    let collected = timeout_at(deadline, Limited::new(body, limit).collect()).await;
     match collected {
-        // One copy, bounded by BODY_MAX, gives Command::Post and the stored
+        // One copy, bounded by the limit, gives Command::Post and the stored
         // record the Vec they own. Avoiding it would thread Bytes through
         // both ownership paths.
         Ok(Ok(c)) => Ok(Some(c.to_bytes().to_vec())),
@@ -849,13 +903,13 @@ fn check_host(host_key: &str, claimed: Option<&Value>) -> Result<(), Option<Clai
     }
 }
 
-fn status(code: StatusCode) -> Response<Body> {
+pub(crate) fn status(code: StatusCode) -> Response<Body> {
     let mut res = Response::new(full(Bytes::new()));
     *res.status_mut() = code;
     res
 }
 
-fn respond(code: StatusCode, body: &Value) -> Response<Body> {
+pub(crate) fn respond(code: StatusCode, body: &Value) -> Response<Body> {
     let mut res = Response::new(full(body.to_string()));
     *res.status_mut() = code;
     res.headers_mut().insert(
@@ -866,15 +920,13 @@ fn respond(code: StatusCode, body: &Value) -> Response<Body> {
 }
 
 /// kvakk's refusal body, sent with every 400 and 413 it answers.
-fn refusal(code: StatusCode, why: &str) -> Response<Body> {
+pub(crate) fn refusal(code: StatusCode, why: &str) -> Response<Body> {
     respond(code, &json!({"ok": false, "refused": why}))
 }
 
-fn too_large() -> Response<Body> {
-    let limit = crate::contract::BODY_MAX;
+pub(crate) fn too_large(limit: usize) -> Response<Body> {
     let why = if limit.is_multiple_of(crate::contract::MIB) {
-        let mebibytes = limit / crate::contract::MIB;
-        format!("the body is over {mebibytes} MiB")
+        format!("the body is over {} MiB", limit / crate::contract::MIB)
     } else {
         format!("the body is over {limit} bytes")
     };
@@ -930,6 +982,7 @@ pub(crate) mod tests {
                 stop,
                 rules: SiteRules::default(),
                 tailnet: None,
+                claims: None,
             },
         );
         (Arc::new(ingest), rx, stop_tx)
@@ -969,7 +1022,7 @@ pub(crate) mod tests {
         drop(tokio::spawn(async move {
             let service = hyper::service::service_fn(move |req| {
                 let ingest = Arc::clone(&ingest);
-                async move { ingest.handle(req, &AtomicBool::new(false), listener).await }
+                async move { ingest.handle(req, &Conn::new(None), listener).await }
             });
             drop(
                 http1::Builder::new()
@@ -1250,10 +1303,11 @@ pub(crate) mod tests {
                     )]
                     .into_iter()
                     .collect(),
-                    agents: HashMap::new(),
+                    machines: HashMap::new(),
                     health: Arc::clone(&health),
                     failing: crate::log::Throttle::new(Duration::from_secs(60)),
                 }),
+                claims: None,
             },
         );
         (Arc::new(ingest), rx, socket, health)

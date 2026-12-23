@@ -129,10 +129,10 @@ pub(crate) enum Answer {
     /// A tailnet post refused at commit for its node's identity: 403,
     /// the refusal recorded (true) or known unrecorded (false).
     Forbidden(bool),
-    /// A note whose `id` its agent already stored with another body: 409,
+    /// A note whose `id` its machine already stored with another body: 409,
     /// nothing stored or published.
     Conflict,
-    /// A new note past its agent's budget ([`crate::note::BUDGET`]): 429,
+    /// A new note past its machine's budget ([`crate::note::BUDGET`]): 429,
     /// nothing stored.
     Busy,
 }
@@ -256,9 +256,9 @@ pub(crate) enum Command {
         permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<Answer>,
     },
-    /// An agent's note, read and conforming ([`crate::note`]).
+    /// A machine's note, read and conforming ([`crate::note`]).
     Note {
-        agent: crate::config::Agent,
+        machine: crate::config::Machine,
         body: Vec<u8>,
         note: crate::note::Note,
         /// As for a post: released once the writer is done with the bytes.
@@ -376,10 +376,10 @@ pub(crate) struct Index {
     /// client, so a count is once per opening within one continuous client
     /// period.
     quiet: HashMap<String, Vec<What>>,
-    /// Every stored note's body digest by (agent key, `id`): a resend with
+    /// Every stored note's body digest by (machine key, `id`): a resend with
     /// the same digest is a retry, with another a conflict.
     notes: HashMap<(String, String), [u8; 32]>,
-    /// Per agent key, the arrivals of its latest [`crate::note::BUDGET`]
+    /// Per machine key, the arrivals of its latest [`crate::note::BUDGET`]
     /// notes in store order, oldest first: its budget.
     note_arrivals: HashMap<String, std::collections::VecDeque<Ticks>>,
 }
@@ -459,12 +459,12 @@ impl Index {
         }
     }
 
-    /// Whether `agent` has spent its budget at `now`: its
+    /// Whether `machine` has spent its budget at `now`: its
     /// [`crate::note::BUDGET`]th latest note, by store order, arrived within
     /// [`crate::note::BUDGET_WINDOW`] before `now`, or after it (kvakk's
     /// clock since set back).
-    fn note_budget_spent(&self, agent: &str, now: Ticks) -> bool {
-        self.note_arrivals.get(agent).is_some_and(|a| {
+    fn note_budget_spent(&self, machine: &str, now: Ticks) -> bool {
+        self.note_arrivals.get(machine).is_some_and(|a| {
             a.len() >= crate::note::BUDGET
                 && a.front()
                     .is_some_and(|&first| now.saturating_sub(first) < crate::note::BUDGET_WINDOW)
@@ -490,7 +490,7 @@ impl Index {
     }
 
     /// A note is stored only as the writer stores one: never a second
-    /// under an agent's `id`, never one past the agent's budget at its
+    /// under a machine's `id`, never one past the machine's budget at its
     /// arrival.
     fn check_note(&self, frame: &Frame) -> Result<(), &'static str> {
         let Record::Note(n) = &frame.record else {
@@ -498,12 +498,12 @@ impl Index {
         };
         if self
             .notes
-            .contains_key(&(n.agent.clone(), n.note.id.clone()))
+            .contains_key(&(n.machine.clone(), n.note.id.clone()))
         {
             return Err("note id stored twice");
         }
-        if self.note_budget_spent(&n.agent, frame.arrival) {
-            return Err("note past its agent's budget");
+        if self.note_budget_spent(&n.machine, frame.arrival) {
+            return Err("note past its machine's budget");
         }
         Ok(())
     }
@@ -600,9 +600,9 @@ impl Index {
             }
             Record::Note(n) => {
                 self.notes
-                    .entry((n.agent.clone(), n.note.id.clone()))
+                    .entry((n.machine.clone(), n.note.id.clone()))
                     .or_insert(n.digest);
-                let arrivals = self.note_arrivals.entry(n.agent.clone()).or_default();
+                let arrivals = self.note_arrivals.entry(n.machine.clone()).or_default();
                 arrivals.push_back(frame.arrival);
                 while arrivals.len() > crate::note::BUDGET {
                     arrivals.pop_front();
@@ -1466,8 +1466,8 @@ pub(crate) struct Writer {
     /// The latest evidence admitted for each node not watched, by stable
     /// ID, in writer order: what its enrollment takes.
     pending: HashMap<String, Pending>,
-    /// Stable IDs `[[agent]]` pins: never a host while pinned.
-    agents: HashSet<String>,
+    /// Stable IDs `[[machine]]` pins: never a host while pinned.
+    machines: HashSet<String>,
 }
 
 /// What the writer shares with the rest of kvakk.
@@ -1522,7 +1522,7 @@ impl Writer {
             settling_as: None,
             forget: HashSet::new(),
             pending: HashMap::new(),
-            agents: HashSet::new(),
+            machines: HashSet::new(),
         }
     }
 
@@ -1532,20 +1532,20 @@ impl Writer {
         self
     }
 
-    /// The stable IDs `[[agent]]` pins.
-    pub(crate) fn with_agents(mut self, agents: HashSet<String>) -> Self {
-        self.agents = agents;
+    /// The stable IDs `[[machine]]` pins.
+    pub(crate) fn with_machines(mut self, machines: HashSet<String>) -> Self {
+        self.machines = machines;
         self
     }
 
     /// Commits a conforming note, or says why not: an exact resend gets
-    /// the answer its original got, an `id` the agent stored with another
-    /// body is a conflict, and a new note past the agent's budget is
+    /// the answer its original got, an `id` the machine stored with another
+    /// body is a conflict, and a new note past the machine's budget is
     /// refused. Nothing but the note is decided: it opens no R5 window
     /// and is about no host.
     fn note(
         &mut self,
-        agent: &crate::config::Agent,
+        machine: &crate::config::Machine,
         body: Vec<u8>,
         note: crate::note::Note,
     ) -> Answer {
@@ -1555,7 +1555,11 @@ impl Writer {
             counts: None,
             mail_open: Vec::new(),
         };
-        if let Some(earlier) = self.index.notes.get(&(agent.key.clone(), note.id.clone())) {
+        if let Some(earlier) = self
+            .index
+            .notes
+            .get(&(machine.key.clone(), note.id.clone()))
+        {
             return if *earlier == digest {
                 stored
             } else {
@@ -1565,12 +1569,12 @@ impl Writer {
         let Some(arrival) = self.settle() else {
             return Answer::Unavailable;
         };
-        if self.index.note_budget_spent(&agent.key, arrival) {
+        if self.index.note_budget_spent(&machine.key, arrival) {
             return Answer::Busy;
         }
         let record = Record::Note(crate::record::Note {
-            agent: agent.key.clone(),
-            name: agent.name.clone(),
+            machine: machine.key.clone(),
+            name: machine.name.clone(),
             digest,
             note,
             body,
@@ -1607,13 +1611,13 @@ impl Writer {
                     notify(reply, answer);
                 }
                 Command::Note {
-                    agent,
+                    machine,
                     body,
                     note,
                     permit,
                     reply,
                 } => {
-                    let answer = self.note(&agent, body, note);
+                    let answer = self.note(&machine, body, note);
                     drop(permit);
                     notify(reply, answer);
                 }
@@ -1746,16 +1750,16 @@ impl Writer {
     /// only an explicit pin gives a node's name to another.
     fn watch_entries(&self) -> Result<Vec<Watched>, String> {
         let ids = &self.index.roster.nodes;
-        // A node is one principal: an agent pin on a node the store holds
+        // A node is one principal: a machine pin on a node the store holds
         // as a host needs that host forgotten first.
-        let mut agents: Vec<&String> = self.agents.iter().collect();
-        agents.sort();
-        for id in agents {
+        let mut machines: Vec<&String> = self.machines.iter().collect();
+        machines.sort();
+        for id in machines {
             if let Some(n) = ids.node(id)
                 && !self.forget.contains(id)
             {
                 return Err(format!(
-                    "agent node {id} is bound to host {}; list it in [tailnet] forget or remove the agent",
+                    "node {id}, pinned as a machine, is bound to host {}; list it in [tailnet] forget or remove the pin",
                     n.key
                 ));
             }
@@ -5007,8 +5011,8 @@ mod tests {
         assert_eq!(again[0].line, first[0].line);
     }
 
-    fn ops() -> crate::config::Agent {
-        crate::config::Agent {
+    fn ops() -> crate::config::Machine {
+        crate::config::Machine {
             name: "Ops".to_owned(),
             key: "ops".to_owned(),
             node: "nAg1".to_owned(),
@@ -5030,8 +5034,8 @@ mod tests {
 
     /// The owner's rule for the claims: they change nothing about an alert.
     /// The same posts make the same store, byte for byte, and the same
-    /// messages, with an agent claiming and resolving between them; and
-    /// what the agent sees as open is what the phone got, good news aside.
+    /// messages, with a machine claiming and resolving between them; and
+    /// what the machine sees as open is what the phone got, good news aside.
     #[test]
     fn claims_change_no_alert_and_list_what_the_phone_got() {
         let (store, mut phone, _) = run_with_claims("ledger-unclaimed", false);
@@ -5046,7 +5050,7 @@ mod tests {
         assert_eq!(listed, phone);
     }
 
-    /// The store, the phone's lines and what an agent saw open, of one run.
+    /// The store, the phone's lines and what a machine saw open, of one run.
     fn run_with_claims(name: &str, claiming: bool) -> (Vec<u8>, Vec<String>, Vec<String>) {
         let d = dir(name);
         let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
@@ -5084,7 +5088,7 @@ mod tests {
             .expect("claims")
         });
         let mut listed = Vec::new();
-        // Minutes from noon. At 61 nothing is posted and only the agent
+        // Minutes from noon. At 61 nothing is posted and only the machine
         // acts: a frame in the store then would drop the dedup window that
         // has counted nothing since noon, and the clock set back to 30
         // would find it gone and alert again. At 200 silences and summaries are
@@ -5140,32 +5144,96 @@ mod tests {
     fn resolve_all(claims: &crate::claims::Handle, n: u8) -> Vec<String> {
         use crate::claims::{Actor, Answer, ClaimId, Kvakks, Listing, Message, Request, Verdict};
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("runtime");
-        let Listing::Page(p) = rt.block_on(claims.list(None)) else {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let Some(Listing::Page(p)) = rt.block_on(claims.list(None, until)) else {
             panic!("no page");
         };
         let Some(kvakks) = Kvakks::new(p.rows.iter().map(|r| r.kvakk).collect()) else {
             return Vec::new();
         };
-        let who = || Actor::new("nAg1", "Ops").expect("agent");
+        let who = || Actor::new("nAg1", "Ops").expect("machine");
         let claim = ClaimId::parse(&format!("{n:032x}")).expect("id");
         let request = Request::Claim {
             claim,
             by: None,
             kvakks: kvakks.clone(),
         };
-        let answer = rt.block_on(claims.ask(who(), request));
-        assert!(matches!(answer, Answer::Holds(_)), "{answer:?}");
+        let answer = rt.block_on(claims.ask(who(), request, until));
+        assert!(matches!(answer, Some(Answer::Holds(_))), "{answer:?}");
         let request = Request::Resolve {
             claim,
             kvakks,
             verdict: Verdict::Harmless,
             message: Message::new("a test").expect("message"),
         };
-        assert_eq!(rt.block_on(claims.ask(who(), request)), Answer::Done);
+        assert_eq!(
+            rt.block_on(claims.ask(who(), request, until)),
+            Some(Answer::Done)
+        );
         p.rows.iter().map(|r| r.publication.line()).collect()
     }
+
+    /// What an older kvakk stored of a machine that posts notes, a note and
+    /// two path refusals within one R5 window, and the ids it published them
+    /// under: bytes, since the encoder that would make them again is what
+    /// must not change.
+    #[test]
+    fn a_machines_notes_and_refusals_are_stored_as_ever() {
+        use base64::Engine as _;
+        let d = dir("ledger-machine-frozen");
+        let mut w = reopen(&d);
+        w.start(|| Ok([1; 16])).expect("start");
+        let body = note_body("n1", "On it!");
+        assert_eq!(send_note(&mut w, &body), stored("n1", None));
+        for _ in 0..2 {
+            let refused = Record::PathRefused(
+                Principal::Machine("ops".to_owned()),
+                Some("/v1/heartbeat".to_owned()),
+            );
+            let at = w.settle().expect("settle");
+            let Ok(frame) = w.commit(refused, at, &[]) else {
+                panic!("not stored");
+            };
+            w.publish(&frame);
+        }
+        let path = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let bytes = std::fs::read(&path).expect("store");
+        let shown = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert_eq!(shown, MACHINE_STORED);
+        let published = w.outbox.poll(&publish::Since::All);
+        let shown: Vec<_> = published
+            .iter()
+            .map(|e| (e.p.id.as_str(), e.p.title.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("a9KMWfF2orkj", "note from Ops"),
+                ("3ozjHEaZbL1f", "machine ops: critical")
+            ]
+        );
+        let line = "{\"event\":\"message\",\"id\":\"a9KMWfF2orkj\",\"message\":\"On it!\",\
+                    \"priority\":5,\"tags\":[\"robot\"],\"time\":1797249600,\
+                    \"title\":\"note from Ops\",\"topic\":\"alerts\"}\n";
+        assert_eq!(published[0].line, line);
+        drop(w);
+        // And a kvakk that reads them knows a note sent again.
+        let mut w = reopen(&d);
+        assert_eq!(send_note(&mut w, &body), stored("n1", None));
+        assert_eq!(std::fs::read(&path).expect("store"), bytes);
+    }
+
+    const MACHINE_STORED: &str = "\
+MgAAADbvZnviiez5CwEAAAAAAAAAAKDOz+PZPwAHAQEBAQEBAQEBAQEBAQEBAQAAAAAAAAAAAAAAAAAAAADAAAAAGjEJV4v0\
+lOsLAgAAAAAAAAAAoM7P49k/ABoDAAAAb3BzAwAAAE9wc8C4hQ0aIfWccvQ/FDPXcdl2ntDoyCa/gFhPk8BBw3I8AgAAAG4x\
+AAYAAABPbiBpdCEFWgAAAHsiaWQiOiJuMSIsInNlbnQiOiIyMDI2LTEyLTE0VDEyOjAwOjAwWiIsInNlbmRlciI6Im9wcyAx\
+IiwibWVzc2FnZSI6Ik9uIGl0ISIsInByaW9yaXR5Ijo1fQAAAAAAAAAAAAAAAAAAAABRAAAA27f1Uj5aOFgLAwAAAAAAAAAA\
+oM7P49k/AAoGAwAAAG9wcw0AAAAvdjEvaGVhcnRiZWF0AQAAAAYDAAAAb3BzBAEACJMx7Nk/AAAAAAAAAAAAAAAAAAAAAABJ\
+AAAAq8hYxxiBwiwLBAAAAAAAAAAAoM7P49k/AAoGAwAAAG9wcw0AAAAvdjEvaGVhcnRiZWF0AQAAAAYDAAAAb3BzBAABAAAA\
+AAAAAAAAAAAAAAAA";
 
     #[test]
     fn a_note_is_stored_once_published_alone_and_a_reused_id_conflicts() {
@@ -5204,7 +5272,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_budget_counts_its_latest_notes_across_restarts() {
+    fn a_machine_budget_counts_its_latest_notes_across_restarts() {
         let d = dir("ledger-note-budget");
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
         let mut w = timed(&d, crate::timing::DEFAULT, &clock);
@@ -5247,7 +5315,7 @@ mod tests {
                 seq: journal.next_seq(),
                 arrival: noon(),
                 record: Record::Note(crate::record::Note {
-                    agent: "ops".to_owned(),
+                    machine: "ops".to_owned(),
                     name: "Ops".to_owned(),
                     digest: content::digest(&body),
                     note: crate::note::read(&parse_object(&body).expect("object")).expect("note"),
@@ -5266,8 +5334,8 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_node_bound_to_a_host_must_be_forgotten_first() {
-        let d = dir("ledger-agent-host");
+    fn a_machine_node_bound_to_a_host_must_be_forgotten_first() {
+        let d = dir("ledger-machine-host");
         let mut w = tailnet_writer(&d, None);
         assert!(matches!(
             w.admit(&node("nAg1", "box", saw(Some(Class::Server)))),
@@ -5278,15 +5346,15 @@ mod tests {
             Answer::Stored { .. }
         ));
         drop(w);
-        let agents = || HashSet::from(["nAg1".to_owned()]);
-        let mut w = reopen(&d).with_agents(agents());
+        let machines = || HashSet::from(["nAg1".to_owned()]);
+        let mut w = reopen(&d).with_machines(machines());
         let e = w.start(|| Ok([1; 16])).expect_err("bound");
         assert_eq!(
             e,
-            "agent node nAg1 is bound to host box; list it in [tailnet] forget or remove the agent"
+            "node nAg1, pinned as a machine, is bound to host box; list it in [tailnet] forget or remove the pin"
         );
         drop(w);
-        let mut w = reopen(&d).with_agents(agents()).forgetting(agents());
+        let mut w = reopen(&d).with_machines(machines()).forgetting(machines());
         w.start(|| Ok([1; 16])).expect("forgotten");
     }
 

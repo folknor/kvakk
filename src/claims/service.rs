@@ -21,11 +21,14 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, timeout_at},
+};
 
 use super::{
     Actor, Answer, Kvakk, Listing, Page, Request, Row, TAG,
@@ -56,7 +59,7 @@ const ROWS: usize = 100;
 /// take at most this.
 const PAGE_BYTES: usize = publish::POLL_BYTES;
 /// What a row takes beside its publication's line.
-const ROW_ROOM: usize = 512;
+pub(super) const ROW_ROOM: usize = 512;
 /// The most of the store read for one page, its last frame aside.
 const PAGE_READ: usize = 64 << 20;
 
@@ -73,20 +76,12 @@ pub(crate) struct Setup {
     pub(crate) names: HashMap<String, String>,
 }
 
-pub(super) enum Command {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "sent by the tailnet endpoints, not built yet")
-    )]
+pub(crate) enum Command {
     Ask {
         who: Actor,
         request: Request,
         reply: oneshot::Sender<Answer>,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "sent by the tailnet endpoints, not built yet")
-    )]
     List {
         before: Option<Kvakk>,
         reply: oneshot::Sender<Listing>,
@@ -96,40 +91,55 @@ pub(super) enum Command {
 /// Asks the claims' thread. The thread ends once every handle is gone.
 #[derive(Clone)]
 pub(crate) struct Handle {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the tailnet endpoints, not built yet")
-    )]
     tx: mpsc::Sender<Command>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the tailnet endpoints, not built yet")
-)]
 impl Handle {
-    /// Unavailable when the claims have ended. A caller that stops waiting
-    /// has not learnt the outcome: the request may still be stored.
-    pub(crate) async fn ask(&self, who: Actor, request: Request) -> Answer {
-        let (reply, answer) = oneshot::channel();
-        let command = Command::Ask {
+    /// Asks for a change, waiting until `until`. None when that passes
+    /// first: whether the request will be stored is then not known, unless
+    /// it never got into the queue, which nothing tells the caller.
+    /// Unavailable when the claims have ended.
+    pub(crate) async fn ask(&self, who: Actor, request: Request, until: Instant) -> Option<Answer> {
+        let command = |reply| Command::Ask {
             who,
             request,
             reply,
         };
-        if self.tx.send(command).await.is_err() {
-            return Answer::Unavailable;
-        }
-        answer.await.unwrap_or(Answer::Unavailable)
+        self.send(command, until, Answer::Unavailable).await
     }
 
-    /// The page of open kvakks older than `before`, or the newest.
-    pub(crate) async fn list(&self, before: Option<Kvakk>) -> Listing {
-        let (reply, answer) = oneshot::channel();
-        if self.tx.send(Command::List { before, reply }).await.is_err() {
-            return Listing::Unavailable;
+    /// The page of open kvakks older than `before`, or the newest; as
+    /// [`Self::ask`] otherwise.
+    pub(crate) async fn list(&self, before: Option<Kvakk>, until: Instant) -> Option<Listing> {
+        let command = |reply| Command::List { before, reply };
+        self.send(command, until, Listing::Unavailable).await
+    }
+
+    async fn send<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<T>) -> Command,
+        until: Instant,
+        ended: T,
+    ) -> Option<T> {
+        let Ok(room) = timeout_at(until, self.tx.reserve()).await.ok()? else {
+            return Some(ended);
+        };
+        // Room and the end of the wait can come together, and a timeout
+        // then gives the room: nothing is asked past the end.
+        if Instant::now() >= until {
+            return None;
         }
-        answer.await.unwrap_or(Listing::Unavailable)
+        let (reply, answer) = oneshot::channel();
+        room.send(command(reply));
+        let answer = timeout_at(until, answer).await.ok()?;
+        Some(answer.unwrap_or(ended))
+    }
+
+    /// A handle whose thread is the test, at the other end.
+    #[cfg(test)]
+    pub(crate) fn stand_in() -> (Self, mpsc::Receiver<Command>) {
+        let (tx, rx) = mpsc::channel(QUEUE);
+        (Self { tx }, rx)
     }
 }
 
@@ -238,6 +248,9 @@ impl Service {
                     request,
                     reply,
                 } => drop(reply.send(self.ask(&who, &request))),
+                // A list decides nothing, and can read much of the store:
+                // not for someone who has gone.
+                Command::List { reply, .. } if reply.is_closed() => {}
                 Command::List { before, reply } => drop(reply.send(self.list(before))),
             }
         }

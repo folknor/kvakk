@@ -17,8 +17,8 @@
 //! The same binary is the watcher on another host (requirements R9) as `kvakk
 //! --watcher`, rooted in [`watcher::dir`] rather than the working directory
 //! ([`watcher`]); `kvakk deploy` restarts that watcher after the installer
-//! installs a new build ([`deploy`]). `kvakk note` is an agent's way to
-//! post a note to the receiver from its own machine ([`send`]). The command line names the role and
+//! installs a new build ([`deploy`]). `kvakk note` posts a
+//! note to the receiver from another machine ([`send`]). The command line names the role and
 //! with it the root ([`data::Root`]); a config of the other role there is
 //! refused before anything is locked or opened.
 
@@ -31,6 +31,7 @@ mod asr;
 mod auth;
 mod claims;
 mod config;
+mod conn;
 mod content;
 mod contract;
 mod data;
@@ -325,8 +326,8 @@ fn tailnet_parts(config: &config::Config) -> Option<(ingest::Tailnet, server::Ta
         ingest::Tailnet {
             config: t.clone(),
             pins,
-            agents: config
-                .agents()
+            machines: config
+                .machines()
                 .iter()
                 .map(|a| (a.node.clone(), a.clone()))
                 .collect(),
@@ -340,16 +341,16 @@ fn tailnet_parts(config: &config::Config) -> Option<(ingest::Tailnet, server::Ta
     ))
 }
 
-/// The writer told which nodes `[tailnet] forget` lists and which an
-/// `[[agent]]` pins.
+/// The writer told which nodes `[tailnet] forget` lists and which a
+/// `[[machine]]` pins.
 fn writer_nodes(writer: ledger::Writer, config: &config::Config) -> ledger::Writer {
     let forget = config.tailnet().map(|t| t.forget.clone());
     writer
         .forgetting(forget.unwrap_or_default())
-        .with_agents(config.agents().iter().map(|a| a.node.clone()).collect())
+        .with_machines(config.machines().iter().map(|a| a.node.clone()).collect())
 }
 
-/// Starts the claims ([`claims`]) if an agent may use them. What they need
+/// Starts the claims ([`claims`]) if a machine may use them. What they need
 /// of the store is taken before its writer decides anything new. A failure
 /// is theirs alone.
 fn start_claims(setup: claims::Setup) -> Option<claims::Handle> {
@@ -358,12 +359,12 @@ fn start_claims(setup: claims::Setup) -> Option<claims::Handle> {
         .ok()
 }
 
-/// Whether the config lets any agent use the claims.
+/// Whether the config lets any machine use the claims.
 fn claiming(config: &config::Config) -> bool {
-    config.agents().iter().any(|a| a.claims)
+    config.machines().iter().any(|a| a.claims)
 }
 
-/// What the claims start with, if the config lets an agent use them.
+/// What the claims start with, if the config lets a machine use them.
 fn claims_setup(
     root: &data::Root,
     config: &config::Config,
@@ -440,9 +441,11 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
             return Ok(true);
         }
         tokio::spawn(publish::log(Arc::clone(&outbox)));
-        // After the start above, which stores the identity they read. Held
-        // while serving: the thread ends with its last handle.
-        let _claims = claims_setup.take().and_then(start_claims);
+        // After the start above, which stores the identity they read. The
+        // thread ends with ingest, its last handle. No exit below waits for
+        // it: whatever was answered was synced, whoever got no answer
+        // asks again, and the next start cuts an entry half written.
+        let claims = claims_setup.take().and_then(start_claims);
         let (tailnet, tailnet_listener) = tailnet_parts(config).unzip();
         let ingest = Arc::new(ingest::Ingest::new(
             auth::Auth::new(config),
@@ -454,6 +457,7 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
                 stop: stop.clone(),
                 rules: config.rules().clone(),
                 tailnet,
+                claims,
             },
         ));
         tokio::spawn(tick(tx.clone()));
@@ -467,8 +471,7 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
         )
         .await
     });
-    let gone = spawned.then_some(gone);
-    let stopped = stop_writer(runtime, &tx, gone);
+    let stopped = stop_writer(runtime, &tx, spawned.then_some(gone));
     let clean = match serving {
         Ok(clean) => clean,
         Err(error) if stopped && !claiming(config) => return Err(error),

@@ -26,8 +26,8 @@ fn id(n: u8) -> ClaimId {
     ClaimId([n; 16])
 }
 
-fn agent(n: u8) -> Actor {
-    Actor::new(&format!("nAg{n}"), &format!("ops-{n}")).expect("agent")
+fn machine(n: u8) -> Actor {
+    Actor::new(&format!("nAg{n}"), &format!("ops-{n}")).expect("machine")
 }
 
 fn message(s: &str) -> Message {
@@ -125,7 +125,7 @@ impl Ledger {
     }
 
     fn decide(&self, who: u8, request: &Request) -> Decision {
-        self.board.decide(&agent(who), request, self.reading())
+        self.board.decide(&machine(who), request, self.reading())
     }
 
     /// Time passes: both clocks.
@@ -174,7 +174,7 @@ fn held_by(l: &Ledger, answer: &Answer) -> Vec<(Kvakk, String, Option<Label>)> {
     };
     why.iter()
         .map(|(k, w)| match w {
-            Why::Held(h) => (*k, h.agent.clone(), h.by.clone()),
+            Why::Held(h) => (*k, h.machine.clone(), h.by.clone()),
             w => panic!("{w:?}"),
         })
         .collect()
@@ -189,7 +189,7 @@ fn a_claim_takes_all_or_none_and_the_loser_learns_who() {
         held_by(&l, &lost),
         [(k(2), "ops-1".to_owned(), Label::parse("session-1"))]
     );
-    // Nothing of it was taken, nor from another session of the same agent.
+    // Nothing of it was taken, nor from another session of the same machine.
     assert_eq!(l.ask(1, &claim(3, &[3])), holds(&[3], 0, 15));
     assert!(matches!(l.ask(1, &claim(4, &[1])), Answer::Refused(_)));
     // What is no alert message on the ledger is named too.
@@ -210,7 +210,7 @@ fn a_lapsed_claim_works_until_another_takes_over_and_never_after() {
     assert!(
         l.states()
             .iter()
-            .all(|(_, s)| matches!(s, State::Lapsed(h) if h.agent == "ops-1"))
+            .all(|(_, s)| matches!(s, State::Lapsed(h) if h.machine == "ops-1"))
     );
     // Late, but nobody else came: its verdict counts.
     assert_eq!(
@@ -222,7 +222,7 @@ fn a_lapsed_claim_works_until_another_takes_over_and_never_after() {
     let Answer::Refused(why) = l.ask(1, &resolve(1, &[1, 2], Verdict::Fixed, "done")) else {
         panic!("a lost kvakk was resolved");
     };
-    assert!(matches!(&why[..], [(q, Why::Held(h))] if *q == k(1) && h.agent == "ops-2"));
+    assert!(matches!(&why[..], [(q, Why::Held(h))] if *q == k(1) && h.machine == "ops-2"));
     assert_eq!(l.ask(1, &renew(1, 0)), holds(&[2], 1, 15));
     // Not even once the other has let go.
     assert_eq!(l.ask(2, &release(3, None)), Answer::Done);
@@ -259,7 +259,7 @@ fn requests_sent_again_do_nothing_twice() {
     ));
     assert!(matches!(
         l.ask(2, &claim(2, &[1])),
-        Answer::Refused(w) if matches!(&w[..], [(_, Why::Resolved { agent, verdict: Verdict::Fixed, .. })] if agent == "ops-1")
+        Answer::Refused(w) if matches!(&w[..], [(_, Why::Resolved { machine, verdict: Verdict::Fixed, .. })] if machine == "ops-1")
     ));
     assert_eq!(l.entries.len(), stored);
     assert_eq!(l.ask(1, &release(1, Some(&[1, 2]))), Answer::Done);
@@ -355,8 +355,8 @@ fn a_claim_on_what_the_store_lacks_is_inert() {
 fn authority_follows_the_node_and_not_the_name() {
     let mut l = Ledger::new(1);
     l.ask(1, &claim(1, &[1]));
-    let renamed = Actor::new("nAg1", "renamed").expect("agent");
-    let namesake = Actor::new("nAg2", "ops-1").expect("agent");
+    let renamed = Actor::new("nAg1", "renamed").expect("machine");
+    let namesake = Actor::new("nAg2", "ops-1").expect("machine");
     assert!(Actor::new("nAg1", "ops one").is_none());
     let of = |who: &Actor| l.board.decide(who, &renew(1, 0), l.reading());
     assert!(matches!(of(&renamed), Decision::Answer(Answer::Holds(_))));
@@ -448,7 +448,7 @@ fn boot_twice_is_refused(l: &Ledger) {
 }
 
 #[test]
-fn an_agent_can_claim_only_so_much() {
+fn a_machine_can_claim_only_so_much() {
     let publish = |l: &mut Ledger, n: usize| -> Vec<Kvakk> {
         (0..n)
             .map(|i| {
@@ -513,7 +513,7 @@ fn replay_refuses_entries_that_do_not_fit_each_other() {
     l.ask(1, &resolve(1, &[2], Verdict::Fixed, "x"));
     let grant = |n: u8, of: &[u8], from: Vec<ClaimId>| {
         Event::Granted(Box::new(Granted {
-            actor: agent(2),
+            actor: machine(2),
             claim: id(n),
             by: None,
             kvakks: ks(of),

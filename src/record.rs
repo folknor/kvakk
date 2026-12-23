@@ -460,7 +460,7 @@ pub(crate) enum Record {
     /// Collection-gap holds whose grace ended: each pages at critical and
     /// opens its R5 window and episode in this frame.
     GapPages(Vec<Page>),
-    /// A note an agent published ([`crate::note`]).
+    /// A note published from a machine ([`crate::note`]).
     Note(Note),
 }
 
@@ -469,9 +469,9 @@ pub(crate) enum Record {
 /// never reads it differently; then the body as received.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct Note {
-    /// The agent's key: its name, lowercased.
-    pub(crate) agent: String,
-    /// The agent's name as configured when the note was committed.
+    /// The machine's key: its name, lowercased.
+    pub(crate) machine: String,
+    /// The machine's name as configured when the note was committed.
     pub(crate) name: String,
     /// SHA-256 of `body`, which retries compare.
     pub(crate) digest: [u8; 32],
@@ -711,8 +711,8 @@ pub(crate) enum Principal {
     Node(String),
     /// A refused tailnet peer that is no node, by its canonical address.
     Address(std::net::IpAddr),
-    /// An agent's key: its configured name, lowercased.
-    Agent(String),
+    /// A machine's key: its configured name, lowercased.
+    Machine(String),
 }
 
 impl Principal {
@@ -1043,7 +1043,7 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// [`RecordTag::DigestDrains`] layout, each host followed by its rows
     /// (setting, count) and the count beyond them.
     DigestStrengthened = 27,
-    /// An agent's note: agent key, name, body digest, `id`, optional
+    /// A machine's note: machine key, name, body digest, `id`, optional
     /// title, message, priority, then the body.
     Note = 26,
     /// A digest counting known logons: the
@@ -1218,8 +1218,8 @@ enum PrincipalTag: u8, inventory PRINCIPAL_TAGS {
     Ipv4 = 4,
     /// An IPv6 address: sixteen bytes.
     Ipv6 = 5,
-    /// An agent's key, as a string.
-    Agent = 6,
+    /// A machine's key, as a string.
+    Machine = 6,
 }
 }
 
@@ -1314,7 +1314,7 @@ impl Frame {
             Record::Watch(hosts) => e.watch(hosts),
             Record::Note(n) => {
                 e.u8(RecordTag::Note.code());
-                e.str(&n.agent);
+                e.str(&n.machine);
                 e.str(&n.name);
                 e.bytes(&n.digest);
                 e.str(&n.note.id);
@@ -1629,8 +1629,8 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
 
 /// A note as [`RecordTag::Note`] stores it, held to what ingest accepts.
 fn decode_note(d: &mut Dec<'_>) -> Option<Note> {
-    let agent = d.str().filter(|a| crate::note::is_agent_key(a))?;
-    let name = d.str().filter(|n| n.eq_ignore_ascii_case(&agent))?;
+    let machine = d.str().filter(|a| crate::note::is_machine_key(a))?;
+    let name = d.str().filter(|n| n.eq_ignore_ascii_case(&machine))?;
     let digest: [u8; 32] = d.take(32)?.try_into().ok()?;
     let id = d.str().filter(|id| crate::content::valid_id(id))?;
     let title = d.opt_str()?;
@@ -1655,7 +1655,7 @@ fn decode_note(d: &mut Dec<'_>) -> Option<Note> {
         return None;
     }
     Some(Note {
-        agent,
+        machine,
         name,
         digest,
         note: crate::note::Note {
@@ -2056,8 +2056,8 @@ impl Enc {
                 self.u8(PrincipalTag::Ipv6.code());
                 self.bytes(&a.octets());
             }
-            Principal::Agent(key) => {
-                self.u8(PrincipalTag::Agent.code());
+            Principal::Machine(key) => {
+                self.u8(PrincipalTag::Machine.code());
                 self.str(key);
             }
         }
@@ -2470,8 +2470,8 @@ impl<'a> Dec<'a> {
                 // Addresses are stored canonical: a mapped IPv4 is IPv4.
                 (crate::tailnet::canonical(ip) == ip).then_some(Principal::Address(ip))
             }
-            PrincipalTag::Agent => Some(Principal::Agent(
-                self.str().filter(|k| crate::note::is_agent_key(k))?,
+            PrincipalTag::Machine => Some(Principal::Machine(
+                self.str().filter(|k| crate::note::is_machine_key(k))?,
             )),
         }
     }
@@ -2526,8 +2526,8 @@ impl<'a> Dec<'a> {
         {
             return None;
         }
-        // An agent's only alert is a path refusal.
-        if matches!(subject, Principal::Agent(_)) && what != What::PathRefused {
+        // A machine's only alert is a path refusal.
+        if matches!(subject, Principal::Machine(_)) && what != What::PathRefused {
             return None;
         }
         Some(Key::new(subject, what))
@@ -2943,7 +2943,7 @@ mod tests {
             What::PeerRefused,
         ));
         keys.push(Key::new(
-            Principal::Agent("ops".to_owned()),
+            Principal::Machine("ops".to_owned()),
             What::PathRefused,
         ));
         keys
@@ -3156,7 +3156,7 @@ mod tests {
             Some("/other%20topic".to_owned()),
         ));
         round_trip(Record::PathRefused(
-            Principal::Agent("ops".to_owned()),
+            Principal::Machine("ops".to_owned()),
             Some("/v1/heartbeat".to_owned()),
         ));
     }
@@ -3168,7 +3168,7 @@ mod tests {
         )
         .into_bytes();
         Note {
-            agent: "ops".to_owned(),
+            machine: "ops".to_owned(),
             name: "Ops".to_owned(),
             digest: crate::content::digest(&body),
             note: crate::note::Note {
@@ -3211,7 +3211,7 @@ mod tests {
         bad.digest = [6; 32];
         assert_eq!(Frame::decode(&encoded(bad)), None);
         let mut bad = note(None);
-        bad.agent = "Ops".to_owned();
+        bad.machine = "Ops".to_owned();
         assert_eq!(Frame::decode(&encoded(bad)), None);
         let mut bad = note(None);
         bad.note.title = Some(" ".to_owned());
@@ -3230,9 +3230,9 @@ mod tests {
         let mut bad = note(None);
         bad.note.message = "a\u{0}b".to_owned();
         assert_eq!(Frame::decode(&encoded(bad)), None);
-        // An agent's only stored key is its path refusal.
+        // A machine's only stored key is its path refusal.
         let mut key = Enc::new(usize::MAX);
-        key.principal(&Principal::Agent("ops".to_owned()));
+        key.principal(&Principal::Machine("ops".to_owned()));
         key.u8(KeyTag::State.code());
         key.u8(StateRule::QueueGrowing.code());
         key.u8(1);
@@ -4618,7 +4618,7 @@ mod tests {
                     Principal::Node(id) => 5 + id.len(),
                     Principal::Address(std::net::IpAddr::V4(_)) => 5,
                     Principal::Address(std::net::IpAddr::V6(_)) => 17,
-                    Principal::Agent(key) => 5 + key.len(),
+                    Principal::Machine(key) => 5 + key.len(),
                 };
                 bytes[at]
             })

@@ -94,7 +94,7 @@ impl Bench {
 }
 
 fn who(n: u8) -> Actor {
-    Actor::new(&format!("nAg{n}"), &format!("ops-{n}")).expect("agent")
+    Actor::new(&format!("nAg{n}"), &format!("ops-{n}")).expect("machine")
 }
 
 fn claim(n: u8, of: &[Kvakk]) -> Request {
@@ -143,7 +143,7 @@ fn before_of(all: &[Kvakk], k: Kvakk) -> Option<Kvakk> {
     at.checked_sub(1).map(|at| all[at])
 }
 
-/// The owner's rule: however close together two agents ask, exactly one
+/// The owner's rule: however close together two machines ask, exactly one
 /// holds a kvakk, the other learns who, and so it stays after a restart.
 /// Every round lets two threads go at once on lists that share one kvakk.
 #[test]
@@ -157,13 +157,15 @@ fn of_two_at_once_exactly_one_wins() {
     let handle = spawn(from).expect("spawn");
     let rt = || {
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("runtime")
     };
+    let until = Instant::now() + RETRY;
     let mut all = Vec::new();
     let mut before = None;
     loop {
-        let Listing::Page(p) = rt().block_on(handle.list(before)) else {
+        let Some(Listing::Page(p)) = rt().block_on(handle.list(before, until)) else {
             panic!("no page");
         };
         all.extend(p.rows.iter().map(|r| r.kvakk));
@@ -192,7 +194,8 @@ fn of_two_at_once_exactly_one_wins() {
                 };
                 let rt = rt();
                 gate.wait();
-                rt.block_on(handle.ask(who(side), request))
+                rt.block_on(handle.ask(who(side), request, until))
+                    .expect("in time")
             }
         };
         let (one, two) = std::thread::scope(|s| {
@@ -206,14 +209,15 @@ fn of_two_at_once_exactly_one_wins() {
             both => panic!("round {round}: {both:?}"),
         };
         assert!(
-            matches!(&lost[..], [(k, Why::Held(h))] if *k == three[1] && h.agent == format!("ops-{winner}")),
+            matches!(&lost[..], [(k, Why::Held(h))] if *k == three[1] && h.machine == format!("ops-{winner}")),
             "{lost:?}"
         );
         wins[usize::from(winner) - 1] += 1;
         won.push((three[1], winner));
         // All or none: what only the loser asked for is free.
         let left = if winner == 1 { three[2] } else { three[0] };
-        let Listing::Page(p) = rt().block_on(handle.list(before_of(&all, left))) else {
+        let Some(Listing::Page(p)) = rt().block_on(handle.list(before_of(&all, left), until))
+        else {
             panic!("no page");
         };
         assert_eq!((p.rows[0].kvakk, &p.rows[0].state), (left, &State::Free));
@@ -227,7 +231,7 @@ fn of_two_at_once_exactly_one_wins() {
             panic!("a held kvakk was granted");
         };
         assert!(
-            matches!(&why[..], [(_, Why::Held(h))] if h.agent == format!("ops-{winner}")),
+            matches!(&why[..], [(_, Why::Held(h))] if h.machine == format!("ops-{winner}")),
             "{why:?}"
         );
     }
@@ -246,6 +250,97 @@ fn of_two_at_once_exactly_one_wins() {
             .collect();
         assert_eq!(holders, [format!("ops-{winner}")]);
     }
+}
+
+/// Room in the queue that comes only as the wait ends is not used: the
+/// machine has been told that nothing is known, and may have moved on.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_asked_once_the_wait_has_ended() {
+    let (handle, mut rx) = Handle::stand_in();
+    let until = Instant::now() + Duration::from_secs(13);
+    let mut waiting: Vec<_> = (0..QUEUE)
+        .map(|_| Box::pin(handle.list(None, until)))
+        .collect();
+    for list in &mut waiting {
+        assert!(pends(list).await);
+    }
+    let mut late = Box::pin(handle.ask(who(1), claim(1, &[KVAKK]), until));
+    assert!(pends(&mut late).await);
+    tokio::time::advance(Duration::from_secs(13)).await;
+    drop(rx.try_recv().expect("the first"));
+    assert_eq!(late.await, None);
+    let left = std::iter::from_fn(|| rx.try_recv().ok());
+    assert_eq!(
+        left.map(|c| matches!(c, Command::List { .. }))
+            .collect::<Vec<_>>(),
+        [true; QUEUE - 1]
+    );
+}
+
+/// Polls `f` once: whether it still waits.
+async fn pends<T>(f: &mut std::pin::Pin<Box<impl Future<Output = T>>>) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx).is_pending())).await
+}
+
+const KVAKK: Kvakk = Kvakk {
+    id: *b"cDW7KRTryIis",
+    tag: [1; TAG],
+};
+
+/// The sender's half of an answer whose asker has gone.
+fn gone<T>() -> oneshot::Sender<T> {
+    let (reply, _) = oneshot::channel();
+    reply
+}
+
+/// A list nobody waits for any more is not made; a change still is.
+#[test]
+fn only_a_list_is_dropped_with_its_asker() {
+    let mut b = Bench::new("claims-gone");
+    let mut s = b.start();
+    b.put(silence("qa"));
+    let all = open(&mut s);
+    // How often the clocks are read, once for each thing the thread does
+    // and more.
+    let reads = |s: &mut Service| {
+        let reads = Arc::new(AtomicI64::new(0));
+        let (up, seen) = (Arc::clone(&b.up), Arc::clone(&reads));
+        s.clocks = Box::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            let up = up.load(Ordering::Relaxed);
+            Ok(Reading { at: up, up })
+        });
+        reads
+    };
+    let run = |mut s: Service, command: Option<Command>| {
+        let seen = reads(&mut s);
+        let (tx, rx) = mpsc::channel(QUEUE);
+        if let Some(command) = command {
+            tx.try_send(command).expect("queued");
+        }
+        drop(tx);
+        s.run(rx);
+        seen.load(Ordering::Relaxed)
+    };
+    let idle = run(s, None);
+    let list = |reply| Command::List {
+        before: None,
+        reply,
+    };
+    let (reply, kept) = oneshot::channel();
+    assert!(run(b.start(), Some(list(reply))) > idle);
+    drop(kept);
+    assert_eq!(run(b.start(), Some(list(gone()))), idle);
+    let change = Command::Ask {
+        who: who(1),
+        request: claim(1, &all),
+        reply: gone(),
+    };
+    run(b.start(), Some(change));
+    assert!(matches!(
+        &entries(&b).last().expect("an entry").event,
+        Event::Granted(_)
+    ));
 }
 
 #[test]
@@ -341,7 +436,7 @@ fn a_store_put_back_never_closes_another_alert() {
     assert_eq!(now.len(), 2);
     assert_eq!(now[0].id(), was[0].id());
     assert_ne!(now[0], was[0]);
-    // An agent that read the old one cannot claim the new one with it.
+    // A machine that read the old one cannot claim the new one with it.
     assert_eq!(
         s.ask(&who(1), &claim(2, &was[..1])),
         Answer::Refused(vec![(was[0], Why::Unknown)])

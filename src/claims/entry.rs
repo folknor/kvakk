@@ -31,9 +31,9 @@ enum Tag: u8, inventory TAGS, cfg(test) {
 pub(super) struct Entry {
     pub(super) seq: u64,
     /// kvakk's clock, for people to read: nothing is decided by it but the
-    /// time across a boot of the machine.
+    /// time across a boot of kvakk's host.
     pub(super) at: Ticks,
-    /// The machine's time since boot, which no clock step moves.
+    /// That host's time since boot, which no clock step moves.
     pub(super) up: Ticks,
     pub(super) event: Event,
 }
@@ -43,7 +43,7 @@ pub(super) enum Event {
     /// The first entry, once: from which store frame on alerts are on the
     /// ledger, and what the store held before it.
     Begun(Begun),
-    /// The machine's boot the entries after it were made in, by its id.
+    /// The host's boot the entries after it were made in, by its id.
     /// Stored before anything else in a new one.
     Boot([u8; 16]),
     Granted(Box<Granted>),

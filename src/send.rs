@@ -1,6 +1,6 @@
-//! `kvakk note`: an agent's command line for `POST note`
-//! (`reference/protocol.md`, "Agents and notes"). It runs on the agent's
-//! own tailnet machine and posts to the receiver's tailnet listener, where
+//! `kvakk note`: the command line for `POST note`
+//! (`reference/protocol.md`, "Machines and notes"). It runs on a
+//! pinned machine and posts to the receiver's tailnet listener, where
 //! the machine's node is its credential: no token, no config, no state.
 //!
 //! A fresh send builds the body once (a new `id`, `sent` now) and checks it
@@ -16,8 +16,8 @@
 //! nothing to stdout: its caller keeps the file it read until a resend
 //! exits 0, and never redirects a resend's output onto it.
 //!
-//! A kill or crash between the post and the exit can lose the bytes; an
-//! agent that needs more keeps its own queue.
+//! A kill or crash between the post and the exit can lose the bytes; a
+//! caller that needs more keeps its own queue.
 
 use std::{io::Read, io::Write, process::ExitCode, time::Duration};
 
@@ -385,7 +385,7 @@ fn by_status(status: u16) -> Option<Verdict> {
             "the note was rate-limited (429), by kvakk's note budget or something before it; send it later".to_owned(),
         ))),
         403 => Some(Verdict::Done(Outcome::Later(
-            "the receiver refused this machine on the note path (403): is it an agent's node, and is --to the tailnet listener?".to_owned(),
+            "the receiver refused this machine on the note path (403): does a [[machine]] in its config pin this one, and is --to the tailnet listener?".to_owned(),
         ))),
         503 => Some(Verdict::Retry(
             "the receiver is unavailable (503)".to_owned(),

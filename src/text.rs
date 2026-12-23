@@ -346,8 +346,8 @@ fn path_refusal_text(who: &Principal) -> &'static str {
         Principal::Ntfy => "the ntfy token was used on a path it may not use",
         // A host's token, or its pinned node on the tailnet listener.
         Principal::Host(_) => "it requested a path it may not use",
-        // An agent's node on any path but its note path.
-        Principal::Agent(_) => "the agent requested a path it may not use",
+        // A pinned machine on any path its pin does not allow.
+        Principal::Machine(_) => "the machine requested a path it may not use",
         // Never stored: a path refusal's principal is authenticated.
         Principal::Node(_) | Principal::Address(_) => "a path it may not use",
     }
@@ -1603,15 +1603,15 @@ pub(crate) fn who(subject: &Principal, name: &impl Fn(&str) -> String) -> String
         // A stable ID is checked to be plain ASCII when read.
         Principal::Node(id) => format!("tailnet node {id}"),
         Principal::Address(ip) => format!("tailnet peer {ip}"),
-        // An agent key follows the host-name grammar when read.
-        Principal::Agent(key) => format!("agent {key}"),
+        // A machine key follows the host-name grammar when read.
+        Principal::Machine(key) => format!("machine {key}"),
     }
 }
 
-/// A note's title: the agent's name behind `note from`, so no note can
+/// A note's title: the machine's name behind `note from`, so no note can
 /// pass for one of kvakk's own titles, which begin with a host's name (a
-/// label, never with a space) or a refused principal's (`agent <name>:
-/// critical` for an agent's own path refusal); then the note's own title.
+/// label, never with a space) or a refused principal's (`machine <name>:
+/// critical` for a machine's own path refusal); then the note's own title.
 /// Ingest takes no character in it that [`noted`] would escape; it is
 /// escaped all the same.
 pub(crate) fn note_title(name: &str, title: Option<&str>) -> String {
@@ -1624,7 +1624,7 @@ pub(crate) fn note_title(name: &str, title: Option<&str>) -> String {
     }
 }
 
-/// A note's message as the agent wrote it: ingest takes no character
+/// A note's message as its sender wrote it: ingest takes no character
 /// [`noted`] would escape but a newline or a tab, which are kept, so it
 /// is published as received; any other is escaped all the same.
 pub(crate) fn note_message(message: &str) -> String {
@@ -1641,7 +1641,7 @@ pub(crate) fn note_message(message: &str) -> String {
 }
 
 /// One character of a note: only a control or line-separating one is
-/// escaped. A note is an agent's own prose, published as written, and an
+/// escaped. A note is its sender's own prose, published as written, and an
 /// emoji in it can hold characters [`unquoted`] escapes.
 fn noted(c: char) -> String {
     if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {

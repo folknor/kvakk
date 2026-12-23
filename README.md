@@ -379,8 +379,9 @@ kvakk resolve k7m2qx fixed "Removed the task and changed the password"
 
 `kvakk release` gives a claim up, `kvakk claims` lists those made here, and `kvakk
 retry` sends again what got no answer. `kvakk --help` lists them all and each explains
-itself with `--help`; all of it is in
-[The claim commands](reference/protocol.md#the-claim-commands).
+itself with `--help`. [Sharing out the alerts](docs/claims.md) is the guide, and
+[The claim commands](reference/protocol.md#the-claim-commands) has the exact
+rules.
 
 For a laptop you are deploying yourself, pin it before enabling its
 sender. Add a `[[host]]` to the receiver's `config.toml` with the laptop's

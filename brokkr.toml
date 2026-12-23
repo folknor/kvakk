@@ -26,6 +26,7 @@ install_feature_check = "always"
 [[check]]
 name = "workspace"
 packages = ["kvakk", "kvakk-sender", "wmi-bindgen"]
+harness = "nextest"
 
 # Rustdoc is the one compiler pass clippy and the tests never run, so a broken
 # intra-doc link in a doc comment rots unseen, and kvakk's comments link each

@@ -16,7 +16,7 @@
 //! From the time the handler starts, [`REQUEST_BUDGET`] bounds its waits:
 //! body-buffer permits, the body read, writer queue space, and the store's
 //! answer or a refusal's acknowledgement. Only waits are timed: parsing,
-//! [`content::prepare`], composing the response and hyper's write of it can
+//! [`content::prepare`], composing the response and the write of it can
 //! run past the deadline, and so can a log line written after a timed-out
 //! wait, since stderr writes are synchronous. protocol.md "Transport" states
 //! the bound this way. The HTTP listener bounds header reads separately.
@@ -56,10 +56,8 @@ use std::{
     time::Duration,
 };
 
-use http_body_util::{BodyExt, LengthLimitError, Limited};
-use hyper::{
-    Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+use http::{
+    HeaderValue, Method, StatusCode,
     header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE},
 };
 use serde_json::{Value, json};
@@ -74,12 +72,12 @@ use crate::{
     conn::Conn,
     content::{self, Endpoint},
     contract::{API_PREFIX, BODY_MAX, Health, HeartbeatAnswer, health_problem},
+    exchange::{Incoming, Request, Response, full},
     ledger::{Admission, Admitted, Answer, Command, StoreHealth, Via},
     publish::Outbox,
     record::{Claim, PeerRefusal, Principal, Record},
     site::SiteRules,
-    subscribe::{self, Body, full},
-    tailnet,
+    subscribe, tailnet,
 };
 
 // Ingress limits stay here beside the rules they bound, not in a shared
@@ -138,7 +136,7 @@ pub(crate) const NOTE: &str = "note";
 /// The maximum wait for a buffering permit or writer queue space, subject
 /// to the request deadline.
 pub(crate) const ADMIT: Duration = Duration::from_secs(10);
-/// The shared time budget after Hyper delivers the request headers. The
+/// The shared time budget once the request headers are there. The
 /// server's shutdown drain includes it (see [`crate::server`]).
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(15);
 
@@ -175,7 +173,7 @@ impl std::error::Error for Dropped {
     }
 }
 
-pub(crate) type Reply = Result<Response<Body>, Dropped>;
+pub(crate) type Reply = Result<Response, Dropped>;
 
 pub(crate) struct Ingest {
     auth: Auth,
@@ -288,12 +286,7 @@ impl Ingest {
 
     /// Answers one request. `conn` learns what it becomes: a subscription
     /// stream ([`crate::subscribe`]) or a claims request.
-    pub(crate) async fn handle(
-        &self,
-        req: Request<Incoming>,
-        conn: &Conn,
-        listener: Listener,
-    ) -> Reply {
+    pub(crate) async fn handle(&self, req: Request, conn: &Conn, listener: Listener) -> Reply {
         let deadline = Instant::now() + REQUEST_BUDGET;
         let Caller { who, via, names } = match self.caller(&req, listener, deadline).await {
             Ok(caller) => caller,
@@ -304,7 +297,7 @@ impl Ingest {
                 return Ok(subscribe::handle(
                     &self.outbox,
                     r,
-                    req,
+                    &req,
                     &self.stop,
                     conn.streaming(),
                     &self.streams,
@@ -391,7 +384,7 @@ impl Ingest {
         &self,
         who: Principal,
         via: &Via,
-        req: Request<Incoming>,
+        req: Request,
         conn: &Conn,
         deadline: Instant,
     ) -> Reply {
@@ -424,7 +417,7 @@ impl Ingest {
     async fn note(
         &self,
         machine: crate::config::Machine,
-        req: Request<Incoming>,
+        req: Request,
         deadline: Instant,
     ) -> Reply {
         if declared(&req).is_some_and(|n| n > BODY_MAX as u64) {
@@ -494,10 +487,10 @@ impl Ingest {
     /// yet: on a path it may not use it is refused by its stable ID.
     async fn caller(
         &self,
-        req: &Request<Incoming>,
+        req: &Request,
         listener: Listener,
         deadline: Instant,
-    ) -> Result<Caller, Response<Body>> {
+    ) -> Result<Caller, Response> {
         let caller = match listener {
             Listener::Public => self.token(req).map(|who| Caller {
                 who,
@@ -542,15 +535,13 @@ impl Ingest {
 
     /// Step 1 on the public listener: the principal whose token the
     /// request carries, else 401, counted, not alerted.
-    fn token(&self, req: &Request<Incoming>) -> Result<Principal, Response<Body>> {
+    fn token(&self, req: &Request) -> Result<Principal, Response> {
         self.auth.identify(req.headers()).ok_or_else(|| {
             self.unauthorized
                 .note(req.method(), req.uri().path(), req.headers());
             let mut res = status(StatusCode::UNAUTHORIZED);
-            res.headers_mut().insert(
-                WWW_AUTHENTICATE,
-                hyper::header::HeaderValue::from_static("Bearer"),
-            );
+            res.headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             res
         })
     }
@@ -569,7 +560,7 @@ impl Ingest {
         peer: std::net::SocketAddr,
         authorization: bool,
         deadline: Instant,
-    ) -> Result<Caller, Response<Body>> {
+    ) -> Result<Caller, Response> {
         // Only a server that bound a tailnet listener calls this, and it
         // binds one only from a [tailnet] table.
         let Some(t) = &self.tailnet else {
@@ -632,11 +623,7 @@ impl Ingest {
     }
 
     /// Asks the writer who an identified node is.
-    async fn admit(
-        &self,
-        admission: Admission,
-        deadline: Instant,
-    ) -> Result<Caller, Response<Body>> {
+    async fn admit(&self, admission: Admission, deadline: Instant) -> Result<Caller, Response> {
         let node = admission.node.clone();
         let (reply, answer) = oneshot::channel();
         let sent = timeout_at(
@@ -672,7 +659,7 @@ impl Ingest {
         }
     }
 
-    async fn refuse_path(&self, who: Principal, path: &str, deadline: Instant) -> Response<Body> {
+    async fn refuse_path(&self, who: Principal, path: &str, deadline: Instant) -> Response {
         self.record(Record::PathRefused(who, Some(path.to_owned())), deadline)
             .await;
         status(StatusCode::FORBIDDEN)
@@ -713,7 +700,7 @@ impl Ingest {
         self.lost_refusal.store(true, Ordering::Relaxed);
     }
 
-    fn render(&self, endpoint: Endpoint, answer: Answer) -> Response<Body> {
+    fn render(&self, endpoint: Endpoint, answer: Answer) -> Response {
         match answer {
             Answer::Stored {
                 id,
@@ -799,7 +786,7 @@ pub(crate) fn route(method: &Method, path: &str) -> Option<Endpoint> {
 }
 
 /// The length a request's headers give its body.
-pub(crate) fn declared(req: &Request<Incoming>) -> Option<u64> {
+pub(crate) fn declared(req: &Request) -> Option<u64> {
     req.headers()
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -813,14 +800,9 @@ pub(crate) async fn read_body(
     limit: usize,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, Dropped> {
-    let collected = timeout_at(deadline, Limited::new(body, limit).collect()).await;
-    match collected {
-        // One copy, bounded by the limit, gives Command::Post and the stored
-        // record the Vec they own. Avoiding it would thread Bytes through
-        // both ownership paths.
-        Ok(Ok(c)) => Ok(Some(c.to_bytes().to_vec())),
-        Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => Ok(None),
-        Ok(Err(error)) => Err(Dropped::BodyRead(error)),
+    match timeout_at(deadline, body.collect(limit)).await {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(error)) => Err(Dropped::BodyRead(Box::new(error))),
         Err(_) => Err(Dropped::BodyTimeout),
     }
 }
@@ -910,28 +892,26 @@ fn check_host(host_key: &str, claimed: Option<&Value>) -> Result<(), Option<Clai
     }
 }
 
-pub(crate) fn status(code: StatusCode) -> Response<Body> {
-    let mut res = Response::new(full(Bytes::new()));
+pub(crate) fn status(code: StatusCode) -> Response {
+    let mut res = Response::new(full(Vec::new()));
     *res.status_mut() = code;
     res
 }
 
-pub(crate) fn respond(code: StatusCode, body: &Value) -> Response<Body> {
+pub(crate) fn respond(code: StatusCode, body: &Value) -> Response {
     let mut res = Response::new(full(body.to_string()));
     *res.status_mut() = code;
-    res.headers_mut().insert(
-        CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
-    );
+    res.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     res
 }
 
 /// kvakk's refusal body, sent with every 400 and 413 it answers.
-pub(crate) fn refusal(code: StatusCode, why: &str) -> Response<Body> {
+pub(crate) fn refusal(code: StatusCode, why: &str) -> Response {
     respond(code, &json!({"ok": false, "refused": why}))
 }
 
-pub(crate) fn too_large(limit: usize) -> Response<Body> {
+pub(crate) fn too_large(limit: usize) -> Response {
     let why = if limit.is_multiple_of(crate::contract::MIB) {
         format!("the body is over {} MiB", limit / crate::contract::MIB)
     } else {
@@ -944,8 +924,6 @@ pub(crate) fn too_large(limit: usize) -> Response<Body> {
 pub(crate) mod tests {
     use super::*;
     use crate::rules::Class;
-    use hyper::server::conn::http1;
-    use hyper_util::rt::{TokioIo, TokioTimer};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
     /// The configured hosts' names; host `i` sends with [`token`]`(i)`.
@@ -1027,16 +1005,13 @@ pub(crate) mod tests {
         let (mut client, server): (DuplexStream, DuplexStream) = tokio::io::duplex(1 << 16);
         let ingest = Arc::clone(ingest);
         drop(tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req| {
+            let handler = move |req| {
                 let ingest = Arc::clone(&ingest);
                 async move { ingest.handle(req, &Conn::new(None), listener).await }
-            });
-            drop(
-                http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .serve_connection(TokioIo::new(server), service)
-                    .await,
-            );
+            };
+            let (_stop, stopping) = watch::channel(false);
+            let headers = Duration::from_secs(30);
+            drop(crate::exchange::serve(server, headers, stopping, handler).await);
         }));
         tokio::spawn(async move {
             client.write_all(&raw).await.expect("write request");

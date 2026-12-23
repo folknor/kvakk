@@ -898,7 +898,7 @@ fn receiver_origin(url: &str) -> Result<&str, &'static str> {
     let ok = !authority.is_empty()
         && !authority.contains(['/', '@', '?', '#'])
         && origin.bytes().all(|b| b.is_ascii_graphic())
-        && url.parse::<hyper::Uri>().is_ok();
+        && url.parse::<http::Uri>().is_ok();
     if ok {
         Ok(origin)
     } else {
@@ -1464,10 +1464,10 @@ mod tests {
             panic!("not a watcher");
         };
         assert_eq!(w.url(), "https://kvakk.example/v1/");
-        let probe = w.heartbeat_url().parse::<hyper::Uri>().expect("probe URI");
+        let probe = w.heartbeat_url().parse::<http::Uri>().expect("probe URI");
         assert_eq!(probe.path(), "/v1/heartbeat");
         assert_eq!(
-            crate::ingest::route(&hyper::Method::POST, probe.path()),
+            crate::ingest::route(&http::Method::POST, probe.path()),
             Some(Endpoint::Heartbeat)
         );
         assert_eq!(w.host(), "watch-01");

@@ -252,11 +252,9 @@ fn holder(by: Option<&str>) -> Holder {
     }
 }
 
-async fn told(r: Response<Body>) -> (u16, Value) {
-    use http_body_util::BodyExt as _;
+async fn told(r: Response) -> (u16, Value) {
     let code = r.status().as_u16();
-    let Ok(body) = r.into_body().collect().await;
-    let body = body.to_bytes();
+    let body = r.into_body().bytes();
     if body.is_empty() {
         return (code, Value::Null);
     }

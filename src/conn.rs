@@ -9,9 +9,9 @@
 //! them has.
 //!
 //! A claims request's permits are kept here and not by its handler or its
-//! response body: hyper takes a whole body into its own buffer and drops it
-//! long before a slow reader has it. The driver owns this for longer than
-//! hyper's connection, so the buffers are gone when the permits are free.
+//! response body: the handler is done long before a slow reader has its
+//! answer. The driver owns this for longer than the exchange
+//! ([`crate::exchange`]), so the buffers are gone when the permits are free.
 
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
@@ -30,6 +30,16 @@ pub(crate) struct Conn {
     /// Set for good once this is a claims connection: when it is cut.
     cut: watch::Sender<Option<Instant>>,
     claims: Mutex<Vec<OwnedSemaphorePermit>>,
+}
+
+/// Held by the body of a subscription stream: without it the connection is no
+/// stream any more, and gets the normal shutdown drain.
+pub(crate) struct Streaming(pub(crate) Arc<Conn>);
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        self.0.streaming.store(false, Ordering::Relaxed);
+    }
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

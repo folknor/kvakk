@@ -47,7 +47,7 @@ pub(crate) fn bare(given: &str, named: &str) -> Result<String, String> {
     {
         return Err(bad());
     }
-    match format!("http://{authority}/").parse::<hyper::Uri>() {
+    match format!("http://{authority}/").parse::<http::Uri>() {
         Ok(u) if u.host().is_some_and(|h| !h.is_empty()) && port_ok(authority) => {
             Ok(format!("http://{authority}"))
         }

@@ -7,8 +7,8 @@
 //! kvakk serves nothing it does not mean to expose (requirements R1); there
 //! is no status path, and every request goes to [`Ingest`], which answers
 //! 401 to anything without a known token and serves the ntfy subscription
-//! only to the ntfy token. HTTP/1.1 only, served with hyper directly: the owner
-//! ruled out a web framework.
+//! only to the ntfy token. HTTP/1.1 only, each connection driven by
+//! [`crate::exchange`]: the owner ruled out a web framework.
 //!
 //! With a `[tailnet]` table kvakk also listens on the host's tailnet address,
 //! plain HTTP, where ingest asks tailscaled who each connection's peer is
@@ -17,37 +17,24 @@
 //! health meanwhile), and drains under the same deadline as the public ones.
 //!
 //! Shutdown stops accepting, lets open connections finish their requests
-//! (hyper's graceful shutdown also refuses further requests on a kept-alive
-//! connection), and gives them the drain ([`Timing`]) before the process exits anyway.
+//! (one still waiting for its request ends), and gives them the drain
+//! ([`Timing`]) before the process exits anyway.
 //! A connection carrying an ntfy subscription stream never finishes on its
-//! own, so it is dropped at once instead; an upgraded WebSocket has left
-//! hyper and ends itself ([`crate::subscribe`]). A machine's claims request
+//! own, so it is dropped at once instead; an upgraded WebSocket has a task of
+//! its own and ends itself ([`crate::subscribe`]). A machine's claims request
 //! leaves the general pool too, and is dropped as shutdown begins and, in
 //! any case, at its request deadline ([`crate::claims::http`]).
 
 use std::{
-    convert::Infallible,
-    error::Error as _,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
-use http_body_util::BodyExt;
-use hyper::{
-    Request,
-    body::{Body as HttpBody, Bytes, Frame, Incoming},
-    header::{CONNECTION, HeaderValue},
-    server::conn::http1,
-    service::service_fn,
-};
-use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
@@ -56,11 +43,10 @@ use tokio::{
 
 use crate::{
     auth::Unauthorized,
-    conn::Conn,
+    conn::{Conn, Streaming},
+    exchange::{self, End, Failure, Request},
     ingest::{Dropped, Ingest, Listener},
-    log, shutdown,
-    subscribe::Body,
-    tailnet,
+    log, shutdown, tailnet,
 };
 
 /// How long open connections get to finish after shutdown begins: the
@@ -92,9 +78,7 @@ const CONNECTIONS: usize = 256;
 /// How long one listener waits after a failed accept before the next.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
-/// How long a request's headers may take to arrive. Hyper applies this again
-/// while an HTTP/1 keep-alive connection waits for its next request. It runs
-/// before ingest's own 15 s budget, so the two together can outlast a client's
+/// How long a request's headers may take to arrive. It runs before ingest's own 15 s budget, so the two together can outlast a client's
 /// 30 s bound; protocol.md "Transport" states both. Caddy forwards headers
 /// whole, so this guards against a stalled proxy connection, not a slow sender.
 const HEADER_READ: Duration = Duration::from_secs(30);
@@ -444,54 +428,36 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     header_read: Duration,
     listener: Listener,
 ) {
-    // Declared before hyper's connection, so dropped after it: what it
-    // holds is free only once the connection's buffers are.
+    // Declared before the exchange, so dropped after it: what it holds is
+    // free only once the connection's buffers are.
     let link = Conn::new(Some(permit));
-    let service_link = Arc::clone(&link);
-    let service_stop = stop.clone();
-    let service_drops = Arc::clone(&drops);
-    let service = service_fn(move |req: Request<Incoming>| {
+    let handler_link = Arc::clone(&link);
+    let handler_stop = stop.clone();
+    let handler = move |req: Request| {
         let ingest = Arc::clone(&ingest);
-        let link = Arc::clone(&service_link);
-        let stop = service_stop.clone();
-        let drops = Arc::clone(&service_drops);
+        let link = Arc::clone(&handler_link);
+        let stop = handler_stop.clone();
         // A live JSON response keeps this connection open for its lifetime.
         // Its body already holds one of subscribe's stream permits, taken
         // before the subscription slot, so the connection gives its general
         // permit back and closes when the stream ends.
         async move {
-            let mut response = ingest
-                .handle(req, &link, listener)
-                .await
-                .inspect_err(|error| drops.on(listener).service(error))?;
-            let is_stream = link.is_streaming();
-            if is_stream {
-                response
-                    .headers_mut()
-                    .insert(CONNECTION, HeaderValue::from_static("close"));
-                response = response.map(|body| {
-                    StreamingBody {
-                        body,
-                        link: Arc::clone(&link),
-                    }
-                    .boxed()
-                });
-                link.leave_general();
-            }
-            if !is_stream {
+            let response = ingest.handle(req, &link, listener).await?;
+            if !link.is_streaming() {
                 return Ok(response);
             }
-            // Graceful shutdown can still poll an in-flight request.
-            // Fail before Hyper writes any part of a late stream.
+            let streaming = Streaming(Arc::clone(&link));
+            let response = response.map(|body| body.holding(streaming));
+            link.leave_general();
+            // A request in flight goes on after shutdown began. Fail before
+            // any part of a late stream is written.
             if *stop.borrow() {
                 return Err(Dropped::Shutdown);
             }
             Ok(response)
         }
-    });
-    let conn = http1_builder(header_read)
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades();
+    };
+    let conn = exchange::serve(stream, header_read, stop.clone(), handler);
     tokio::pin!(conn);
     let served = async {
         tokio::select! {
@@ -501,41 +467,28 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 // shutdown begins, even one stalled writing; other requests
                 // drain.
                 if link.ends_at_stop() {
-                    return Ok(());
+                    return End::Done;
                 }
-                conn.as_mut().graceful_shutdown();
                 conn.await
             }
-            result = conn.as_mut() => result,
+            end = conn.as_mut() => end,
         }
     };
     tokio::select! {
         // First, or a reader that takes some just as the time is up would
         // be served past it.
         biased;
-        // Whatever hyper is still writing goes with the connection.
+        // Whatever is still being written goes with the connection.
         () = link.expired() => drops.on(listener).cut(),
-        result = served => if let Err(error) = result {
-            drops.on(listener).hyper(&error);
+        end = served => match end {
+            End::Done => {}
+            End::Dropped(why) => drops.on(listener).dropped(&why),
+            End::Failed(failure) => drops.on(listener).failed(failure),
+            End::Upgraded(stream, read, socket) => {
+                tokio::spawn(socket.run(stream, read));
+            }
         },
     }
-}
-
-/// One request per connection: keep-alive is off, so every ordinary answer
-/// carries `Connection: close` and the connection ends with it. Hyper's
-/// header-read timer also runs while a kept-alive connection waits for its
-/// next request, and Caddy holds an idle upstream connection longer than
-/// [`HEADER_READ`], so with keep-alive every quiet pooled connection ended
-/// as a header timeout. Now a header timeout is only a connection whose
-/// first request's headers never completed. A `101` upgrade is exempt from
-/// the close in hyper, so the WebSocket handoff is unaffected.
-fn http1_builder(header_read_timeout: Duration) -> http1::Builder {
-    let mut builder = http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .keep_alive(false)
-        .header_read_timeout(header_read_timeout);
-    builder
 }
 
 /// Connection failures are routine behind a public proxy. Report aggregate
@@ -578,8 +531,9 @@ struct Counts {
 }
 
 impl Counts {
-    fn service(&self, error: &Dropped) {
-        let count = match error {
+    /// A request the handler wanted no answer to.
+    fn dropped(&self, why: &Dropped) {
+        let count = match why {
             Dropped::BodyTimeout => &self.body_timeout,
             Dropped::BodyRead(_) => &self.body_read,
             Dropped::Crowded => &self.crowded,
@@ -593,20 +547,13 @@ impl Counts {
         self.cut.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn hyper(&self, error: &hyper::Error) {
-        // Body failures are counted before Hyper wraps the service error.
-        // A deliberate close during shutdown needs no failure count.
-        if error.is_user() {
-            return;
-        }
-        let count = if error.is_timeout() {
-            &self.header_timeout
-        } else if is_reset(error) {
-            &self.reset
-        } else if error.is_incomplete_message() {
-            &self.incomplete
-        } else {
-            &self.other
+    fn failed(&self, failure: Failure) {
+        let count = match failure {
+            Failure::HeaderTimeout => &self.header_timeout,
+            Failure::Reset => &self.reset,
+            Failure::Incomplete => &self.incomplete,
+            Failure::BodyRead => &self.body_read,
+            Failure::Other => &self.other,
         };
         count.fetch_add(1, Ordering::Relaxed);
     }
@@ -639,50 +586,15 @@ impl Counts {
     }
 }
 
-fn is_reset(error: &hyper::Error) -> bool {
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        if error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionReset)
-        {
-            return true;
-        }
-        cause = error.source();
-    }
-    false
-}
-
-/// Hyper drops the body when it finishes or abandons the response.
-/// A later request on this connection then gets the normal shutdown drain.
-struct StreamingBody {
-    body: Body,
-    link: Arc<Conn>,
-}
-
-impl HttpBody for StreamingBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
-    }
-}
-
-impl Drop for StreamingBody {
-    fn drop(&mut self) {
-        self.link.streaming().store(false, Ordering::Relaxed);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
 
     use super::*;
+
+    async fn empty(_: Request) -> crate::ingest::Reply {
+        Ok(exchange::Response::new(exchange::full(Vec::new())))
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_keep_alive_request_is_answered_and_closed() {
@@ -699,14 +611,9 @@ mod tests {
                 Ok(accepted) => accepted,
                 Err(error) => panic!("cannot accept test connection: {error}"),
             };
-            let service = service_fn(|_: Request<Incoming>| async {
-                Ok::<_, Infallible>(hyper::Response::new(
-                    http_body_util::Full::new(Bytes::new()),
-                ))
-            });
-            http1_builder(Duration::from_millis(25))
-                .serve_connection(TokioIo::new(stream), service)
-                .await
+            let (_stop, stopping) = watch::channel(false);
+            let headers = Duration::from_millis(25);
+            exchange::serve(stream, headers, stopping, empty).await
         });
         let response =
             tokio::task::spawn_blocking(move || -> io::Result<(Vec<u8>, std::net::TcpStream)> {
@@ -745,8 +652,8 @@ mod tests {
         assert!(headers.contains("connection: close"), "{headers}");
 
         match tokio::time::timeout(Duration::from_secs(1), server).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(error))) => panic!("connection ended with an error: {error}"),
+            Ok(Ok(End::Done)) => {}
+            Ok(Ok(_)) => panic!("the connection did not end with its answer"),
             Ok(Err(error)) => panic!("test server task failed: {error}"),
             Err(_) => panic!("the answered connection was not closed"),
         }
@@ -807,16 +714,10 @@ mod tests {
         let counted = Arc::clone(&drops);
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
-            let service = service_fn(|_: Request<Incoming>| async {
-                Ok::<_, Infallible>(hyper::Response::new(
-                    http_body_util::Full::new(Bytes::new()),
-                ))
-            });
-            if let Err(error) = http1_builder(Duration::from_millis(25))
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
-                counted.on(Listener::Public).hyper(&error);
+            let (_stop, stopping) = watch::channel(false);
+            let headers = Duration::from_millis(25);
+            if let End::Failed(failure) = exchange::serve(stream, headers, stopping, empty).await {
+                counted.on(Listener::Public).failed(failure);
             }
         });
         let client = tokio::task::spawn_blocking(move || -> io::Result<std::net::TcpStream> {

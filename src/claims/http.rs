@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use hyper::{Method, Request as HttpRequest, Response, StatusCode, body::Incoming};
+use http::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::{
     sync::Semaphore,
@@ -39,8 +39,8 @@ use super::{
 use crate::{
     conn::Conn,
     contract::API_PREFIX,
+    exchange::{Request as HttpRequest, Response},
     ingest::{ADMIT, Dropped, Reply, declared, read_body, respond, status, too_large},
-    subscribe::Body,
     time::rfc3339,
 };
 
@@ -294,7 +294,7 @@ fn refused(words: &str, why: &str) -> Value {
     json!({"ok": false, "refused": words, "why": why})
 }
 
-fn conflict(words: &str, why: &str) -> Response<Body> {
+fn conflict(words: &str, why: &str) -> Response {
     respond(StatusCode::CONFLICT, &refused(words, why))
 }
 
@@ -303,7 +303,7 @@ fn names(kvakks: &[Kvakk]) -> Vec<String> {
 }
 
 /// What a request to change something is answered.
-fn answer(a: &Answer) -> Response<Body> {
+fn answer(a: &Answer) -> Response {
     match a {
         Answer::Holds(s) => respond(
             StatusCode::OK,
@@ -383,7 +383,7 @@ fn with_holder(mut v: Value, h: &Holder) -> Value {
     v
 }
 
-fn listing(l: Listing) -> Response<Body> {
+fn listing(l: Listing) -> Response {
     match l {
         Listing::Page(p) => respond(StatusCode::OK, &page(p)),
         Listing::NoCursor => conflict("before names no kvakk on the ledger", "no-cursor"),
@@ -443,7 +443,7 @@ impl Desk {
     pub(crate) async fn serve(
         &self,
         (route, node, who): (Route, &str, Option<Actor>),
-        req: HttpRequest<Incoming>,
+        req: HttpRequest,
         conn: &Conn,
         deadline: Instant,
         stopping: bool,
@@ -499,7 +499,7 @@ impl Desk {
 
     /// 503 for a wait that ran out. Counted, not logged here: a write to
     /// stderr can block, and would take the time left to answer.
-    fn late(&self) -> Response<Body> {
+    fn late(&self) -> Response {
         self.late.fetch_add(1, Ordering::Relaxed);
         status(StatusCode::SERVICE_UNAVAILABLE)
     }

@@ -42,7 +42,7 @@ use std::{
     time::Duration,
 };
 
-use hyper::body::Bytes;
+use bytes::Bytes;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{oneshot, watch};

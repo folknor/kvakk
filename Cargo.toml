@@ -29,11 +29,11 @@ base64 = "0.23"
 # relay, over straumr-tls and the system's roots. Pinned exactly: bifrost is
 # pre-1.0 and its API moves.
 bifrost-smtp = "=0.2.0"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+# The types of a request and a response; the server is straumr-server below.
+http = "1"
 # The watcher deploy command uses libc's effective-uid call, not procfs parsing.
 libc = "0.2"
 crc32fast = "1"
@@ -43,8 +43,12 @@ crc32fast = "1"
 # straumr is pre-1.0 and its API moves.
 #
 # straumr-http asks tailscaled who a tailnet peer is, over its Unix socket
-# (src/tailnet.rs).
+# (src/tailnet.rs). straumr-server drives each connection kvakk accepts
+# (src/exchange.rs), and straumr-ws the ntfy app's default connection, a
+# WebSocket (src/subscribe.rs); no TLS there, Caddy has it.
 straumr-http = { version = "=0.0.1", default-features = false, features = ["high-level-client", "public-suffix", "tokio"] }
+straumr-server = { version = "=0.0.1", default-features = false, features = ["tokio", "web"] }
+straumr-ws = { version = "=0.0.1", default-features = false, features = ["tokio"] }
 straumr-tls = { version = "=0.0.1", default-features = false, features = ["native-roots", "public-suffix", "ureq"] }
 ureq = { version = "3.6", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -54,8 +58,6 @@ serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
-# The ntfy app's default connection is a WebSocket; no TLS (Caddy has it).
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 # Ingress tests drive Ingest over an in-memory duplex on paused time, so the

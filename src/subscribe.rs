@@ -23,46 +23,31 @@
 //! ([`crate::server`]). A WebSocket is dropped without a close handshake.
 
 use std::{
-    convert::Infallible,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
-use futures_util::{SinkExt, StreamExt};
-use http_body_util::BodyExt;
-use hyper::{
-    Method, Request, Response, StatusCode,
-    body::{Bytes, Frame, Incoming},
-    header::{
-        CONNECTION, CONTENT_TYPE, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE,
-    },
+use bytes::Bytes;
+use http::{
+    Method, StatusCode,
+    header::{CONTENT_TYPE, HeaderValue, SEC_WEBSOCKET_ACCEPT},
 };
-use hyper_util::rt::TokioIo;
 use serde_json::json;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
-use tokio::time::{self, Instant};
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{Message, handshake::derive_accept_key, protocol::Role},
+use straumr_ws::{
+    AcceptPolicy, Connection, Message, ServerHandshake, frame::ControlPayload, tokio::WebSocket,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::time::{self, Instant};
 
 use crate::{
+    exchange::{Body, Lines, Request, Response, full},
     publish::{EventKind, Outbox, Since, Subscriber, TOPIC},
     shutdown,
 };
-
-/// Every response body kvakk sends.
-pub(crate) type Body = http_body_util::combinators::BoxBody<Bytes, Infallible>;
-
-/// A complete body.
-pub(crate) fn full(bytes: impl Into<Bytes>) -> Body {
-    http_body_util::Full::new(bytes.into()).boxed()
-}
 
 /// How long a stream goes without handing off a line before a keepalive.
 /// It relies on Caddy and NAT idle timeouts being longer. The receiver host must
@@ -120,11 +105,11 @@ pub(crate) const JSON_STREAMS: usize = 2 * crate::publish::SUBSCRIBERS;
 pub(crate) fn handle(
     outbox: &Arc<Outbox>,
     route: Route,
-    req: Request<Incoming>,
+    req: &Request,
     stop: &watch::Receiver<bool>,
     streaming: &AtomicBool,
     streams: &Arc<Semaphore>,
-) -> Response<Body> {
+) -> Response {
     let (since, poll) = query(req.uri().query().unwrap_or(""));
     match route {
         Route::Auth => json_response(json!({"success": true}).to_string()),
@@ -158,13 +143,7 @@ pub(crate) fn handle(
                     Err(_) => "lifetime ended",
                 }
             }));
-            ndjson(
-                ChannelBody {
-                    lines: rx,
-                    _permit: permit,
-                }
-                .boxed(),
-            )
+            ndjson(Body::Lines(Lines::new(rx, permit)))
         }
         Route::Ws => upgrade(outbox, req, &since, stop),
     }
@@ -191,54 +170,62 @@ fn query(q: &str) -> (Since, bool) {
     (since, poll)
 }
 
+/// The 101 for a WebSocket request, or a 400. No origin is checked: the
+/// request carries the ntfy token, which no page can make a browser send.
 fn upgrade(
     outbox: &Arc<Outbox>,
-    req: Request<Incoming>,
+    req: &Request,
     since: &Since,
     stop: &watch::Receiver<bool>,
-) -> Response<Body> {
-    let wants = req
-        .headers()
-        .get(UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    let Some(key) = req.headers().get(SEC_WEBSOCKET_KEY).filter(|_| wants) else {
+) -> Response {
+    let target = req.uri().path_and_query().map_or("/", |t| t.as_str());
+    let fields = req.headers().iter();
+    let fields = fields.map(|(name, value)| (name.as_str(), value.as_bytes()));
+    let Ok(handshake) = ServerHandshake::from_request(&straumr_ws::Method::GET, target, fields)
+    else {
         return status(StatusCode::BAD_REQUEST);
     };
-    let accept = derive_accept_key(key.as_bytes());
-    let accept = match HeaderValue::from_str(&accept) {
+    let accept = match HeaderValue::from_str(handshake.accept_key().as_str()) {
         Ok(accept) => accept,
         Err(e) => {
             crate::log::error!("publish", "derived WebSocket accept key was invalid: {e}");
             return status(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    let start = outbox.start(since);
-    let id = outbox.next_subscription_id();
-    let (outbox, stop) = (Arc::clone(outbox), stop.clone());
-    tokio::spawn(async move {
-        let mut halt = stop.clone();
-        let upgraded = tokio::select! {
-            u = hyper::upgrade::on(req) => u,
-            () = shutdown::stopped(&mut halt) => {
-                crate::log::info!(
-                    "publish",
-                    "WebSocket stream {id} from position {start}: shutdown before upgrade"
-                );
-                return;
-            }
-        };
-        let upgraded = match upgraded {
-            Ok(upgraded) => upgraded,
-            Err(e) => {
-                crate::log::warning!(
-                    "publish",
-                    "WebSocket stream {id} from position {start}: upgrade failed after 101: {e}"
-                );
-                return;
-            }
-        };
-        let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+    let socket = Socket {
+        start: outbox.start(since),
+        id: outbox.next_subscription_id(),
+        outbox: Arc::clone(outbox),
+        stop: stop.clone(),
+        connection: AcceptPolicy::new().connection(),
+    };
+    let mut res = Response::new(Body::Socket(Box::new(socket)));
+    *res.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    res.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, accept);
+    res
+}
+
+/// A WebSocket subscription whose 101 is on its way.
+pub(crate) struct Socket {
+    outbox: Arc<Outbox>,
+    id: u64,
+    start: u64,
+    stop: watch::Receiver<bool>,
+    connection: Connection,
+}
+
+impl Socket {
+    /// Serves the subscription on `stream`, of which `read` came with the
+    /// request.
+    pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(self, stream: S, read: Vec<u8>) {
+        let Self {
+            outbox,
+            id,
+            start,
+            stop,
+            connection,
+        } = self;
+        let ws = WebSocket::from_upgraded(stream, &read, connection);
         let (tx, rx) = mpsc::channel(HANDOFF);
         let slot = outbox.enter();
         let lines = feed(Arc::clone(&outbox), id, start, tx, stop.clone());
@@ -257,13 +244,7 @@ fn upgrade(
             }
         })
         .await;
-    });
-    let mut res = status(StatusCode::SWITCHING_PROTOCOLS);
-    let h = res.headers_mut();
-    h.insert(UPGRADE, HeaderValue::from_static("websocket"));
-    h.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-    h.insert(SEC_WEBSOCKET_ACCEPT, accept);
-    res
+    }
 }
 
 /// Logs the lifetime of a live slot, even if eviction cancels its stream.
@@ -280,18 +261,18 @@ async fn run_stream(
 }
 
 /// Copies lines to the WebSocket and reads what the app sends (pings are
-/// answered by the next write or flush). Ends on stop, even mid-write, on a
+/// answered as they are read). Ends on stop, even mid-write, on a
 /// close or error from the app, on a missed write or pong deadline, or
 /// when the feed ends. A matching pong tests the WebSocket path through
 /// the proxy even when the proxy still accepts buffered writes.
-async fn relay(
-    ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: WebSocket<S>,
     outbox: &Outbox,
     id: u64,
     mut rx: mpsc::Receiver<Bytes>,
     mut stop: watch::Receiver<bool>,
 ) -> &'static str {
-    let (mut sink, mut stream) = ws.split();
+    let (mut stream, mut sink) = ws.split();
     let mut probe_at = Instant::now() + PROBE;
     let mut awaiting = None;
     loop {
@@ -303,7 +284,7 @@ async fn relay(
                 }
                 None => return "feed ended",
             },
-            msg = stream.next() => match msg {
+            msg = stream.recv() => match msg {
                 Some(Ok(Message::Close(_))) | None => return "connection closed",
                 Some(Err(e)) => {
                     crate::log::warning!("publish", "WebSocket stream {id} receive failed: {e}");
@@ -325,7 +306,9 @@ async fn relay(
                     return "missed pong";
                 }
                 let nonce = outbox.next_subscription_id();
-                let ping = Bytes::copy_from_slice(&nonce.to_be_bytes());
+                let Ok(ping) = ControlPayload::new(&nonce.to_be_bytes()) else {
+                    return "ping could not be made";
+                };
                 awaiting = Some(ping.clone());
                 Some(Message::Ping(ping))
             }
@@ -466,34 +449,13 @@ async fn send(
     }
 }
 
-/// A streamed body fed one line at a time. It holds its stream permit until
-/// Hyper drops it.
-struct ChannelBody {
-    lines: mpsc::Receiver<Bytes>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl hyper::body::Body for ChannelBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.lines
-            .poll_recv(cx)
-            .map(|b| b.map(|b| Ok(Frame::data(b))))
-    }
-}
-
-fn status(code: StatusCode) -> Response<Body> {
-    let mut res = Response::new(full(Bytes::new()));
+fn status(code: StatusCode) -> Response {
+    let mut res = Response::new(full(Vec::new()));
     *res.status_mut() = code;
     res
 }
 
-fn ndjson(body: Body) -> Response<Body> {
+fn ndjson(body: Body) -> Response {
     let mut res = Response::new(body);
     res.headers_mut().insert(
         CONTENT_TYPE,
@@ -502,7 +464,7 @@ fn ndjson(body: Body) -> Response<Body> {
     res
 }
 
-fn json_response(body: String) -> Response<Body> {
+fn json_response(body: String) -> Response {
     let mut res = Response::new(full(body));
     res.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -617,6 +579,77 @@ mod tests {
         assert!(rx.recv().await.is_none());
         assert_eq!(task.await.expect("feed"), Some(Err("shutdown")));
         // The slot was given back.
+        assert!(outbox.problems().is_empty());
+    }
+
+    /// An unfragmented frame of the server's: its first byte and payload.
+    async fn frame(client: &mut tokio::io::DuplexStream) -> Option<(u8, Vec<u8>)> {
+        use tokio::io::AsyncReadExt as _;
+        let first = client.read_u8().await.ok()?;
+        let len = match client.read_u8().await.expect("length") {
+            126 => usize::from(client.read_u16().await.expect("length")),
+            len => usize::from(len),
+        };
+        let mut payload = vec![0; len];
+        client.read_exact(&mut payload).await.expect("payload");
+        Some((first, payload))
+    }
+
+    /// Frame by frame, with bytes no WebSocket library has made on this
+    /// side: what the phone gets, that a ping of its own is answered, that a
+    /// pong in time keeps the stream and a missing one ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_lives_by_its_pongs() {
+        use tokio::io::AsyncWriteExt as _;
+        let outbox = Arc::new(Outbox::default());
+        outbox.push(vec![msg("old")]);
+        let (_stop, stop) = watch::channel(false);
+        let socket = Socket {
+            start: outbox.start(&Since::All),
+            id: outbox.next_subscription_id(),
+            outbox: Arc::clone(&outbox),
+            stop,
+            connection: AcceptPolicy::new().connection(),
+        };
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        // A masked ping that came with the request, under a mask of zeros.
+        let early = b"\x89\x82\0\0\0\0hi".to_vec();
+        let task = tokio::spawn(socket.run(server, early));
+        let began = Instant::now();
+        let mut texts = Vec::new();
+        let mut ponged = false;
+        for _ in 0..3 {
+            match frame(&mut client).await.expect("a frame") {
+                (0x81, text) => texts.push(String::from_utf8(text).expect("utf8")),
+                (0x8a, payload) => ponged = payload == b"hi",
+                (first, _) => panic!("frame {first:#x}"),
+            }
+        }
+        assert!(ponged, "the ping was not answered");
+        assert!(texts[0].contains("\"event\":\"open\""), "{texts:?}");
+        assert!(texts[1].contains("\"id\":\"old\""), "{texts:?}");
+
+        let next_ping = async |client: &mut tokio::io::DuplexStream| loop {
+            match frame(client).await.expect("a frame") {
+                (0x89, nonce) => return nonce,
+                (0x81, text) => assert!(String::from_utf8_lossy(&text).contains("keepalive")),
+                (first, _) => panic!("frame {first:#x}"),
+            }
+        };
+        let nonce = next_ping(&mut client).await;
+        assert_eq!(began.elapsed().as_secs(), PROBE.as_secs());
+        let mut pong = vec![0x8a, 0x80 | 8, 0, 0, 0, 0];
+        pong.extend_from_slice(&nonce);
+        client.write_all(&pong).await.expect("pong");
+        // Answered, so there is another; that one is left unanswered.
+        next_ping(&mut client).await;
+        assert_eq!(began.elapsed().as_secs(), 2 * PROBE.as_secs());
+        while let Some((first, _)) = frame(&mut client).await {
+            assert_eq!(first, 0x81, "only a keepalive may follow");
+        }
+        assert_eq!(began.elapsed().as_secs(), 3 * PROBE.as_secs());
+        task.await.expect("socket");
+        // A phone that went away is no failure of kvakk's.
         assert!(outbox.problems().is_empty());
     }
 

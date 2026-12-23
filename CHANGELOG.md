@@ -59,6 +59,15 @@ All notable changes to kvakk are recorded here. The format follows
   features. Trust is the system's root certificates as before. A mail relay
   that speaks only TLS 1.2 without Extended Master Secret, or whose
   certificate has an Ed25519 or P-521 key, is now refused.
+- The receiver serves HTTP and the phone's WebSocket with straumr-server and
+  straumr-ws, and asks tailscaled with straumr-http, instead of hyper and
+  tokio-tungstenite (kvakk#39). Paths, answers, limits and deadlines are as
+  before, with four differences: a request needs a `Host` header; its
+  request line may have 8 KiB and its headers 16 KiB, 8 KiB each; a
+  WebSocket request must be a whole RFC 6455 handshake, version 13
+  included; and after refusing a body it has not read, kvakk takes in up to
+  a second of the rest, so that the client gets the answer rather than a
+  reset. No sender change.
 - The config table `[[agent]]` is now `[[machine]]`, and so are the words of
   the documentation, config errors, logs and the alert for a path a pinned
   machine may not use: kvakk knows the machine and nothing of who uses it.

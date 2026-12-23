@@ -5974,7 +5974,7 @@ AAAAAAAAAAAAAAAA";
         assert!(w.commit(Record::Identity([1; 16]), w.started, &[]).is_ok());
 
         w.unauthorized
-            .note(&hyper::Method::GET, "/", &hyper::HeaderMap::new());
+            .note(&http::Method::GET, "/", &http::HeaderMap::new());
         w.settle();
         assert_eq!(w.reported, (1, first));
 
@@ -5992,7 +5992,7 @@ AAAAAAAAAAAAAAAA";
         );
         clock.store(refused, Ordering::Relaxed);
         w.unauthorized
-            .note(&hyper::Method::GET, "/", &hyper::HeaderMap::new());
+            .note(&http::Method::GET, "/", &http::HeaderMap::new());
         let end = w.journal.end();
         assert_eq!(w.settle(), Some(refused));
         assert_eq!(w.journal.end(), end);
@@ -6017,7 +6017,7 @@ AAAAAAAAAAAAAAAA";
 
         clock.store(next, Ordering::Relaxed);
         w.unauthorized
-            .note(&hyper::Method::GET, "/", &hyper::HeaderMap::new());
+            .note(&http::Method::GET, "/", &http::HeaderMap::new());
         w.settle();
         assert!(w.health.problems().is_empty());
         assert_eq!(w.reported, (3, next));

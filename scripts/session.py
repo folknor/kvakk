@@ -1200,8 +1200,8 @@ def slow_cases(k, r):
     while time.monotonic() < deadline:
         headers = bodies = 0
         for line in k.journal().splitlines():
-            if "HTTP failures:" in line:
-                parts = line.split("HTTP failures:")[1]
+            if "HTTP failures on the public listener" in line:
+                parts = line.split("since the last report:")[1]
                 headers += int(parts.split(" header timeouts")[0].strip().split()[-1])
                 bodies += int(parts.split(" body timeouts")[0].split(",")[-1].strip())
         if headers >= 1 and bodies >= 1:

@@ -37,6 +37,7 @@ src/
   history.rs                                         # stored publications for kvakk --history
   hosts.rs, roster.rs                                # kvakk --hosts, and the watch and bindings fold it shares
   server.rs, conn.rs, shutdown.rs                    # HTTP listener, a connection's permits, stopping
+  exchange.rs                                        # one connection's request and answer, driven by straumr-server
   log.rs                                             # the daemon's one stderr owner
   contract.rs                                        # API constants and response types
   wire.rs                                            # wire values the compiled sender shares, by path

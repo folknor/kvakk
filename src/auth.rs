@@ -16,7 +16,7 @@ use std::{
 };
 
 use base64::Engine as _;
-use hyper::{HeaderMap, Method, header::AUTHORIZATION};
+use http::{HeaderMap, Method, header::AUTHORIZATION};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -435,7 +435,7 @@ mod tests {
         let mut opaque = HeaderMap::new();
         opaque.insert(
             "x-forwarded-for",
-            hyper::header::HeaderValue::from_bytes(b"\xff\xfe, 192.0.2.9").expect("header"),
+            http::HeaderValue::from_bytes(b"\xff\xfe, 192.0.2.9").expect("header"),
         );
         assert_eq!(forwarded(&opaque), "192.0.2.9".parse().ok());
     }

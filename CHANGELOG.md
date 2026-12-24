@@ -56,21 +56,29 @@ All notable changes to kvakk are recorded here. The format follows
 - The watcher's HTTPS client and its mail use straumr-tls, which is pure
   Rust, instead of rustls with graviola and OpenSSL (kvakk#39). Building
   kvakk no longer needs OpenSSL, and the watcher's host no particular CPU
-  features. Trust is the system's root certificates as before. A mail relay
-  that speaks only TLS 1.2 without Extended Master Secret, or whose
-  certificate has an Ed25519 or P-521 key, is now refused.
+  features. Trust is the system's root certificates. `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` each replace only their own kind of source now, a directory
+  needs OpenSSL's hashed names, and one of them that cannot be read stops
+  the watcher at start. A receiver or mail relay that speaks only TLS 1.2
+  without Extended Master Secret, or whose certificate has an Ed25519 or
+  P-521 key, is now refused.
 - The receiver serves HTTP and the phone's WebSocket with straumr-server and
   straumr-ws, and asks tailscaled with straumr-http, instead of hyper and
   tokio-tungstenite (kvakk#39). Paths, answers, limits and deadlines are as
-  before, with four differences: a request needs a `Host` header; its
+  before, except that malformed HTTP is refused more strictly and for four
+  differences: an HTTP/1.1 request needs a `Host` header; its
   request line may have 8 KiB and its headers 16 KiB, 8 KiB each; a
   WebSocket request must be a whole RFC 6455 handshake, version 13
   included; and after refusing a body it has not read, kvakk takes in up to
   a second of the rest, so that the client gets the answer rather than a
   reset. No sender change.
 - kvakk-sender 4.7.0 (compiled) speaks HTTPS with straumr-tls instead of
-  Schannel, so with TLS 1.3 on every Windows (kvakk#39). Windows still
-  decides whether the certificate is trusted, with the same store. A failed
+  Schannel, so with TLS 1.3 on every Windows (kvakk#39). The certificate
+  must still be trusted by Windows, with the same store, and now also pass
+  straumr's own checks: the host name among its alternative names, and no
+  outdated key or algorithm in its chain. TLS 1.2 needs Extended Master
+  Secret. Windows may now go online to see whether a certificate was
+  revoked, for up to 5 seconds, where it only looked in its cache. A failed
   post is logged with its cause. What it posts is unchanged.
 - The config table `[[agent]]` is now `[[machine]]`, and so are the words of
   the documentation, config errors, logs and the alert for a path a pinned
@@ -109,6 +117,11 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- A subscription or poll whose reader takes nothing ends after 120 seconds
+  without progress, where its connection could stay for as long as the
+  reader did.
+- A refusal is stored, or reported in health as lost, also when the client
+  leaves before its 403.
 - `kvakk --history` and `kvakk --hosts` end quietly when their reader closes
   the output early, as `head` does, where they panicked. A command whose
   words cannot be written to stderr exits with its own status, not 101.

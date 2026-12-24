@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use straumr_http::{Client, Config, ErrorKind, Request, StatusCode, Unix, WireBytes};
+use straumr_http::{Client, Config, ErrorKind, LocalKind, Request, StatusCode, Unix, WireBytes};
 
 use crate::{contract::health_problem, record::PEER_NAME_MAX};
 
@@ -118,7 +118,13 @@ async fn ask(socket: &Path, peer: SocketAddr) -> Lookup {
     };
     let response = match client.send(request).await {
         Ok(response) => response,
-        Err(e) if e.kind() == ErrorKind::Connect => {
+        // The second is a socket kvakk may not open.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Connect | ErrorKind::Local(LocalKind::Socket)
+            ) =>
+        {
             return Lookup::Failed("cannot connect to tailscaled's socket");
         }
         Err(_) => return Lookup::Failed("tailscaled did not answer"),

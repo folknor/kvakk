@@ -88,6 +88,20 @@ pub(crate) fn tell(text: &str) {
     drop(writeln!(std::io::stderr().lock(), "{text}"));
 }
 
+/// An error with what is behind it, for those that leave that to their source.
+pub(crate) fn causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        let said = cause.to_string();
+        if !text.ends_with(&said) {
+            text = format!("{text}: {said}");
+        }
+        next = cause.source();
+    }
+    text
+}
+
 /// The record as written: priority prefix in journal mode, level word
 /// otherwise, then subsystem and the escaped, bounded message.
 fn render(level: Level, subsystem: &str, message: fmt::Arguments<'_>, journal: bool) -> String {
@@ -243,6 +257,15 @@ mod tests {
         let l = render(Level::Error, "s", format_args!("{wide}"), false);
         assert!(l.len() <= MAX_BYTES);
         assert!(l.ends_with(CUT));
+    }
+
+    #[test]
+    fn a_websocket_error_is_told_with_its_cause() {
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            causes(&straumr_ws::Error::from(reset)),
+            "the stream of the WebSocket failed: connection reset"
+        );
     }
 
     #[test]

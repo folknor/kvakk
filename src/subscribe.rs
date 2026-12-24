@@ -57,7 +57,7 @@ const KEEPALIVE: Duration = Duration::from_secs(45);
 const PROBE: Duration = Duration::from_secs(30);
 /// How long one line may take to be taken off the handoff queue, and one
 /// WebSocket send or flush to finish.
-const WRITE: Duration = Duration::from_secs(60);
+pub(crate) const WRITE: Duration = Duration::from_secs(60);
 /// How long a JSON stream lasts before kvakk ends it.
 const LIFETIME: Duration = Duration::from_secs(10 * crate::time::SECONDS_PER_MINUTE.unsigned_abs());
 /// The capacity of the queue between a subscription's feed and its
@@ -287,7 +287,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
             msg = stream.recv() => match msg {
                 Some(Ok(Message::Close(_))) | None => return "connection closed",
                 Some(Err(e)) => {
-                    crate::log::warning!("publish", "WebSocket stream {id} receive failed: {e}");
+                    let why = crate::log::causes(&e);
+                    crate::log::warning!("publish", "WebSocket stream {id} receive failed: {why}");
                     return "receive failed";
                 }
                 Some(Ok(Message::Pong(pong)))
@@ -332,7 +333,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
             r = time::timeout_at(deadline, done) => match r {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    crate::log::warning!("publish", "WebSocket stream {id} {operation} failed: {e}");
+                    let why = crate::log::causes(&e);
+                    crate::log::warning!("publish", "WebSocket stream {id} {operation} failed: {why}");
                     return "transport write failed";
                 }
                 Err(_) => {

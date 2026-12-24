@@ -35,10 +35,11 @@ Points cited as R1 and so on are the numbered receiver requirements in
   upgrade carries `Connection: close` and the connection ends with it.
   A client opens a new connection for each post. Behind the proxy this
   concerns only the proxy's hop to kvakk.
-- A request has a `Host` header, a request line of at most 8 KiB and at most
-  100 header lines of 8 KiB each and 16 KiB together. One that has not is
-  refused with a 4xx and no body before kvakk looks at its token. A body
-  has no `Content-Encoding`: with one it is refused as not being JSON.
+- A request is well-formed HTTP/1.1 with a `Host` header, a request line of
+  at most 8 KiB and at most 100 header lines of 8 KiB each and 16 KiB
+  together. One that is not is refused with a 4xx and no body before kvakk
+  looks at its token. A body has no `Content-Encoding`: a request with one
+  is refused as if its body were not JSON.
 - kvakk's own bounds: a request's headers must arrive within 30 seconds.
   From then on one 15-second deadline covers kvakk's waits: for room to
   buffer the body, for the body itself, for room in the store's queue, and
@@ -217,7 +218,8 @@ sender) does; the watcher keeps no queue and only reads the answer (see
 | Anything else: 401, 403, 429, 5xx, a 400 or 413 or 200 without kvakk's body, a timeout, a dropped connection | Not known to be stored. Keep it queued; resend at the next run |
 
 kvakk's refusal body is `{"ok": false, "refused": "<why, in words>"}`, sent
-with every 400 and 413 it answers. Only kvakk's own answers move a post:
+with every 400 and 413 it answers to a post it could read as HTTP
+("Transport"). Only kvakk's own answers move a post:
 a proxy in the way can produce a 200, a 400 or a 413 of its own, and none
 of those may dequeue a post or quarantine it. A 401 or 403 leaves the
 post queued, because the cause (a wrong token, an edited config) is fixed

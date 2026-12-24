@@ -47,14 +47,7 @@
 //!
 //! Nothing here logs a header or a body.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use http::{
     HeaderValue, Method, StatusCode,
@@ -71,7 +64,7 @@ use crate::{
     claims::{self, http::Desk},
     conn::Conn,
     content::{self, Endpoint},
-    contract::{API_PREFIX, BODY_MAX, Health, HeartbeatAnswer, health_problem},
+    contract::{API_PREFIX, BODY_MAX, Health, HeartbeatAnswer},
     exchange::{Incoming, Request, Response, full},
     ledger::{Admission, Admitted, Answer, Command, StoreHealth, Via},
     publish::Outbox,
@@ -192,8 +185,6 @@ pub(crate) struct Ingest {
     stop: watch::Receiver<bool>,
     /// The site's classification rules, per host, as read at start.
     rules: SiteRules,
-    /// A refusal known to have gone unrecorded; until restart.
-    lost_refusal: AtomicBool,
     /// The tailnet listener's lookups, if the config has one.
     tailnet: Option<Tailnet>,
     claims: Desk,
@@ -264,7 +255,6 @@ impl Ingest {
             outbox: shared.outbox,
             stop: shared.stop,
             rules: shared.rules,
-            lost_refusal: AtomicBool::new(false),
         }
     }
 
@@ -652,7 +642,7 @@ impl Ingest {
             Admitted::Refused(recorded) => {
                 if !recorded {
                     crate::log::error!("ingress", "a tailnet refusal went unrecorded");
-                    self.lost_refusal.store(true, Ordering::Relaxed);
+                    self.store.lose_refusal();
                 }
                 Err(status(StatusCode::FORBIDDEN))
             }
@@ -666,39 +656,15 @@ impl Ingest {
         status(StatusCode::FORBIDDEN)
     }
 
-    /// Records a refusal; the 403 stands whatever becomes of it.
+    /// Records a refusal; the 403 stands whatever becomes of it. In a task
+    /// of its own: a client that leaves ends its request, and must neither
+    /// stop the refusal from being stored nor hide that it was not.
     async fn record(&self, record: Record, deadline: Instant) {
-        let (done, recorded) = oneshot::channel();
-        let sent = timeout_at(
-            deadline.min(Instant::now() + ADMIT),
-            self.writer.send(Command::Refusal { record, done }),
-        );
-        if !matches!(sent.await, Ok(Ok(()))) {
-            crate::log::error!(
-                "ingress",
-                "a refusal was not queued for the store; it is unrecorded"
-            );
-        } else {
-            match timeout_at(deadline, recorded).await {
-                Ok(Ok(())) => return,
-                Ok(Err(_)) => {
-                    crate::log::error!(
-                        "ingress",
-                        "the store closed the refusal acknowledgement without confirming a commit"
-                    );
-                }
-                Err(_) => {
-                    // The writer can still commit and publish after the HTTP
-                    // deadline. A timeout alone cannot establish a lost alert.
-                    crate::log::error!(
-                        "ingress",
-                        "the store did not confirm a queued refusal before the deadline"
-                    );
-                    return;
-                }
-            }
-        }
-        self.lost_refusal.store(true, Ordering::Relaxed);
+        let writer = self.writer.clone();
+        let store = Arc::clone(&self.store);
+        let recording = tokio::spawn(record_refusal(writer, store, record, deadline));
+        // An error is the runtime ending, or a panic that was told.
+        drop(recording.await);
     }
 
     fn render(&self, endpoint: Endpoint, answer: Answer) -> Response {
@@ -733,7 +699,7 @@ impl Ingest {
             }
             Answer::Forbidden(recorded) => {
                 if !recorded {
-                    self.lost_refusal.store(true, Ordering::Relaxed);
+                    self.store.lose_refusal();
                 }
                 status(StatusCode::FORBIDDEN)
             }
@@ -747,15 +713,52 @@ impl Ingest {
     /// 503 when its wait expires even if the client has already given up.
     fn problems(&self) -> Vec<&'static str> {
         let mut p = self.store.problems();
-        if self.lost_refusal.load(Ordering::Relaxed) {
-            p.push(health_problem::REFUSAL);
-        }
         p.extend(self.outbox.problems());
         if let Some(t) = &self.tailnet {
             p.extend(t.health.problems());
         }
         p
     }
+}
+
+/// [`Ingest::record`]'s work; `store` is told if the refusal went unrecorded.
+async fn record_refusal(
+    writer: mpsc::Sender<Command>,
+    store: Arc<StoreHealth>,
+    record: Record,
+    deadline: Instant,
+) {
+    let (done, recorded) = oneshot::channel();
+    let sent = timeout_at(
+        deadline.min(Instant::now() + ADMIT),
+        writer.send(Command::Refusal { record, done }),
+    );
+    if !matches!(sent.await, Ok(Ok(()))) {
+        crate::log::error!(
+            "ingress",
+            "a refusal was not queued for the store; it is unrecorded"
+        );
+    } else {
+        match timeout_at(deadline, recorded).await {
+            Ok(Ok(())) => return,
+            Ok(Err(_)) => {
+                crate::log::error!(
+                    "ingress",
+                    "the store closed the refusal acknowledgement without confirming a commit"
+                );
+            }
+            Err(_) => {
+                // The writer can still commit and publish after the HTTP
+                // deadline. A timeout alone cannot establish a lost alert.
+                crate::log::error!(
+                    "ingress",
+                    "the store did not confirm a queued refusal before the deadline"
+                );
+                return;
+            }
+        }
+    }
+    store.lose_refusal();
 }
 
 pub(crate) fn heartbeat_answer(
@@ -924,7 +927,7 @@ pub(crate) fn too_large(limit: usize) -> Response {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::rules::Class;
+    use crate::{contract::health_problem, rules::Class};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
     /// The configured hosts' names; host `i` sends with [`token`]`(i)`.
@@ -1168,7 +1171,7 @@ pub(crate) mod tests {
         let (response, at) = task.await.expect("task");
         assert_eq!(status_of(&response), "403");
         assert_eq!(at - start, REQUEST_BUDGET);
-        assert!(!ingest.lost_refusal.load(Ordering::Relaxed));
+        assert!(!ingest.store.refusal_is_lost());
         drop(held);
     }
 
@@ -1183,8 +1186,39 @@ pub(crate) mod tests {
         drop(done);
         let (response, _) = task.await.expect("task");
         assert_eq!(status_of(&response), "403");
-        assert!(ingest.lost_refusal.load(Ordering::Relaxed));
+        assert!(ingest.store.refusal_is_lost());
         assert!(ingest.problems().contains(&health_problem::REFUSAL));
+    }
+
+    /// So it is for a client that left while the store had it.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_lost_after_its_client_left_degrades_health() {
+        let (ingest, mut rx, _stop) = fixture("ingest-refusal-left", 4);
+        let task = request(&ingest, refused(&ntfy_token()));
+        let Command::Refusal { done, .. } = next(&mut rx).await else {
+            panic!("refusal expected");
+        };
+        task.abort();
+        assert!(task.await.is_err());
+        drop(done);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(ingest.store.refusal_is_lost());
+    }
+
+    /// And one whose client left before the queue had room is still queued.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_is_recorded_after_its_client_left() {
+        let (ingest, mut rx, _stop) = fixture("ingest-refusal-waits", 1);
+        ingest
+            .writer
+            .try_send(Command::Tick)
+            .expect("fill the queue");
+        let task = request(&ingest, refused(&ntfy_token()));
+        tokio::time::sleep(ADMIT / 2).await;
+        task.abort();
+        assert!(task.await.is_err());
+        assert!(matches!(next(&mut rx).await, Command::Tick));
+        assert!(matches!(next(&mut rx).await, Command::Refusal { .. }));
     }
 
     /// A refusal that never entered the queue is lost at the admission bound.
@@ -1201,7 +1235,7 @@ pub(crate) mod tests {
             .expect("task");
         assert_eq!(status_of(&response), "403");
         assert_eq!(at - start, ADMIT);
-        assert!(ingest.lost_refusal.load(Ordering::Relaxed));
+        assert!(ingest.store.refusal_is_lost());
     }
 
     /// A fake tailscaled at `socket` answering every lookup with `status`

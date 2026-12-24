@@ -1211,8 +1211,12 @@ def slow_cases(k, r):
     s, a, _ = k.post("/v1/heartbeat", hb)
     # No phone is connected here, so by now a priority 5 message has waited
     # too long for one, which kvakk says. Nothing else may be wrong.
-    problems = [p for p in (a or {}).get("problems", []) if "priority 5 message" not in p]
-    r.check(s == 200 and a and not problems, f"a fresh heartbeat is stored with no other problem (got {s}, {problems})")
+    k.expect_answer(s, a, 200, hb)
+    told = (a or {}).get("problems", [])
+    problems = [p for p in told if "priority 5 message" not in p]
+    r.check(not problems, f"a fresh heartbeat finds no other problem (got {problems})")
+    want = "degraded" if told else "ok"
+    r.check((a or {}).get("health") == want, f"health {want} (got {(a or {}).get('health')})")
     k.fresh_messages()
 
 

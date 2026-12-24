@@ -166,17 +166,34 @@ fn agent(config: &AgentConfig) -> Result<Agent> {
 
 /// An error with what is behind it, which the first alone leaves out: that
 /// the connection failed, and that it was refused.
-fn causes(error: &dyn std::error::Error) -> String {
+fn causes(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
-    let mut next = error.source();
+    let mut next = behind(error);
     while let Some(cause) = next {
         let said = cause.to_string();
         if !text.ends_with(&said) {
             text = format!("{text}: {said}");
         }
-        next = cause.source();
+        next = behind(cause);
     }
     text
+}
+
+/// What an error was made from. ureq's names no source, and an I/O error made
+/// around another names that one's source and not the error itself.
+fn behind<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    if let Some(ureq::Error::Other(inner)) = error.downcast_ref() {
+        return Some(&**inner);
+    }
+    if let Some(inner) = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+    {
+        return Some(inner);
+    }
+    error.source()
 }
 
 /// kvakk's answers are exactly one JSON object with unique member names at
@@ -260,7 +277,9 @@ mod tests {
             };
             tls.read(&mut [0; 64]).unwrap_or(0)
         });
-        let client = Client::new(&format!("https://127.0.0.1:{port}/v1/"), Some("x"));
+        // Without a token, and so past any proxy of the environment, which
+        // would leave the server waiting.
+        let client = Client::new(&format!("https://127.0.0.1:{port}/v1/"), None);
         let (outcome, seen) = client.expect("client").post("heartbeat", "a", b"{}", 0);
         assert_eq!((outcome, seen.as_str()), (Outcome::Retry, "no-answer"));
         assert_eq!(server.join().expect("server"), 0, "the post was sent");
@@ -268,10 +287,24 @@ mod tests {
 
     #[test]
     fn an_error_is_told_with_its_cause_once() {
-        let client = Client::new("http://127.0.0.1:1/", None).expect("client");
-        let error = client.agent.get("http://127.0.0.1:1/").call();
-        let said = causes(&error.expect_err("nobody listens on port 1"));
-        assert_eq!(said.matches("refused").count(), 1, "{said}");
+        /// As straumr's failures are: the cause is the source alone.
+        #[derive(Debug)]
+        struct Failed(std::io::Error);
+        impl std::fmt::Display for Failed {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the connection under TLS failed")
+            }
+        }
+        impl std::error::Error for Failed {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let failed = || ureq::Error::Other(Box::new(Failed(std::io::Error::other("reset"))));
+        let told = "other: the connection under TLS failed: reset";
+        assert_eq!(causes(&failed()), told);
+        // As it comes out of reading an answer.
+        assert_eq!(causes(&std::io::Error::other(failed())), told);
     }
 
     #[test]

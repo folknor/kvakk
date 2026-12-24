@@ -37,7 +37,11 @@ use tokio::{
     sync::{OwnedSemaphorePermit, mpsc, watch},
 };
 
-use crate::{conn::Streaming, ingest::Dropped, subscribe::Socket};
+use crate::{
+    conn::Streaming,
+    ingest::Dropped,
+    subscribe::{Socket, WRITE},
+};
 
 pub(crate) type Request = http::Request<Incoming>;
 pub(crate) type Response = http::Response<Body>;
@@ -54,10 +58,11 @@ impl Incoming {
             Ok(body) => Ok(Some(body)),
             Err(BodyError::TooLarge) => Ok(None),
             // One with a Content-Encoding, which the contract does not have
-            // and straumr hands to nobody. Read as empty it is refused like
-            // any other body that is not JSON; without an answer its sender
-            // would post it again for ever.
-            Err(BodyError::Unavailable) => Ok(Some(Vec::new())),
+            // and straumr hands to nobody. It is read as a byte that is no
+            // JSON, so it is refused like any other such body, also where
+            // none may be; without an answer its sender would post it again
+            // for ever.
+            Err(BodyError::Unavailable) => Ok(Some(vec![0])),
             Err(error) => Err(error),
         }
     }
@@ -186,9 +191,11 @@ fn now() -> Instant {
 fn config(header_read: Duration) -> Config {
     let mut config = Config::default();
     config.transport.clocks.monotonic = now;
-    // A stream's handoff deadline (crate::subscribe) and a claims
-    // connection's cut bound a reader that takes nothing.
-    config.transport.write_timeout = Duration::MAX;
+    // For each block or line, not for the whole answer. Nothing else ends a
+    // stream whose reader takes nothing: its feed ends, but the line being
+    // written keeps the connection and its permit. Longer than the feed's own
+    // deadline, so that a feed held up shows in health first.
+    config.transport.write_timeout = 2 * WRITE;
     config.exchange.keep_alive = false;
     config.exchange.head_errors = HeadErrors::Empty;
     config.exchange.head_timeouts = HeadTimeouts {
@@ -261,6 +268,10 @@ where
         Some(why) = drops.recv() => return End::Dropped(why),
         served = served => served,
     };
+    // Both can happen in one poll, and the handler knows why.
+    if let Ok(why) = drops.try_recv() {
+        return End::Dropped(why);
+    }
     let failure = match served {
         Ok(Some(up)) => match up.state.downcast::<Socket>() {
             Ok(socket) => return End::Upgraded(up.stream, up.leftover, socket),
@@ -302,7 +313,12 @@ fn reply(response: Response) -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use std::sync::Arc;
+
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        sync::Semaphore,
+    };
 
     use super::*;
 
@@ -354,7 +370,7 @@ mod tests {
             (
                 post("Content-Encoding: gzip\r\nContent-Length: 2\r\n\r\nab"),
                 "200",
-                "<>",
+                "<\\x00>",
             ),
         ] {
             let (answer, end) = serving(&raw, echo).await;
@@ -377,6 +393,34 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
             assert!(answer.ends_with(line), "{answer}");
         }
+    }
+
+    /// A reader that takes nothing holds neither connection nor permit.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_stream_ends_and_gives_its_permit_back() {
+        let streams = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&streams).try_acquire_owned().expect("permit");
+        let (feed, lines) = mpsc::channel(1);
+        feed.send(Bytes::from(vec![b'x'; 1 << 10]))
+            .await
+            .expect("line");
+        let lines = Mutex::new(Some(Lines::new(lines, permit)));
+        let (mut client, server) = tokio::io::duplex(256);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .expect("write");
+        let (_stop, stopping) = watch::channel(false);
+        let began = tokio::time::Instant::now();
+        let end = serve(server, Duration::from_secs(30), stopping, move |_| {
+            let lines = lines.lock().expect("lines").take().expect("one request");
+            async move { Ok(Response::new(Body::Lines(lines))) }
+        })
+        .await;
+        assert!(matches!(end, End::Failed(Failure::Other)));
+        assert_eq!(began.elapsed(), 2 * WRITE);
+        assert_eq!(streams.available_permits(), 1);
+        assert!(feed.is_closed());
     }
 
     #[tokio::test(start_paused = true)]

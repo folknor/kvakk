@@ -80,7 +80,10 @@ def exe_version():
 
 
 REPORTER_VERSION = exe_version() if EXE else PS_VERSION
-SENDER_EXE = os.path.join(ROOT, "target", "debug", "kvakk-sender")
+# brokkr names the directory to the tests it runs, not to a script check.
+BIN_DIR = os.environ.get("BROKKR_TEST_BIN_DIR") or os.path.join(
+    ROOT, os.environ.get("CARGO_TARGET_DIR") or "target", "debug")
+SENDER_EXE = os.path.join(BIN_DIR, "kvakk-sender")
 
 
 def sender_cmd(mode):

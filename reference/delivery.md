@@ -56,16 +56,19 @@ keep taking writes after the phone is gone, so kvakk ends every JSON
 stream after 10 minutes; the app reconnects with its saved id and the
 margin above replays what it might have missed. A vanished phone's JSON
 stream therefore holds its slot, and counts as subscribed, for at most
-10 minutes, unless a close or a stalled handoff ends it sooner.
+10 minutes, unless a close or a stalled handoff ends it sooner. Its
+connection can outlast the slot, but a line the reader does not take within
+120 seconds ends that too.
 
 The journal identifies each live stream by route and a process-local id,
 and records its initial publication position and why it ended. End reasons
 include replacement, connection close, shutdown, JSON lifetime, missed
 pong and delivery timeouts. Lag records the skipped message count and
 where the stream resumes. The publication log's stderr copy also reports
-how many messages it skipped if it fell behind. A failed WebSocket upgrade
-after the 101 response, and WebSocket receive, send or flush errors, are
-logged with their underlying transport error.
+how many messages it skipped if it fell behind. WebSocket receive, send
+and flush errors are logged with their underlying transport error. A
+connection that fails before its 101 is out is only counted, with the other
+HTTP failures.
 
 On shutdown the JSON feed stops producing lines. The HTTP server drops
 connections still carrying a live JSON response, even if a write is

@@ -211,6 +211,9 @@ pub(crate) struct StoreHealth {
     /// The last digest due was refused as oversized; cleared when a
     /// digest is stored.
     digest_refused: AtomicBool,
+    /// A refusal is known to have gone unrecorded; until restart. Ingress
+    /// sets it too, for one that never got here.
+    refusal_lost: AtomicBool,
 }
 
 impl StoreHealth {
@@ -223,11 +226,22 @@ impl StoreHealth {
         if self.digest_refused.load(Ordering::Relaxed) {
             p.push(crate::contract::health_problem::DIGEST);
         }
+        if self.refusal_is_lost() {
+            p.push(crate::contract::health_problem::REFUSAL);
+        }
         p
     }
 
     fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn lose_refusal(&self) {
+        self.refusal_lost.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn refusal_is_lost(&self) -> bool {
+        self.refusal_lost.load(Ordering::Relaxed)
     }
 
     fn mark_poisoned(&self) {
@@ -1623,12 +1637,8 @@ impl Writer {
                     notify(reply, admitted);
                 }
                 Command::Refusal { record, done } => {
-                    // Closing `done` unanswered marks the refusal unrecorded.
-                    let Some(arrival) = self.settle() else {
-                        continue;
-                    };
-                    if let Ok(frame) = self.commit(record, arrival, &[]) {
-                        self.publish(&frame);
+                    // Closing `done` unanswered says it is unrecorded.
+                    if self.refuse_record(record) {
                         // A handler that went away has nothing left to answer.
                         notify(done, ());
                     }
@@ -1983,16 +1993,15 @@ impl Writer {
     }
 
     fn refuse_record(&mut self, record: Record) -> bool {
-        let Some(arrival) = self.settle() else {
-            return false;
-        };
-        match self.commit(record, arrival, &[]) {
-            Ok(frame) => {
-                self.publish(&frame);
-                true
-            }
-            Err(_) => false,
+        // Said here, whoever still waits for the answer.
+        if let Some(arrival) = self.settle()
+            && let Ok(frame) = self.commit(record, arrival, &[])
+        {
+            self.publish(&frame);
+            return true;
         }
+        self.health.lose_refusal();
+        false
     }
 
     /// A tailnet post's node checked again at commit, before its retry is
@@ -4896,6 +4905,22 @@ mod tests {
             Answer::Unavailable
         );
         assert!(!w.index.roster.deadman.silent("qa"));
+    }
+
+    /// Whoever asked may be gone, and the store can work again later.
+    #[test]
+    fn a_refusal_the_store_did_not_take_stays_in_health() {
+        let (mut w, _d) = writer("ledger-refusal-lost");
+        let refusal = || Record::PathRefused(Principal::Ntfy, None);
+        assert!(w.refuse_record(refusal()));
+        assert!(w.health.problems().is_empty());
+        w.health.poisoned.store(true, Ordering::Relaxed);
+        assert!(!w.refuse_record(refusal()));
+        w.health.poisoned.store(false, Ordering::Relaxed);
+        assert_eq!(
+            w.health.problems(),
+            vec![crate::contract::health_problem::REFUSAL]
+        );
     }
 
     #[test]

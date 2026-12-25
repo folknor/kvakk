@@ -48,6 +48,7 @@ mod deploy;
 mod digest;
 mod entropy;
 mod exchange;
+mod firewall;
 mod history;
 mod hosts;
 mod identity;

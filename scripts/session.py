@@ -644,18 +644,40 @@ def local_cases(k, r):
     def fw(edge):
         return events_post("qa", [event(FIREWALL, FIREWALL_P, 2005, [
             ("RuleId", rule), ("RuleName", "edge"), ("Direction", "1"), ("LocalPorts", "443"),
+            ("Action", "3"), ("Active", "1"), ("Flags", "1"),
             ("EdgeTraversal", edge), ("ModifyingUser", "S-1-5-18"), ("ModifyingApplication", "x.exe")])])
 
     p = fw("0")
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
     k.expect_messages(1, 4, "warning", contains=[
-        "firewall rule changed, edge, ports 443, by x.exe, as S-1-5-18"],
+        "firewall rule changed, edge, left enabled, inbound, allow, ports 443, by x.exe, as S-1-5-18"],
         absent=[rule, "EdgeTraversal", '"'])
     p = fw("1")
     s, a, _ = k.post("/v1/events", p)
     k.expect_answer(s, a, 200, p, 1, 0)
     k.expect_messages(1, 4, "warning", contains=["firewall rule changed, edge"])
+
+    r.start("a firewall rule deleted and put back as it was, then disabled, is counted only")
+    rule = f"{{rule-{uuid.uuid4()}}}"
+    by = [("ModifyingUser", "S-1-5-18"), ("ModifyingApplication", "x.exe")]
+
+    def agent(number, rule_id, active):
+        return event(FIREWALL, FIREWALL_P, number, [
+            ("RuleId", rule_id), ("RuleName", "agent"), ("Direction", "1"), ("LocalPorts", "8443"),
+            ("Action", "3"), ("Active", active), ("Flags", active), *by])
+
+    p = events_post("qa", [agent(2097, rule, "1")])
+    s, a, _ = k.post("/v1/events", p)
+    k.expect_answer(s, a, 200, p, 1, 0)
+    k.expect_messages(1, 4, "warning", contains=["firewall rule added, agent, enabled, inbound, allow"])
+    p = events_post("qa", [
+        event(FIREWALL, FIREWALL_P, 2006, [("RuleId", rule), ("RuleName", "agent"), *by]),
+        agent(2097, rule + "-new", "1"), agent(2099, rule + "-new", "0")])
+    s, a, data = k.post("/v1/events", p)
+    k.expect_answer(s, a, 200, p, 3, 0)
+    k.expect_stored(data)
+    k.expect_messages(0)
 
     r.start("a kvakk-sender 3 report with Image twice")
     guid = str(uuid.uuid4())

@@ -287,6 +287,17 @@ enum Kind: u8, inventory KINDS {
     /// the digest, never alerted, with the threat its [`Kind::AsrBlock`]
     /// would have. Any other block, and those stored before, stay that.
     KnownLsassAccess = 51,
+    /// A firewall rule last reported as an inbound allow being deleted, or
+    /// disabled with nothing else changed, by whatever program (kvakk#63):
+    /// access only closed. Counted, never alerted. Decided by the ledger
+    /// from the stored events ([`crate::firewall`]), as is the next kind.
+    /// Such warnings stored before keep their decision.
+    FirewallNarrowed = 52,
+    /// A firewall rule added as SYSTEM by the program that deleted the same
+    /// rule at most ten minutes before, every reported property but its ID
+    /// as it was (kvakk#53): what an installer or a service that rebuilds
+    /// its rules leaves. Counted, never alerted.
+    FirewallRestored = 53,
 }
 }
 
@@ -350,6 +361,8 @@ impl Kind {
             | Self::AuditPolicyAdded
             | Self::PackageRule
             | Self::PackageRuleDeleted
+            | Self::FirewallNarrowed
+            | Self::FirewallRestored
             | Self::OfficeRule
             | Self::DefenderStrengthened
             | Self::ZfsRoutine

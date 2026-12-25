@@ -885,6 +885,23 @@ pub(crate) fn firewall_rule_property(name: &str) -> bool {
     )
 }
 
+/// A rule event's `Action` when the rule blocks, allows, or allows past the
+/// block rules (a secured connection's override).
+pub(crate) const BLOCK: &str = "2";
+pub(crate) const ALLOW: &str = "3";
+pub(crate) const ALLOW_BYPASS: &str = "1";
+
+/// Whether a rule event names a rule of a family that has its own rules for
+/// what counts, here and in [`ipban_rule`], so that what else is known of the
+/// rule never quiets it (`crate::firewall`): any `ServiceName` WinDefend, or
+/// any `RuleName` that begins as IPBan's do.
+pub(crate) fn protected_rule(fields: Fields<'_>) -> bool {
+    fields
+        .all("ServiceName")
+        .any(|s| s.eq_ignore_ascii_case(WINDEFEND))
+        || fields.all("RuleName").any(|n| n.starts_with(IPBAN_PREFIX))
+}
+
 /// The service Defender's own firewall rules are written for.
 const WINDEFEND: &str = "WinDefend";
 
@@ -1016,7 +1033,7 @@ pub(crate) fn ipban_emerging_threats_rule(
         FirewallOperation::Profile => return false,
         FirewallOperation::Deleted => true,
         FirewallOperation::Added | FirewallOperation::Changed => {
-            fields.one("Action").is_ok_and(|a| a == "2")
+            fields.one("Action").is_ok_and(|a| a == BLOCK)
         }
     };
     action
@@ -1095,7 +1112,7 @@ const EDGE_INSTALL: [&str; 5] = [
     "Install",
 ];
 /// The local system account.
-const SYSTEM_SID: &str = "S-1-5-18";
+pub(crate) const SYSTEM_SID: &str = "S-1-5-18";
 
 /// Whether a rule event is Edge's installer adding Edge's mDNS rule (seen
 /// once per server overnight, kvakk#11): an add (never a change or a

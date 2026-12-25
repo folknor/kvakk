@@ -349,6 +349,8 @@ pub(crate) struct Index {
     /// result depends only on which events were stored. It grows with
     /// distinct rule IDs, like `ipban`.
     package_rules: HashMap<String, HashMap<String, bool>>,
+    /// Per host, what its firewall rules were last reported to be.
+    firewall: HashMap<String, crate::firewall::Firewall>,
     /// Per host, each stored new platform update
     /// ([`Kind::DefenderPlatformUpdate`]) as (its frame's arrival, its
     /// sender `time` from the stored body), oldest first, kept for
@@ -460,6 +462,7 @@ impl Index {
             unlocks: HashMap::new(),
             ipban: HashMap::new(),
             package_rules: HashMap::new(),
+            firewall: HashMap::new(),
             updates: HashMap::new(),
             unreadable: HashMap::new(),
             current: HashMap::new(),
@@ -696,6 +699,10 @@ impl Index {
         for e in rule_evidence(verdicts, &p.body) {
             fold_rule(owned, e.rule, e.evidence);
         }
+        self.firewall
+            .entry(p.host.clone())
+            .or_default()
+            .take(verdicts, &p.body, arrival);
         self.fold_updates(&p.host, arrival, verdicts, &p.body);
         for (channel, at) in unreadable_reports(verdicts, &p.body) {
             let latest = self
@@ -743,8 +750,8 @@ impl Index {
 
     /// Drops everything kept under host `key` outside the roster, which
     /// dropped its liveness itself: retries, event identities, IPBan
-    /// threats, package rule evidence, platform update evidence, failure
-    /// times, current state,
+    /// threats, package rule evidence, firewall rules, platform update
+    /// evidence, failure times, current state,
     /// quiet episodes, digest history and every R5 window, episode and
     /// hold. Run after the roster folded the watch, so it must not touch
     /// the liveness the new watch just started.
@@ -756,6 +763,7 @@ impl Index {
         self.unlocks.remove(key);
         self.ipban.remove(key);
         self.package_rules.remove(key);
+        self.firewall.remove(key);
         self.updates.remove(key);
         self.unreadable.retain(|(host, _), _| host != key);
         self.current.remove(key);
@@ -1131,6 +1139,16 @@ impl Index {
             })
             .collect();
         let mut verdicts = self.package_deletes(host, verdicts, body);
+        // On a copy, as the unlocks and linked tokens below; what another
+        // rule counts, or warns of for itself, stays so.
+        let mut firewall = self.firewall.get(host).cloned().unwrap_or_default();
+        for (i, kind) in firewall.take(&verdicts, body, arrival) {
+            if let Verdict::New(f) = &mut verdicts[i]
+                && f.kind == Kind::FirewallChanged
+            {
+                f.kind = kind;
+            }
+        }
         // Speculated on a copy, as the linked tokens below.
         let mut unlocks = self.unlocks.get(host).cloned().unwrap_or_default();
         for (i, counted) in unlocks.take(&verdicts, body) {
@@ -3616,6 +3634,93 @@ mod tests {
             ]
         );
         assert_eq!(gone.disposition(), rules::Disposition::Count);
+    }
+
+    /// A program putting its rule back (kvakk#53) and a rule disabled
+    /// (kvakk#63), with what is known of the rules rebuilt by replay.
+    #[test]
+    fn a_rule_put_back_or_closed_is_counted_across_posts_and_restarts() {
+        use crate::contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER};
+        let post = |id: &str, events: &[(u32, u32, &str, &str)]| {
+            let events: Vec<_> = events
+                .iter()
+                .map(|&(number, record, rule, active)| {
+                    let mut fields = vec![
+                        ("RuleId", rule),
+                        ("RuleName", "Tailscale-In"),
+                        ("ModifyingUser", "S-1-5-18"),
+                        ("ModifyingApplication", "C:\\Windows\\System32\\netsh.exe"),
+                    ];
+                    if number != 2006 {
+                        fields.extend([("Direction", "1"), ("Action", "3")]);
+                        fields.extend([("Active", active), ("Flags", active)]);
+                    }
+                    serde_json::json!({
+                        "channel": FIREWALL_CHANNEL, "provider": FIREWALL_PROVIDER,
+                        "id": number, "record": record, "time": "2026-12-14T11:59:50Z",
+                        "level": 4, "fields": fields,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "id": id, "host": "qa", "sent": "2026-12-14T11:59:55Z", "sender": "s",
+                "events": events,
+            })
+            .to_string()
+        };
+        let (mut w, d) = writer("ledger-firewall");
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post("a", &[(2097, 1, "{A}", "1")]),
+        );
+        let mut w = {
+            drop(w);
+            reopen(&d)
+        };
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post("b", &[(2006, 2, "{A}", "")]),
+        );
+        let mut w = {
+            drop(w);
+            reopen(&d)
+        };
+        let back = post("c", &[(2097, 3, "{B}", "1"), (2099, 4, "{B}", "0")]);
+        send(&mut w, Endpoint::Events, &back);
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post("d", &[(2099, 5, "{B}", "1")]),
+        );
+        // Removed from the watch and back, the host has no rules known.
+        w.index.purge("qa");
+        send(
+            &mut w,
+            Endpoint::Events,
+            &post("e", &[(2006, 6, "{B}", "")]),
+        );
+        drop(w);
+        let kinds: Vec<Vec<Kind>> = frames(&d)
+            .iter()
+            .map(new_kinds)
+            .filter(|k| !k.is_empty())
+            .collect();
+        let (warned, narrowed) = (Kind::FirewallChanged, Kind::FirewallNarrowed);
+        assert_eq!(
+            kinds,
+            vec![
+                vec![warned],
+                vec![narrowed],
+                vec![Kind::FirewallRestored, narrowed],
+                vec![warned],
+                vec![warned],
+            ]
+        );
+        for kind in [narrowed, Kind::FirewallRestored] {
+            assert_eq!(kind.disposition(), rules::Disposition::Count);
+        }
     }
 
     #[test]

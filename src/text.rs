@@ -679,6 +679,8 @@ const fn label(kind: Kind) -> &'static str {
         Kind::AuditPolicyAdded => "audit policy additions",
         Kind::PackageRule => "app package firewall rules added by a system service",
         Kind::PackageRuleDeleted => "app package firewall rules deleted by a system service",
+        Kind::FirewallNarrowed => "inbound allow rules disabled or deleted",
+        Kind::FirewallRestored => "firewall rules deleted and put back unchanged",
         Kind::DefenderStrengthened => "Defender settings strengthened",
         Kind::OfficeRule => "Office firewall rules written by its Integrator",
         Kind::StaffLogon => "staff logons and reconnects",
@@ -736,6 +738,8 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::AuditPolicyAdded => "audit policy addition",
         Kind::PackageRule => "app package firewall rule added by a system service",
         Kind::PackageRuleDeleted => "app package firewall rule deleted by a system service",
+        Kind::FirewallNarrowed => "inbound allow rule disabled or deleted",
+        Kind::FirewallRestored => "firewall rule deleted and put back unchanged",
         Kind::DefenderStrengthened => "Defender setting strengthened",
         Kind::OfficeRule => "Office firewall rule written by its Integrator",
         Kind::StaffLogon => "staff logon or reconnect",
@@ -849,6 +853,8 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::AuditPolicyAdded
         | Kind::PackageRule
         | Kind::PackageRuleDeleted
+        | Kind::FirewallNarrowed
+        | Kind::FirewallRestored
         | Kind::OfficeRule
         | Kind::DefenderStrengthened
         | Kind::DefenderFirewallRule
@@ -1084,7 +1090,7 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
             Some(
                 FirewallOperation::Added | FirewallOperation::Changed | FirewallOperation::Deleted,
             ) => {
-                append_firewall_rule(&mut text, fields);
+                append_firewall_rule(&mut text, facts.id, fields);
                 return text;
             }
             None => &[],
@@ -1201,15 +1207,31 @@ fn defender_change_text(kind: Kind, fields: Fields<'_>) -> Option<String> {
     })
 }
 
-/// A rule event as one short line (kvakk#11): the rule by its name, what
+/// A rule event as one short line (kvakk#11): the rule by its name, how an
+/// add or a change left it ([`firewall_rule_state`]), what
 /// it lets through (program, local ports, remote addresses) and who wrote
 /// it. The R5 threat still hashes every property, so a change to one this
 /// line leaves out is still a new alert; the store keeps them all. Each
 /// field shows once: a repeated one is named as repeated, and its value is
 /// in the store. `RuleId` shows only where the name cannot stand for it.
-fn append_firewall_rule(text: &mut String, fields: Fields<'_>) {
-    // Whether the field showed one value.
-    let mut part = |label: &str, name: &str| match fields.one(name) {
+fn append_firewall_rule(text: &mut String, id: u64, fields: Fields<'_>) {
+    let mut part = |label: &str, name: &str| firewall_part(text, fields, label, name);
+    if !part("", "RuleName") {
+        part("rule ", "RuleId");
+    }
+    text.push_str(&firewall_rule_state(id, fields));
+    let mut part = |label: &str, name: &str| firewall_part(text, fields, label, name);
+    part("program ", "ApplicationPath");
+    part("ports ", "LocalPorts");
+    part("remote ", "RemoteAddresses");
+    part("by ", "ModifyingApplication");
+    part("as ", "ModifyingUser");
+}
+
+/// One field of a rule event's line, if it has a value; whether it showed
+/// one.
+fn firewall_part(text: &mut String, fields: Fields<'_>, label: &str, name: &str) -> bool {
+    match fields.one(name) {
         Ok("") | Err(DefectReason::Missing | DefectReason::Invalid) => false,
         Ok(value) => {
             text.push_str(&format!(", {label}{}", named(value)));
@@ -1219,15 +1241,57 @@ fn append_firewall_rule(text: &mut String, fields: Fields<'_>) {
             text.push_str(&format!(", {name} repeated"));
             false
         }
-    };
-    if !part("", "RuleName") {
-        part("rule ", "RuleId");
     }
-    part("program ", "ApplicationPath");
-    part("ports ", "LocalPorts");
-    part("remote ", "RemoteAddresses");
-    part("by ", "ModifyingApplication");
-    part("as ", "ModifyingUser");
+}
+
+/// How an add or a change left the rule (kvakk#63): enabled or disabled, its
+/// direction and its action. The event does not say what the rule was, so
+/// "left disabled" claims no more than that. A value Windows is not known to
+/// write shows as it is; that `Active` is missing is said, since the reader
+/// asks for it first. Nothing for a delete, which reports none of them.
+fn firewall_rule_state(id: u64, fields: Fields<'_>) -> String {
+    let left = match FirewallOperation::from_id(id) {
+        Some(FirewallOperation::Added) => "",
+        Some(FirewallOperation::Changed) => "left ",
+        Some(FirewallOperation::Deleted | FirewallOperation::Profile) | None => {
+            return String::new();
+        }
+    };
+    let word = |name: &str, known: &[(&str, &str)]| match fields.one(name) {
+        Ok(value) => Some(known.iter().find(|(v, _)| *v == value).map_or_else(
+            || {
+                format!(
+                    "{name} {}",
+                    if value.is_empty() {
+                        "empty".to_owned()
+                    } else {
+                        named(value)
+                    }
+                )
+            },
+            |(_, word)| (*word).to_owned(),
+        )),
+        Err(DefectReason::Repeated) => Some(format!("{name} repeated")),
+        Err(_) => None,
+    };
+    let enabled = word("Active", &[("0", "disabled"), ("1", "enabled")]).map_or_else(
+        || "enabled or not is not said".to_owned(),
+        |state| format!("{left}{state}"),
+    );
+    let direction = word("Direction", &[("1", "inbound"), ("2", "outbound")]);
+    let action = word(
+        "Action",
+        &[
+            (settings::ALLOW, "allow"),
+            (settings::BLOCK, "block"),
+            (settings::ALLOW_BYPASS, "allow with block override"),
+        ],
+    );
+    [Some(enabled), direction, action]
+        .into_iter()
+        .flatten()
+        .map(|part| format!(", {part}"))
+        .collect()
 }
 
 /// An unknown event has no reviewed schema, so nothing of its content is
@@ -1395,6 +1459,8 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::Unlock
         | Kind::KnownProcess
         | Kind::KnownLsassAccess
+        | Kind::FirewallNarrowed
+        | Kind::FirewallRestored
         | Kind::ZfsFault
         | Kind::ZfsRoutine
         | Kind::SmartFailing
@@ -2367,6 +2433,8 @@ mod tests {
                 ["Origin", "1"],
                 ["ApplicationPath", "C:\\Program Files\\x\\x.exe"],
                 ["Direction", "1"],
+                ["Action", "3"],
+                ["Active", "1"],
                 ["LocalPorts", "443"],
                 ["EdgeTraversal", "0"],
                 ["Profiles", "7"],
@@ -2376,7 +2444,7 @@ mod tests {
         });
         assert_eq!(
             event_text(&facts, Some(&event)),
-            r"firewall rule added, Example (TCP-In), program C:\Program Files\x\x.exe, ports 443, by C:\Windows\System32\netsh.exe, as S-1-5-18"
+            r"firewall rule added, Example (TCP-In), enabled, inbound, allow, program C:\Program Files\x\x.exe, ports 443, by C:\Windows\System32\netsh.exe, as S-1-5-18"
         );
         // No name: the id stands for it; a repeated field is only named.
         let event = serde_json::json!({
@@ -2389,7 +2457,30 @@ mod tests {
         });
         assert_eq!(
             event_text(&facts, Some(&event)),
-            "firewall rule added, rule {abc}, LocalPorts repeated"
+            "firewall rule added, rule {abc}, enabled or not is not said, LocalPorts repeated"
+        );
+        let state = |id, fields: &[(&str, &str)]| firewall_rule_state(id, Fields(fields));
+        let disabled = [("Active", "0"), ("Direction", "1"), ("Action", "3")];
+        assert_eq!(state(2099, &disabled), ", left disabled, inbound, allow");
+        assert_eq!(state(2004, &disabled), ", disabled, inbound, allow");
+        assert_eq!(state(2006, &disabled), "");
+        assert_eq!(
+            state(
+                2005,
+                &[("Active", "1"), ("Direction", "2"), ("Action", "2")]
+            ),
+            ", left enabled, outbound, block"
+        );
+        assert_eq!(
+            state(2073, &[("Active", ""), ("Direction", "9"), ("Action", "1")]),
+            ", left Active empty, Direction 9, allow with block override"
+        );
+        assert_eq!(
+            state(
+                2005,
+                &[("Active", "0"), ("Active", "0"), ("Action", "\u{202e}")]
+            ),
+            ", left Active repeated, Action \\u{202e}"
         );
     }
 

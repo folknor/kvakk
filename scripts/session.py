@@ -793,7 +793,7 @@ def local_cases(k, r):
     k.expect_stored(data)
     k.expect_messages(0)
 
-    r.start("rejected 1, again, then 0: warning, counted, cleared with the count")
+    r.start("rejected 1, again, then 0: warning, repeat absorbed, cleared without a count")
     s, a, _ = k.post("/v1/heartbeat", heartbeat("lab-02", rejected=1))
     k.expect_answer(s, a, 200)
     k.expect_messages(1, 4, "warning", contains=["posts in the sender's rejected folder: 1"])
@@ -801,7 +801,8 @@ def local_cases(k, r):
     k.expect_messages(0)
     s, a, _ = k.post("/v1/heartbeat", heartbeat("lab-02"))
     k.expect_messages(1, 3, "white_check_mark", contains=[
-        "cleared in current state: posts in the sender's rejected folder (1 more observations in this window)"])
+        "cleared in current state: posts in the sender's rejected folder"],
+        absent=["more observations in this window"])
 
     r.start("mail send-failed, check-ok, ok")
     s, a, _ = k.post("/v1/heartbeat", heartbeat("mon", defender=False, mail="send-failed"))

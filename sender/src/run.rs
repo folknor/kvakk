@@ -1,10 +1,10 @@
 //! One run of the sender, as a scheduled task starts it, and what it sends:
 //! a fresh heartbeat (periodic runs), and queued posts: events posts never tried
-//! first, whichever run captured them, then the oldest (contract "Order on the
-//! wire", "Resending").
+//! first, whichever run captured them, then the oldest under a name kvakk does
+//! not refuse (contract "Order on the wire", "Resending").
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
@@ -25,7 +25,9 @@ use crate::{
     log::log,
     posts::{self, Envelope, Queued, REPORTER, VERSION},
     root::Root,
-    state, tailnet, time,
+    state,
+    tailnet::{self, Host},
+    time,
 };
 
 /// How long a heartbeat waits for capture.lock to read the read times.
@@ -62,17 +64,30 @@ impl Mode {
 pub(crate) struct Run {
     pub(crate) root: Root,
     pub(crate) config: Config,
-    pub(crate) host: String,
+    pub(crate) host: Host,
     /// `None` when nothing is sent: no token on the public route, or
     /// `--no-send`. Everything is then queued.
     client: Option<Client>,
     started: Instant,
     /// How old the run was when its budget began to count, and the budget.
     budget: Cell<(Duration, Duration)>,
-    /// Whether the host is the automatic tailnet name, and whether it is
-    /// confirmed yet.
-    auto_name: bool,
-    name_confirmed: Cell<bool>,
+    aside: RefCell<Aside>,
+}
+
+/// What this run's drains pass over: the queued posts under a name that kvakk
+/// refused in this run, or whose confirmation could not be written. Nothing
+/// more comes of them now, and those behind them must not wait for a human.
+#[derive(Default)]
+struct Aside {
+    /// Lowercased; `None` for posts that name no host.
+    names: HashSet<Option<String>>,
+    posts: HashSet<PathBuf>,
+}
+
+impl Aside {
+    fn key(host: Option<&str>) -> Option<String> {
+        host.map(str::to_ascii_lowercase)
+    }
 }
 
 impl Run {
@@ -84,22 +99,17 @@ impl Run {
         for d in [root.queue(), root.rejected()] {
             std::fs::create_dir_all(&d)?;
         }
-        let (host, client, auto_name, confirmed) = if config.tailnet {
-            let (host, auto, confirmed) = match &config.host {
-                Some(h) => (h.clone(), false, false),
-                None => {
-                    let (h, c) = tailnet::resolve(&root)?;
-                    (h, true, c)
-                }
-            };
-            (host, Some(Client::new(&config.url, None)?), auto, confirmed)
+        // The config gives a host unless it is the tailnet's.
+        let host = match &config.host {
+            Some(name) => Host::Given(name.clone()),
+            None => Host::automatic(&root)?,
+        };
+        let client = if config.tailnet {
+            Some(Client::new(&config.url, None)?)
         } else {
-            let host = config.host.clone().unwrap_or_default();
-            let token = crate::http::read_token(&root.file("token"))?;
-            let client = token
+            crate::http::read_token(&root.file("token"))?
                 .map(|t| Client::new(&config.url, Some(&t)))
-                .transpose()?;
-            (host, client, false, false)
+                .transpose()?
         };
         Ok(Self {
             root,
@@ -107,8 +117,7 @@ impl Run {
             client: if no_send { None } else { client },
             started,
             budget: Cell::new((Duration::ZERO, config.budget)),
-            auto_name,
-            name_confirmed: Cell::new(confirmed),
+            aside: RefCell::default(),
             config,
         })
     }
@@ -147,7 +156,8 @@ impl Run {
     }
 
     /// Posts one body and logs the outcome with when it went out and how
-    /// long it took, so the log answers which posts reached kvakk.
+    /// long it took, so the log answers which posts reached kvakk. What the
+    /// answer says of the name the post carries is kept.
     fn send(&self, kind: &str, id: &str, bytes: &[u8], events: usize) -> Outcome {
         let Some(client) = &self.client else {
             return Outcome::Retry;
@@ -160,21 +170,41 @@ impl Run {
             t.elapsed().as_millis(),
             outcome.word()
         );
-        if outcome == Outcome::Stored && self.auto_name && !self.name_confirmed.get() {
-            self.name_confirmed.set(tailnet::confirm(&self.root, bytes));
+        let set_aside = match outcome {
+            Outcome::Stored if self.host.settled().is_none() => {
+                let host = posts::host_of(bytes);
+                if self.host.stored(host.as_deref()) {
+                    return outcome;
+                }
+                host
+            }
+            Outcome::Forbidden => {
+                let host = posts::host_of(bytes);
+                self.host.refused(host.as_deref());
+                host
+            }
+            _ => return outcome,
+        };
+        let name = set_aside.as_deref().unwrap_or_default();
+        let key = Aside::key(set_aside.as_deref());
+        if self.aside.borrow_mut().names.insert(key) {
+            log!("queue: posts under the name '{name}' stay and are passed over in this run");
+        }
+        if outcome == Outcome::Stored {
+            return Outcome::Unconfirmed;
         }
         outcome
     }
 
-    /// The periodic run: a fresh heartbeat first, outside the queue and
-    /// without any lock, then what the queue holds, if kvakk answered, then
-    /// capture, then the queue. A failure of one part does not keep the others
-    /// from their work, and is the run's in the end.
+    /// The periodic run: a fresh heartbeat first, then what the queue holds, if
+    /// kvakk answered for good, then capture, then the queue. A failure of one
+    /// part does not keep the others from their work, and is the run's in the
+    /// end.
     pub(crate) fn periodic(&self) -> Result<()> {
         let beat = self.beat();
         match &beat {
-            Ok(Outcome::Retry) => {}
-            Ok(_) => self.drain_first(),
+            Ok(false) => {}
+            Ok(true) => self.drain_first(),
             Err(e) => log!("heartbeat failed: {e}"),
         }
         let captured = self.collect(capture::PERIODIC_WAIT);
@@ -182,22 +212,33 @@ impl Run {
         beat.and(captured).and(drained)
     }
 
-    /// Builds the heartbeat and sends it, or queues it if kvakk did not answer.
-    fn beat(&self) -> Result<Outcome> {
+    /// Builds the heartbeat and sends it, outside the queue and without any
+    /// lock, or queues it if kvakk did not take it. Under an automatic name not
+    /// confirmed yet it is queued before it is sent: kvakk binds the node to the
+    /// name of the first post it stores, and if the answer is lost and the run
+    /// killed, that very post must still be there to be asked about again.
+    /// Whether kvakk's answer settled what becomes of it.
+    fn beat(&self) -> Result<bool> {
         let hb = self.heartbeat()?;
-        let bytes = serde_json::to_vec(&hb)?;
-        let outcome = self.send("heartbeat", &hb.envelope.id, &bytes, 0);
-        match outcome {
+        let Some(host) = self.host.settled() else {
+            let path = posts::enqueue(&self.root, "heartbeat", |held| {
+                hb.post(&self.host.name(held)?)
+            })?;
+            return Ok(self.client.is_some() && self.send_queued(&path, false)? == Sent::Done);
+        };
+        let (id, bytes) = hb.post(host)?;
+        match self.send("heartbeat", &id, &bytes, 0) {
             Outcome::Stored => {}
             Outcome::Rejected | Outcome::Split => {
-                let name = posts::queue_name(0, "heartbeat", &hb.envelope.id);
+                let name = posts::queue_name(0, "heartbeat", &id);
                 files::write_durable(&self.root.rejected().join(name), &bytes)?;
             }
-            Outcome::Retry => {
-                posts::enqueue(&self.root, "heartbeat", &hb.envelope.id, &bytes)?;
+            Outcome::Unconfirmed | Outcome::Forbidden | Outcome::Retry => {
+                posts::enqueue(&self.root, "heartbeat", |_| Ok((id, bytes)))?;
+                return Ok(false);
             }
         }
-        Ok(outcome)
+        Ok(true)
     }
 
     /// The event run: capture, then the queue.
@@ -238,11 +279,13 @@ impl Run {
             .map(|e| serde_json::to_string(e).map_err(Error::from))
             .collect::<Result<Vec<_>>>()
             .and_then(|events| {
-                posts::event_post(&self.host, crate::boot::time().as_deref(), &events)
+                let host = self.host.now(&self.root)?;
+                posts::event_post(&host, crate::boot::time().as_deref(), &events)
             });
         match post {
             Ok((id, bytes)) => {
-                if self.send("events", &id, &bytes, reports.len()) != Outcome::Stored {
+                let sent = self.send("events", &id, &bytes, reports.len());
+                if !matches!(sent, Outcome::Stored | Outcome::Unconfirmed) {
                     log!("report neither queued nor stored: {id}");
                 }
             }
@@ -261,7 +304,7 @@ impl Run {
     /// wait.
     fn send_ahead(&self, paths: &[PathBuf]) -> Result<()> {
         for path in paths {
-            if self.client.is_none() || self.send_queued(path, false)? != Sent::Done {
+            if self.client.is_none() || self.send_queued(path, true)? != Sent::Done {
                 break;
             }
         }
@@ -269,20 +312,20 @@ impl Run {
     }
 
     /// Sends the queue until the run is `until` old: the events posts nobody has
-    /// tried yet, by number, then the oldest post there is. The folder is listed
-    /// again before each, so a post any run captures meanwhile goes before the
-    /// backlog, and no run has to live to send what it captured.
+    /// tried yet, by number, then the oldest post there is that is not set aside
+    /// ([`Aside`]). The folder is listed again after each request, so a post any
+    /// run captures meanwhile goes before the backlog, and no run has to live to
+    /// send what it captured.
     ///
     /// A new post that must wait, that another run holds or that cannot be read
     /// keeps no other new one back. Among the rest order holds: they end at the
-    /// first such post.
+    /// first such post, but for those set aside.
     fn drain(&self, until: Duration) -> Result<()> {
         let mut result = Ok(());
         // New posts had here, so that none is picked as new twice.
         let mut picked = HashSet::new();
         // Posts had here that the rest end at if they are still there.
         let mut passed = HashSet::new();
-        let mut backlog = true;
         let mut listed = false;
         while self.client.is_some() && self.started.elapsed() <= until {
             let queue = match posts::queued(&self.root.queue()) {
@@ -295,32 +338,61 @@ impl Run {
                     log!("queue: unexpected file {}, left alone", path.display());
                 }
             }
-            let new = queue
-                .posts
-                .iter()
-                .find(|p| p.new && !picked.contains(&p.path));
-            let oldest = queue.posts.first();
-            let oldest = oldest.filter(|p| backlog && !passed.contains(&p.path));
-            let Some(Queued { path, .. }) = new.or(oldest) else {
-                break;
-            };
-            let sent = self.send_queued(path, new.is_some());
-            if new.is_some() {
+            // One set aside had its early try in this run, though its mark could
+            // not be made.
+            let new = queue.posts.iter().find(|p| {
+                p.new && !picked.contains(&p.path) && !self.aside.borrow().posts.contains(&p.path)
+            });
+            if let Some(Queued { path, .. }) = new {
+                let sent = self.send_queued(path, true);
                 picked.insert(path.clone());
-            } else {
-                backlog = matches!(sent, Ok(Sent::Done));
+                if !matches!(sent, Ok(Sent::Held)) {
+                    passed.insert(path.clone());
+                }
+                result = result.and(sent.map(|_| ()));
+                continue;
             }
-            if new.is_none() || !matches!(sent, Ok(Sent::Held)) {
-                passed.insert(path.clone());
+            let (more, sent) = self.send_oldest(&queue.posts, &mut passed, until);
+            result = result.and(sent);
+            if !more {
+                break;
             }
-            result = result.and(sent.map(|_| ()));
         }
         result
     }
 
+    /// Sends the oldest of these posts that is not set aside. Whether to go on
+    /// with the rest: not after one that stays, or is there though it was had
+    /// before, unless it is set aside.
+    fn send_oldest(
+        &self,
+        posts: &[Queued],
+        passed: &mut HashSet<PathBuf>,
+        until: Duration,
+    ) -> (bool, Result<()>) {
+        for Queued { path, .. } in posts {
+            if self.aside.borrow().posts.contains(path) {
+                continue;
+            }
+            // Many can be passed over, each read once a run.
+            if passed.contains(path) || self.started.elapsed() > until {
+                break;
+            }
+            let sent = self.send_queued(path, false);
+            if matches!(sent, Ok(Sent::Skipped)) {
+                continue;
+            }
+            passed.insert(path.clone());
+            let more = matches!(sent, Ok(Sent::Done | Sent::Aside));
+            return (more, sent.map(|_| ()));
+        }
+        (false, Ok(()))
+    }
+
     /// Sends one queued file, holding its claim until its move is done, or
     /// until it is marked as tried. `new` is for a post picked as never tried:
-    /// one that another run has tried since is left as if that run held it.
+    /// one that another run has tried since is left as if that run held it. Any
+    /// other is not sent under a name that is set aside.
     fn send_queued(&self, path: &Path, new: bool) -> Result<Sent> {
         let (kind, id) = posts::parse_name(path)
             .ok_or_else(|| Error::new(format!("not a queue file: {}", path.display())))?;
@@ -335,6 +407,14 @@ impl Run {
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
+        if !new && !self.aside.borrow().names.is_empty() {
+            let key = Aside::key(posts::host_of(&bytes).as_deref());
+            let mut aside = self.aside.borrow_mut();
+            if aside.names.contains(&key) {
+                aside.posts.insert(path.to_owned());
+                return Ok(Sent::Skipped);
+            }
+        }
         let post = (kind == "events")
             .then(|| serde_json::from_slice::<QueuedPost>(&bytes).ok())
             .flatten();
@@ -354,14 +434,18 @@ impl Run {
                 // After both halves are durable.
                 std::fs::remove_file(path)?;
             }
-            Outcome::Retry => {
+            Outcome::Unconfirmed | Outcome::Forbidden | Outcome::Retry => {
                 // Not flushed: a mark that is lost costs one more early try.
                 if kind == "events"
                     && let Err(e) = std::fs::File::create(&mark)
                 {
                     log!("{id} not marked as tried: {e}");
                 }
-                return Ok(Sent::Waits);
+                if outcome == Outcome::Retry {
+                    return Ok(Sent::Waits);
+                }
+                self.aside.borrow_mut().posts.insert(path.to_owned());
+                return Ok(Sent::Aside);
             }
         }
         // One that stays is deleted by a later listing.
@@ -377,20 +461,21 @@ impl Run {
         let (a, b) = post.events.split_at(post.events.len() / 2);
         for half in [a, b] {
             let raw: Vec<&str> = half.iter().map(|e| e.get()).collect();
-            let (id, bytes) = posts::event_post(&post.host, post.boot.as_deref(), &raw)?;
-            posts::enqueue(&self.root, "events", &id, &bytes)?;
+            posts::enqueue(&self.root, "events", |_| {
+                posts::event_post(&post.host, post.boot.as_deref(), &raw)
+            })?;
         }
         Ok(())
     }
 
+    /// What the heartbeat says. Its envelope is made after it
+    /// ([`Heartbeat::post`]): a Defender read and its retry can take minutes,
+    /// and `sent` must still be within two minutes of arrival (contract
+    /// "Fresh").
     fn heartbeat(&self) -> Result<Heartbeat> {
-        // Defender and Tailscale first: a read and its retry can take
-        // minutes, and `sent` must still be within two minutes of arrival
-        // (contract "Fresh").
         let defender = defender::report(self.config.defender_retry);
         let tailscale = tailnet::version();
         Ok(Heartbeat {
-            envelope: Envelope::new(&self.host)?,
             queue: files::json_files(&self.root.queue())?.len(),
             rejected: files::json_files(&self.root.rejected())?.len(),
             read: self.read_times(),
@@ -462,6 +547,11 @@ enum Sent {
     Held,
     /// kvakk did not take it, so it stays.
     Waits,
+    /// It stays, and it and the others under its name are set aside for this
+    /// run.
+    Aside,
+    /// Not sent: its name was set aside before.
+    Skipped,
 }
 
 /// A queued events post as far as a drain reads it.
@@ -474,16 +564,34 @@ struct QueuedPost {
     events: Vec<Box<RawValue>>,
 }
 
+/// A heartbeat but for its envelope.
 #[derive(Serialize)]
 struct Heartbeat {
-    #[serde(flatten)]
-    envelope: Envelope,
     queue: usize,
     rejected: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     read: Option<BTreeMap<String, String>>,
     defender: defender::Report,
     version: Version,
+}
+
+impl Heartbeat {
+    /// The post for `host`, sent now: its id and its bytes.
+    fn post(&self, host: &str) -> Result<(String, Vec<u8>)> {
+        #[derive(Serialize)]
+        struct Post<'a> {
+            #[serde(flatten)]
+            envelope: &'a Envelope,
+            #[serde(flatten)]
+            heartbeat: &'a Heartbeat,
+        }
+        let envelope = Envelope::new(host)?;
+        let bytes = serde_json::to_vec(&Post {
+            envelope: &envelope,
+            heartbeat: self,
+        })?;
+        Ok((envelope.id, bytes))
+    }
 }
 
 #[derive(Serialize)]

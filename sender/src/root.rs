@@ -15,7 +15,7 @@
 //! - `capture.lock`: held while reading channels and moving anchors, never
 //!   across network I/O (contract "One reader")
 //! - `queue.lock`: held while a queue file is numbered and published, and
-//!   while the tailnet name is written
+//!   while the tailnet name is written or read for a post
 //! - `sender.log`: [`mod@crate::log`]
 //!
 //! Every name here is the PowerShell sender's, so either sender runs on
@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
+#[derive(Clone)]
 pub(crate) struct Root {
     dir: PathBuf,
 }

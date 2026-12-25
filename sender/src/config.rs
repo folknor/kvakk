@@ -8,7 +8,8 @@
 //!
 //! `channels` is read in the file's order, which is the order a run gives
 //! them their turns in, but for Application (`capture::order`). Its event IDs pre-select; the contract's own predicates apply
-//! after ([`crate::select`]). `run_budget_seconds` (optional, 1 to 240,
+//! after ([`crate::select`]). `url` is HTTPS, or plain HTTP to `127.0.0.1` or
+//! `[::1]`, and `host` a host name (contract "Authentication"). `run_budget_seconds` (optional, 1 to 240,
 //! default 240) is a soft cutoff for starting more work, counted from when
 //! capture.lock is had, or what the task's 5 minutes leave of it: reads and
 //! requests under way can overrun it. `defender_retry_seconds`
@@ -16,7 +17,8 @@
 //! before it is read again (kvakk#40). With `"tailnet": true` the
 //! sender posts to kvakk's tailnet listener: `url` must then be
 //! `http://<kvakk's tailnet address>:<port>/v1/`, and `host` may be left out
-//! ([`crate::tailnet`]).
+//! ([`crate::tailnet`]); a null or empty one is refused, as it is without
+//! `tailnet`.
 //!
 //! `file_activity` (optional) sets the file activity reports (contract
 //! "File activity reports"): `{"files": 500, "notes": 20, "minutes": 10}`,
@@ -41,6 +43,7 @@ use crate::{
     files,
     select::ascii_lower,
     state::{Exclude, Settings},
+    wire::is_host_name,
 };
 
 /// The longest run budget, and the default: the task's limit is 5 minutes.
@@ -133,8 +136,39 @@ fn exclusions(v: Option<&Value>) -> Result<Vec<Exclude>> {
 #[derive(Deserialize)]
 struct Raw {
     url: Option<String>,
-    host: Option<String>,
     channels: Option<Channels>,
+}
+
+/// What follows `scheme` in a URL that begins with it, in any case.
+fn after<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let (start, rest) = url.split_at_checked(scheme.len())?;
+    start.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
+/// Does the URL say plain HTTP?
+pub(crate) fn is_plain(url: &str) -> bool {
+    after(url, "http://").is_some()
+}
+
+/// May a token be posted to this URL: over HTTPS, or in clear to this machine
+/// itself? Only by number, since a name such as localhost is looked up, and
+/// could be another machine's. The end-to-end run on Windows posts so with the
+/// released executable, which has no other way in for a test.
+fn is_public(url: &str) -> bool {
+    if let Some(rest) = after(url, "https://") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    let Some((authority, _)) = after(url, "http://").and_then(|rest| rest.split_once('/')) else {
+        return false;
+    };
+    ["127.0.0.1", "[::1]"].iter().any(|host| {
+        authority.strip_prefix(host).is_some_and(|port| {
+            port.is_empty()
+                || port
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
 }
 
 /// The channels object in document order.
@@ -199,20 +233,33 @@ impl Config {
         };
         let url = raw
             .url
+            .filter(|url| !url.is_empty())
             .ok_or_else(|| Error::new("config.json gives no url"))?;
-        if tailnet
-            && !url
-                .get(..7)
-                .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-        {
+        if tailnet && !is_plain(&url) {
             return Err(Error::new(
                 "with tailnet, url must be http://<kvakk tailnet address>:<port>/v1/",
             ));
         }
-        let host = raw.host.filter(|h| !h.is_empty());
-        if !tailnet && host.is_none() {
-            return Err(Error::new("config.json gives no host"));
+        if !tailnet && !is_public(&url) {
+            return Err(Error::new(
+                "url must be https://<kvakk domain>/v1/, or http to 127.0.0.1 or [::1]",
+            ));
         }
+        let host = match doc.get("host") {
+            None if tailnet => None,
+            None => return Err(Error::new("config.json gives no host")),
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|h| is_host_name(h))
+                    .ok_or_else(|| {
+                        Error::new(
+                            "host must be a host name: 1 to 63 ASCII letters, digits and \
+                             hyphens, no hyphen first or last",
+                        )
+                    })?
+                    .to_owned(),
+            ),
+        };
         Ok(Self {
             url,
             host,

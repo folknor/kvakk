@@ -1,39 +1,50 @@
 //! The installed Tailscale CLI, for the heartbeat's Tailscale version
-//! (contract "Heartbeat additions") and the automatic tailnet name (contract
-//! "The tailnet listener").
+//! (contract "Heartbeat additions"), and the host name posts carry: the
+//! config's, or the automatic tailnet name (contract "The tailnet listener",
+//! under **A sender on the tailnet**).
 //!
 //! With `"tailnet": true` and no `host` in config.json, the sender names
 //! itself as kvakk enrolls an unpinned node: the first label of its tailnet
 //! name (`tailscale status --json`, `Self.DNSName`), ASCII-lowercased,
-//! which must be a host name. Until kvakk has stored a post from it, every
-//! run derives the name afresh and keeps the latest in tailnet-host.json,
-//! `{"name": "<host>", "confirmed": false}`, falling back to it while the
-//! CLI cannot answer; with neither, the run fails at start and captures
-//! nothing. The first stored answer confirms the name its post carried, and
-//! from then on that name is used and never derived again, so a node
-//! renamed in the tailnet keeps its kvakk name, as kvakk does. Posts queued
-//! under a candidate kvakk never stored are refused (403) and stop the
-//! drain: the owner pins the node on kvakk under that name, or moves those
-//! files out of queue\. Moving a node to another receiver or another
-//! tailnet identity needs tailnet-host.json deleted first.
+//! which must be a host name. The first post published under a name keeps it
+//! in tailnet-host.json, `{"name": "<host>", "confirmed": false}`, and from
+//! then on it is used and none derived: kvakk may have bound the node to it
+//! by a post whose answer was lost, and then refuses every other. Only when
+//! kvakk refuses the kept name (403) is a name derived again, and another one
+//! kept instead. With none kept and none to derive, the run fails at start and
+//! captures nothing.
+//!
+//! The first stored answer confirms the name its post carried. A confirmed
+//! name is final, so a node renamed in the tailnet keeps its kvakk name, as
+//! kvakk does. Until the confirmation is on disk the post stays in the queue.
+//! Moving a node to another receiver or another tailnet identity needs
+//! tailnet-host.json deleted first, and so does one that is damaged: a run
+//! fails at start on a file it cannot use, since taking it for absent could
+//! replace a confirmed name.
 
-use std::{path::PathBuf, process::Command, time::Duration};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    collections::HashSet,
+    path::PathBuf,
+    process::Command,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     child,
     error::{Error, Result},
-    files,
+    files::{self, Lock},
     log::log,
+    posts,
     root::Root,
     select::ascii_lower,
-    wire::is_host_name,
+    wire::{HOST_NAME_MAX, is_host_name},
 };
 
 const NAME_FILE: &str = "tailnet-host.json";
 const CLI_DEADLINE: Duration = Duration::from_secs(10);
-const QUEUE_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// What the installed CLI prints for `args`, or `None` when it is not
 /// installed, fails, or overruns its bound, so a stuck CLI never holds up a
@@ -100,7 +111,7 @@ struct SelfNode {
 }
 
 /// The name kvakk enrolls this node under, if the CLI gives a usable one.
-fn candidate() -> Option<String> {
+fn derive() -> Option<String> {
     let out = cli(&["status", "--json", "--peers=false"])?;
     let Ok(status) = serde_json::from_str::<Status>(&out) else {
         log!("tailscale status: not JSON");
@@ -122,89 +133,201 @@ struct Kept {
     confirmed: bool,
 }
 
-/// tailnet-host.json, or `None` when absent or unusable.
-fn read_kept(root: &Root) -> Option<Kept> {
-    let path = root.file(NAME_FILE);
-    let text = files::read_text(&path).ok()?;
-    serde_json::from_str::<Kept>(&text)
-        .ok()
-        .filter(|k| is_host_name(&k.name))
+/// The host name of a run's posts.
+pub(crate) enum Host {
+    /// config.json's.
+    Given(String),
+    /// The automatic tailnet name.
+    Automatic(Automatic),
 }
 
-fn write_kept(root: &Root, name: &str, confirmed: bool) -> Result<()> {
-    let k = Kept {
-        name: name.to_owned(),
-        confirmed,
-    };
-    files::write_durable(&root.file(NAME_FILE), &serde_json::to_vec(&k)?)
+pub(crate) struct Automatic {
+    root: Root,
+    /// Derived at start where no name was kept, for the first post to keep.
+    derived: Option<String>,
+    /// The confirmed name, once this run knows one: it never changes.
+    confirmed: OnceCell<String>,
+    /// Whether this run has derived a name after a refusal.
+    asked: Cell<bool>,
+    /// The names whose confirmation this run could not write. Each is tried
+    /// once a run.
+    unwritten: RefCell<HashSet<String>>,
 }
 
-/// The host for this run when config.json gives none, and whether it is
-/// confirmed. A confirmed name is final. Otherwise the freshly derived
-/// candidate, kept for later runs, or the kept one when none can be derived
-/// now. Written under queue.lock and read again there, so a confirmation
-/// another run made meanwhile wins.
-pub(crate) fn resolve(root: &Root) -> Result<(String, bool)> {
-    let kept = read_kept(root);
-    if let Some(k) = kept.as_ref().filter(|k| k.confirmed) {
-        return Ok((k.name.clone(), true));
+impl Host {
+    /// The automatic name, which fails when none is kept and none can be
+    /// derived.
+    pub(crate) fn automatic(root: &Root) -> Result<Self> {
+        let auto = Automatic {
+            root: root.clone(),
+            derived: None,
+            confirmed: OnceCell::new(),
+            asked: Cell::new(false),
+            unwritten: RefCell::default(),
+        };
+        Ok(Self::Automatic(match files::patiently(|| auto.kept())? {
+            Some(_) => auto,
+            None => Automatic {
+                derived: Some(derive().ok_or_else(|| {
+                    Error::new(
+                        "no tailnet name: tailscale status gives no usable name and none is kept",
+                    )
+                })?),
+                ..auto
+            },
+        }))
     }
-    if let Some(c) = candidate() {
-        let lock = files::lock(&root.queue_lock(), QUEUE_LOCK_WAIT)?
-            .ok_or_else(|| Error::new("queue.lock not available in 30 s"))?;
-        let kept = read_kept(root);
-        if let Some(k) = kept.as_ref().filter(|k| k.confirmed) {
-            return Ok((k.name.clone(), true));
+
+    /// The name, if no other run can change it any more.
+    pub(crate) fn settled(&self) -> Option<&str> {
+        match self {
+            Self::Given(name) => Some(name),
+            Self::Automatic(auto) => auto.confirmed.get().map(String::as_str),
         }
-        if kept.is_none_or(|k| k.name != c) {
-            write_kept(root, &c, false)?;
+    }
+
+    /// The name for a post that is published under this hold of queue.lock,
+    /// under which it is also changed: so none is published under a name that
+    /// another run has replaced.
+    pub(crate) fn name(&self, _held: &Lock) -> Result<String> {
+        match self {
+            Self::Given(name) => Ok(name.clone()),
+            Self::Automatic(auto) => auto.name(),
         }
-        drop(lock);
-        return Ok((c, false));
     }
-    if let Some(k) = kept {
-        log!(
-            "tailnet name not derived; using the kept candidate {}",
-            k.name
-        );
-        return Ok((k.name, false));
+
+    /// The name for a post that does not go to the queue.
+    pub(crate) fn now(&self, root: &Root) -> Result<String> {
+        match self.settled() {
+            Some(name) => Ok(name.to_owned()),
+            None => self.name(&posts::queue_lock(root)?),
+        }
     }
-    Err(Error::new(
-        "no tailnet name: tailscale status gives no usable name and none is kept",
-    ))
+
+    /// A name at least as long as any this run can give a post.
+    pub(crate) fn longest(&self) -> String {
+        match self.settled() {
+            Some(name) => name.to_owned(),
+            None => "x".repeat(HOST_NAME_MAX),
+        }
+    }
+
+    /// kvakk stored a post that carried `host`. Whether the post may go: an
+    /// automatic name must first be confirmed on disk.
+    pub(crate) fn stored(&self, host: Option<&str>) -> bool {
+        match (self, host) {
+            (Self::Automatic(auto), Some(host)) if is_host_name(host) => auto.confirm(host),
+            _ => true,
+        }
+    }
+
+    /// kvakk refused a post that carried `host`.
+    pub(crate) fn refused(&self, host: Option<&str>) {
+        if let (Self::Automatic(auto), Some(host)) = (self, host)
+            && let Err(e) = auto.move_on(host)
+        {
+            log!("tailnet name not changed: {e}");
+        }
+    }
 }
 
-#[derive(Deserialize)]
-struct PostHost {
-    host: Option<String>,
-}
+impl Automatic {
+    /// What tailnet-host.json holds, `None` only when there is no such file.
+    fn kept(&self) -> Result<Option<Kept>> {
+        let bytes = match std::fs::read(self.root.file(NAME_FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::new(format!("{NAME_FILE}: {e}"))),
+        };
+        let kept = files::text(bytes)
+            .and_then(|text| serde_json::from_str::<Kept>(&text).ok())
+            .filter(|k| is_host_name(&k.name))
+            .ok_or_else(|| Error::new(format!("{NAME_FILE} holds no name")))?;
+        if kept.confirmed {
+            self.confirmed.set(kept.name.clone()).ok();
+        }
+        Ok(Some(kept))
+    }
 
-/// kvakk stored a post: the host that post carried is bound to this node,
-/// so it becomes the confirmed name, unless one is confirmed already.
-/// Returns whether the name is now confirmed.
-pub(crate) fn confirm(root: &Root, bytes: &[u8]) -> bool {
-    let host = serde_json::from_slice::<PostHost>(bytes)
-        .ok()
-        .and_then(|p| p.host)
-        .filter(|h| is_host_name(h));
-    let Some(host) = host else { return false };
-    let lock = match files::lock(&root.queue_lock(), QUEUE_LOCK_WAIT) {
-        Ok(Some(l)) => l,
-        Ok(None) => return false,
-        Err(e) => {
-            log!("tailnet name not confirmed: {e}");
+    /// Several tries: on Windows another run that is reading the file keeps
+    /// it from being replaced.
+    fn keep(&self, name: &str, confirmed: bool) -> Result<()> {
+        let kept = serde_json::to_vec(&Kept {
+            name: name.to_owned(),
+            confirmed,
+        })?;
+        files::patiently(|| files::write_durable(&self.root.file(NAME_FILE), &kept))
+    }
+
+    /// Under queue.lock: the kept name, or else the derived one, kept now.
+    fn name(&self) -> Result<String> {
+        if let Some(name) = self.confirmed.get() {
+            return Ok(name.clone());
+        }
+        if let Some(kept) = self.kept()? {
+            return Ok(kept.name);
+        }
+        let name = self
+            .derived
+            .clone()
+            .ok_or_else(|| Error::new(format!("{NAME_FILE} is gone")))?;
+        self.keep(&name, false)?;
+        Ok(name)
+    }
+
+    /// The node is bound to `host`, so it becomes the confirmed name, unless
+    /// one is confirmed already. Whether one is.
+    fn confirm(&self, host: &str) -> bool {
+        if self.confirmed.get().is_some() {
+            return true;
+        }
+        if self.unwritten.borrow().contains(host) {
             return false;
         }
-    };
-    if !read_kept(root).is_some_and(|k| k.confirmed) {
-        if let Err(e) = write_kept(root, &host, true) {
-            log!("tailnet name not confirmed: {e}");
+        let written = posts::queue_lock(&self.root).and_then(|_held| {
+            if self.kept()?.is_some_and(|k| k.confirmed) {
+                return Ok(());
+            }
+            self.keep(host, true)?;
+            log!("tailnet name {host} confirmed");
+            self.confirmed.set(host.to_owned()).ok();
+            Ok(())
+        });
+        if let Err(e) = written {
+            log!("tailnet name {host} not confirmed: {e}");
+            self.unwritten.borrow_mut().insert(host.to_owned());
             return false;
         }
-        log!("tailnet name {host} confirmed");
+        true
     }
-    drop(lock);
-    true
+
+    /// kvakk refused `host`. If that is the kept name and not confirmed, the
+    /// node may have been renamed before kvakk stored a post from it: the name
+    /// it has now is kept instead, for the posts from here on. Asked once a
+    /// run, without queue.lock, and dropped if another run changed the name
+    /// meanwhile.
+    fn move_on(&self, host: &str) -> Result<()> {
+        if self.asked.get() || !self.holds(&posts::queue_lock(&self.root)?, host)? {
+            return Ok(());
+        }
+        self.asked.set(true);
+        let Some(name) = derive().filter(|name| name != host) else {
+            return Ok(());
+        };
+        let held = posts::queue_lock(&self.root)?;
+        if self.holds(&held, host)? {
+            self.keep(&name, false)?;
+            log!("tailnet name {host} refused by kvakk; {name} from here on");
+        }
+        Ok(())
+    }
+
+    /// Whether `host` is the kept name, and not confirmed.
+    fn holds(&self, _held: &Lock, host: &str) -> Result<bool> {
+        Ok(self
+            .kept()?
+            .is_some_and(|k| !k.confirmed && k.name.eq_ignore_ascii_case(host)))
+    }
 }
 
 #[cfg(test)]

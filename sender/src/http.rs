@@ -2,7 +2,8 @@
 //! answers"). One request per post, bounded as a whole at 30 seconds,
 //! answer body included; no redirects; an answer over 1 MiB is no answer.
 //! On the tailnet route no proxy and no `Authorization`: kvakk knows the
-//! node by the TCP peer, which a proxy would replace.
+//! node by the TCP peer, which a proxy would replace. No proxy either for a
+//! token posted in plain HTTP, which goes to this machine alone.
 //!
 //! HTTPS is straumr-tls, TLS 1.3 or 1.2. Windows decides on the certificate,
 //! with the system store, and nothing is pinned (contract "Transport"). While
@@ -15,6 +16,7 @@ use std::{io::Read, time::Duration};
 use ureq::{Agent, config::Config as AgentConfig};
 
 use crate::{
+    config::is_plain,
     error::{Error, Result},
     json,
     log::log,
@@ -37,6 +39,12 @@ pub(crate) enum Outcome {
     /// kvakk refused an events post of more than one event as too large:
     /// split it in two.
     Split,
+    /// kvakk stored it, but the automatic name it carried could not be
+    /// confirmed on disk: keep it queued ([`crate::tailnet`]).
+    Unconfirmed,
+    /// HTTP 403: refused for the host it names or for who sends it, which a
+    /// human can change. Keep it queued.
+    Forbidden,
     /// Not known to be stored: keep it queued.
     Retry,
 }
@@ -47,6 +55,8 @@ impl Outcome {
             Self::Stored => "stored",
             Self::Rejected => "rejected",
             Self::Split => "split",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Forbidden => "forbidden",
             Self::Retry => "retry",
         }
     }
@@ -67,7 +77,7 @@ impl Client {
             .http_status_as_error(false)
             .timeout_global(Some(REQUEST_BOUND))
             .timeout_connect(Some(CONNECT_BOUND));
-        if token.is_none() {
+        if is_plain(url) {
             config = config.proxy(None);
         }
         Ok(Self {
@@ -200,6 +210,9 @@ fn behind<'a>(
 /// every depth; anything else (an array, duplicates, a proxy's page) is not
 /// kvakk's and moves nothing.
 fn judge(kind: &str, id: &str, status: u16, body: &[u8], events: usize) -> Outcome {
+    if status == 403 {
+        return Outcome::Forbidden;
+    }
     let Ok(answer) = json::parse_object(body) else {
         log!("send {kind} {id}: HTTP {status}, not kvakk's answer; kept");
         return Outcome::Retry;
@@ -331,7 +344,11 @@ mod tests {
             j(413, r#"{"ok":false,"refused":"x"}"#, 1),
             Outcome::Rejected
         );
-        assert_eq!(j(403, r#"{"ok":false,"refused":"x"}"#, 2), Outcome::Retry);
+        assert_eq!(
+            j(403, r#"{"ok":false,"refused":"x"}"#, 2),
+            Outcome::Forbidden
+        );
+        assert_eq!(j(403, "", 1), Outcome::Forbidden);
         assert_eq!(j(400, r#"{"ok":false,"refused":3}"#, 2), Outcome::Retry);
         assert_eq!(j(400, "Bad Request", 2), Outcome::Retry);
     }

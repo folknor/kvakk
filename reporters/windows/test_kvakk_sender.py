@@ -68,8 +68,9 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.19.0"
+PS_VERSION = "3.20.0"
 EXE = "--exe" in sys.argv[1:]
+ABSENT = object()        # a config.json key left out
 
 
 def exe_version():
@@ -281,10 +282,12 @@ class Base(unittest.TestCase):
 
     def config(self, **extra):
         """config.json, with a 1 second Defender retry (kvakk#40) unless
-        `extra` says otherwise, so a Defender error costs a case little."""
+        `extra` says otherwise, so a Defender error costs a case little. A key
+        that is ABSENT is left out."""
         cfg = {"url": f"http://127.0.0.1:{self.rx.port}/v1/", "host": "server-01",
                "channels": self.channels, "defender_retry_seconds": 1}
         cfg.update(extra)
+        cfg = {k: v for k, v in cfg.items() if v is not ABSENT}
         with open(os.path.join(self.state, "config.json"), "w") as f:
             json.dump(cfg, f)
 
@@ -490,6 +493,50 @@ class Heartbeat(Base):
             self.config(**{key: None})
             self.run_sender("events", code=1)
             self.assertIn(key, self.log())
+
+    def refuses(self, word, mode="events", **extra):
+        """The run fails on this config, and says why, before it makes or
+        captures anything."""
+        self.config(**extra)
+        before = len(self.log())
+        self.run_sender(mode, code=1)
+        self.assertIn(word, self.log()[before:], extra)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "queue")), extra)
+        self.assertEqual((self.rx.requests, self.calls()), ([], []), extra)
+
+    def test_a_host_is_required_and_a_host_name(self):
+        self.refuses("no host", host=ABSENT)
+        bad = ("", None, 7, "server_01", "-server", "server-", "a.b", "s\u00e9rver", "a" * 64, "server-01\n")
+        for host in bad:
+            self.refuses("host must be a host name", host=host)
+        for host in (None, "", "server_01"):
+            self.refuses("host must be a host name", host=host, tailnet=True)
+        self.config(host="A" * 63)
+        self.run_sender("events")
+
+    def test_a_token_goes_over_https_or_to_this_machine(self):
+        for url in (ABSENT, "", None):
+            self.refuses("", url=url)
+        port = self.rx.port
+        for url in ("http://kvakk.example.org/v1/", f"http://localhost:{port}/v1/", "http://127.0.0.2/v1/",
+                    "http://127.0.0.1.example.org/v1/", f"http://127.0.0.1:{port}@example.org/v1/",
+                    f"http://user@127.0.0.1:{port}/v1/", f"http://127.0.0.1:{port}", "http://127.0.0.1:/v1/",
+                    "ftp://127.0.0.1/v1/", "//127.0.0.1/v1/", "https://", "https:///v1/", " https://kvakk.example.org/v1/"):
+            self.refuses("url must be https://", url=url)
+        # Accepted, though nothing answers there: the post is kept.
+        os.remove(os.path.join(self.state, "token"))
+        for url in ("https://kvakk.example.org/v1/", "HTTPS://kvakk.example.org/v1/", "http://[::1]:9/v1/"):
+            self.config(url=url)
+            self.run_sender("events")
+
+    def test_a_token_in_plain_http_goes_past_a_proxy(self):
+        proxy = Receiver()
+        self.addCleanup(proxy.close)
+        env = self.env()
+        env.update({name: f"http://127.0.0.1:{proxy.port}" for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")})
+        self.env = lambda: env
+        self.run_sender()
+        self.assertEqual((len(self.rx.requests), proxy.requests), (1, []))
 
     @waits(10)
     def test_the_cli_deadline_includes_inherited_output(self):
@@ -2879,6 +2926,29 @@ class Queue(Base):
         self.assertEqual(self.order(), [good["id"]])
         self.assertEqual(self.queued(), [bad])
 
+    def test_a_refused_name_holds_up_no_other_ones_posts(self):
+        # Two posts queued under a name kvakk refuses, and one under none.
+        old = [self.queue_post(1, n, host=h) for n, h in ((1, "old"), (2, "OLD"), (3, ""))]
+        self.rx.answer = lambda e, b: (403, b"") if b["host"] != "server-01" else stored(e, b["id"])
+        self.run_sender("events")
+        self.assertEqual(self.order(), [p["id"] for p in old], "each once ahead of the backlog")
+        self.assertEqual(len(self.marks()), 3)
+        stuck = self.queued()
+        self.rx.requests.clear()
+        good = [self.queue_post(1, n) for n in (4, 5)]
+        self.rx.answer = lambda e, b: (503, b"")
+        self.run_sender("events")
+        self.rx.requests.clear()
+        self.rx.answer = lambda e, b: (403, b"") if b["host"] != "server-01" else stored(e, b["id"])
+        self.run_sender("events")
+        self.assertEqual(self.order(), [p["id"] for p in (old[0], old[2], *good)], "one request for each refused name")
+        self.assertEqual(self.queued(), stuck)
+        # Once kvakk takes the name, they go by themselves.
+        self.rx.requests.clear()
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.run_sender("events")
+        self.assertEqual((self.order(), self.queued()), ([p["id"] for p in old], []))
+
     def test_a_mark_without_its_post_goes_and_other_files_stay(self):
         post = self.queue_post(1, 5)
         queue = os.path.join(self.state, "queue")
@@ -2901,6 +2971,18 @@ class Queue(Base):
         self.assertEqual(self.order(), [a["id"], b["id"]], "each once a run")
         self.assertEqual((len(self.queued()), self.marks()), (2, []))
         self.assertIn("as tried" if EXE else "mark of", self.log())
+
+    def test_a_refused_post_without_a_mark_is_tried_once_a_run(self):
+        # A periodic run drains twice.
+        post = self.queue_post(1, 1, host="old")
+        queue = os.path.join(self.state, "queue")
+        self.rx.answer = lambda e, b: (403, b"") if b["host"] == "old" else stored(e, b["id"])
+        os.chmod(queue, 0o555)
+        try:
+            self.run_sender()
+        finally:
+            os.chmod(queue, 0o755)
+        self.assertEqual((self.order()[1:], self.marks()), ([post["id"]], []))
 
     def test_either_sender_honours_the_other_ones_mark(self):
         if not EXE:
@@ -2966,24 +3048,24 @@ class Tailnet(Base):
         self.assertIsNone(self.name_file(), "a configured host never touches the automatic name")
 
     def test_unpinned_node_sends_its_first_label_and_keeps_it_once_stored(self):
-        self.config(tailnet=True, host=None)
+        self.config(tailnet=True, host=ABSENT)
         self.tailnet_name("Win-Node-7.tail-abc.ts.net.")
         self.rx.answer = lambda e, b: (503, b"")
         self.run_sender()
         self.assertEqual(self.fresh()["host"],"win-node-7")
         self.assertEqual(self.name_file(), {"name": "win-node-7", "confirmed": False})
-        # Unconfirmed: a rename is followed; a CLI that cannot answer falls
-        # back to the kept candidate.
+        # Unconfirmed: kvakk may have it all the same, so neither a rename nor
+        # a CLI that cannot answer changes it.
         self.tailnet_name("renamed.tail-abc.ts.net.")
         self.run_sender()
-        self.assertEqual(self.fresh()["host"],"renamed")
+        self.assertEqual(self.fresh()["host"],"win-node-7")
         self.tailscale("1.80.3\n")
         self.run_sender()
-        self.assertEqual(self.fresh()["host"],"renamed")
+        self.assertEqual(self.fresh()["host"],"win-node-7")
         # The first stored post confirms the name it carried.
         self.rx.answer = lambda e, b: stored(e, b["id"]) if b["host"] == "win-node-7" else (403, b"")
-        self.tailnet_name("win-node-7.tail-abc.ts.net.")
         self.run_sender()
+        self.assertEqual(self.queued(), [])
         self.assertEqual(self.name_file(), {"name": "win-node-7", "confirmed": True})
         # Confirmed: a later rename in the tailnet changes nothing.
         self.tailnet_name("other.tail-abc.ts.net.")
@@ -2991,8 +3073,155 @@ class Tailnet(Base):
         self.assertEqual(self.fresh()["host"],"win-node-7")
         self.assertTrue(all(a is None for _, _, a in self.rx.requests))
 
+    def bound(self, name):
+        """kvakk as it answers a node bound to this name."""
+        return lambda e, b: stored(e, b["id"]) if b["host"] == name else (403, b"")
+
+    def keep(self, name, confirmed=False):
+        with open(os.path.join(self.state, "tailnet-host.json"), "w") as f:
+            json.dump({"name": name, "confirmed": confirmed}, f)
+
+    def unpinned(self, name):
+        self.config(tailnet=True, host=ABSENT)
+        self.tailnet_name(f"{name}.tail-abc.ts.net.")
+
+    def queue_heartbeat(self, number, host):
+        post = {"id": f"hb-{number}", "host": host}
+        os.makedirs(os.path.join(self.state, "queue"), exist_ok=True)
+        with open(os.path.join(self.state, "queue", f"{number:012d}-heartbeat-{post['id']}.json"), "w") as f:
+            json.dump(post, f)
+        with open(os.path.join(self.state, "queue.counter"), "w") as f:
+            f.write(str(number))
+        return post
+
+    def test_a_lost_first_answer_and_a_rename_keep_the_bound_name(self):
+        for cli in ("renamed", None):
+            self.unpinned("first")
+            self.rx.answer = lambda e, b: "drop"
+            self.run_sender()
+            if cli:
+                self.tailnet_name(f"{cli}.tail-abc.ts.net.")
+            else:
+                self.tailscale(None)
+            self.rx.answer = self.bound("first")
+            self.records("Security", [event("Security", 5, 1102)])
+            self.run_sender()
+            self.assertEqual({b["host"] for b in self.rx.bodies()}, {"first"})
+            self.assertEqual(len(self.rx.events()), 1)
+            self.assertEqual((self.queued(), self.name_file()), ([], {"name": "first", "confirmed": True}))
+            self.tearDown()
+            self.setUp()
+
+    def test_a_run_killed_before_the_first_answer_leaves_the_post_that_was_sent(self):
+        self.unpinned("first")
+        self.rx.answer = lambda e, b: "stall"
+        p = self.start()
+        deadline = time.monotonic() + 60
+        while not self.rx.requests:
+            self.assertLess(time.monotonic(), deadline, self.log())
+            time.sleep(0.02)
+        p.kill()
+        p.wait()
+        name, = self.queued()
+        with open(os.path.join(self.state, "queue", name), "rb") as f:
+            self.assertEqual(f.read(), self.rx.requests[0][1])
+
+    def test_a_refused_name_is_given_up_for_the_nodes_new_one(self):
+        self.unpinned("first")
+        self.rx.answer = lambda e, b: (503, b"")
+        self.run_sender()
+        old = self.queued()
+        self.tailnet_name("renamed.tail-abc.ts.net.")
+        self.rx.answer = self.bound("renamed")
+        self.records("Security", [event("Security", 5, 1102)])
+        self.run_sender()
+        self.assertEqual(self.fresh()["host"], "first", "asked before it is given up")
+        self.assertEqual([b["host"] for b in self.rx.bodies("events")], ["renamed"], "in the same run")
+        self.assertEqual(self.name_file(), {"name": "renamed", "confirmed": True})
+        self.assertEqual(self.queued()[:1], old)
+        # The posts under the old name wait for the owner; the others go.
+        stuck = self.queued()
+        self.records("Security", [event("Security", 5, 1102), event("Security", 6, 1102)])
+        self.run_sender()
+        self.assertEqual(self.fresh()["host"], "renamed")
+        self.assertEqual([e["record"] for e in self.rx.events()], [5, 6])
+        self.assertEqual(self.queued(), stuck)
+        asked = [b for b in self.rx.bodies()[self.before:] if b["host"] == "first"]
+        self.assertEqual(len(asked), 1)
+
+    def test_a_refusal_without_a_rename_changes_nothing(self):
+        self.unpinned("first")
+        self.rx.answer = lambda e, b: (403, b"")
+        self.run_sender()
+        self.tailscale(None)
+        self.run_sender()
+        self.assertEqual(self.name_file(), {"name": "first", "confirmed": False})
+        self.assertEqual({b["host"] for b in self.rx.bodies()}, {"first"})
+
+    def test_the_bound_name_is_found_behind_a_refused_one(self):
+        # As an older sender left it: stored under one name with the answer
+        # lost, then everything under the next.
+        self.unpinned("second")
+        self.keep("second")
+        self.queue_heartbeat(1, "second")
+        self.queue_heartbeat(2, "first")
+        self.rx.answer = self.bound("first")
+        self.run_sender()
+        self.assertEqual(self.name_file(), {"name": "first", "confirmed": True})
+        self.records("Security", [event("Security", 5, 1102)])
+        self.run_sender()
+        self.assertEqual(self.fresh()["host"], "first")
+        self.assertEqual(len(self.rx.events()), 1)
+        self.assertNotIn("000000000002-heartbeat-hb-2.json", self.queued())
+        self.assertIn("000000000001-heartbeat-hb-1.json", self.queued())
+
+    def test_a_name_another_run_confirms_meanwhile_is_the_next_posts(self):
+        self.unpinned("second")
+        self.keep("second")
+        self.records("Security", [event("Security", 5, 1102)])
+        self.rx.answer = self.bound("first")
+        p = self.held(1)
+        self.keep("first", True)
+        self.go_on(p, 1)
+        self.assertEqual({b["host"] for b in self.rx.bodies("events")}, {"first"})
+        self.assertEqual((len(self.rx.events()), self.queued()), (1, []))
+
+    @waits(4)
+    def test_a_post_stays_until_the_name_it_confirms_is_on_disk(self):
+        self.unpinned("first")
+        self.rx.answer = lambda e, b: (503, b"")
+        self.run_sender()
+        self.records("Security", [event("Security", 5, 1102)])
+        self.queue_heartbeat(2, "other")
+        self.rx.answer = lambda e, b: stored(e, b["id"]) if b["host"] == "first" else refused(400)
+        # The run's first renames publish the queue's counter and the heartbeat;
+        # the next is the confirmation, tried three times.
+        p = self.start(cmd=[STRACE, "-f", "-qq", "-o", os.devnull,
+                            "-e", "inject=rename,renameat,renameat2:when=3..5:error=EACCES", *sender_cmd("periodic")])
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        self.assertIn("not confirmed", self.log())
+        self.assertEqual(self.name_file(), {"name": "first", "confirmed": False})
+        self.assertEqual(len(self.queued()), 3, "both heartbeats and the event")
+        self.assertEqual(len(self.rx.events()), 1, "sent all the same")
+        self.assertEqual(len(self.rejected()), 1, "and what is behind them went")
+        self.run_sender()
+        self.assertEqual((self.queued(), self.name_file()), ([], {"name": "first", "confirmed": True}))
+
+    @waits(4)
+    def test_a_name_file_that_cannot_be_used_is_not_taken_for_absent(self):
+        self.unpinned("second")
+        path = os.path.join(self.state, "tailnet-host.json")
+        for text in ("{", '{"name":"first","confirmed":1}', '{"name":"-","confirmed":true}'):
+            with open(path, "w") as f:
+                f.write(text)
+            self.run_sender("events", code=1)
+            with open(path) as f:
+                self.assertEqual(f.read(), text)
+        self.assertIn("tailnet-host.json", self.log())
+        self.assertEqual((self.rx.requests, self.queued()), ([], []))
+
     def test_no_usable_name_fails_the_run_and_sends_nothing(self):
-        self.config(tailnet=True, host=None)
+        self.config(tailnet=True, host=ABSENT)
         for dns in ("", "-bad.tail-abc.ts.net.", "under_score.ts.net.", "a" * 64 + ".ts.net."):
             self.tailnet_name(dns)
             self.run_sender(code=1)

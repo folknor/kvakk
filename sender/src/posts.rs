@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result},
@@ -16,6 +16,7 @@ use crate::{
     files,
     log::log,
     root::Root,
+    tailnet::Host,
     time,
     wire::EVENTS_MAX,
 };
@@ -87,12 +88,23 @@ pub(crate) fn queue_name(n: u64, kind: &str, id: &str) -> String {
     format!("{n:012}-{kind}-{id}.json")
 }
 
-/// Puts a post in the queue under the next number. Numbered and published
-/// under queue.lock, so a higher number never shows before a lower one;
-/// a counter, not the clock, which can be set back.
-pub(crate) fn enqueue(root: &Root, kind: &str, id: &str, bytes: &[u8]) -> Result<PathBuf> {
-    let lock = files::lock(&root.queue_lock(), QUEUE_LOCK_WAIT)?
-        .ok_or_else(|| Error::new("queue.lock not available in 30 s"))?;
+/// Takes queue.lock.
+pub(crate) fn queue_lock(root: &Root) -> Result<files::Lock> {
+    files::lock(&root.queue_lock(), QUEUE_LOCK_WAIT)?
+        .ok_or_else(|| Error::new("queue.lock not available in 30 s"))
+}
+
+/// Puts a post in the queue under the next number. Built, numbered and
+/// published under queue.lock, so a higher number never shows before a lower
+/// one and the host is the one of that moment ([`Host::name`]); a counter, not
+/// the clock, which can be set back. `build` gives the post's id and bytes.
+pub(crate) fn enqueue(
+    root: &Root,
+    kind: &str,
+    build: impl FnOnce(&files::Lock) -> Result<(String, Vec<u8>)>,
+) -> Result<PathBuf> {
+    let lock = queue_lock(root)?;
+    let (id, bytes) = build(&lock)?;
     let counter = root.file("queue.counter");
     let last = match std::fs::read(&counter) {
         Ok(bytes) => files::text(bytes)
@@ -103,8 +115,8 @@ pub(crate) fn enqueue(root: &Root, kind: &str, id: &str, bytes: &[u8]) -> Result
     };
     let n = last + 1;
     files::write_durable(&counter, n.to_string().as_bytes())?;
-    let path = root.queue().join(queue_name(n, kind, id));
-    files::write_durable(&path, bytes)?;
+    let path = root.queue().join(queue_name(n, kind, &id));
+    files::write_durable(&path, &bytes)?;
     drop(lock);
     Ok(path)
 }
@@ -116,16 +128,16 @@ pub(crate) fn enqueue(root: &Root, kind: &str, id: &str, bytes: &[u8]) -> Result
 /// at once, so one that fails takes none before it along.
 pub(crate) fn queue_events(
     root: &Root,
-    host: &str,
+    host: &Host,
     events: Vec<WireEvent>,
     paths: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut batch: Vec<String> = Vec::new();
-    // GUIDs and sent have fixed widths. Measure the actual escaped host
-    // and boot once, and use that boot throughout this capture slice.
+    // GUIDs and sent have fixed widths. Measure the boot and the longest the
+    // host can be once, and use that boot throughout this capture slice.
     let boot = crate::boot::time();
     let boot = boot.as_deref();
-    let overhead = event_post::<String>(host, boot, &[])?.1.len();
+    let overhead = event_post::<String>(&host.longest(), boot, &[])?.1.len();
     let mut size = overhead;
     for mut e in events {
         let mut j = serde_json::to_string(&e)?;
@@ -135,7 +147,7 @@ pub(crate) fn queue_events(
         }
         let b = j.len();
         if b + overhead > POST_MAX {
-            let (id, bytes) = event_post(host, boot, &[j])?;
+            let (id, bytes) = event_post(&host.now(root)?, boot, &[j])?;
             files::write_durable(&root.rejected().join(queue_name(0, "events", &id)), &bytes)?;
             let ch = e.channel.as_deref().unwrap_or_default();
             log!(
@@ -157,10 +169,20 @@ pub(crate) fn queue_events(
     Ok(())
 }
 
-fn flush(root: &Root, host: &str, boot: Option<&str>, batch: &mut Vec<String>) -> Result<PathBuf> {
-    let (id, bytes) = event_post(host, boot, batch)?;
-    batch.clear();
-    enqueue(root, "events", &id, &bytes)
+fn flush(root: &Root, host: &Host, boot: Option<&str>, batch: &mut Vec<String>) -> Result<PathBuf> {
+    let events = std::mem::take(batch);
+    enqueue(root, "events", |held| {
+        event_post(&host.name(held)?, boot, &events)
+    })
+}
+
+/// The host a post names, `None` when it names none that can be read.
+pub(crate) fn host_of(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Named {
+        host: String,
+    }
+    serde_json::from_slice::<Named>(bytes).ok().map(|n| n.host)
 }
 
 /// A post in the queue.

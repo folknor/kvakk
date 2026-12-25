@@ -20,8 +20,8 @@ Installing the tasks, the folder's ACL and the token is the operator's
 tooling, not part of this reporter.
 
 State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only):
-  config.json    {"url": "https://<kvakk domain>/v1/", "host": "<host name in
-                  kvakk>", "channels": {"<channel>": [event ids]},
+  config.json    {"url": "https://<kvakk domain>/v1/" (or http to 127.0.0.1 or
+                  [::1] itself), "host": "<host name in kvakk>", "channels": {"<channel>": [event ids]},
                   "run_budget_seconds": 240, "file_activity": {"files": 500,
                   "notes": 20, "minutes": 10}}; config.example.json is the
                   full selection. The IDs pre-select, then the contract's
@@ -40,7 +40,8 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   keeps files an image creates directly in a folder out of
                   files bursts (kvakk#31).
                  With "tailnet": true it posts to kvakk's tailnet listener
-                  instead (below); "host" may then be left out
+                  instead (below); "host" may then be left out, but is never
+                  null or empty
   token          bearer token; none = queue only. Never read on the tailnet
   tailnet-host.json  {"name": "<host>", "confirmed": bool}: the automatic
                   tailnet name (below)
@@ -68,10 +69,11 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                  and single events too large even without their message
   capture.lock   held while reading channels and moving anchors; never across
                  network I/O (contract "One reader")
-  queue.lock     held while a queue file is numbered and published
+  queue.lock     held while a queue file is numbered and published, and while
+                 the tailnet name is written or read for a post
   sender.log     best effort, rotated at 1 MB: failures, what each read
                  queued, and every post's outcome (kind, id, when it went
-                 out, ms, HTTP status, stored/retry/rejected/split)
+                 out, ms, HTTP status, stored/retry/forbidden/rejected/split)
 A queued file being sent is claimed by an open held until it is deleted,
 moved or split: on Windows an exclusive open sharing only delete; elsewhere
 an exclusive lock, checked against the queue again once taken.
@@ -102,19 +104,18 @@ proxy, and the token file is not read. "host" in config.json, when given,
 is the name used, always: a node the owner pinned under a name, or any
 name the owner chose. Without it the sender names itself as kvakk enrolls
 an unpinned node: the first label of its tailnet name (`tailscale status
---json`, Self.DNSName), ASCII-lowercased, which must be a host name. Until
-kvakk has stored a post from it, every run derives the name afresh and
-keeps the latest in tailnet-host.json, falling back to it while the
-tailscale CLI cannot answer; with neither, the run fails at start and
-captures nothing. The first stored answer confirms the name its post
-carried, and from then on that name is used and never derived again, so
-a node renamed in the tailnet keeps its kvakk name, as kvakk does. Posts
-queued under a candidate kvakk never stored, because the node was renamed
-before its first post was stored, are refused (403) and stop the drain:
-the owner either pins the node on kvakk under that name, or moves those
-files out of queue\, their events then undelivered. Moving a node to
-another receiver or another tailnet identity needs tailnet-host.json
-deleted first.
+--json`, Self.DNSName), ASCII-lowercased, which must be a host name. The
+first post published under a name keeps it in tailnet-host.json, and from then
+on it is used and none derived: kvakk may have bound the node to it by a post
+whose answer was lost, and then refuses every other. Only when kvakk refuses
+the kept name (403) is a name derived again, and another one kept instead.
+With none kept and none to derive, the run fails at start and captures nothing.
+The first stored answer confirms the name its post carried. A confirmed name
+is final, so a node renamed in the tailnet keeps its kvakk name, as kvakk
+does. Until the confirmation is on disk the post stays in the queue. Moving a
+node to another receiver or another tailnet identity needs tailnet-host.json
+deleted first, and so does one that is damaged: a run fails at start on a file
+it cannot use, since taking it for absent could replace a confirmed name.
 #>
 param(
     [ValidateSet('periodic', 'events')][string]$Mode = 'periodic',
@@ -122,8 +123,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Where a token may be posted: over HTTPS, or in clear to this machine itself,
+# by number, since a name such as localhost is looked up and could be another's.
+$PublicUrl = '\A(?:(?i:https)://[^/]|(?i:http)://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?/)'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.19.0'
+$ReporterVersion = '3.20.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -276,12 +280,20 @@ function Test-DottedVersion([string]$s) {
 
 # ---------------------------------------------------------------- queue
 
-# Numbered and published under queue.lock, so a higher number never becomes
-# visible before a lower one. Counter, not the clock (which can be set back).
-function Add-ToQueue([string]$kind, [string]$id, [byte[]]$bytes) {
+function Get-QueueLock {
     $ql = Get-Lock (Join-Path $Root 'queue.lock') 30
     if (-not $ql) { throw 'queue.lock not available in 30 s' }
+    $ql
+}
+
+# Queues the post @{ id; bytes } that $build gives for the host name it gets.
+# Built, numbered and published under queue.lock, so a higher number never
+# becomes visible before a lower one, and no post is published under a name that
+# another run has replaced. Counter, not the clock (which can be set back).
+function Add-ToQueue([string]$kind, [scriptblock]$build) {
+    $ql = Get-QueueLock
     try {
+        $post = & $build (Get-HeldName)
         $cp = Join-Path $Root 'queue.counter'
         try { $last = [long]::Parse([IO.File]::ReadAllText($cp), [Globalization.CultureInfo]::InvariantCulture) }
         catch {
@@ -290,13 +302,13 @@ function Add-ToQueue([string]$kind, [string]$id, [byte[]]$bytes) {
         }
         $n = $last + 1
         Write-Durable $cp $Utf8.GetBytes([string]$n)
-        $path = Join-Path $QueueDir ('{0:D12}-{1}-{2}.json' -f $n, $kind, $id)
-        Write-Durable $path $bytes
+        $path = Join-Path $QueueDir ('{0:D12}-{1}-{2}.json' -f $n, $kind, $post.id)
+        Write-Durable $path $post.bytes
     } finally { $ql.Dispose() }
     $path
 }
 
-function New-Envelope([string]$HostName = $script:HostName) {
+function New-Envelope([string]$HostName) {
     [ordered]@{ id = [guid]::NewGuid().ToString(); host = $HostName; sent = (Get-UtcString (Get-Date)); sender = $Version }
 }
 
@@ -352,8 +364,9 @@ function Get-HttpClient {
         $handler.AllowAutoRedirect = $false
         $handler.ConnectTimeout = [TimeSpan]::FromSeconds(10)
         # kvakk's tailnet listener knows the node by the TCP peer: a proxy
-        # in between would be the peer.
-        if ($script:Tailnet) { $handler.UseProxy = $false }
+        # in between would be the peer. A token posted in plain HTTP goes to
+        # this machine alone, so to no proxy either.
+        if ($script:Url.StartsWith('http://', [StringComparison]::OrdinalIgnoreCase)) { $handler.UseProxy = $false }
         $c = [Net.Http.HttpClient]::new($handler)
         $c.Timeout = [TimeSpan]::FromSeconds(30)
         $c.MaxResponseContentBufferSize = 1MB
@@ -362,16 +375,42 @@ function Get-HttpClient {
     $script:Http
 }
 
-# Returns 'stored', 'rejected', 'split' (413 refusal on a multi-event post) or
-# 'retry'. Every attempt's outcome is logged with the time the request went
-# out and how long it took, so the log answers which posts reached kvakk.
+# Returns 'stored', 'rejected', 'split' (413 refusal on a multi-event post),
+# 'forbidden' (HTTP 403: refused for the host it names or for who sends it, which
+# a human can change), 'unconfirmed' (stored, but the automatic name it carried
+# could not be confirmed on disk) or 'retry'; it stays queued after the last
+# three. Every attempt's outcome is logged with the time the request went out and
+# how long it took, so the log answers which posts reached kvakk. What the answer
+# says of the name the post carries is kept: after a 403, or a confirmation that
+# could not be written, the name is set aside for the run ($AsideNames).
 function Send-Body([string]$kind, [string]$id, [byte[]]$bytes, [ref]$split) {
     if ($NoSend) { return 'retry' }
     $out = Get-UtcString (Get-Date)
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $r = Send-BodyOnce $kind $id $bytes $split
     Write-SenderLog ("send {0} {1}: out {2}, {3} ms, {4} {5}" -f $kind, $id, $out, $sw.ElapsedMilliseconds, $script:LastStatus, $r)
+    if ($r -eq 'stored' -and $script:AutoName -and -not $script:NameConfirmed) {
+        $name = Get-PostHost $bytes
+        if (Confirm-TailnetName $name) { return $r }
+        $r = 'unconfirmed'
+    } elseif ($r -eq 'forbidden') {
+        $name = Get-PostHost $bytes
+        Step-TailnetName $name
+    } else { return $r }
+    if ($AsideNames.Add($name)) { Write-SenderLog "queue: posts under the name '$name' stay and are passed over in this run" }
     $r
+}
+
+# What this run's drains pass over: the queued posts under a name that kvakk
+# refused in this run, or whose confirmation could not be written. Nothing more
+# comes of them now, and those behind them must not wait for a human.
+$AsideNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$AsidePosts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+
+# The host a post names, '' when it names none that can be read.
+function Get-PostHost([byte[]]$bytes) {
+    try { $j = Read-JsonText $Utf8.GetString($bytes) } catch { return '' }
+    if ($j -is [Collections.IDictionary] -and $j['host'] -is [string]) { $j['host'] } else { '' }
 }
 
 function Send-BodyOnce([string]$kind, [string]$id, [byte[]]$bytes, [ref]$split) {
@@ -391,9 +430,9 @@ function Send-BodyOnce([string]$kind, [string]$id, [byte[]]$bytes, [ref]$split) 
     }
     $j = Read-UniqueObject ([string]$content)
     if ($code -eq 200 -and $j -and $j['ok'] -is [bool] -and $j['ok'] -and $j['id'] -is [string] -and (Test-Same $j['id'] $id)) {
-        if ($script:AutoName -and -not $script:NameConfirmed) { Confirm-TailnetName $bytes }
         return 'stored'
     }
+    if ($code -eq 403) { return 'forbidden' }
     if ($code -in 400, 413 -and $j -and $j['ok'] -is [bool] -and -not $j['ok'] -and $j['refused'] -is [string]) {
         Write-SenderLog "send $kind ${id}: $code refused: $($j['refused'])"
         # Only a queued post refused for size needs parsing. Even a damaged
@@ -433,6 +472,8 @@ function Open-Claim([IO.FileInfo]$f) {
     $fs
 }
 
+# The results of Send-Body after which a post stays queued.
+$Staying = @('retry', 'forbidden', 'unconfirmed')
 $QueueName = '^\d{12}-(events|heartbeat)-([A-Za-z0-9_-]{1,64})\.json$'
 
 # The mark beside a queued events post that says that a try of it failed.
@@ -440,8 +481,9 @@ function Get-TriedMark([string]$path) { [IO.Path]::ChangeExtension($path, '.trie
 
 # Send one queued file, holding the claim until its transition is done, or until
 # it is marked as tried. Returns the Send-Body result, 'busy' (another run has
-# it) or 'skip'. -New: picked as never tried; one that another run has tried
-# since is busy too.
+# it), 'skip' or 'aside' (not sent, its name set aside before). -New: picked as
+# never tried; one that another run has tried since is busy too, and it is sent
+# whatever its name.
 function Send-QueuedFile([string]$path, [switch]$New) {
     $f = [IO.FileInfo]::new($path)
     if ($f.Name -notmatch $QueueName) { throw "not a queue file: $path" }
@@ -453,6 +495,7 @@ function Send-QueuedFile([string]$path, [switch]$New) {
         if ($New -and [IO.File]::Exists($mark)) { return 'busy' }
         $bytes = [byte[]]::new($fs.Length)
         $read = 0; while ($read -lt $bytes.Length) { $read += $fs.Read($bytes, $read, $bytes.Length - $read) }
+        if (-not $New -and $AsideNames.Count -and $AsideNames.Contains((Get-PostHost $bytes))) { $null = $AsidePosts.Add($path); return 'aside' }
         $parent = $null
         $result = Send-Body $kind $id $bytes ([ref]$parent)
         switch ($result) {
@@ -466,7 +509,7 @@ function Send-QueuedFile([string]$path, [switch]$New) {
                 $half = [int][math]::Floor($count / 2)
                 foreach ($part in @(, $events[0..($half - 1)]) + @(, $events[$half..($count - 1)])) {
                     $env = New-EventEnvelope $parent['host'] $parent['boot']; $env.events = @($part)
-                    $null = Add-ToQueue 'events' $env.id (ConvertTo-Byte $env)
+                    $null = Add-ToQueue 'events' { @{ id = $env.id; bytes = (ConvertTo-Byte $env) } }
                 }
                 [IO.File]::Delete($f.FullName)                 # after both halves are durable
             }
@@ -474,15 +517,16 @@ function Send-QueuedFile([string]$path, [switch]$New) {
         try {
             # Not flushed: a mark that is lost costs one more early try. One that
             # stays without its post is deleted by a later listing.
-            if ($result -ne 'retry') { [IO.File]::Delete($mark) }
+            if ($result -in 'forbidden', 'unconfirmed') { $null = $AsidePosts.Add($path) }
+            if ($result -notin $Staying) { [IO.File]::Delete($mark) }
             elseif ($kind -eq 'events') { [IO.File]::Create($mark).Dispose() }
         } catch { Write-SenderLog "mark of ${id}: $($_.Exception.Message)" }
         $result
     } finally { $fs.Dispose() }
 }
 
-# What the queue holds: oldest, its oldest post; new, the oldest events post no
-# run has tried yet and $picked does not have; unexpected, the *.json files that
+# What the queue holds: posts, its posts, oldest first; new, the oldest events post no
+# run has tried yet and neither $picked nor $AsidePosts has; unexpected, the *.json files that
 # are none of the sender's. A heartbeat is queued only once its first try has
 # failed, so it is never new. A mark whose post is gone, as after an older sender
 # sent it, is deleted.
@@ -492,14 +536,14 @@ function Get-Queued([Collections.Generic.HashSet[string]]$picked) {
     # After the posts: a mark made meanwhile is seen, and one of a post that is
     # not in the list is no use to it.
     $tried = [Collections.Generic.HashSet[string]]::new([IO.Directory]::GetFiles($QueueDir, '*.tried'), [StringComparer]::Ordinal)
-    $queue = @{ oldest = $null; new = $null; unexpected = @() }
+    $queue = @{ posts = [Collections.Generic.List[string]]::new(); new = $null; unexpected = @() }
     foreach ($p in $paths) {
         $name = [IO.Path]::GetFileName($p)
         if ($name -notmatch $QueueName) { $queue.unexpected += $name; continue }
-        if (-not $queue.oldest) { $queue.oldest = $p }
+        $queue.posts.Add($p)
         # The mark as Get-TriedMark names it, without a call for each post.
         if ($tried.Remove($p.Substring(0, $p.Length - 5) + '.tried')) { continue }
-        if (-not $queue.new -and $Matches[1] -eq 'events' -and -not $picked.Contains($p)) { $queue.new = $p }
+        if (-not $queue.new -and $Matches[1] -eq 'events' -and -not $picked.Contains($p) -and -not $AsidePosts.Contains($p)) { $queue.new = $p }
     }
     foreach ($mark in $tried) {
         # Its post may have come after the list was made, so it is asked for, and
@@ -518,33 +562,45 @@ function Get-Queued([Collections.Generic.HashSet[string]]$picked) {
 
 # Send these posts before anything else, whatever the time, until one must wait.
 function Send-Ahead([string[]]$paths) {
-    foreach ($p in $paths) { if ($NoSend -or (Send-QueuedFile $p) -in 'retry', 'busy') { return } }
+    foreach ($p in $paths) { if ($NoSend -or (Send-QueuedFile $p -New) -in ($Staying + 'busy')) { return } }
 }
 
 # Send the queue until the run is $until old: the events posts nobody has tried
-# yet, by number, then the oldest post there is. The folder is listed again
-# before each, so a post any run captures meanwhile goes before the backlog, and
-# no run has to live to send what it captured. A new post that must wait, that
-# another run holds or that cannot be read keeps no other new one back. Among the
-# rest order holds: they end at the first such post. Throws the first failure in
-# the end.
+# yet, by number, then the oldest post there is that is not set aside
+# ($AsideNames). The folder is listed again after each request, so a post any run
+# captures meanwhile goes before the backlog, and no run has to live to send what
+# it captured. A new post that must wait, that another run holds or that cannot be
+# read keeps no other new one back. Among the rest order holds: they end at the
+# first such post, but for those set aside. Throws the first failure in the end.
 function Invoke-Drain([TimeSpan]$until = (Get-LastUntil)) {
     $picked = [Collections.Generic.HashSet[string]]::new()   # new posts had here, so that none is picked as new twice
     $passed = [Collections.Generic.HashSet[string]]::new()   # posts had here that the rest end at if they are still there
-    $backlog = $true; $failed = $null; $listed = $false
-    while (-not $NoSend -and $Clock.Elapsed -le $until) {
+    $more = $true; $failed = $null; $listed = $false
+    while ($more -and -not $NoSend -and $Clock.Elapsed -le $until) {
         try { $queue = Get-Queued $picked } catch { if (-not $failed) { $failed = $_ }; break }
         if (-not $listed) {
             $listed = $true
             foreach ($name in $queue.unexpected) { Write-SenderLog "queue: unexpected file $name, left alone" }
         }
-        $new = $null -ne $queue.new
-        $path = if ($new) { $queue.new } elseif ($backlog -and $queue.oldest -and -not $passed.Contains($queue.oldest)) { $queue.oldest }
-        if (-not $path) { break }
-        try { $r = Send-QueuedFile $path -New:$new }
-        catch { $r = 'failed'; if (-not $failed) { $failed = $_ } }
-        if ($new) { $null = $picked.Add($path) } else { $backlog = $r -notin 'retry', 'busy', 'failed' }
-        if (-not $new -or $r -ne 'busy') { $null = $passed.Add($path) }
+        if ($queue.new) {
+            try { $r = Send-QueuedFile $queue.new -New }
+            catch { $r = 'failed'; if (-not $failed) { $failed = $_ } }
+            $null = $picked.Add($queue.new)
+            if ($r -ne 'busy') { $null = $passed.Add($queue.new) }
+            continue
+        }
+        $more = $false
+        foreach ($path in $queue.posts) {
+            if ($AsidePosts.Contains($path)) { continue }
+            # Many can be passed over, each read once a run.
+            if ($passed.Contains($path) -or $Clock.Elapsed -gt $until) { break }
+            try { $r = Send-QueuedFile $path }
+            catch { $r = 'failed'; if (-not $failed) { $failed = $_ } }
+            if ($r -eq 'aside') { continue }
+            $null = $passed.Add($path)
+            $more = $r -notin 'retry', 'busy', 'failed'
+            break
+        }
     }
     if ($failed) { throw $failed }
 }
@@ -1214,8 +1270,8 @@ function New-UnreadableRecord([string]$ch, [long]$number, $id, [string]$time, [s
 
 # A post body built from already-serialised events: the envelope's JSON with
 # "events":[...] spliced in, so each event is serialised once.
-function New-EventPostBytes([string[]]$eventJson, $boot = (Get-BootTime)) {
-    $env = New-EventEnvelope $script:HostName $boot
+function New-EventPostBytes([string]$name, [string[]]$eventJson, $boot = (Get-BootTime)) {
+    $env = New-EventEnvelope $name $boot
     $head = ($env | ConvertTo-Json -Compress)
     $text = $head.Substring(0, $head.Length - 1) + ',"events":[' + ($eventJson -join ',') + ']}'
     @{ id = $env.id; bytes = $Utf8.GetBytes($text) }
@@ -1226,10 +1282,12 @@ function New-EventPostBytes([string[]]$eventJson, $boot = (Get-BootTime)) {
 # is written straight to rejected\ (counted in heartbeats, so kvakk alerts),
 # never left to block the queue. The files go to $script:Done.paths.
 function Add-EventPost([object[]]$records) {
-    # Fixed-width id and sent. Keep the same boot as the measured envelope.
+    # Fixed-width id and sent, and the longest the host can be. Keep the same
+    # boot as the measured envelope.
     $boot = Get-BootTime
-    $overhead = (New-EventPostBytes @() $boot).bytes.Length
+    $overhead = (New-EventPostBytes $(if (Test-Settled) { $script:HostName } else { 'x' * 63 }) @() $boot).bytes.Length
     $batch = [Collections.Generic.List[string]]::new(); $size = $overhead
+    $post = { param($name) New-EventPostBytes $name $batch.ToArray() $boot }
     foreach ($r in $records) {
         $j = $r | ConvertTo-Json -Depth 12 -Compress
         if ($Utf8.GetByteCount($j) + $overhead -gt $MaxPostBytes -and $r.Contains('message')) {
@@ -1237,19 +1295,19 @@ function Add-EventPost([object[]]$records) {
         }
         $b = $Utf8.GetByteCount($j)
         if ($b + $overhead -gt $MaxPostBytes) {
-            $q = New-EventPostBytes @($j) $boot
+            $q = New-EventPostBytes (Get-HostName) @($j) $boot
             Write-Durable (Join-Path $RejectDir ('000000000000-events-{0}.json' -f $q.id)) $q.bytes
             Write-SenderLog "event $($r.channel)/$($r.record) too large ($b bytes): to rejected\"
             continue
         }
         if ($batch.Count -and ($batch.Count -ge $MaxEventsPerPost -or $size + 1 + $b -gt $MaxPostBytes)) {
-            $q = New-EventPostBytes $batch.ToArray() $boot; $script:Done.paths += Add-ToQueue 'events' $q.id $q.bytes
+            $script:Done.paths += Add-ToQueue 'events' $post
             $batch = [Collections.Generic.List[string]]::new(); $size = $overhead
         }
         if ($batch.Count) { $size++ }   # comma between events
         $batch.Add($j); $size += $b
     }
-    if ($batch.Count) { $q = New-EventPostBytes $batch.ToArray() $boot; $script:Done.paths += Add-ToQueue 'events' $q.id $q.bytes }
+    if ($batch.Count) { $script:Done.paths += Add-ToQueue 'events' $post }
 }
 
 # A channel that could not be read (sender event 2).
@@ -1283,8 +1341,8 @@ function Add-UrgentReport([object[]]$reports) {
 # Posts such reports, once and without keeping them (contract "Stopped reads").
 function Send-Unqueued([object[]]$reports) {
     try {
-        $q = New-EventPostBytes @($reports | ForEach-Object { $_ | ConvertTo-Json -Depth 12 -Compress })
-        if ((Send-Body 'events' $q.id $q.bytes) -ne 'stored') { Write-SenderLog "report neither queued nor stored: $($q.id)" }
+        $q = New-EventPostBytes (Get-HostName) @($reports | ForEach-Object { $_ | ConvertTo-Json -Depth 12 -Compress })
+        if ((Send-Body 'events' $q.id $q.bytes) -notin 'stored', 'unconfirmed') { Write-SenderLog "report neither queued nor stored: $($q.id)" }
     } catch { Write-SenderLog "report neither queued nor sent: $($_.Exception.Message)" }
 }
 
@@ -2267,62 +2325,120 @@ function Get-TailnetCandidate {
 
 $TailnetNameFile = Join-Path $Root 'tailnet-host.json'
 
-# tailnet-host.json as @{ name; confirmed }, or $null when absent or unusable.
+# tailnet-host.json as @{ name; confirmed }, $null only when there is no such
+# file. A confirmed name is this run's from here on: it never changes.
 function Read-TailnetName {
-    if (-not (Test-Path -LiteralPath $TailnetNameFile)) { return $null }
-    try { $t = Read-JsonText ([IO.File]::ReadAllText($TailnetNameFile)) } catch { return $null }
-    if (-not ($t -is [Collections.IDictionary]) -or -not ($t['name'] -is [string]) -or -not (Test-HostName $t['name'])) { return $null }
-    @{ name = $t['name']; confirmed = ($t['confirmed'] -is [bool] -and $t['confirmed']) }
-}
-
-function Write-TailnetName([string]$name, [bool]$confirmed) {
-    Write-Durable $TailnetNameFile (ConvertTo-Byte ([ordered]@{ name = $name; confirmed = $confirmed }))
-}
-
-# The host for this run when config.json gives none. A confirmed name is
-# final. Otherwise the freshly derived candidate, kept for later runs, or the
-# kept one when none can be derived now. Written under queue.lock and
-# re-read there, so a confirmation another run made meanwhile wins.
-function Resolve-TailnetName {
-    $t = Read-TailnetName
-    if ($t -and $t.confirmed) { $script:NameConfirmed = $true; return $t.name }
-    $c = Get-TailnetCandidate
-    if ($c) {
-        $ql = Get-Lock (Join-Path $Root 'queue.lock') 30
-        if (-not $ql) { throw 'queue.lock not available in 30 s' }
-        try {
-            $t = Read-TailnetName
-            if ($t -and $t.confirmed) { $script:NameConfirmed = $true; return $t.name }
-            if (-not $t -or -not (Test-Same $t.name $c)) { Write-TailnetName $c $false }
-        } finally { $ql.Dispose() }
-        return $c
+    try { $text = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($TailnetNameFile)) }
+    catch {
+        $why = $_.Exception.GetBaseException()
+        if ($why -is [IO.FileNotFoundException]) { return $null }
+        throw "tailnet-host.json: $($why.Message)"
     }
-    if ($t) { Write-SenderLog "tailnet name not derived; using the kept candidate $($t.name)"; return $t.name }
-    throw 'no tailnet name: tailscale status gives no usable name and none is kept'
+    if ($text.StartsWith([char]0xFEFF)) { $text = $text.Substring(1) }
+    $t = try { Read-JsonText $text } catch { $null }
+    if (-not ($t -is [Collections.IDictionary]) -or -not ($t['name'] -is [string]) -or -not (Test-HostName $t['name']) -or
+        ($t.Contains('confirmed') -and $t['confirmed'] -isnot [bool])) { throw 'tailnet-host.json holds no name' }
+    if ($t['confirmed']) { $script:HostName = $t['name']; $script:NameConfirmed = $true }
+    @{ name = $t['name']; confirmed = [bool]$t['confirmed'] }
 }
 
-# kvakk stored a post: the host that post carried is bound to this node, so
-# it becomes the confirmed name, unless one is confirmed already.
-function Confirm-TailnetName([byte[]]$bytes) {
+# Several tries: on Windows another run that is reading the file keeps it from
+# being replaced.
+function Write-TailnetName([string]$name, [bool]$confirmed) {
+    $kept = ConvertTo-Byte ([ordered]@{ name = $name; confirmed = $confirmed })
+    Invoke-Patiently { Write-Durable $TailnetNameFile $kept }
+}
+
+# Can no other run change this run's host name any more?
+function Test-Settled { -not $script:AutoName -or $script:NameConfirmed }
+
+# The automatic name, when config.json gives no host: the kept one is read, or
+# else one derived for the first post to keep.
+function Initialize-TailnetName {
+    $script:AutoName = $true
+    if (Invoke-Patiently { Read-TailnetName }) { return }
+    $script:Derived = Get-TailnetCandidate
+    if (-not $script:Derived) { throw 'no tailnet name: tailscale status gives no usable name and none is kept' }
+}
+
+# The host name for a post that is published under the caller's hold of
+# queue.lock, under which it is also changed.
+function Get-HeldName {
+    if (Test-Settled) { return $script:HostName }
+    $t = Read-TailnetName
+    if ($t) { return $t.name }
+    if (-not $script:Derived) { throw 'tailnet-host.json is gone' }
+    Write-TailnetName $script:Derived $false
+    $script:Derived
+}
+
+# The host name for a post that does not go to the queue.
+function Get-HostName {
+    if (Test-Settled) { return $script:HostName }
+    $ql = Get-QueueLock
+    try { Get-HeldName } finally { $ql.Dispose() }
+}
+
+# kvakk stored a post: the host $name it carried is bound to this node, so it
+# becomes the confirmed name, unless one is confirmed already. Whether one is, and
+# the post may go. A name whose confirmation could not be written is not tried
+# again in this run.
+$Unwritten = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+function Confirm-TailnetName([string]$name) {
+    if ((Test-Settled) -or -not (Test-HostName $name)) { return $true }
+    if ($Unwritten.Contains($name)) { return $false }
     try {
-        $h = (Read-JsonText $Utf8.GetString($bytes))['host']
-        if (-not ($h -is [string]) -or -not (Test-HostName $h)) { return }
-        $ql = Get-Lock (Join-Path $Root 'queue.lock') 30
-        if (-not $ql) { return }
+        $ql = Get-QueueLock
         try {
             $t = Read-TailnetName
-            if (-not ($t -and $t.confirmed)) { Write-TailnetName $h $true; Write-SenderLog "tailnet name $h confirmed" }
+            if ($t -and $t.confirmed) { return $true }
+            Write-TailnetName $name $true
+            $script:HostName = $name; $script:NameConfirmed = $true
+            Write-SenderLog "tailnet name $name confirmed"
         } finally { $ql.Dispose() }
-        $script:NameConfirmed = $true
-    } catch { Write-SenderLog "tailnet name not confirmed: $($_.Exception.Message)" }
+        $true
+    } catch {
+        Write-SenderLog "tailnet name $name not confirmed: $($_.Exception.Message)"
+        $null = $Unwritten.Add($name)
+        $false
+    }
 }
 
+# Is $name the kept name, and not confirmed? Under queue.lock.
+function Test-KeptName([string]$name) {
+    $t = Read-TailnetName
+    $t -and -not $t.confirmed -and $t.name -eq $name
+}
+
+# kvakk refused the host $name. If that is the kept name and not confirmed, the
+# node may have been renamed before kvakk stored a post from it: the name it has
+# now is kept instead, for the posts from here on. Asked once a run, without
+# queue.lock, and dropped if another run changed the name meanwhile.
+$script:Asked = $false
+function Step-TailnetName([string]$name) {
+    if ((Test-Settled) -or $script:Asked -or -not (Test-HostName $name)) { return }
+    try {
+        $ql = Get-QueueLock
+        try { if (-not (Test-KeptName $name)) { return } } finally { $ql.Dispose() }
+        $script:Asked = $true
+        $now = Get-TailnetCandidate
+        if (-not $now -or $now -eq $name) { return }
+        $ql = Get-QueueLock
+        try {
+            if (-not (Test-KeptName $name)) { return }
+            Write-TailnetName $now $false
+        } finally { $ql.Dispose() }
+        Write-SenderLog "tailnet name $name refused by kvakk; $now from here on"
+    } catch { Write-SenderLog "tailnet name not changed: $($_.Exception.Message)" }
+}
+
+# What a heartbeat says. Its envelope is made after it (New-HeartbeatPost): a
+# Defender read and its retry can take minutes, and sent must still be within two
+# minutes of arrival (contract "Fresh").
 function New-Heartbeat {
-    # Defender and Tailscale first: a read and its retry can take minutes,
-    # and sent must still be within two minutes of arrival (contract "Fresh").
     $defender = Get-DefenderState
     $ts = Get-TailscaleVersion
-    $hb = New-Envelope
+    $hb = [ordered]@{}
     $hb.queue = @(Get-ChildItem -LiteralPath $QueueDir -Filter *.json).Count
     $hb.rejected = @(Get-ChildItem -LiteralPath $RejectDir -Filter *.json).Count
     $rt = Get-ReadTime
@@ -2334,12 +2450,36 @@ function New-Heartbeat {
     $hb
 }
 
+# The heartbeat's post for the host $name, sent now, as @{ id; bytes }.
+function New-HeartbeatPost([string]$name, [Collections.IDictionary]$says) {
+    $env = New-Envelope $name
+    foreach ($k in $says.Keys) { $env[$k] = $says[$k] }
+    @{ id = $env.id; bytes = (ConvertTo-Byte $env) }
+}
+
+# Builds the heartbeat and sends it, outside the queue and without any lock, or
+# queues it if kvakk did not take it. Under an automatic name not confirmed yet it
+# is queued before it is sent: kvakk binds the node to the name of the first post
+# it stores, and if the answer is lost and the run killed, that very post must
+# still be there to be asked about again. Whether kvakk's answer settled what
+# becomes of it.
+function Send-Heartbeat {
+    $says = New-Heartbeat
+    if (-not (Test-Settled)) {
+        $path = Add-ToQueue 'heartbeat' { param($name) New-HeartbeatPost $name $says }
+        return -not $NoSend -and (Send-QueuedFile $path) -notin ($Staying + 'busy')
+    }
+    $hb = New-HeartbeatPost $script:HostName $says
+    $r = Send-Body 'heartbeat' $hb.id $hb.bytes
+    if ($r -eq 'rejected') { Write-Durable (Join-Path $RejectDir ('000000000000-heartbeat-{0}.json' -f $hb.id)) $hb.bytes }
+    elseif ($r -ne 'stored') { $null = Add-ToQueue 'heartbeat' { $hb }; return $false }
+    $true
+}
+
 # ---------------------------------------------------------------- main
 
 try {
     $script:Cfg = Read-JsonText ([IO.File]::ReadAllText((Join-Path $Root 'config.json')))
-    $script:Url = [string]$script:Cfg.url
-    $script:HostName = [string]$script:Cfg.host
     if ($script:Cfg.Contains('run_budget_seconds')) {
         $b = $script:Cfg.run_budget_seconds
         if (-not ($b -is [long] -or $b -is [int]) -or $b -lt 1 -or $b -gt 240) { throw 'run_budget_seconds must be a whole number from 1 to 240' }
@@ -2355,6 +2495,18 @@ try {
         if (-not ($script:Cfg.tailnet -is [bool])) { throw 'tailnet must be true or false' }
         $script:Tailnet = $script:Cfg.tailnet
     }
+    $script:Url = $script:Cfg['url']
+    if ($script:Url -isnot [string] -or -not $script:Url) { throw 'config.json gives no url' }
+    if ($script:Tailnet) {
+        if (-not $script:Url.StartsWith('http://', [StringComparison]::OrdinalIgnoreCase)) { throw 'with tailnet, url must be http://<kvakk tailnet address>:<port>/v1/' }
+    } elseif ($script:Url -cnotmatch $PublicUrl) { throw 'url must be https://<kvakk domain>/v1/, or http to 127.0.0.1 or [::1]' }
+    $script:HostName = $null
+    if ($script:Cfg.Contains('host')) {
+        $script:HostName = $script:Cfg['host']
+        if ($script:HostName -isnot [string] -or -not (Test-HostName $script:HostName)) {
+            throw 'host must be a host name: 1 to 63 ASCII letters, digits and hyphens, no hyphen first or last'
+        }
+    } elseif (-not $script:Tailnet) { throw 'config.json gives no host' }
     $script:FileActivity = [ordered]@{ files = [long]500; notes = [long]20; minutes = [long]10 }
     if ($script:Cfg.Contains('file_activity')) {
         $fa = $script:Cfg.file_activity
@@ -2376,8 +2528,7 @@ try {
     # it at the same moment) and fails on a file in the way.
     foreach ($d in $QueueDir, $RejectDir) { $null = [IO.Directory]::CreateDirectory($d) }
     if ($script:Tailnet) {
-        if (-not $script:Url.StartsWith('http://', [StringComparison]::OrdinalIgnoreCase)) { throw 'with tailnet, url must be http://<kvakk tailnet address>:<port>/v1/' }
-        if (-not $script:HostName) { $script:AutoName = $true; $script:HostName = Resolve-TailnetName }
+        if (-not $script:HostName) { Initialize-TailnetName }
     } else {
         $tp = Join-Path $Root 'token'
         $script:Token = if (Test-Path -LiteralPath $tp) { ([string](Get-Content -LiteralPath $tp -Raw)).Trim() } else { '' }
@@ -2388,16 +2539,10 @@ try {
     # work, and fails it in the end.
     $script:Failures = @()
     if ($Mode -eq 'periodic') {
-        # Fresh heartbeat first, outside the queue and without any lock.
-        $r = 'retry'
-        try {
-            $hb = New-Heartbeat
-            $bytes = ConvertTo-Byte $hb
-            $r = Send-Body 'heartbeat' $hb.id $bytes
-            if ($r -eq 'rejected') { Write-Durable (Join-Path $RejectDir ('000000000000-heartbeat-{0}.json' -f $hb.id)) $bytes }
-            elseif ($r -ne 'stored') { $null = Add-ToQueue 'heartbeat' $hb.id $bytes }
-        } catch { Write-SenderLog "heartbeat failed: $($_.Exception.Message)"; $script:Failures += $_.Exception.Message; $r = 'retry' }
-        if ($r -ne 'retry') {
+        # Fresh heartbeat first.
+        try { $settled = Send-Heartbeat }
+        catch { Write-SenderLog "heartbeat failed: $($_.Exception.Message)"; $script:Failures += $_.Exception.Message; $settled = $false }
+        if ($settled) {
             # What earlier runs left in the queue, before reading more, so that
             # a run that overruns or is killed in a read has sent something: for
             # as long as a quarter of the run budget. A failure must not keep

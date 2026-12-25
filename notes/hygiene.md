@@ -30,3 +30,81 @@ Identity: after a pin gives an enrolled node's host a different name, the node's
 ## HYGIENE-288 - A Windows read that hangs until the task limit kills the run is never reported
 
 Capture: a channel that cannot be read is reported as sender event 2 only when the read returns an error. A read that does not return is ended by the scheduled task's 5 minute limit, which kills the process before anything about that read is queued. The PowerShell sender's `Get-WinEvent` calls have no time bound (`Read-From` and the other readers in `reporters/windows/kvakk-sender.ps1`); the compiled sender bounds each `EvtNext` (`NEXT_TIMEOUT_MS` in `sender/src/evt.rs`) but not `EvtQuery`, `EvtRender` or `EvtFormatMessage`. The next run goes on with the other channels, and its heartbeat goes out first, so the host looks alive. kvakk uses a channel's `read` time only to end an id 2, so one that stands still raises nothing: a channel that hangs on every run goes unread with no word to the owner. One way out is for the sender to report at its start that the run before was killed in a read. `turn` in `state.json` is not enough for that as it stands: it names the channel only for a first turn that does not complete the round. Another is for kvakk to warn on a `read` time that stays behind the heartbeats for long; the change that brought in the turns added no such signal. Read in the source, not reproduced; whether Windows ever hangs such a read is not known.
+
+## HYGIENE-289 - Each post holds its host's slot through a detached task
+
+Source scope: ingress.
+
+`hold_host_slot` adds a detached task and second oneshot to each post
+and note. The writer already owns the global permit until processing
+finishes. Carrying both permits together in the command would release
+them together even after handler cancellation and remove the extra
+scheduling delay before the HTTP answer. Preserve the existing tests
+for slots held beyond an answer timeout.
+
+## HYGIENE-290 - The digest's version comparison is quadratic in the hosts
+
+Source scope: timeline.
+
+lag::compare_fleet rescans all eligible hosts for each reporter and
+reparses every matching version. With one common reporter name this
+makes quadratic work on the store writer. Compute one maximum per
+name in the same pass as the Tailscale maximum, preserving the byte
+tie-break for equal versions. The oversized-digest retry also computes
+the entire comparison again before discarding it.
+
+## HYGIENE-291 - An events post judges the SQL and firewall history more than once
+
+Source scope: timeline, settings.
+
+A server events post can run SqlServers::take three times, twice on
+clones and once in the committed fold. Each relevant pass parses the
+body again. The two speculative judgments split responsibility for
+kinds and endings. Produce one proposed transition, reconcile it with
+R5, then fold the committed result. This would also give one place to
+enforce the SQL hold invariant above.
+
+The settings report's account of the same:
+
+Parse the stored event list once into borrowed facts for the history
+folds. The ledger currently clones the whole firewall map even for an
+unrelated events post, computes SQL decisions twice on copies for a
+server, then parses and folds again after commit. A per-post set of
+changes to the touched rules and services could supply both the proposed
+verdicts and the state installed after sync. Rebuild that state from the
+stored decisions and evidence on replay. In particular, keep one owner
+for pending waits and make the firewall classification explicitly say
+whether a later history rule may change the verdict. These changes can
+stay internal to the receiver.
+
+## HYGIENE-292 - Every frame and settlement scans all windows and hosts
+
+Source scope: timeline.
+
+Windows::fold scans every open window on every frame. Deadman::due_with,
+pages_due and Windows::due also scan their collections during settlement.
+The small fleet makes the host scan unsurprising. The event window count
+depends on distinct events, independent of fleet size. If profiling shows
+pressure, index both time boundaries and preserve inclusive equality,
+rollback behavior, commit-only expiry and deterministic batch ordering.
+I found no separate range or default mismatch in src/timing.rs.
+
+## HYGIENE-293 - The claim commands hold every open page in memory
+
+Source scope: claims.
+
+The size bound on an open page does not bound the command's memory. Receiver::open holds every page, including both whole JSON and cloned display text. Command::open then builds the entire output, and call scans all rows for every short name, giving quadratic work. Even a claim by whole name fetches all pages for titles. A ledger with years of unresolved alerts has no retention cutoff. Index short-name counts once, retain only matches and ambiguity counts for named operations, and write the completed listing incrementally. Likewise --verdicts holds all selected messages and a second rendered copy. Preserve its no-output-on-read-failure guarantee if changing this.
+
+## HYGIENE-294 - The senders' file activity bookkeeping does avoidable work
+
+Source scope: windows-senders.
+
+The largest supported files window retains 100000 pairs for one process.
+Every subsequent hit can shift almost that whole array in Process::file
+or Add-FileActivity. Notes scan up to 10000 folders per write. Rust
+complete also clones the entire detector for every unrelated channel,
+even for empty slices. Every turn save serializes it again. A deque for
+files, an indexed recency list for folders and staging only Sysmon
+changes would bound work much better. Preserve the existing serialized
+order and verify identical reports across slice boundaries. These are
+costs evident in the algorithms, not measured throughput claims.

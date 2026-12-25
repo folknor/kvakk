@@ -1,18 +1,19 @@
-# Windows senders
+1. An entry is removed entirely when completely resolved. No historical record
+   stays here.
+2. Stable IDs never change and are never reused; removal leaves a gap.
+3. An entry adjudicated against, verified incorrect, or whose outcome is that no
+   action is taken owes comments at the code sites it names - and, where the
+   claim touches a documented contract, the relevant `reference/` or `docs/`
+   page - before the entry is removed, so the finding is not hunted again.
+4. Once all findings are resolved, the file gets deleted.
+5. Finding IDs are never written into the code or other documents. They are
+   stable only until this document is drained; the next hunt writes new ones,
+   and they are never deduplicated through git history. Carry the context
+   inline instead.
 
-I would fix capture progress and the way runs share work first. A fresh
-heartbeat and an empty queue can coexist with selected records that no run
-is delivering. Checking only that Windows started the tasks and that the
-receiver got a heartbeat misses these cases.
+## SENDER-001 - A stationary discontinuity can stop both readers indefinitely
 
-This is a source review. The sequences below are regression cases derived
-from the implementations. I did not run Windows, modify the stand-ins or run
-the suite, which writes scratch files. I compared the trigger and example
-selection with the protocol and reviewed the WMI generator and its consumer.
-I found no separate defect in the generator or mismatch of event IDs in the
-example. The narrower trigger selection is explained in subscription.xml.
-
-## 1. A stationary discontinuity can stop both readers indefinitely
+Source scope: windows-senders.
 
 Claims: reference/protocol.md, "What the sender owes", "Records that cannot
 be read" and "Collection gaps". In particular a record gone without the log
@@ -43,7 +44,14 @@ retain the cursor as promised. Test the stationary case for several runs
 as well as a wrap that really does move the oldest. The existing moving-log
 cases do not establish this.
 
-## 2. The native reader can certify an empty log from a stale query
+I would fix capture progress and the way runs share work first. A fresh
+heartbeat and an empty queue can coexist with selected records that no run
+is delivering. Checking only that Windows started the tasks and that the
+receiver got a heartbeat misses these cases.
+
+## SENDER-002 - The native reader can certify an empty log from a stale query
+
+Source scope: windows-senders.
 
 Claims: "No anchor", "Reading again" and the heartbeat's read field. Only
 a completed pass or a verified empty channel can move read.
@@ -67,7 +75,9 @@ Stale with zero results at each of those calls. Replacing the simulated
 channel between two successful queries does not exercise this native
 translation.
 
-## 3. A healthy heartbeat can consume every periodic capture opportunity
+## SENDER-003 - A healthy heartbeat can consume every periodic capture opportunity
+
+Source scope: windows-senders.
 
 Claims: requirements.md, "The sender" promises missed triggers are picked
 up by the periodic run. The protocol also relies on periodic collection
@@ -95,6 +105,10 @@ deadline and the existing capture lock. At minimum make repeated zero-turn
 runs observable and reconcile the permitted budget with the guarantees.
 A single successful retry plus a periodic-only record makes a useful test.
 
+## SENDER-004 - An unreadable state file stops collection behind fresh heartbeats
+
+Source scope: windows-senders.
+
 A related limit applies at the default budget. State::load/Read-State
 failures occur outside the per-channel error handler, after the heartbeat.
 A persistently unreadable state file can therefore give fresh heartbeats
@@ -103,7 +117,9 @@ so the separate operator check in requirements.md matters. Preserve the
 fail-closed cursor behavior and surface the collection failure independently
 of the heartbeat's optional read map.
 
-## 4. Event priority belongs to the capturing process, not the event
+## SENDER-005 - Event priority belongs to the capturing process, not the event
+
+Source scope: windows-senders.
 
 Claim: protocol "Order on the wire" says an event run sends the triggering
 events first and a heartbeat cannot delay a detection.
@@ -128,7 +144,9 @@ per-file claim. Test with an old heartbeat held, a periodic reader between
 channels, and an event task waiting on the lock. Check the order of actual
 HTTP attempts.
 
-## 5. A confirmed tailnet name can be ignored by the run that learned it
+## SENDER-006 - A confirmed tailnet name can be ignored by the run that learned it
+
+Source scope: windows-senders.
 
 Claim: protocol "A sender on the tailnet" and sender/src/tailnet.rs say
 that after confirmation the name carried by the stored post is used.
@@ -158,36 +176,50 @@ until its confirmation is durable. Do not edit the host or bytes of an
 already published retry. Test both the lost answer and overlapping runs,
 including an unavailable CLI. Assert that later valid events can drain.
 
-## 6. Queue recovery differs on rollback and during concurrent retirement
+## SENDER-007 - A malformed queued post stops the PowerShell drain
+
+Source scope: windows-senders.
 
 Claims: "The answers", "Resending" and requirements.md's shared queue and
 safe rollback.
 
-- PowerShell Send-QueuedFile parses every events file with Read-JsonText
-  before attempting HTTP. A truncated JSON document throws out of the
-  drain. Every subsequent ordinary drain fails on the same file. Rust
-  send_queued treats the metadata parse as optional, sends the original
-  bytes, and can move the post to rejected on the receiver's 400. This
-  matters for a damaged queue or an older writer's invalid JSON. The
-  periodic early catch permits capture but the final drain still fails.
-  Make parsing optional for transport and mandatory for a split. Exercise
-  a malformed events file followed by a good one on both implementations.
-- Invoke-Drain -Only checks Test-Path and then separately calls Get-Item
-  with ErrorActionPreference Stop. A concurrent drainer can finish the
-  file between those calls. Get-Item then terminates the run before
-  Open-Claim can handle FileNotFoundException as skip. Since the list is
-  built first, even other available files lose their priority attempt.
-  Construct FileInfo from the path and let the claiming open decide.
-- Rust State::load uses Path::exists before reading. A metadata error is
-  indistinguishable there from absence. If the check fails transiently
-  and the next save works, note_starts or begin can replace real anchors
-  with fresh state before reading a record. This contradicts load's own
-  reason for failing on unreadable state. The same check in posts::enqueue
-  can restart queue.counter and reorder new work ahead of older files.
-  Read directly and default only on NotFound. Inject a one-shot metadata
-  error followed by successful I/O and check both files.
+PowerShell Send-QueuedFile parses every events file with Read-JsonText
+before attempting HTTP. A truncated JSON document throws out of the
+drain. Every subsequent ordinary drain fails on the same file. Rust
+send_queued treats the metadata parse as optional, sends the original
+bytes, and can move the post to rejected on the receiver's 400. This
+matters for a damaged queue or an older writer's invalid JSON. The
+periodic early catch permits capture but the final drain still fails.
+Make parsing optional for transport and mandatory for a split. Exercise
+a malformed events file followed by a good one on both implementations.
 
-## 7. The two implementations disagree on what counts as a valid answer
+## SENDER-008 - A file finished by another drainer ends the PowerShell event run
+
+Source scope: windows-senders.
+
+Invoke-Drain -Only checks Test-Path and then separately calls Get-Item
+with ErrorActionPreference Stop. A concurrent drainer can finish the
+file between those calls. Get-Item then terminates the run before
+Open-Claim can handle FileNotFoundException as skip. Since the list is
+built first, even other available files lose their priority attempt.
+Construct FileInfo from the path and let the claiming open decide.
+
+## SENDER-009 - A failed metadata check can replace real anchors or the queue counter
+
+Source scope: windows-senders.
+
+Rust State::load uses Path::exists before reading. A metadata error is
+indistinguishable there from absence. If the check fails transiently
+and the next save works, note_starts or begin can replace real anchors
+with fresh state before reading a record. This contradicts load's own
+reason for failing on unreadable state. The same check in posts::enqueue
+can restart queue.counter and reorder new work ahead of older files.
+Read directly and default only on NotFound. Inject a one-shot metadata
+error followed by successful I/O and check both files.
+
+## SENDER-010 - PowerShell compares the echoed id and a file name linguistically
+
+Source scope: windows-senders.
 
 Claim: "The answers" requires the 200 to echo this post's id, and anything
 else stays queued. Rust judge compares strings exactly. PowerShell
@@ -205,7 +237,9 @@ README.md name. A filename with a soft hyphen inside it can count as a
 note in PowerShell alone. With notes set to 1, compare reports and saved
 notes_burst after one such file. Use the ordinal helper there as well.
 
-## 8. PowerShell can report malformed Defender flags as true
+## SENDER-011 - PowerShell can report malformed Defender flags as true
+
+Source scope: windows-senders.
 
 Claim: "POST heartbeat" requires a retry on a malformed property and
 defender.error alone if it fails twice. Rust wmi::Value::boolean rejects
@@ -222,7 +256,9 @@ The parent currently accepts any dictionary as successful child output.
 Validate its shape too so a malformed helper result follows the same retry
 path. Rust's typed State already rejects missing and mistyped members.
 
-## 9. PowerShell 7.7 can move the reported boot forward by time asleep
+## SENDER-012 - PowerShell 7.7 can move the reported boot forward by time asleep
+
+Source scope: windows-senders.
 
 Claim: "POST events" defines boot as the last boot. Both accepted lines
 in powershell-lines.psd1 are supposed to produce the same wire behavior.
@@ -240,7 +276,9 @@ particular discrepancy. Call the same Windows counter on both lines and
 compare a post after resume on Windows. The off-Windows boot stand-in
 supplies an already computed time.
 
-## 10. Record validation accepts times the receiver will reject
+## SENDER-013 - Record validation accepts times the receiver will reject
+
+Source scope: windows-senders.
 
 Claims: "Times" and "Records that cannot be read". Both Parsed::whole and
 Get-SystemValue use an instant parser that accepts offsets and lowercase
@@ -259,7 +297,9 @@ Get-SystemNumber also relies on a general [long] conversion, accepting
 spellings such as 0x10 where Rust number requires decimal. Use the same
 integer grammar before converting.
 
-## 11. Both batchers can quarantine a deliverable event
+## SENDER-014 - Both batchers can quarantine a deliverable event
+
+Source scope: windows-senders.
 
 Claims: queue_events and Add-EventPost say an event too large alone loses
 its optional message first. With a serialized event of exactly 511600
@@ -276,51 +316,66 @@ Cover the equality boundary and adjacent lengths in both senders. The
 root.rs and PowerShell folder descriptions also omit local quarantine
 when describing rejected as receiver refusals.
 
-## 12. Configuration acceptance changes across a handoff
+## SENDER-015 - Neither sender requires HTTPS on the public route
+
+Source scope: windows-senders.
 
 Claims: "Transport", sender configuration comments, and the shared
 configuration in requirements.md.
 
-- Both validate the HTTP scheme for the tailnet route but have no
-  corresponding HTTPS requirement for the public route. The conformance
-  harness uses plain loopback HTTP with a token, so it already depends on
-  that behavior. Separate test transport from production configuration
-  validation and require the documented public scheme in production.
-- Rust Raw uses Option<Value> for run_budget_seconds and tailnet. Explicit
-  null takes the defaults 240 and false. PowerShell checks key presence
-  and rejects both. Rust already avoids this problem for
-  defender_retry_seconds by looking in the document. Use one presence
-  rule for all three.
-- Rust rejects a missing public host at startup. PowerShell casts the
-  missing value to an empty string, proceeds to capture, queues bodies
-  with that host and can advance anchors. Correcting the config later
-  cannot fix those immutable 403 retries. Reject the missing host before
-  capture in both. Validate the documented host grammar for explicit
-  names too.
+Both validate the HTTP scheme for the tailnet route but have no
+corresponding HTTPS requirement for the public route. The conformance
+harness uses plain loopback HTTP with a token, so it already depends on
+that behavior. Separate test transport from production configuration
+validation and require the documented public scheme in production.
 
-## Other engineering observations
+## SENDER-016 - Explicit null in the config is accepted by one sender only
 
-- The child deadline in sender/src/child.rs ends at direct process exit.
-  A normal exit goes on to unbounded reader joins, even though the timeout
-  branch explicitly anticipates inherited pipe handles. A child exiting
-  successfully with a descendant holding stdout can keep the run waiting.
-  Invoke-Tailscale likewise awaits ReadToEndAsync without a remaining
-  deadline after a successful exit. This is a conditional limit of the
-  helpers. I did not establish that the installed CLI spawns such a child.
-  Bound output completion by the original deadline too.
-- PowerShell Write-Durable deletes its temporary file on rename failure
-  only. A failed Write or Flush leaves a partial file under a unique name
-  outside the queue and rejected counts. Rust cleans up both paths.
-  Repeated disk-full failures can leave space occupied after recovery.
-- The largest supported files window retains 100000 pairs for one process.
-  Every subsequent hit can shift almost that whole array in Process::file
-  or Add-FileActivity. Notes scan up to 10000 folders per write. Rust
-  complete also clones the entire detector for every unrelated channel,
-  even for empty slices. Every turn save serializes it again. A deque for
-  files, an indexed recency list for folders and staging only Sysmon
-  changes would bound work much better. Preserve the existing serialized
-  order and verify identical reports across slice boundaries. These are
-  costs evident in the algorithms, not measured throughput claims.
-- sender/src/main.rs still describes periodic as heartbeat, capture,
-  drain. Run::periodic also drains before capture on a definitive answer.
-  The protocol and PowerShell header already mention that phase.
+Source scope: windows-senders.
+
+Rust Raw uses Option<Value> for run_budget_seconds and tailnet. Explicit
+null takes the defaults 240 and false. PowerShell checks key presence
+and rejects both. Rust already avoids this problem for
+defender_retry_seconds by looking in the document. Use one presence
+rule for all three.
+
+## SENDER-017 - The PowerShell sender captures without a public host
+
+Source scope: windows-senders.
+
+Rust rejects a missing public host at startup. PowerShell casts the
+missing value to an empty string, proceeds to capture, queues bodies
+with that host and can advance anchors. Correcting the config later
+cannot fix those immutable 403 retries. Reject the missing host before
+capture in both. Validate the documented host grammar for explicit
+names too.
+
+## SENDER-018 - A helper's child can keep a run waiting past its deadline
+
+Source scope: windows-senders.
+
+The child deadline in sender/src/child.rs ends at direct process exit.
+A normal exit goes on to unbounded reader joins, even though the timeout
+branch explicitly anticipates inherited pipe handles. A child exiting
+successfully with a descendant holding stdout can keep the run waiting.
+Invoke-Tailscale likewise awaits ReadToEndAsync without a remaining
+deadline after a successful exit. This is a conditional limit of the
+helpers. I did not establish that the installed CLI spawns such a child.
+Bound output completion by the original deadline too.
+
+## SENDER-019 - PowerShell leaves a partial temporary file after a failed write
+
+Source scope: windows-senders.
+
+PowerShell Write-Durable deletes its temporary file on rename failure
+only. A failed Write or Flush leaves a partial file under a unique name
+outside the queue and rejected counts. Rust cleans up both paths.
+Repeated disk-full failures can leave space occupied after recovery.
+
+## SENDER-020 - The compiled sender's introduction leaves out the early drain
+
+Source scope: windows-senders.
+
+sender/src/main.rs still describes periodic as heartbeat, capture,
+drain. Run::periodic also drains before capture on a definitive answer.
+The protocol and PowerShell header already mention that phase.

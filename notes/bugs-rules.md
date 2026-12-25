@@ -113,125 +113,6 @@ with a test just inside and outside the ten-minute tolerance.
 
 The section meant is "Defender's network sensor flag while it updates" in reference/protocol.md.
 
-## RULES-005 - An empty channel is mistaken for a known unrelated log
-
-Source scope: settings.
-
-The event threat rules explicitly equate empty and absent Channel/channel.
-Both history rules require a loss naming no log to invalidate history.
-
-In src/firewall.rs step and src/sqlstop.rs step, Fields::one returns
-Ok("") for a single empty value. Both predicates take the successful
-comparison branch and return false. Missing and repeated fields take the
-loss branch. The content reader accepts empty field values.
-
-Compare System 104 with no Channel to the same record with one empty
-Channel. After a known inbound allow, the latter leaves enough history
-to count a subsequent ordinary delete as closed. During a SQL wait it
-leaves the wait pending instead of paging it. The 104 itself still alerts.
-The same discrepancy applies to sender 1 and 5 with empty channel.
-Share one interpretation of an unknown log across the two folds. Test
-absent, empty, repeated, matching and unrelated names in separate posts
-and together with the rule or transition.
-
-## RULES-006 - SQL loss can leave the time cutoff behind the loss
-
-Source scope: settings.
-
-"Sysmon and services" says that after an unreadable event no 17147 up to
-then explains a later stop. In sqlstop::read a Malformed verdict sets lost
-without contributing a time. A transition dated too far ahead also sets
-lost after its time has been filtered out. On loss, take clears the map
-but advances floor only to the latest usable SQL or loss event time.
-
-On a fresh host receive an unreadable event at noon, then a delayed post
-with a previously unseen 11:59:30 shutdown and 11:59:40 stop. The floor
-is still None. The stop is held despite both events predating the hole.
-The same happens with a sufficiently old previous maximum. Clearing the
-map only handles evidence that already arrived.
-
-Define and persist a conservative cutoff for an undated loss using the
-stored arrival when no reliable event time exists. Account explicitly for
-sender clock skew. Test late evidence as well as evidence already in the
-map, including after replay.
-
-## RULES-007 - Package history can reverse an explicit firewall warning
-
-Source scope: settings.
-
-R13 and "Security settings" say a different writer of an Emerging Threats
-rule warns. In rules::classify the special case correctly returns
-FirewallChanged. That result is also the input to Index::package_deletes.
-
-Take a stored qualifying Teams package add. A later delete of its ID by
-svchost as SYSTEM carrying an IPBan_EmergingThreats_ name qualifies as
-RuleEvidence::Delete. The ledger changes the warning to PackageRuleDeleted.
-The protection check in Firewall::rule cannot undo it. Even an add that
-matched the package path but was judged an Emerging Threats warning can
-teach package ownership, since package_evidence calls package_rule alone.
-
-Distinguish a final warning from an ordinary event eligible for history
-rules. Use the same precedence for package evidence rebuilt from old
-bodies. Preserve the original kinds on disk. Test both the add and delete
-with overlapping families and check the next decision after replay.
-
-## RULES-010 - platform_version accepts a folder with no version
-
-Source scope: settings.
-
-settings::platform_version checks a leading digit and a character set.
-A folder such as `Platform\\4.18--` passes despite having no version
-suffix after the dash. This turns bookkeeping into a reported install
-and supplies evidence to the sensor rule. Parse the documented version
-components and optional suffix. defender_engine already parses a
-closely related grammar.
-
-## RULES-011 - The phone can omit a managed exclusion list or its old value
-
-Source scope: timeline, settings.
-
-R13 and "Security settings" promise the old value and the managed list
-as written. In src/text.rs, defender_change_text uses names_exclusion
-for both entries and lists. That branch never calls was and guesses that
-any numeric data is an entry placeholder. For Policy Manager's
-ExcludedExtensions changing from abc to abc|def the alert shows the new
-list without the previous one. For a new list containing just 123 it
-shows no list at all. settings::changed already treats list items as
-text. Removing a list through an empty new side also goes through the
-generic number formatter, so an old item 001 reads as 1.
-
-Expose the entry/list distinction from settings to the renderer. Preserve
-both list values as text under the documented cut and omit only entry
-placeholders. Verify additions, shrinkage, empty sides and numeric items.
-
-The settings report's account of the same:
-
-"Security settings" requires managed list data as written and omission of
-an individual entry's placeholder. settings::changed preserves the list
-for the threat. In src/text.rs defender_change_text receives only a
-boolean from names_exclusion and guesses from numeric syntax. A managed
-ExcludedExtensions list containing just `001` disappears from the line,
-and a nonnumeric entry placeholder is printed. The branch also omits the
-old list on a rewrite. Render from the parsed entry or list classification
-and show the old and new list using the documented truncation. Check the
-actual alert line as well as the stored threat.
-
-## RULES-012 - Two briefly unreadable channels can become one in the digest
-
-Source scope: timeline.
-
-"The daily digest" in reference/delivery.md promises a count and longest
-span per channel, with a display cut at 200 characters and eight channels
-per host. Window::brief_gaps in src/digest.rs keys the map by the first
-201 characters. Two channel names sharing 201 ASCII characters and
-ending in different letters are distinct stored threats well below the
-1024-byte limit. Resolve one after a minute and the other after five.
-The digest reports one channel twice with a longest span of five minutes.
-This also changes which channels fit under the cap.
-
-Aggregate by the complete stored threat and cut only when forming GapRow.
-Test both orders and the overflow count with nine channels.
-
 ## RULES-013 - A case-only staff edit counts one linked logon twice
 
 Source scope: classify.
@@ -261,6 +142,28 @@ a genuinely changed status as a negative control. Preserve earlier stored
 decisions when rebuilding the unmatched queue. In particular, consuming
 two historical first halves under a new comparison would change the
 evidence available to later posts.
+
+The same label is also what a type 7 is evidence for, so respelling a
+known logon's account has two effects on reconnects. `Unlocks::add` in
+`src/unlocks.rs` recognises the other half of a split token through
+`logins::token`, which hashes the stored label, and `Unlocks::spend`
+compares labels.
+
+- One unlock counts two reconnects. With `DOM\adm` listed at an address,
+  store the first half of a split type 7 at t=0 and a 4778 from there at
+  t=0, which is counted. Restart with the entry spelled `dom\adm`. Store
+  the second half at t=1s and another 4778 claiming that address at t=3s.
+  The second half is kept as a new unlock, the first half is too far from
+  the second 4778 to stand against it, and the 4778 is counted.
+  "Known logons" in `reference/protocol.md` says that the two halves of a
+  split token are one unlock.
+- A genuine reconnect notifies. An unlock stored under the old spelling
+  stands against a 4778 judged under the new one, though both name the
+  same account and address.
+
+Both take a restart with a respelled entry between events seconds apart by
+their own times. A separation of matching identity from label covers them
+only if it reaches `src/unlocks.rs`. Read in the source, not reproduced.
 
 ## RULES-014 - A Tamper Protection requirement turned off can still produce a clearing
 
@@ -296,49 +199,6 @@ current sample reporting tamper true. StateRule::is_recovered checks
 the sample alone and Windows::decide closes the old episode. The
 recovery is genuine positive evidence. If that is intended, narrow the
 documentation to say that changing the config alone never clears it.
-
-## RULES-015 - The documented one-address rule is ambiguous in configuration
-
-Source scope: classify.
-
-Requirements point 11, the README and "Known logons" describe one expected
-address per account on a host. `LoginRules::known` enforces uniqueness of
-the account and address pair. Two entries with the same folded account
-and different addresses load. Both are used by `Logins::known`. The
-existing duplicate test covers two spellings of the same address.
-
-This matters when replacing a workstation. Leaving the previous row in
-place is accepted as an additional configured source. Decide whether one
-address is a host-level invariant or just the shape of each entry. If the
-former, diagnose repeated folded accounts at load and check existing
-configs before rollout. If multiple addresses are intended, document the
-set and test two distinct sources for the same account.
-
-## RULES-017 - The bounds claimed for staff and known rows hold for one config only
-
-Source scope: classify.
-
-The bounds claimed for staff and known rows in `src/digest.rs` and
-`src/record.rs` apply to one loaded configuration. A digest window
-spans restarts. One hundred distinct staff labels before a config
-replacement and one new label afterwards produce 101 rows on a host
-kept in the watch. Replay accumulates the stored labels and the rows
-collector emits them all. This is correct for historical accounting.
-Correct the bound comments and test the window across a reload. Keep
-every stored label. The separate rendered line limit in
-`reference/delivery.md` still applies.
-
-## RULES-019 - Linux device names are cut at 80 characters, not the documented 200
-
-Source scope: timeline.
-
-"Messages" in reference/delivery.md gives a default cut of 200
-characters. linux_details uses named for device, pool, vdev path and
-state, cutting at 80. Two long device paths differing at character 81
-can read identically, even merge into one repeated line in a mixed
-batch of otherwise identical readings. The Linux contract specifies
-no 80-character exception. Apply the promised cut or document the
-shorter one. Keep grouping fixed.
 
 ## RULES-020 - Fill messages say past a level that is inclusive
 

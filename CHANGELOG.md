@@ -16,7 +16,8 @@ All notable changes to kvakk are recorded here. The format follows
   in the digest instead of notifying (kvakk#51). A reconnect is counted
   only when a 4624 of type 7 beside it shows the address too, since a
   4778's own is the client's word, and a type 7 of a listed account from
-  anywhere else notifies by itself. New kinds 47 to 49 and record tag 28;
+  anywhere else notifies by itself. An account with several addresses has
+  an entry for each. New kinds 47 to 49 and record tag 28;
   an older kvakk cannot read a store holding them.
 - `[[host.known_program_logon]]` with `account`, `program` and `caller`:
   the logons of kind 50 (below) that program asks Windows for on that
@@ -74,6 +75,9 @@ All notable changes to kvakk are recorded here. The format follows
   run on such a machine, list the open alerts, take some on and resolve them
   (kvakk#57). Each has `--help`, and `--json` for a script. What someone wrote
   about an alert is kept until it is stored, whatever becomes of the answer.
+  The commands reject inconsistent open lists and keep a resolution ready
+  to retry if a 429 takes the place of its answer. Even a message that
+  cannot be saved comes back on stderr, escaped byte by byte up to 1 MiB.
 - `kvakk --help` lists every command and exits 0, and `kvakk note --help`
   explains that one.
 - `kvakk --verdicts [SINCE] [--json]`, run on the receiver beside the running
@@ -170,6 +174,31 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- The receiver's startup log labels its count as configured hosts. The
+  watch shown by `--hosts` can also include hosts enrolled automatically.
+- Deleting an `IPBan_EmergingThreats_*` firewall rule warns also when
+  svchost as SYSTEM deletes it under an ID known as a Teams rule's, where it was
+  counted. An add of such a rule, or of a WinDefend one, for a Teams
+  program no longer makes the ID one of Teams'. No sender change.
+- What kvakk remembers of a host's firewall rules and SQL Server stops is
+  no longer trusted across more kinds of loss: a gap or log-cleared event whose
+  channel name is empty counts as one of any channel, a post without a list of
+  events counts as a loss, and evidence from before a loss no longer counts
+  when it arrives after it. Such events warn. No sender change.
+- A malformed Defender platform folder no longer counts as an install.
+  Exclusion alerts keep both managed lists as written, including leading
+  zeroes, and omit individual entries' placeholder data.
+- The digest counts brief gaps separately for channels whose long names
+  start alike. Linux events show up to 200 characters of device names,
+  pools, vdev paths and states.
+
+- The watcher rejects a heartbeat answer with an object in place of a
+  health or mail failure string. Such an answer could count toward recovery
+  and acknowledge mail failures.
+- When the watcher changes receivers during an incident, its mail says
+  recovery was unconfirmed. The old receiver may have answered healthy once.
+- `kvakk deploy` rejects malformed SMTP server names such as
+  `smtp..example.org` before restarting the watcher.
 - The receiver and watcher refuse to lock a data directory that failed to
   resolve at startup, even if its symlink starts working before the lock.
 - Clock readings just before the Unix epoch round down to the containing
@@ -244,11 +273,24 @@ All notable changes to kvakk are recorded here. The format follows
   the whole log as new. The query is made again, and if that does not help and
   the log did not wrap or get cleared, the channel is reported unreadable. No
   receiver change.
+- Channels of a Windows server could go unread behind healthy heartbeats,
+  without a word. kvakk-sender 3.17.0 (PowerShell) and 4.13.0 (compiled) report
+  each channel concerned as unreadable (`kvakk-sender` 2), before they read on, when
+  a run was killed in a read that never returned, when `state.json` cannot be
+  read or saved, and when `capture.lock` cannot be opened. The run budget now
+  counts from when that lock is had, so a slow heartbeat takes nothing from the
+  reading, and a run that gets to the channels reads at least one, however small
+  `run_budget_seconds` is. A report that cannot be queued is posted directly, and a
+  heartbeat that cannot be queued no longer keeps the channels from being read.
+  A `state.json` without anchors, or with a malformed one, is refused and left
+  as it is. It may get a new member, `reading`, which an older sender ignores and
+  drops. The scheduled tasks must end a run after 5 minutes, as before. No
+  receiver change.
 - A subscription or poll whose reader takes nothing ends after 120 seconds
   without progress, where its connection could stay for as long as the
   reader did.
 - A refusal is stored, or reported in health as lost, also when the client
-  leaves before its 403.
+  leaves before its 403. A stop waits for it as for an open connection.
 - `kvakk --history` and `kvakk --hosts` end quietly when their reader closes
   the output early, as `head` does, where they panicked. A command whose
   words cannot be written to stderr exits with its own status, not 101.

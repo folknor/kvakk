@@ -27,10 +27,6 @@ Verification: checked on a ZFS 2.4.5 host (kvakk#30): `zpool list -Hp` output, a
 
 Identity: after a pin gives an enrolled node's host a different name, the node's earlier names stay accepted in `host` on the tailnet listener so its queued posts drain, but retries, event identities and R5 windows are keyed by the new host key. A body queued under the old name that was already stored there is therefore stored again as new under the new name, and its events alert again. A config rename of a token host does the same today (history stays under the old name). protocol.md "The tailnet listener" says the history stays under the old name but not that an old queued body is stored again. Either state it where the rename is described, or answer such a post as a retry of the stored one by consulting the earlier name's identities.
 
-## HYGIENE-288 - A Windows read that hangs until the task limit kills the run is never reported
-
-Capture: a channel that cannot be read is reported as sender event 2 only when the read returns an error. A read that does not return is ended by the scheduled task's 5 minute limit, which kills the process before anything about that read is queued. The PowerShell sender's `Get-WinEvent` calls have no time bound (`Read-From` and the other readers in `reporters/windows/kvakk-sender.ps1`); the compiled sender bounds each `EvtNext` (`NEXT_TIMEOUT_MS` in `sender/src/evt.rs`) but not `EvtQuery`, `EvtRender` or `EvtFormatMessage`. The next run goes on with the other channels, and its heartbeat goes out first, so the host looks alive. kvakk uses a channel's `read` time only to end an id 2, so one that stands still raises nothing: a channel that hangs on every run goes unread with no word to the owner. One way out is for the sender to report at its start that the run before was killed in a read. `turn` in `state.json` is not enough for that as it stands: it names the channel only for a first turn that does not complete the round. Another is for kvakk to warn on a `read` time that stays behind the heartbeats for long; the change that brought in the turns added no such signal. Read in the source, not reproduced; whether Windows ever hangs such a read is not known.
-
 ## HYGIENE-289 - Each post holds its host's slot through a detached task
 
 Source scope: ingress.
@@ -106,3 +102,35 @@ files, an indexed recency list for folders and staging only Sysmon
 changes would bound work much better. Preserve the existing serialized
 order and verify identical reports across slice boundaries. These are
 costs evident in the algorithms, not measured throughput claims.
+
+## HYGIENE-295 - The journal calls every settled page a collection gap page
+
+`Writer::settle` in `src/ledger.rs` logs "committed {count} collection gap
+pages" for whatever `Windows::pages_due` returns: collection gaps, but also
+network sensor flag holds and SQL Server stop holds that ran out, and SQL
+Server stops beyond those a host may have held. One such hold is enough for
+the journal to name a collection gap that never was. The doc comment on
+`settle` calls them "Collection-gap pages" too. `scripts/session.py` waits
+for the string "committed 1 collection gap pages", so it changes with the
+log line. Read in the source, not reproduced.
+
+## HYGIENE-296 - The package evidence doc comment leaves out the family exception
+
+The doc comment on `RuleEvidence::Package` in `src/settings.rs` says a
+`package_rule` add makes the ID the package's unless something else ever
+named it, and the one on `Delete` says it is counted when the ID is the
+package's. Both leave out that `rule_evidence` in `src/ledger.rs` turns an
+add of a `rules::FirewallFamily` (WinDefend, IPBan's Emerging Threats list)
+into a taint and drops a delete of one. `package_evidence` alone still
+answers `Package` for such an add, so another caller would miss the rule.
+
+## HYGIENE-297 - No sender test reaches the latest start of a turn
+
+Both senders start no post, and no turn but the first, once a run is 260
+seconds old (`LAST_START` in `sender/src/run.rs`, `$LastStart` in
+`reporters/windows/kvakk-sender.ps1`), and give the first turn although the
+budget is then spent. No test in `reporters/windows/test_kvakk_sender.py`
+reaches that age, and none is known to isolate the first turn on a spent
+budget, since the budget counts only from when `capture.lock` is had. A
+change that dropped the cut, or the first turn's exemption from it, could
+pass the suite. Testing it needs a way to shorten the limit or to age a run.

@@ -492,16 +492,52 @@ as accepted.
   spent. If the run ends before each channel had a turn, cut by the budget or
   killed in a read, the next one begins with the channel after the last that
   had one, which `state.json` names as `turn`. A turn counts from its start,
-  so one the run is killed in is had. So a channel gets a turn in every run
-  that comes that far, and else within as many runs as there are channels,
-  counting the runs that start any turn at all, and as long as `turn` can be
+  so one the run is killed in is had. The budget is looked at only after a
+  first turn (kvakk-sender 3.17.0, PowerShell, and 4.13.0, compiled), so every
+  run that gets the capture lock and can read its state gives one, however late
+  it is, unless its captures keep ending for reports ("Stopped reads", below). So a channel gets a turn in every run that comes that far, and
+  else within as many such runs as there are channels, as long as `turn` can be
   saved. An older sender drops it, and then begins with the first channel.
   What a channel loses because it is always behind, it reports as a gap.
 - **Time to send.** Reading may take three quarters of the run budget, and the
   rest is for sending, so that a run with more to read than it has time for
-  still sends. One read that goes on longer can use that up, or the run can be
+  still sends. The budget counts from when the wait for the capture lock is
+  over (the same versions), so that a slow heartbeat, a second look at Defender
+  or another run's reading takes nothing from the channels. It is cut to what
+  is left of 260 seconds since the run started, as the scheduled task must end a run
+  after 5 minutes: later than that a run starts no turn but its first, and sends
+  nothing from the queue but the reports under "Stopped reads". The last sending has a quarter of the budget at least, if that
+  much is left. One read that goes on longer can use that up, or the run can be
   killed in it, so a periodic run also sends from the queue before it reads
   ("Order on the wire").
+- **Stopped reads.** A read that never returns ends with its run, which the
+  task's limit kills, or never (the same versions). So before each turn the sender
+  saves in `state.json` which channel it is about to read and since when, as
+  `reading`, and takes it out with the save that ends the turn. The capture
+  lock goes with the run that held it, so a `reading` found under the lock is a
+  turn whose end no run saved: its run was killed or crashed in it, or
+  could not save the end. The sender reports it as an id 2 for that channel,
+  with the time the turn began in `error`, unless the channel is no longer
+  configured. What was read but not kept is read again, and as no read of it
+  failed, the file activity detector goes on.
+  - **Nothing can be read.** If the capture lock cannot be opened, or
+    `state.json` cannot be read, is not what a sender writes, or cannot be
+    saved before a turn, the sender reports an id 2 for each configured channel, with
+    the reason. The state is tried three times, a second apart. A state file
+    that cannot be used is left as it is, and nothing is read: beginning afresh
+    would pass over in silence what came after the anchors. Only a file that
+    is not there is a first run. With a state that reads but cannot be saved
+    the sender goes on reading after the report, since what it finds is still
+    worth sending. The run then ends with exit code 1, also where only a report or a
+    heartbeat could not be queued, or the state not be saved after a failed read.
+  - **Told before the next read.** These reports are sent before the run reads
+    anything, ahead of what the queue holds, since that read may never return
+    either: the capture ends, its lock is released, the reports are sent, and
+    the capture is made again. It ends that way for a report three times a run at
+    most, the last time leaving the reading to the next run.
+  - **Without the queue.** An id 2 that cannot be queued is
+    posted directly, once, after the capture lock is released, and not kept.
+    What it tells of is as a rule found again by the next run.
 - **No anchor.** A channel with no anchor is read from where the sender's
   duty for it began, which can be before the record that is the newest by
   then, so that a newer one does not hide the one that started the run
@@ -542,6 +578,15 @@ What escapes the continuity check: a channel cleared and refilled between
 the checks so that the new record with the anchor's number has the
 anchor's time to the 100 ns. That is accepted. So is the case of an anchor
 with no time, below.
+
+What the reports of stopped reads leave, accepted: while the state cannot be
+saved, a read that never returns is not noted, and the same channel may come
+first each time. The word that the state cannot be saved has gone out by then. A
+`reading` whose report could neither be queued nor delivered is lost once the
+next turn is noted. A crash can report a channel twice. A failed read whose
+detector reset could not be saved before the run ended leaves the activity as it
+was before that read. A run that hangs and that nothing kills holds the capture
+lock, and the others only log that: the task's time limit is part of this contract.
 
 What a first read leaves, accepted: a recent record behind 2,000 numbers in a
 row that have none, whether their records are older, by their own times, or
@@ -627,7 +672,7 @@ time of the record it is about, where that is known:
 | `id` | When | `fields` |
 |---|---|---|
 | 1 | The continuity check failed, or could not be made because the anchor's record can no longer be read | `channel`, `anchor record`, `anchor time`, `oldest`, `newest` (empty when the channel is empty) |
-| 2 | The sender could not read a channel | `channel`, `error` |
+| 2 | The sender could not read a channel, or a turn of it was never recorded as done ("What the sender owes", under **Stopped reads**) | `channel`, `error` |
 | 5 | The sender could not read one record, and has moved past it ("Records that cannot be read"), or a run of numbers missing from the log ("What the sender owes", under **Missing numbers**) | `channel`, `record` (its number, or the first missing one), `event` (its event ID, empty when that cannot be known), `error` (at most 300 characters; for missing numbers which ones, and where the log goes on) |
 
 Id 3 is a file activity report and id 4 a 7036 the sender could not read
@@ -882,29 +927,34 @@ a staff reconnect is counted in the digest (as a reconnect, apart from
 logons) and an excluded one stored.
 
 **Known logons (kvakk#51).** The receiver's config can list, per host, an
-account together with the one address it is expected from (`known_logon`
+account together with an address it is expected from (`known_logon`
 under a `[[host]]`, each with `account`, spelled as the lists above, and
 `source`, one IP address; at most 100 per host together with
-`known_program_logon`). An account that is also
-excluded, or staff on that host, is refused, since either would quiet it
+`known_program_logon`). An account may have several entries on a host,
+each with an address of its own: a second workstation, say, or one the
+server sees by IPv4 and by IPv6. The same account and address twice is
+refused. So is an account that is also
+excluded, or staff on that host, since either would quiet it
 from anywhere. Addresses compare as addresses, an IPv4-mapped IPv6 one as
 its IPv4 address. Each match takes exactly one of every field it reads.
-What such an account does on that host is judged so:
+What such an account does on that host is judged so, where a listed
+address is one listed for that account on that host:
 
-- **A 4624 of type 10** whose `IpAddress` is the source is counted. Types 2
+- **A 4624 of type 10** whose `IpAddress` is a listed address is counted. Types 2
   and 11, and any other address, notify as any logon does.
-- **A 4624 of type 7** whose `IpAddress` is the source is stored only, as
-  evidence for a reconnect. From anywhere else it notifies as a logon,
-  including a console unlock and an address that is empty, `-`, loopback,
+- **A 4624 of type 7** whose `IpAddress` is a listed address is stored
+  only, as evidence for a reconnect from that same address. From anywhere
+  else it notifies as a logon, including a console unlock and an address that is empty, `-`, loopback,
   missing, repeated or unreadable. So does one whose account cannot be
   read, on a host with any entry. A listed account reconnecting from
   elsewhere therefore gives two notices, its 4624's and its 4778's.
-- **A 4778** whose `ClientAddress` is the source is counted only if a
-  type 7 stored as that evidence is within 2 seconds of it, by the events'
-  own times, in the same post or an earlier one, and no type 7 of that
-  account (or of an unreadable one) within those 2 seconds came from
-  anywhere else. Each unlock counts one reconnect, the oldest unused one
-  first; the two halves of a split token are one unlock. Otherwise it
+- **A 4778** whose `ClientAddress` is a listed address is counted only if
+  an unused type 7 stored as evidence for that account at that same address
+  is within 2 seconds of it, by the events' own times, in the same post
+  (before or after it there) or an earlier one, and no type 7 of that
+  account (or of an unreadable one) in those posts and within those 2
+  seconds came from anywhere else, another listed address included. Each
+  unlock counts one reconnect, the oldest unused one first; the two halves of a split token are one unlock. Otherwise it
   notifies. kvakk keeps the host's last 128 unlocks, and counts no
   reconnect whose 2 seconds reach back to one it has dropped.
 
@@ -928,13 +978,19 @@ Desktop, so an entry rests on an assumption, and adding one accepts:
   to its type 7. Someone with the password who claims the source within 2
   seconds of a genuine unlock from it could have their 4778 counted as
   that one, if no type 7 of their own is stored by then. Their own type 7,
-  whenever it comes, still notifies.
+  whenever it comes, still notifies, unless they are at another address
+  listed for that account on that host: it is then stored only, and the
+  digest can show the reconnect under the wrong address.
 - **Whoever holds the address is the workstation.** Never list a NAT, a
-  gateway, a jump host or an address that is handed out again.
+  gateway, a jump host or an address that is handed out again. A new entry
+  replaces no other. When a workstation is replaced or retired, remove every
+  entry for its addresses and restart kvakk before another machine can get
+  one. Until then, whoever holds it can use an account listed there for an
+  RDP logon that notifies nobody.
 
 Anything else in doubt costs a notice: a type 7 that reaches kvakk after
 its 4778, two reconnects closer together than their unlocks can tell
-apart, or a sender that does not yet send type 7 all leave the 4778
+apart, or a sender that does not yet send type 7 can each leave a 4778
 notifying.
 
 ### Attack surface reduction blocks
@@ -1162,11 +1218,31 @@ share a warning, so while one waits a stop of the other is not explained and
 ends the wait. A stop without exactly one `service` and one `param1` that is
 not empty, as an older sender's, is an ordinary one. It, a `kvakk-sender` 4, a `kvakk-sender`
 1 or 5 or a System 104 about `System` or `Application` or about no channel it
-names, an event of the post kvakk could not read, and one of these stops,
+names, an event of the post kvakk could not read, a post whose `events` is
+missing or no list, and one of these stops,
 starts and 17147s dated over 2 minutes after its arrival all mean that a stop or a start may be missing:
 holds of the host page, nothing in that post is explained, and no 17147 up to
-then explains anything later. A stop or a start dated before the last of its
-service explains nothing and ends a hold.
+its cutoff explains anything later, however late it arrives. A stop or a start
+dated before the last of its service explains nothing and ends a hold.
+
+**The cutoff of a loss.** This history of SQL Server's stops, and that of the
+firewall rules ("Security settings"), each keep one, by the sender's clock:
+the latest time of any event the history read so far, or of the loss if that
+is later. Only what is dated strictly later counts as evidence from then on.
+A loss is dated by the event that shows it, unless that is dated over 2
+minutes after its arrival. Then, and for an event kvakk could not read or a
+post without a list of them, it is dated by the post's `sent`,
+since a post is built after its events, or by the latest time any of its
+events states, one kvakk could not read included, if a clock set back makes
+that later; but never later than 2 minutes after the arrival, so that one post from a clock far ahead does not end the
+history for good. What was missing may therefore be later than the cutoff
+where the sender's clock was further ahead than that, or was set back before
+the post was built. An event names no channel when
+its `channel`, or a 104's `Channel`, is missing, repeated or empty.
+
+A post an earlier kvakk stored without seeing a loss in it keeps what was
+decided of it: a stop held across it stays held, to the same deadline, and is
+resolved or paged as any other is.
 
 What this accepts: a service that started once counts as back, and a later
 stop is judged by itself; a boot between that no post stated is not seen; a
@@ -1352,7 +1428,9 @@ one shape both senders read and write). The anchor, the activity and the
 reports a read queues are written together, under the capture lock, once
 the read's checks hold; a read whose checks fail contributes nothing to
 it. A gap (see "Collection gaps"), or a channel read that fails, starts
-the detector afresh, saved at once, as does a change of its settings:
+the detector afresh, as does a change of its settings. That is saved at once,
+for a failed read before it is reported, where it can be saved. A read that was only
+stopped does not ("What the sender owes", under **Stopped reads**):
 activity kept under other settings is dropped when a capture starts.
 A sender before kvakk#31 ignores `exclude` in saved settings and carries
 on with the window as kept, counting every file from then on. The
@@ -1436,11 +1514,13 @@ weakened`, `Defender protective setting removed`, `Defender exclusion
 added` or `changed`, `Defender setting changed` or `removed`), the
 setting's key below `HKLM\SOFTWARE\Microsoft\Windows Defender\` (or below
 its policy root, then said as `policy`; any other key whole), its new
-data (a registry number in decimal, a managed exclusion list as written,
-an exclusion entry's placeholder data left out) and what it was (`was
+data and what it was (`was
 <data>` for the same value, `was <data>, the default` for an old
 `Default\` side of the new side's value, `was <setting> = <data>` for
-another value, `new` for an empty one). A new `Default\` side is shown
+another value, `new` for an empty one). On both sides a registry number
+reads in decimal, a managed exclusion list reads as written (even a
+single item like `001`), and an exclusion entry reads by its key alone,
+without its placeholder. A new `Default\` side is shown
 with its key whole, `Default\` included. An exclusion entry flipping
 between its full and `Default\` forms reads `Defender exclusion
 changed`. A weakening ends `; check who changed it`. Values are written as
@@ -1707,9 +1787,14 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   from what kvakk stored before. Per host, kvakk reads every new rule
   event it stores whose `RuleId` is present once and non-empty, from the
   stored body whatever kind it was stored as: an add that meets the
-  package rule above marks the ID the package's, unless anything else
-  ever named it; any other add, and any change, of the ID marks it never
-  the package's, for good. A delete that would otherwise warn, whose
+  package rule above marks the ID the package's, unless an add or a change
+  that is none ever named it; any other add, and any change, of the ID marks it never
+  the package's, for good. So does an add that carries a `ServiceName` of
+  `WinDefend` or a `RuleName` starting with `IPBan_EmergingThreats_`, though
+  it meets the package rule: those are judged by their own rules alone,
+  above. A delete under such a `RuleName` warns as that rule says, whatever
+  its ID, and leaves the ID what it was. Any other delete that would
+  otherwise warn, whose
   `ModifyingApplication` is exactly `C:\Windows\System32\svchost.exe` and
   `ModifyingUser` exactly `S-1-5-18`, each present once, is counted when
   its ID is the package's by the posts stored before it or by a package
@@ -1765,11 +1850,15 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   forgets what it knows of all the host's rules, and counts nothing of the
   same post this way, when its history may have a hole: a `kvakk-sender` 1
   or 5 or a System 104 about this channel or about none it names, an event
-  of the post kvakk could not read, an event of this channel it does not
+  of the post kvakk could not read, a post whose `events` is missing or no
+  list, an event of this channel it does not
   know, a rule event without exactly one `RuleId`, a record number not above
   the last or an event time more than a second before the latest (the
   numbers begin again after a clear), or a time over 2 minutes after its
-  arrival. Warnings go on until the rules are reported again. Everything is
+  arrival. From then on a rule event tells what a rule is only if it is dated
+  later than the cutoff ("Sysmon and services", under **The cutoff of a
+  loss**), without the one second; one that is not is such a hole itself.
+  Warnings go on until the rules are reported again. Everything is
   decided by what is stored when the post is: a post that arrives out of its
   order can so make kvakk forget, but not take back a count. Warnings stored
   before keep their decision, but their events are evidence.
@@ -1835,8 +1924,9 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   data, or `removed <key>`, as for any 5007; it makes no R5 key. Events
   stored before this list was widened keep their decision.
 - **A Defender platform update**: such a 5007 whose `New Value` sets
-  `InstallLocation` to a folder named like a version (digits and dots
-  with an optional dash suffix, at most 32 characters) inside a folder
+  `InstallLocation` to a folder named like a version (at least two
+  dot-separated decimal groups, optionally followed by a dash and a
+  decimal suffix, at most 32 characters in all) inside a folder
   named `Platform`, for example `...\Platform\4.18.1.2-0\`. Its own kind,
   its threat the folder's name; the digest names each version installed
   in its window once ("Defender updated to 4.18.1.2-0"), up to 8 per
@@ -2255,10 +2345,12 @@ rightly: it was built by a running sender within those two minutes.
 heartbeat first, outside the queue, and only if that fails does the
 heartbeat go into the queue; then it reads the channels and drains the queue.
 If the heartbeat got kvakk's answer it also drains the queue before reading,
-for at most a quarter of the run budget and until half of it is spent, so that
+for at most a quarter of the run budget, so that
 what earlier runs queued goes out whatever becomes of the reading
 (kvakk-sender 3.15.0, PowerShell, and 4.11.0, compiled); a failure there does
-not stop the reading. On an event-triggered
+not stop the reading, nor does a heartbeat that can be neither sent nor queued.
+Reports of what stands in the way of the reading go out before it, ahead of the
+queue ("What the sender owes", under **Stopped reads**). On an event-triggered
 run it sends the triggering events first and builds no heartbeat. With the
 rule under "One reader", a stuck queue or an earlier run still sending
 cannot keep the heartbeat out, and a heartbeat cannot delay a detection.
@@ -2312,8 +2404,8 @@ digest is no longer pushed (R6) nothing on a quiet day does. How
 promptly kvakk notices each failure is kvakk's to decide.
 
 Only a 200 whose JSON body (no member named twice) has `ok` true, echoes
-the heartbeat's `id`, carries `health` `ok` or `degraded` and a
-well-formed `mail_open` is kvakk's
+the heartbeat's `id`, carries the string `ok` or `degraded` in `health`
+and an array of the failure strings above in `mail_open` is kvakk's
 answer; anything else, a proxy's 502 during a deploy included, says
 nothing about kvakk's health. The watcher queues one mail to the owner when
 an incident opens: at the first `degraded`, or when heartbeats have had no
@@ -2333,7 +2425,10 @@ which repeats no mail (but for one after an update from a watcher that did not
 yet mail this). An incident such a message opens has one mail for
 both. These mails name the priority and what to do, never the message. A
 failed or degraded probe resets the confirmation of a close, and
-a watcher restart requires two fresh healthy answers. The two minutes of
+a watcher restart requires two fresh healthy answers. If the watcher
+restarts with a different receiver URL during an incident, it mails when
+the incident began and says recovery was unconfirmed when it switched.
+The two minutes of
 unanswered heartbeats are counted in memory, so a watcher restart starts
 them afresh, and repeated restarts can keep deferring the opening mail of
 an outage with no answer; a `degraded` answer still opens the incident at
@@ -3023,8 +3118,9 @@ A body is a JSON object of at most 64 KiB, well formed as "The answers"
 step 3 asks; none of that step's admission applies ("On its own" below).
 Fields kvakk does not know are ignored. `GET open` takes no body but an
 empty one, and its query nothing but one `before` with a kvakk's name as
-kvakk gives it, not percent-encoded. The other paths take no query. An
-optional field is left out, never `null`. What breaks any of this but the
+kvakk gives it, not percent-encoded. The other paths take no query. On
+all five paths a bare trailing `?` counts as no query.
+An optional field is left out, never `null`. What breaks any of this but the
 size, a 413, is answered 400, even while the ledger cannot be served, and no value is
 repeated. If the query is right and the body a JSON object, every wrong
 field is named.
@@ -3104,11 +3200,14 @@ too.
                "priority": 5, "tags": ["rotating_light"]}}]}
 ```
 
-with the holder's members only for `claimed` and `lapsed`, and
-`message` the very object the subscriber gets as a line (`delivery.md`), in
+with the holder's members only for `claimed` (positive `lapses_in`) and
+`lapsed` (zero). The id in `message` is the part of `kvakk` before the hyphen.
+The message is the very object the subscriber gets as a line (`delivery.md`), in
 today's words and host names. `open` is how many are open in all. A page holds at most 100
 kvakks and 1 MiB, always at least one if any is left; with `more`, the next
-page is `before` its last. Going on that way ends, whatever arrives
+page is `before` its last. Each page counts all open alerts at the time of
+that request, including any still open above or at the cursor. The count
+can change between pages. Going on that way ends, whatever arrives
 meanwhile. The list holds everything stored when kvakk took up the request,
 whether or not the phone has it.
 
@@ -3290,7 +3389,9 @@ waiting, and put right, the same words still find out. To a claim, a 409 with
 `kvakks` and a 429 of the ledger's are said only of one that it had not granted
 by then. One not granted when kvakk was last
 asked is listed only with `--all`. To a renewal, a 429 is said only of a claim
-that is there and has lapsed.
+that is there and has lapsed. Only a claim can meet `budget`, and only
+a claim or renewal can meet `live`. Any other 429, including one without
+the refusal body, leaves the result unknown.
 
 Not granted by then is not never granted: a claim that got no answer can
 still be on its way, and nothing a machine can ask rules that out. So a
@@ -3316,7 +3417,11 @@ another claim too, and what became of the first resolution stays as it was. If a
 it is of were released or resolved while a message was written,
 nothing is sent and the words are kept. Only a message from stdin that cannot be
 kept, because it is none kvakk takes or the disk is full, is not: it is given
-back on stderr, up to its first 1 MiB and escaped for a terminal.
+back on stderr, up to its first 1 MiB and escaped for a terminal. Join the
+lines after removing each leading `  | ` and its line ending. Each escape
+stands for one byte. Spaces are `\x20`, line feeds `\n`, carriage returns
+`\r`, tabs `\t`, quotes `\'` and `\"`, backslashes `\\` and bytes outside
+printable ASCII otherwise `\xHH` in hexadecimal.
 
 **One at a time.** While a command sends a claim or a resolution of it, another
 that would send the same, or another resolution of that claim, is told to wait
@@ -3381,6 +3486,12 @@ listed, though the command exits 0 while it holds any and has time left. An aler
 time and a claim's are in UTC, with how long ago, and times left to the
 nearest minute.
 
+After the last page, `open` checks how long each holder has left at one
+moment for the whole list. Where it cannot tell or no time is left by that
+reckoning, a claim reported live may have lapsed or been renewed. The list
+says it may have lapsed and the footer neither counts it as claimed nor
+skips it when suggesting an alert to take.
+
 With `--json` stdout has instead, what a terminal would act on or not show
 spelled as JSON escapes,
 
@@ -3399,6 +3510,8 @@ spelled as JSON escapes,
   and `resolutions`, each with `resolution`, `state` (`unanswered`, `stored`,
   `unused` for one not stored as far as is known or no longer waited for, or
   `used` once a stored one has its words), `kvakks`, `verdict`, `message` and `at`.
+  To show the same unused words as the text listing, the JSON listing
+  includes their claim even when it would otherwise need `--all`.
 
 | Exit | Meaning |
 |---|---|

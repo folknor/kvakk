@@ -235,6 +235,13 @@ Behaviour:
 - Reads events with record-ID cursors (per channel), so a missed trigger
   is caught by the next heartbeat run. Delivery is at least once; kvakk
   absorbs a repeat (`protocol.md`, "POST events", under **Duplicate events**).
+- Fresh heartbeats never hide channels that go unread. A slow heartbeat takes
+  no time from the reading, and a read that never returns, a state file that
+  cannot be used and a capture lock that cannot be opened are each reported as
+  channels that could not be read, before the next read begins
+  (`protocol.md`, "What the sender owes", under **Stopped reads**). The task
+  must end a run after 5 minutes, or a run that hangs keeps the others from
+  reading.
 - The first read of a channel goes back to 10 minutes before the sender
   first set out to read it, and a log it found empty is read whole after, so
   a later record does not hide the one that started a run (kvakk#50;
@@ -404,11 +411,13 @@ Requirements, not design; how it's built is this project's business.
     judged as without the entry (there, under **Known program logons**). A reconnect to a disconnected session (Security 4778, which
     writes only a 4624 of type 7) notifies the same way, its config exclusions
     matched on its `AccountName`. The config can also list, per host, an
-    account with the one address it is expected from (kvakk#51): its RDP
-    logons and reconnects from there are counted in the digest, and from
-    anywhere else they notify. An address the client reports is never
-    enough: a reconnect is counted only with a type 7 4624 showing that
-    address beside it, and a type 7 of such an account from anywhere else
+    account with an address it is expected from (kvakk#51), in several
+    entries if it has several: its RDP logons from a listed address are
+    counted in the digest, and from anywhere else its logons and
+    reconnects notify. An address the client reports is never
+    enough: a reconnect is counted only with a type 7 4624 of that account
+    showing that address beside it and none there from elsewhere,
+    and a type 7 of such an account from an address not listed for it
     notifies by itself (`protocol.md`, "Logons", under **Known logons**).
     The sender forwards type 7 for this; any other account's is stored only.
 
@@ -424,7 +433,8 @@ Requirements, not design; how it's built is this project's business.
     instance, with no maintenance window, except one by a restart of the
     host: where SQL Server itself says that a shutdown ends it and the same
     service runs again within 15 minutes, after the boot, the digest counts
-    it (kvakk#62). One that does not come back warns; at critical when the sender
+    it (kvakk#62). One that does not come back warns, and so does one whose
+    evidence is in doubt because events may be missing; at critical when the sender
     cannot tell whether a service change was SQL Server stopping. The
     sender selects these from Sysmon and the System log and counts the
     file activity (`protocol.md`, "Sysmon and services" and "File activity
@@ -470,7 +480,8 @@ Requirements, not design; how it's built is this project's business.
     by the other rules),
     svchost as SYSTEM adding a rule for a program inside a listed
     app package (Teams; a change, a delete or another writer is judged by
-    the other rules), and deleting a rule whose ID kvakk stored only such
+    the other rules, and a WinDefend or Emerging Threats rule by its own),
+    and deleting a rule whose ID kvakk stored only such
     adds for (`protocol.md`, a system service deleting a rule only a
     package add made),
     an inbound allow rule only being disabled or deleted, by whatever

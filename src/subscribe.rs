@@ -302,6 +302,17 @@ impl Socket {
     }
 }
 
+fn handed(outbox: &Outbox, route: &str, id: u64, start: u64, next: u64) {
+    if next > start {
+        outbox.handed(start..next);
+        let last = next - 1;
+        crate::log::info!(
+            "publish",
+            "{route} stream {id} handed on through position {last}"
+        );
+    }
+}
+
 /// Logs the lifetime of a live slot, even if eviction cancels its stream.
 async fn run_stream(
     slot: Subscriber,
@@ -362,7 +373,7 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                     if let Some(n) = pings.iter().position(|ping| ping.payload == pong)
                         && let Some(ping) = pings.drain(..=n).next_back()
                     {
-                        outbox.handed(start..ping.written);
+                        handed(outbox, "WebSocket", id, start, ping.written);
                         start = ping.written;
                     }
                     continue;
@@ -512,7 +523,7 @@ async fn feed(
             };
             send(&outbox, &tx, &mut stop, line).await?;
             if receipt == Receipt::Handoff {
-                outbox.handed(at..at + 1);
+                handed(&outbox, "JSON", id, at, at + 1);
             }
         }
         pos = next;

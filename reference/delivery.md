@@ -64,7 +64,9 @@ connection can outlast the slot, but a line the reader does not take within
 120 seconds ends that too.
 
 The journal identifies each live stream by route and a process-local id,
-and records its initial publication position and why it ended. End reasons
+and records its initial publication position and why it ended. Each advance
+logs the last publication position handed on, once per JSON publication or
+per WebSocket pong covering new publications. End reasons
 include replacement, connection close, shutdown, JSON lifetime, missed
 pong and delivery timeouts. Lag records the skipped message count and
 where the stream resumes. The publication log's stderr copy also reports

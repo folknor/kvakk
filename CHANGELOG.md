@@ -8,6 +8,9 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Added
 
+- The receiver logs each live stream's id and the last publication position
+  handed on whenever that position advances.
+
 - `[[host.known_logon]]` with `account` and `source`: that account's RDP
   logons and session reconnects on that host from that address are counted
   in the digest instead of notifying (kvakk#51). A reconnect is counted

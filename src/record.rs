@@ -47,6 +47,11 @@ pub(crate) struct Dedup {
     pub(crate) holds: Vec<Hold>,
     /// Pending holds this frame's read evidence ended in time.
     pub(crate) resolved: Vec<Resolved>,
+    /// Pending holds of SQL Server stops this events post shows can no
+    /// longer be resolved, each paging before the post's own alerts: the
+    /// page and the evidence for it are one frame. Only a format 12 frame
+    /// has any.
+    pub(crate) ended: Vec<Page>,
 }
 
 /// A collection-gap hold opened: an unreadable channel's key held, not
@@ -72,9 +77,10 @@ pub(crate) struct Resolved {
     pub(crate) after: Ticks,
 }
 
-/// A hold whose grace ended with the channel not shown read again
-/// ([`Record::GapPages`]): it pages at critical, as a gap did at once
-/// before the grace. `count` is the reports the hold took in.
+/// A hold that ended unresolved, at its deadline ([`Record::GapPages`]) or
+/// by what a post showed ([`Dedup::ended`]): it alerts under its key, at
+/// that key's severity, as an unheld report would have. `count` is the
+/// reports the hold took in.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct Page {
     pub(crate) key: Key,
@@ -492,8 +498,11 @@ pub(crate) enum Record {
     Identity([u8; 16]),
     /// The daily digest (R6), decided when its slot came due.
     Digest(Digest),
-    /// Collection-gap holds whose grace ended: each pages at critical and
-    /// opens its R5 window and episode in this frame.
+    /// Holds whose grace ended, or a host's SQL Server stops beyond those
+    /// it may have held: each pages at its key's severity and opens its R5
+    /// window, and its episode if it has one, in this frame. In stores of
+    /// before [`Dedup::ended`] also a SQL Server stop ended by the post in
+    /// the next frame.
     GapPages(Vec<Page>),
     /// A note published from a machine ([`crate::note`]).
     Note(Note),
@@ -802,10 +811,20 @@ pub(crate) struct Quiet {
     pub(crate) opened: Vec<What>,
 }
 
+impl Frame {
+    /// The R5 keys of everything this frame alerts on, in occurrence order
+    /// ([`crate::rules::occurrences`]), including repeats: the holds it
+    /// ended, then its record's own.
+    pub(crate) fn mark_keys(&self) -> Vec<Key> {
+        let ended = self.dedup.ended.iter().map(|p| p.key.clone());
+        ended.chain(self.record.mark_keys()).collect()
+    }
+}
+
 impl Record {
     /// The R5 keys encoded by this record, in occurrence order, including
     /// repeats. Uses the stored verdicts, class and finding codes.
-    pub(crate) fn mark_keys(&self) -> Vec<Key> {
+    fn mark_keys(&self) -> Vec<Key> {
         match self {
             Self::PathRefused(who, _) => vec![Key::new(who.clone(), What::PathRefused)],
             Self::HostRefused {
@@ -1010,7 +1029,10 @@ pub(crate) use stored_codes;
 //
 // Format 11 adds the dedup section's collection-gap holds and resolutions
 // after its clearings; format 10, which has neither, still decodes, every
-// other byte read the same way.
+// other byte read the same way. Format 12 adds the holds a post ended after
+// its resolutions; only a frame with some is stored under it, so every frame
+// has one encoding and an older kvakk reads all the others.
+const VERSION_ENDED: u8 = 12;
 const VERSION: u8 = 11;
 const VERSION_NO_HOLDS: u8 = 10;
 
@@ -1289,12 +1311,23 @@ const fn defender_from_code(c: u8) -> Option<Defender> {
     }
 }
 
+impl Dedup {
+    /// The one format its frame is stored in.
+    const fn format(&self) -> u8 {
+        if self.ended.is_empty() {
+            VERSION
+        } else {
+            VERSION_ENDED
+        }
+    }
+}
+
 impl Frame {
     /// Encodes a complete payload if all lengths fit and it stays within
     /// the journal's payload limit.
     pub(crate) fn encode(&self, limit: usize) -> Option<Vec<u8>> {
         let mut e = Enc::new(limit);
-        e.u8(VERSION);
+        e.u8(self.dedup.format());
         e.u64(self.seq);
         e.bytes(&self.arrival.to_le_bytes());
         match &self.record {
@@ -1397,9 +1430,10 @@ impl Frame {
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut d = Dec(bytes);
-        let holds = match d.u8()? {
-            VERSION => true,
-            VERSION_NO_HOLDS => false,
+        let (holds, ends) = match d.u8()? {
+            VERSION_ENDED => (true, true),
+            VERSION => (true, false),
+            VERSION_NO_HOLDS => (false, false),
             _ => return None,
         };
         let seq = d.u64()?;
@@ -1457,11 +1491,18 @@ impl Frame {
         } else {
             (Vec::new(), Vec::new())
         };
+        let ended = if ends {
+            let n = d.u32().filter(|&n| n > 0)?;
+            (0..n).map(|_| d.page(true)).collect::<Option<_>>()?
+        } else {
+            Vec::new()
+        };
         let dedup = Dedup {
             marks,
             cleared,
             holds,
             resolved,
+            ended,
         };
         d.0.is_empty().then_some(Self {
             seq,
@@ -2203,6 +2244,13 @@ impl Enc {
             self.i64(r.start);
             self.i64(r.deadline);
             self.i64(r.after);
+        }
+        if !d.ended.is_empty() {
+            self.len(d.ended.len());
+            for p in &d.ended {
+                self.page(p);
+                self.opt_str(p.error.as_deref());
+            }
         }
     }
     fn page(&mut self, p: &Page) {
@@ -3115,6 +3163,7 @@ mod tests {
                     deadline: 6,
                     after: 2,
                 }],
+                ended: Vec::new(),
             },
         };
         let bytes = f.encode(usize::MAX).expect("encode");
@@ -3354,6 +3403,57 @@ mod tests {
         // Format 10 with the lists appended does not decode.
         bytes.extend_from_slice(&[0; 8]);
         assert_eq!(Frame::decode(&bytes), None);
+    }
+
+    /// A frame that ended holds is format 12, and no other frame is.
+    #[test]
+    fn a_frame_that_ended_holds_takes_its_own_format_with_one_encoding() {
+        let page = |key: Key, error: Option<&str>| Page {
+            key,
+            start: 1,
+            deadline: 2,
+            since: -3,
+            count: 4,
+            error: error.map(str::to_owned),
+        };
+        let keys = every_key();
+        let mut f = Frame {
+            seq: 2,
+            arrival: 5,
+            record: Record::Identity([1; 16]),
+            dedup: Dedup::default(),
+        };
+        let plain = f.encode(usize::MAX).expect("encodes");
+        assert_eq!(plain[0], 11);
+        f.dedup.ended = vec![
+            page(keys[0].clone(), None),
+            page(keys[1].clone(), Some("e")),
+        ];
+        assert_eq!(f.mark_keys(), keys[..2]);
+        let bytes = f.encode(usize::MAX).expect("encodes");
+        // The same bytes but for the format, then the pages: the key, start,
+        // deadline, since, count and the optional error.
+        let mut want = plain.clone();
+        want[0] = 12;
+        want.extend_from_slice(&2u32.to_le_bytes());
+        for (key, error) in [(&keys[0], &b"\0"[..]), (&keys[1], &b"\x01\x01\0\0\0e"[..])] {
+            want.extend_from_slice(key.canonical_bytes());
+            for t in [1i64, 2, -3] {
+                want.extend_from_slice(&t.to_le_bytes());
+            }
+            want.extend_from_slice(&4u32.to_le_bytes());
+            want.extend_from_slice(error);
+        }
+        assert_eq!(bytes, want);
+        assert_eq!(Frame::decode(&bytes), Some(f));
+        // None ended under format 12, or some under 11.
+        let mut none = plain;
+        none[0] = 12;
+        assert_eq!(Frame::decode(&none), None);
+        none.extend_from_slice(&[0; 4]);
+        assert_eq!(Frame::decode(&none), None);
+        want[0] = 11;
+        assert_eq!(Frame::decode(&want), None);
     }
 
     /// A refused peer is never an authenticated principal, and a peer
@@ -4078,7 +4178,7 @@ mod tests {
 
     #[test]
     fn record_tag_codes_are_pinned() {
-        assert_eq!((VERSION, VERSION_NO_HOLDS), (11, 10));
+        assert_eq!((VERSION_ENDED, VERSION, VERSION_NO_HOLDS), (12, 11, 10));
         assert_eq!(
             [
                 RecordTag::Post.code(),

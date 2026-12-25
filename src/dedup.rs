@@ -95,9 +95,14 @@
 //! [`crate::rules::Kind::SqlServerStopHeld`] and held on its warning's key
 //! for [`SQL_HOLD`], unless a window already holds there. The report that the
 //! service runs again after the boot resolves it, and replay checks the
-//! stored offset against that report's time. What rules that out, a second
-//! stop for instance, ends it before its deadline: the writer commits its
-//! page first, so the post that brought it finds the page's window open.
+//! stored offset against that report's time. A post that rules that out, by a
+//! second stop for instance, ends it before its deadline: the page is one of
+//! that post's own decisions ([`Dedup::ended`]), so it is never stored
+//! without its evidence, and it comes before the post's alerts, so a second
+//! stop counts in the window it opens. A host has at most [`SQL_HOLDS`] of
+//! them inside their grace once the holds are settled, as they are before a
+//! post is stored: the first held, and the rest page at once. That bounds what one post can end, so one frame always
+//! holds it all, also in a store that an older kvakk let grow past it.
 //!
 //! Episodes, like windows, are keyed by host name and outlive a host's
 //! removal from the config: a name enrolled again is the same name to the
@@ -142,6 +147,7 @@ use crate::{
         Verdict, What, Window, key_bytes, unreadable_report, window_size,
     },
     rules::Kind,
+    sqlstop::{Open as Stopped, Wait},
     time::Ticks,
 };
 
@@ -173,6 +179,7 @@ pub(crate) enum At {
     Hold(usize),
     Resolved(usize),
     Page(usize),
+    Ended(usize),
 }
 
 impl ReplayError {
@@ -211,6 +218,7 @@ impl fmt::Display for ReplayError {
             Some(At::Hold(i)) => write!(f, " hold {i}")?,
             Some(At::Resolved(i)) => write!(f, " resolved {i}")?,
             Some(At::Page(i)) => write!(f, " page {i}")?,
+            Some(At::Ended(i)) => write!(f, " ended {i}")?,
             None => {}
         }
         f.write_str(")")
@@ -278,7 +286,7 @@ impl From<Held> for Open {
     }
 }
 
-/// A collection-gap hold not yet resolved or paged.
+/// A hold not yet resolved or paged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pending {
     /// The opening frame's arrival.
@@ -295,6 +303,8 @@ pub(crate) struct Pending {
     /// hold has `since` for both, unused.
     pub(crate) first: Ticks,
     pub(crate) last: Ticks,
+    /// For a SQL Server stop's hold, what it waits for.
+    wait: Option<Wait>,
 }
 
 /// How long a network sensor flag set is held for its platform update
@@ -308,6 +318,22 @@ pub(crate) const FLAG_HOLD: Ticks = 7 * crate::time::TICKS_PER_MINUTE;
 /// and a half minutes, and the report of it waits for a sender run. Fixed at
 /// each hold's opening, as [`FLAG_HOLD`].
 pub(crate) const SQL_HOLD: Ticks = 15 * crate::time::TICKS_PER_MINUTE;
+
+/// How many SQL Server stops of one host may be held at once, the first
+/// held; one more pages at the next settling. SQL Server supports 50
+/// instances on a machine, so one restart never meets it. Judged as holds are settled only, never on replay.
+pub(crate) const SQL_HOLDS: usize = 64;
+
+/// The most a page of a SQL Server stop and its opening mark take: the key
+/// in each (its host, its threat, and the literals of System 7036), their
+/// fixed fields, and the error a hold keeps.
+const ENDED_BYTES: usize = 2
+    * (crate::contract::HOST_NAME_MAX + crate::rules::THREAT_MAX_BYTES + 128)
+    + MAX_WINDOW_OVERHEAD
+    + 4 * (crate::text::SHOWN + 1);
+
+/// The most the holds one post ends add to its frame ([`Dedup::ended`]).
+pub(crate) const ENDED_MAX_BYTES: usize = SQL_HOLDS * ENDED_BYTES;
 
 /// How close, by the sender's event times, a network sensor flag set must
 /// be to a platform update on its host to be Defender's own: a platform
@@ -568,6 +594,25 @@ impl Windows {
         })
     }
 
+    /// The SQL Server stops of `host` held and pending, for
+    /// [`crate::sqlstop`] to judge a post by. The holds are the only record
+    /// of what waits.
+    pub(crate) fn stopped(&self, host: &str) -> Vec<Stopped> {
+        self.holds
+            .values()
+            .filter(|(k, _)| matches!(k.subject(), Principal::Host(h) if h == host))
+            .filter_map(|(k, p)| {
+                let What::Event {
+                    threat: Some(name), ..
+                } = k.what()
+                else {
+                    return None;
+                };
+                Some(Stopped::held(name.clone(), p.since, p.wait.clone()?))
+            })
+            .collect()
+    }
+
     /// Folds in a committed frame: [`Self::transition`], then
     /// [`Self::fold`], for tests. An error changes nothing. kvakk itself
     /// goes through the ledger's index, which checks and folds every part.
@@ -638,7 +683,9 @@ impl Windows {
         };
         // The frame's shape first, so a malformed summary frame is blamed
         // as a whole rather than on whichever entry fails first.
-        let gaps = !frame.dedup.holds.is_empty() || !frame.dedup.resolved.is_empty();
+        let gaps = !frame.dedup.holds.is_empty()
+            || !frame.dedup.resolved.is_empty()
+            || !frame.dedup.ended.is_empty();
         if let Record::Summaries(windows) = &frame.record
             && (windows.is_empty()
                 || !frame.dedup.marks.is_empty()
@@ -672,9 +719,11 @@ impl Windows {
         }
         let cleared = self.stage_clearings(frame, &mut delta)?;
         self.stage_resolved(frame, &mut delta)?;
+        self.stage_ended(frame, &mut delta)?;
         self.stage_pages(frame, &mut delta)?;
         self.stage_marks(frame, &mut delta, &cleared)?;
         self.stage_holds(frame, &mut delta)?;
+        self.stage_boot(frame, &mut delta);
         self.stage_summaries(frame, &mut delta)?;
         Ok(delta)
     }
@@ -760,6 +809,105 @@ impl Windows {
         Ok(())
     }
 
+    /// Stages one page: a pending hold exactly as stored, whose grace is
+    /// as `due` says, once.
+    fn stage_page(
+        &self,
+        frame: &Frame,
+        delta: &mut Delta,
+        page: &Page,
+        at: At,
+        due: impl Fn(&Pending) -> bool,
+    ) -> Result<(), ReplayError> {
+        let bytes = key_bytes(&page.key);
+        let valid = delta.hold(self, bytes).is_some_and(|(_, p)| {
+            p.start == page.start
+                && p.deadline == page.deadline
+                && p.since == page.since
+                && p.count == page.count
+                // Pages written before errors were stored have no value to check.
+                && page
+                    .error
+                    .as_ref()
+                    .is_none_or(|error| p.error.as_ref() == Some(error))
+                && due(p)
+        });
+        if !valid {
+            return Err(ReplayError::for_frame(frame, Some(at), "invalid gap page"));
+        }
+        delta.holds.insert(bytes.to_vec(), None);
+        Ok(())
+    }
+
+    /// Stages the holds a post ended before their deadline: SQL Server stops
+    /// of its own host, each opening its window here. Why the post ends them
+    /// is not judged again.
+    fn stage_ended(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
+        if frame.dedup.ended.is_empty() {
+            return Ok(());
+        }
+        let host = events_host(frame).ok_or_else(|| {
+            ReplayError::for_frame(frame, None, "holds ended by a record of no events")
+        })?;
+        for (i, page) in frame.dedup.ended.iter().enumerate() {
+            let at = At::Ended(i);
+            let opens = frame
+                .dedup
+                .marks
+                .iter()
+                .any(|m| m.opened.is_some() && key_bytes(&m.key) == key_bytes(&page.key));
+            let ours = matches!(page.key.subject(), Principal::Host(h) if h == host);
+            if !page.key.what().is_sql_stop() || !ours || !opens {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    Some(at),
+                    "invalid ended hold",
+                ));
+            }
+            self.stage_page(frame, delta, page, at, |p| p.holds(frame.arrival))?;
+        }
+        Ok(())
+    }
+
+    /// Notes the boot an events post states with the SQL Server stops of
+    /// its host still held after it, those it brought included.
+    fn stage_boot(&self, frame: &Frame, delta: &mut Delta) {
+        let Some(host) = events_host(frame) else {
+            return;
+        };
+        let ours = |k: &Key| {
+            k.what().is_sql_stop() && matches!(k.subject(), Principal::Host(h) if h == host)
+        };
+        let brought = delta.holds.values().flatten();
+        let pending: Vec<Key> = self
+            .holds
+            .values()
+            .chain(brought)
+            .map(|(k, _)| k)
+            .filter(|k| ours(k))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let Record::Post(post) = &frame.record else {
+            return;
+        };
+        let doc = crate::json::parse_object(&post.body).unwrap_or_default();
+        let Some(boot) = crate::sqlstop::boot(&doc) else {
+            return;
+        };
+        for key in pending {
+            let bytes = key_bytes(&key);
+            if let Some((_, mut p)) = delta.hold(self, bytes).cloned() {
+                if let Some(wait) = &mut p.wait {
+                    wait.saw(boot, p.since);
+                }
+                delta.holds.insert(bytes.to_vec(), Some((key, p)));
+            }
+        }
+    }
+
     /// Stages a page frame's pages: each a pending hold exactly as stored,
     /// its grace over, once. Its opening mark is checked with the marks.
     fn stage_pages(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
@@ -767,28 +915,11 @@ impl Windows {
             return Ok(());
         };
         for (i, page) in pages.iter().enumerate() {
-            let bytes = key_bytes(&page.key);
-            let valid = delta.hold(self, bytes).is_some_and(|(_, p)| {
-                p.start == page.start
-                    && p.deadline == page.deadline
-                    && p.since == page.since
-                    && p.count == page.count
-                    // Pages written before errors were stored have no value to check.
-                    && page
-                        .error
-                        .as_ref()
-                        .is_none_or(|error| p.error.as_ref() == Some(error))
-                    // A held stop pages as soon as its recovery is ruled out.
-                    && (page.key.what().is_sql_stop() || !p.holds(frame.arrival))
-            });
-            if !valid {
-                return Err(ReplayError::for_frame(
-                    frame,
-                    Some(At::Page(i)),
-                    "invalid gap page",
-                ));
-            }
-            delta.holds.insert(bytes.to_vec(), None);
+            // A stop beyond those its host may have held pages early, as did
+            // one its next frame ended before that was one frame.
+            self.stage_page(frame, delta, page, At::Page(i), |p| {
+                page.key.what().is_sql_stop() || !p.holds(frame.arrival)
+            })?;
         }
         // Every page alerts: one opening mark for each, and nothing else.
         let opened: BTreeSet<&[u8]> = frame
@@ -818,6 +949,14 @@ impl Windows {
         let at = frame.arrival;
         let reports = held_keys(frame)?;
         self.stage_held(frame, delta, at, &reports)
+    }
+}
+
+/// The host of an accepted events post.
+fn events_host(frame: &Frame) -> Option<&str> {
+    match &frame.record {
+        Record::Post(p) if matches!(p.outcome.detail(), Some(Detail::Events(_))) => Some(&p.host),
+        _ => None,
     }
 }
 
@@ -945,6 +1084,11 @@ impl Windows {
                 error,
                 first: h.since,
                 last: h.since,
+                wait: h
+                    .key
+                    .what()
+                    .is_sql_stop()
+                    .then(|| Wait::of(event.and_then(|&i| flagged.get(i)))),
             };
             delta
                 .holds
@@ -1017,7 +1161,7 @@ impl Windows {
         cleared: &BTreeSet<Vec<u8>>,
     ) -> Result<(), ReplayError> {
         let at = frame.arrival;
-        let expected = frame.record.mark_keys();
+        let expected = frame.mark_keys();
         let mut remaining: BTreeSet<_> = expected.iter().map(key_bytes).collect();
         for (i, m) in frame.dedup.marks.iter().enumerate() {
             let bytes = key_bytes(&m.key);
@@ -1214,6 +1358,7 @@ impl Windows {
             cleared,
             holds: Vec::new(),
             resolved: Vec::new(),
+            ended: Vec::new(),
         }
     }
 
@@ -1278,17 +1423,57 @@ impl Windows {
         }
     }
 
-    /// The pending holds whose grace has ended at `at`, earliest deadline
+    /// The pending holds whose grace has ended at `at`, and the SQL Server
+    /// stops beyond the first [`SQL_HOLDS`] of a host, earliest deadline
     /// first, at most one batch.
     pub(crate) fn pages_due(&self, at: Ticks) -> Vec<Page> {
-        self.pages(|_, p| !p.holds(at))
+        let excess = self.excess(at);
+        let mut size = 0;
+        let mut out = self.pages(|key, p| !p.holds(at) || excess.contains(key_bytes(key)));
+        let fits = out
+            .iter()
+            .take_while(|p| {
+                // A page and the opening mark it makes each hold the key once.
+                size += 2 * key_bytes(&p.key).len()
+                    + MAX_WINDOW_OVERHEAD
+                    + p.error.as_ref().map_or(0, String::len);
+                size <= BATCH
+            })
+            .count();
+        out.truncate(fits.max(1));
+        out
     }
 
-    /// The pending holds under `keys`, which can no longer be resolved.
+    /// The SQL Server stops still in their grace at `at` beyond the first
+    /// [`SQL_HOLDS`] of their host. One whose grace is over takes none of
+    /// those places: it pages anyway, and must not cost another its wait.
+    fn excess(&self, at: Ticks) -> BTreeSet<&[u8]> {
+        let mut held: BTreeMap<&[u8], Vec<(Ticks, &[u8])>> = BTreeMap::new();
+        for (bytes, (key, p)) in &self.holds {
+            if key.what().is_sql_stop()
+                && p.holds(at)
+                && let Principal::Host(host) = key.subject()
+            {
+                held.entry(host.as_bytes())
+                    .or_default()
+                    .push((p.start, bytes));
+            }
+        }
+        held.into_values()
+            .flat_map(|mut of| {
+                of.sort_unstable();
+                of.into_iter().skip(SQL_HOLDS).map(|(_, bytes)| bytes)
+            })
+            .collect()
+    }
+
+    /// The pending holds under `keys`, which can no longer be resolved:
+    /// all of them, as many as they are.
     pub(crate) fn pages_of(&self, keys: &[Key]) -> Vec<Page> {
         self.pages(|key, _| keys.contains(key))
     }
 
+    /// The pending holds `wanted`, earliest deadline first.
     fn pages(&self, wanted: impl Fn(&Key, &Pending) -> bool) -> Vec<Page> {
         let mut due: Vec<(&Vec<u8>, &Key, &Pending)> = self
             .holds
@@ -1297,26 +1482,16 @@ impl Windows {
             .map(|(b, (k, p))| (b, k, p))
             .collect();
         due.sort_by_key(|(b, _, p)| (p.deadline, *b));
-        let mut out = Vec::new();
-        let mut size = 0;
-        for (_, key, p) in due {
-            // A page and the opening mark it makes each hold the key once.
-            size += 2 * key_bytes(key).len()
-                + MAX_WINDOW_OVERHEAD
-                + p.error.as_ref().map_or(0, String::len);
-            if size > BATCH && !out.is_empty() {
-                break;
-            }
-            out.push(Page {
+        due.into_iter()
+            .map(|(_, key, p)| Page {
                 key: key.clone(),
                 start: p.start,
                 deadline: p.deadline,
                 since: p.since,
                 count: p.count,
                 error: p.error.clone(),
-            });
-        }
-        out
+            })
+            .collect()
     }
 
     /// The windows whose deadline has passed at `at` with repeats counted,

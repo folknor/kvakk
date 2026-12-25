@@ -24,8 +24,8 @@ use crate::{
     lag::{self, Versions},
     record::What,
     record::{
-        AuditRow, Clear, Detail, Effect, Frame, GapRow, HostDigest, Key, LsassRow, Outcome,
-        Principal, Record, StaffRow, StrengthRow, Verdict, key_bytes,
+        AuditRow, Clear, Dedup, Detail, Effect, Frame, GapRow, HostDigest, Key, LsassRow, Outcome,
+        Page, Principal, Record, StaffRow, StrengthRow, Verdict, key_bytes,
     },
     rules::{self, Class, Disposition, Kind, StateFinding, StateRule},
     settings,
@@ -338,6 +338,44 @@ impl Window {
 }
 
 impl HostRecent {
+    /// A hold that paged, in the window from `start`: one alert of its
+    /// key's kind, whatever it held.
+    fn paged(&mut self, p: &Page, start: Ticks) {
+        self.held.remove(key_bytes(&p.key));
+        let kind = match p.key.what() {
+            What::Event { kind, .. } => kind.kind(),
+            _ => Kind::CollectionGap,
+        };
+        self.windows.entry(start).or_default().count(kind);
+    }
+
+    /// The holds a post ended or resolved, in the window from `start`.
+    fn settled(&mut self, dedup: &Dedup, start: Ticks) {
+        for page in &dedup.ended {
+            self.paged(page, start);
+        }
+        if dedup.resolved.is_empty() {
+            return;
+        }
+        // Holds a heartbeat resolved in time: a brief gap each.
+        let window = self.windows.entry(start).or_default();
+        window.brief_gaps(&dedup.resolved);
+        // Flag holds an update resolved: each flag they held counts
+        // beside that update, as one in the update's own post would. So
+        // does a SQL Server stop once the service runs again.
+        for r in &dedup.resolved {
+            if let Some(n) = self.held.remove(key_bytes(&r.key)) {
+                let kind = if r.key.what().is_sql_stop() {
+                    Kind::SqlServerRestarted
+                } else {
+                    Kind::DefenderUpdateFlag
+                };
+                let count = window.counts.entry(kind.code()).or_default();
+                *count = count.saturating_add(n);
+            }
+        }
+    }
+
     fn prune(&mut self, at: Ticks, slot: Ticks) {
         // Whole windows share counters. Keep a window that straddles the
         // cutoff, including its prefix in case the clock goes back.
@@ -396,12 +434,7 @@ impl Recent {
                         continue;
                     };
                     if let Some(h) = self.hosts.get_mut(host) {
-                        h.held.remove(key_bytes(&p.key));
-                        let kind = match p.key.what() {
-                            What::Event { kind, .. } => kind.kind(),
-                            _ => Kind::CollectionGap,
-                        };
-                        h.windows.entry(start).or_default().count(kind);
+                        h.paged(p, start);
                         h.prune(at, self.at);
                     }
                 }
@@ -433,25 +466,7 @@ impl Recent {
         {
             h.windows.entry(slot).or_default().openings(&q.opened);
         }
-        // Holds a heartbeat resolved in time: a brief gap each.
-        if !frame.dedup.resolved.is_empty() {
-            let window = h.windows.entry(slot).or_default();
-            window.brief_gaps(&frame.dedup.resolved);
-            // Flag holds an update resolved: each flag they held counts
-            // beside that update, as one in the update's own post would. So
-            // does a SQL Server stop once the service runs again.
-            for r in &frame.dedup.resolved {
-                if let Some(n) = h.held.remove(key_bytes(&r.key)) {
-                    let kind = if r.key.what().is_sql_stop() {
-                        Kind::SqlServerRestarted
-                    } else {
-                        Kind::DefenderUpdateFlag
-                    };
-                    let count = window.counts.entry(kind.code()).or_default();
-                    *count = count.saturating_add(n);
-                }
-            }
-        }
+        h.settled(&frame.dedup, slot);
         match &**detail {
             Detail::Heartbeat { fresh, drained, .. } => {
                 if *fresh {

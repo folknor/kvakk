@@ -346,7 +346,9 @@ fn sql_page_text(p: &Page, arrival: Ticks) -> String {
             duration_text(p.deadline.abs_diff(p.start))
         )
     } else {
-        "and what followed does not show that it came back with the host".to_owned()
+        // Whatever ended it: a post that rules its recovery out, more such
+        // stops than a host may have held, or a clock set back.
+        "and nothing shows that it came back with the host".to_owned()
     };
     format!(
         "SQL Server stopped, {name}, by a shutdown of the host at {}, {why}",

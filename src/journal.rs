@@ -57,9 +57,13 @@ pub(crate) const MAX_PAYLOAD: u32 = 8 << 20;
 const POST_DECISION_MULTIPLIER: usize = 5;
 const POST_FRAME_OVERHEAD: usize = 64 * 1024;
 
+// The holds a post ends are of earlier posts, so its body bounds nothing of
+// them; how many a host may have does.
 const _: () = assert!(
     MAX_PAYLOAD as usize
-        >= crate::contract::BODY_MAX * POST_DECISION_MULTIPLIER + POST_FRAME_OVERHEAD
+        >= crate::contract::BODY_MAX * POST_DECISION_MULTIPLIER
+            + POST_FRAME_OVERHEAD
+            + crate::dedup::ENDED_MAX_BYTES
 );
 
 #[derive(Debug)]

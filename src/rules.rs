@@ -519,7 +519,7 @@ pub(crate) fn after_boot(
     kind
 }
 
-const THREAT_MAX_BYTES: usize = 1024;
+pub(crate) const THREAT_MAX_BYTES: usize = 1024;
 const THREAT_HASH_PREFIX: &str = "sha256:";
 
 pub(crate) fn bounded_threat(threat: String) -> String {
@@ -1192,7 +1192,7 @@ pub(crate) enum Fact<'a> {
     Enrolled(&'a Enrollment),
     /// A class observation that alerts: a drop, or a pin disagreement.
     Observed(&'a Observation),
-    /// A collection-gap hold whose grace ended.
+    /// A hold that ended unresolved.
     GapPage(&'a Page),
     /// An R5 window's summary of repeats up to its deadline.
     Window(&'a Window),
@@ -1257,9 +1257,31 @@ pub(crate) fn shown(frame: &Frame) -> Vec<Occurrence<'_>> {
 
 /// Every alert a committed frame's record raises, before dedup, each with
 /// its R5 key where dedup counts it. Ingest's own alerts (refusals, reused
-/// ids, content that breaks the contract) are critical. The commit path
-/// takes the keys from here, so nothing here renders.
+/// ids, content that breaks the contract) are critical. The holds a post
+/// ended page first, so one it brings under the same key repeats the page.
+/// The order is [`Frame::mark_keys`]'s, so nothing here renders.
 pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
+    let ended = frame.dedup.ended.iter().map(page_occurrence);
+    ended.chain(record_occurrences(frame)).collect()
+}
+
+/// A page alerts under the held key itself, at that key's severity
+/// (critical for a channel, warning for a network sensor flag or a SQL
+/// Server stop), so it opens the window and episode an unheld alert would
+/// have.
+fn page_occurrence(p: &Page) -> Occurrence<'_> {
+    Occurrence {
+        severity: key_severity(p.key.what()),
+        subject: p.key.subject().clone(),
+        event: None,
+        key: Some(p.key.clone()),
+        alone: false,
+        fact: Fact::GapPage(p),
+    }
+}
+
+/// [`occurrences`] of the frame's record alone.
+fn record_occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
     let critical = |subject: Principal, fact, key| Occurrence {
         severity: Severity::Critical,
         subject,
@@ -1341,20 +1363,7 @@ pub(crate) fn occurrences(frame: &Frame) -> Vec<Occurrence<'_>> {
             },
             ..critical(Principal::Host(s.host.clone()), Fact::Silence(s), None)
         }],
-        // A page alerts under the held key itself, at that key's severity
-        // (critical for a channel, warning for a network sensor flag), so
-        // it opens the window and episode an unheld alert would have.
-        Record::GapPages(pages) => pages
-            .iter()
-            .map(|p| Occurrence {
-                severity: key_severity(p.key.what()),
-                ..critical(
-                    p.key.subject().clone(),
-                    Fact::GapPage(p),
-                    Some(p.key.clone()),
-                )
-            })
-            .collect(),
+        Record::GapPages(pages) => pages.iter().map(page_occurrence).collect(),
     }
 }
 

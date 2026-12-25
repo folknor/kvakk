@@ -6,7 +6,11 @@
 //! instance logs as Windows shuts it down; the stop; and the sender's report
 //! that the service runs ([`Kind::SqlServerRunning`]), in a post that states
 //! a boot between the two. Until the last of them a stop is held
-//! ([`crate::dedup`]).
+//! ([`crate::dedup`]), and that hold is all that waits: which service, and
+//! the boot first stated since, are kept with it ([`Wait`]), so nothing waits
+//! once it is gone, however it went, and nothing that was never held does.
+//! What is kept here is only when each service last changed and which 17147s
+//! are unspent.
 //!
 //! Every doubt leaves a stop its warning: a stop explained by nothing, by a
 //! 17147 another transition came after, or whose service another open stop's
@@ -56,16 +60,64 @@ pub(crate) fn is_service(name: &str) -> bool {
             .is_some_and(|i| !i.is_empty() && !i.contains('/'))
 }
 
+/// What a held stop's hold knows beyond any other's. Derived from stored
+/// posts, live and on replay alike, and never stored itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Wait {
+    /// The service, ASCII lowercased. None if its event names no one SQL
+    /// Server service, which no other event is then of.
+    service: Option<String>,
+    /// The boot first stated after the stop.
+    boot: Option<Ticks>,
+}
+
+impl Wait {
+    /// The wait of the stop `event`, as posted.
+    pub(crate) fn of(event: Option<&serde_json::Value>) -> Self {
+        let pairs: Vec<_> = event
+            .into_iter()
+            .flat_map(crate::rules::event_fields)
+            .collect();
+        Self {
+            service: service(Fields(&pairs)),
+            boot: None,
+        }
+    }
+
+    /// Takes in a boot a post states, for a stop at `stop`.
+    pub(crate) fn saw(&mut self, boot: Ticks, stop: Ticks) {
+        if boot > stop {
+            self.boot.get_or_insert(boot);
+        }
+    }
+}
+
+/// The SQL Server service an event names, ASCII lowercased.
+fn service(fields: Fields<'_>) -> Option<String> {
+    let service = fields.one("service").ok().filter(|s| is_service(s))?;
+    Some(service.to_ascii_lowercase())
+}
+
 /// A stop the host's shutdown explains, its service not yet running again.
-#[derive(Clone)]
-struct Open {
+pub(crate) struct Open {
     /// Its stored threat, the service's display name: its warning's key.
     threat: String,
     time: Ticks,
-    /// Its place in the post being judged, `None` once that is stored.
+    /// Its place in the post being judged, `None` for one held before it.
     at: Option<usize>,
-    /// The boot first stated after it.
-    boot: Option<Ticks>,
+    wait: Wait,
+}
+
+impl Open {
+    /// A stop pending in a hold, under the threat of its key.
+    pub(crate) fn held(threat: String, time: Ticks, wait: Wait) -> Self {
+        Self {
+            threat,
+            time,
+            at: None,
+            wait,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -74,7 +126,6 @@ struct Service {
     time: Option<Ticks>,
     /// The times of its 17147s since.
     shutdowns: Vec<Ticks>,
-    open: Option<Open>,
 }
 
 /// What a post tells of a host's SQL Server stops.
@@ -89,7 +140,8 @@ pub(crate) struct Judged {
     pub(crate) ended: Vec<String>,
 }
 
-/// One host's SQL Server services, rebuilt by replay from stored events.
+/// When one host's SQL Server services changed, rebuilt by replay from
+/// stored events. Which of their stops wait is not here but in their holds.
 #[derive(Clone, Default)]
 pub(crate) struct SqlServers {
     /// By service name, ASCII lowercased.
@@ -196,13 +248,12 @@ fn read(verdicts: &[Verdict], body: &[u8], arrival: Ticks) -> Read {
             Step::Stop => true,
             Step::Running => false,
         };
-        let service = fields.one("service").ok().filter(|s| is_service(s));
         let named = fields.one("param1").is_ok_and(|p| !p.is_empty());
-        match (time, service, &f.threat) {
+        match (time, service(fields), &f.threat) {
             (Some(time), Some(service), Some(threat)) if named => {
                 out.transitions.push(Transition {
                     at,
-                    service: service.to_ascii_lowercase(),
+                    service,
                     threat: threat.clone(),
                     time,
                     stop,
@@ -216,18 +267,24 @@ fn read(verdicts: &[Verdict], body: &[u8], arrival: Ticks) -> Read {
 }
 
 impl SqlServers {
-    /// Takes in an events post's new events that arrived at `arrival`. Run
-    /// on a copy to decide and on the index once committed, it moves the
-    /// same.
-    pub(crate) fn take(&mut self, verdicts: &[Verdict], body: &[u8], arrival: Ticks) -> Judged {
+    /// Takes in an events post's new events that arrived at `arrival`, with
+    /// the host's stops held until then. Run on a copy to decide and on the
+    /// index once committed, it moves the same: `open` bears on the answer
+    /// alone, which the index, its decision stored, has no use for.
+    pub(crate) fn take(
+        &mut self,
+        mut open: Vec<Open>,
+        verdicts: &[Verdict],
+        body: &[u8],
+        arrival: Ticks,
+    ) -> Judged {
         let relevant = |v: &Verdict| match v {
             Verdict::New(f) => matches!(f.channel.as_str(), SYSTEM | APPLICATION | SENDER),
             Verdict::Malformed => true,
             Verdict::Known => false,
         };
         // A post without any may still state a boot.
-        let waiting = self.services.values().any(|s| s.open.is_some());
-        if !waiting && !verdicts.iter().any(relevant) {
+        if open.is_empty() && !verdicts.iter().any(relevant) {
             return Judged::default();
         }
         let post = read(verdicts, body, arrival);
@@ -235,12 +292,13 @@ impl SqlServers {
         self.time = self.time.max(post.latest);
         if post.lost {
             self.floor = self.floor.max(self.time);
-            for s in std::mem::take(&mut self.services).into_values() {
-                out.ended.extend(s.open.map(|o| o.threat));
-            }
+            self.services.clear();
+            out.ended.extend(open.into_iter().map(|o| o.threat));
             return out;
         }
-        self.booted(post.boot, &mut out);
+        if let Some(boot) = post.boot {
+            booted(&mut open, boot, &mut out);
+        }
         for (service, time) in post.shutdowns {
             let s = self.services.entry(service).or_default();
             if Some(time) > self.floor && Some(time) > s.time {
@@ -248,37 +306,22 @@ impl SqlServers {
             }
         }
         for t in post.transitions {
-            self.transition(t, post.boot, &mut out);
+            self.transition(t, post.boot, &mut open, &mut out);
         }
-        for s in self.services.values_mut() {
-            if let Some(o) = &mut s.open
-                && let Some(at) = o.at.take()
-            {
-                out.kinds.push((at, Kind::SqlServerStopHeld));
-            }
-        }
+        let waits = open.iter().filter_map(|o| o.at);
+        out.kinds
+            .extend(waits.map(|at| (at, Kind::SqlServerStopHeld)));
         out.kinds.sort_unstable_by_key(|&(at, _)| at);
         out
     }
 
-    /// Notes the first boot after each open stop, and ends one that saw
-    /// another without its service running in between.
-    fn booted(&mut self, boot: Option<Ticks>, out: &mut Judged) {
-        for s in self.services.values_mut() {
-            let (Some(o), Some(boot)) = (&mut s.open, boot) else {
-                continue;
-            };
-            if boot <= o.time {
-                continue;
-            }
-            let first = *o.boot.get_or_insert(boot);
-            if first.abs_diff(boot) > SAME_BOOT.unsigned_abs() {
-                out.ended.extend(s.open.take().map(|o| o.threat));
-            }
-        }
-    }
-
-    fn transition(&mut self, t: Transition, boot: Option<Ticks>, out: &mut Judged) {
+    fn transition(
+        &mut self,
+        t: Transition,
+        boot: Option<Ticks>,
+        open: &mut Vec<Open>,
+        out: &mut Judged,
+    ) {
         let floor = self.floor;
         let s = self.services.entry(t.service.clone()).or_default();
         let ordered = Some(t.time) > floor && Some(t.time) >= s.time;
@@ -290,41 +333,54 @@ impl SqlServers {
         s.time = s.time.max(Some(t.time));
         let last = s.time;
         s.shutdowns.retain(|&d| Some(d) > last);
-        let open = s.open.take();
+        let same = |o: &Open| o.wait.service.as_ref() == Some(&t.service);
         if !t.stop {
-            let Some(o) = open else { return };
-            // Under the name it stopped under, which is its hold's key.
-            let again = ordered
-                && o.threat == t.threat
-                && t.time - o.time <= RECOVERS
-                && boot.is_some_and(|b| o.time < b && b <= t.time);
-            match (o.at, again) {
-                (Some(at), true) => out.kinds.push((at, Kind::SqlServerRestarted)),
-                (None, true) => out.recovered.push((o.threat, t.time)),
-                // The stop warns: as it was judged, or by its page.
-                (Some(_), false) => {}
-                (None, false) => out.ended.push(o.threat),
+            for o in open.extract_if(.., |o| same(o)) {
+                // Under the name it stopped under, which is its hold's key.
+                let again = ordered
+                    && o.threat == t.threat
+                    && t.time - o.time <= RECOVERS
+                    && boot.is_some_and(|b| o.time < b && b <= t.time);
+                match (o.at, again) {
+                    (Some(at), true) => out.kinds.push((at, Kind::SqlServerRestarted)),
+                    (None, true) => out.recovered.push((o.threat, t.time)),
+                    // The stop warns: as it was judged, or by its page.
+                    (Some(_), false) => {}
+                    (None, false) => out.ended.push(o.threat),
+                }
             }
             return;
         }
         // A stop with one still open is not that one's recovery, and one
         // under the name of another service's open stop shares its warning.
-        let mut before = Vec::from_iter(open);
-        for other in self.services.values_mut() {
-            before.extend(other.open.take_if(|o| o.threat == t.threat));
-        }
+        let before: Vec<Open> = open
+            .extract_if(.., |o| same(o) || o.threat == t.threat)
+            .collect();
         if explained && before.is_empty() {
-            let open = Open {
+            open.push(Open {
                 threat: t.threat,
                 time: t.time,
                 at: Some(t.at),
-                boot: boot.filter(|&b| b > t.time),
-            };
-            self.services.entry(t.service).or_default().open = Some(open);
+                wait: Wait {
+                    service: Some(t.service),
+                    boot: None,
+                },
+            });
         }
         let stored = before.into_iter().filter(|o| o.at.is_none());
         out.ended.extend(stored.map(|o| o.threat));
     }
+}
+
+/// Ends each open stop that saw another boot without its service running in
+/// between.
+fn booted(open: &mut Vec<Open>, boot: Ticks, out: &mut Judged) {
+    let ended = open.extract_if(.., |o| {
+        o.wait
+            .boot
+            .is_some_and(|first| boot > o.time && first.abs_diff(boot) > SAME_BOOT.unsigned_abs())
+    });
+    out.ended.extend(ended.map(|o| o.threat));
 }
 
 #[cfg(test)]
@@ -376,38 +432,65 @@ mod tests {
         (SENDER, SENDER.to_owned(), id, STOP + 5 * S, fields)
     }
 
+    /// A post of `events`: its verdicts and its body.
+    fn post(boot: Option<Ticks>, events: Vec<Event>) -> (Vec<Verdict>, serde_json::Value) {
+        let mut verdicts = Vec::new();
+        let mut list = Vec::new();
+        for (channel, provider, id, time, fields) in events {
+            let name = fields.iter().find(|f| f.0 == "param1");
+            verdicts.push(Verdict::New(EventFacts {
+                identity: [0; 32],
+                kind: Kind::SqlServerStopped,
+                threat: name.map(|f| f.1.clone()),
+                channel: channel.to_owned(),
+                provider,
+                id,
+            }));
+            list.push(serde_json::json!({
+                "time": crate::time::rfc3339(time), "fields": fields,
+            }));
+        }
+        let mut body = serde_json::json!({ "events": list });
+        if let Some(b) = boot {
+            body["boot"] = crate::time::rfc3339(b).into();
+        }
+        (verdicts, body)
+    }
+
     /// Judges posts in order, each with the boot it states: every stop's
     /// kind as (post, place), and what was recovered and ended, by post.
     fn judge(posts: Vec<(Option<Ticks>, Vec<Event>)>) -> Vec<Judged> {
         let mut sql = SqlServers::default();
+        // The holds, as the store keeps them.
+        let mut holds: Vec<(String, Ticks, Wait)> = Vec::new();
         posts
             .into_iter()
             .map(|(boot, events)| {
-                let mut verdicts = Vec::new();
-                let mut list = Vec::new();
-                for (channel, provider, id, time, fields) in events {
-                    let name = fields.iter().find(|f| f.0 == "param1");
-                    verdicts.push(Verdict::New(EventFacts {
-                        identity: [0; 32],
-                        kind: Kind::SqlServerStopped,
-                        threat: name.map(|f| f.1.clone()),
-                        channel: channel.to_owned(),
-                        provider,
-                        id,
-                    }));
-                    list.push(serde_json::json!({
-                        "time": crate::time::rfc3339(time), "fields": fields,
-                    }));
+                let (verdicts, body) = post(boot, events);
+                let open = holds
+                    .iter()
+                    .map(|(n, t, w)| Open::held(n.clone(), *t, w.clone()))
+                    .collect();
+                let text = body.to_string();
+                let judged = sql.take(open, &verdicts, text.as_bytes(), STOP + TICKS_PER_HOUR);
+                holds.retain(|(n, ..)| {
+                    !judged.ended.contains(n) && judged.recovered.iter().all(|r| r.0 != *n)
+                });
+                for &(at, kind) in &judged.kinds {
+                    if kind == Kind::SqlServerStopHeld {
+                        let event = &body["events"][at];
+                        let name = crate::rules::field(event, "param1").expect("a name");
+                        let time = event["time"].as_str().and_then(crate::time::parse);
+                        let time = time.expect("a time");
+                        holds.push((name.to_owned(), time, Wait::of(Some(event))));
+                    }
                 }
-                let mut body = serde_json::json!({ "events": list });
                 if let Some(b) = boot {
-                    body["boot"] = crate::time::rfc3339(b).into();
+                    for (_, stop, wait) in &mut holds {
+                        wait.saw(b, *stop);
+                    }
                 }
-                sql.take(
-                    &verdicts,
-                    body.to_string().as_bytes(),
-                    STOP + TICKS_PER_HOUR,
-                )
+                judged
             })
             .collect()
     }
@@ -538,6 +621,62 @@ mod tests {
             judge(vec![down(), (Some(BOOT), vec![other])]),
             vec![held(1), Judged::default()]
         );
+    }
+
+    #[test]
+    fn a_stop_ends_every_wait_of_its_service_and_of_its_name() {
+        let named = |names: &[&str]| Judged {
+            ended: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..Judged::default()
+        };
+        let down = |service: &'static str, name: &str| {
+            let events = vec![
+                shutdown(service, STOP - S),
+                change(true, service, name, STOP),
+            ];
+            (None, events)
+        };
+        // One's stop under the name another waits under.
+        let clash = (None, vec![change(true, "MSSQLSERVER", "B", RUN)]);
+        assert_eq!(
+            judge(vec![down("MSSQLSERVER", "A"), down(EXPRESS, "B"), clash])[2],
+            named(&["A", "B"])
+        );
+        // Its start under that name ends only its own.
+        let start = (Some(BOOT), vec![change(false, "MSSQLSERVER", "B", RUN)]);
+        assert_eq!(
+            judge(vec![down("MSSQLSERVER", "A"), down(EXPRESS, "B"), start])[2],
+            named(&["A"])
+        );
+        // Explained twice, then back, in one post: a start went unseen, so
+        // neither stop is held or counted.
+        let events = vec![
+            shutdown(EXPRESS, STOP - 9 * S),
+            stop(STOP - 8 * S),
+            shutdown(EXPRESS, STOP - S),
+            stop(STOP),
+            runs(RUN),
+        ];
+        assert_eq!(judge(vec![(Some(BOOT), events)]), vec![Judged::default()]);
+    }
+
+    #[test]
+    fn a_wait_of_no_known_service_ends_by_name_loss_or_boot_alone() {
+        let wait = Wait::of(None);
+        let take = |boot: Option<Ticks>, event: Option<Event>| {
+            let mut wait = wait.clone();
+            wait.saw(BOOT, STOP);
+            wait.saw(STOP - S, STOP);
+            assert_eq!(wait.boot, Some(BOOT));
+            let open = vec![Open::held(NAME.to_owned(), STOP, wait)];
+            let (verdicts, body) = post(boot, event.into_iter().collect());
+            let body = body.to_string();
+            SqlServers::default().take(open, &verdicts, body.as_bytes(), STOP + TICKS_PER_HOUR)
+        };
+        assert_eq!(take(Some(BOOT), Some(runs(RUN))), Judged::default());
+        assert_eq!(take(Some(BOOT), Some(stop(RUN))), ended());
+        assert_eq!(take(None, Some(lost(1, SYSTEM))), ended());
+        assert_eq!(take(Some(BOOT + 31 * S), None), ended());
     }
 
     #[test]

@@ -61,8 +61,7 @@ A server events post can run SqlServers::take three times, twice on
 clones and once in the committed fold. Each relevant pass parses the
 body again. The two speculative judgments split responsibility for
 kinds and endings. Produce one proposed transition, reconcile it with
-R5, then fold the committed result. This would also give one place to
-enforce the SQL hold invariant above.
+R5, then fold the committed result.
 
 The settings report's account of the same:
 
@@ -72,9 +71,8 @@ unrelated events post, computes SQL decisions twice on copies for a
 server, then parses and folds again after commit. A per-post set of
 changes to the touched rules and services could supply both the proposed
 verdicts and the state installed after sync. Rebuild that state from the
-stored decisions and evidence on replay. In particular, keep one owner
-for pending waits and make the firewall classification explicitly say
-whether a later history rule may change the verdict. These changes can
+stored decisions and evidence on replay. In particular, make the
+firewall classification explicitly say whether a later history rule may change the verdict. These changes can
 stay internal to the receiver.
 
 ## HYGIENE-292 - Every frame and settlement scans all windows and hosts

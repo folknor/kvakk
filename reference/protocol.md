@@ -26,6 +26,10 @@ Points cited as R1 and so on are the numbered receiver requirements in
   Server 2019's own has nothing newer, which the PowerShell sender uses;
   the compiled one brings TLS 1.3). The certificate is the proxy's, from a
   public CA; clients verify it against the system store and pin nothing.
+  A reporter refuses any other URL for its token, with one exception: plain
+  HTTP to its own machine, by the number `127.0.0.1` or `[::1]` and never by
+  a name (the Windows senders so since kvakk-sender 3.20.0, PowerShell, and
+  4.16.0, compiled, which then also use no proxy).
 - Requests are `POST` with `Content-Type: application/json` and a UTF-8
   JSON body of at most 1 MiB. Clients keep their posts to 512 KiB, so a
   proxy limit tightened somewhat does not strand them.
@@ -81,8 +85,11 @@ pinned machine posts no token: it is a tailnet node with paths of its own
 
 A host name is a configured kvakk identifier, a DNS label: 1 to 63 ASCII
 letters, digits and hyphens, not starting or ending with a hyphen. The
-receiver and the watcher refuse a config naming anything else. The sender
-takes it from its own config. kvakk compares the envelope's `host` with the token's
+receiver and the watcher refuse a config naming anything else, and so do the
+Windows senders before they capture anything (kvakk-sender 3.20.0, PowerShell,
+and 4.16.0, compiled). The sender takes it from its own config, or on the
+tailnet, where the config leaves `host` out, as under "A sender on the
+tailnet". kvakk compares the envelope's `host` with the token's
 configured name, case-insensitively for ASCII letters (`SERVER-01` and
 `server-01` are the same host). Windows computer names and event metadata
 such as `System/Computer` play no part in that comparison. kvakk reports
@@ -262,6 +269,10 @@ path says so: a retried heartbeat carries kvakk's health as it is now.
 ## `POST events`
 
 One or more Windows events, in the order the sender read them, at most 500.
+The 512 KiB limit for senders includes the envelope and commas between
+events. If an event alone would exceed it, the sender drops its optional
+`message`. If the post is still too large it goes directly to `rejected`
+and counts in heartbeats.
 
 ```json
 {
@@ -305,7 +316,8 @@ the sender works it out from its clock and the uptime as it builds the post
 split post keep their parent's. "Attack surface reduction blocks" and
 "Sysmon and services" say what kvakk reads in it. One missing or malformed is
 no breach: kvakk then does not know the boot. As the clock is part of it,
-setting the clock between a boot and the post moves it.
+setting the clock between a boot and the post moves it. Both senders use
+Win32 `GetTickCount64` so time asleep counts towards uptime.
 
 Windows writes characters into an event that XML 1.0 does not allow, as they
 were in a command line or a file name. The senders replace each before they
@@ -768,7 +780,7 @@ kvakk sorts each such event, once, when it is stored:
   row's account in the digest, are written as Windows writes them: no
   quotes, backslashes single, deceptive characters escaped (`delivery.md`,
   "Messages"), each cut to its first 80 characters and `...`.
-- **A program's logon** (a type 2 a program asked for, "Program logons"
+- **A program's logon** (a type 2 or 11 a program asked for, "Program logons"
   below) notifies as a logon does, but R5 folds its repeats.
 - **An excluded logon** is stored and neither alerts nor counts in the
   digest. Either of these conditions is sufficient:
@@ -836,16 +848,20 @@ unmatched record keeps its own decision.
 interactive logon itself, as a service does to check a password it holds.
 Windows writes a 4624 of type 2 for it, as for a sign-in at the console,
 but with `LogonProcessName` `Advapi`, where its own sign-in writes
-`User32`. An alert for a 4624 with exactly one `LogonType`, `2`, and
+`User32`. Where it accepts cached credentials for the logon, as when the
+server cannot reach a domain controller, it writes type 11 instead
+(kvakk#66). An alert for a 4624 with exactly one `LogonType`, `2` or `11`, and
 exactly one `LogonProcessName` that is `Advapi` (surrounding spaces
 ignored, ASCII case-insensitively) says "requested by a program", never
-"console", and also shows `ProcessName` (its last 80 characters),
+"console", with "cached" for type 11, and also shows `ProcessName` (its last 80 characters),
 `SubjectDomainName` and `SubjectUserName`: the program, and the account it
 ran as. It does not say that nobody was at the screen: a person may have
 started the program or typed the password into it. Any other type 2 says
-"console", one by `runas` (logon process `seclogo`) included.
+"console" and any other type 11 only "cached", one by `runas` (logon
+process `seclogo`) included.
 
-Such a logon is a kind of its own (kind 50) when its `IpAddress` is
+A type 2 or 11 logon with that `LogonProcessName` is a kind of its own
+(kind 50) when its `IpAddress` is
 exactly one `-`, and each of `TargetUserSid`, `TargetDomainName`,
 `TargetUserName`, `ProcessName`, `SubjectDomainName` and
 `SubjectUserName` is there once, is not blank or `-`, holds no control or
@@ -856,6 +872,8 @@ threat is `DOMAIN\account|program|DOMAIN\caller`, compared as written, so
 the first notifies, and the same program, run as the same account, logging
 the same account on again within the window is counted in the window's
 summary. Another program, account or caller has a window of its own. The
+logon type is not in the key: a cached logon counts as a repeat of one of
+type 2, and the summary does not say which were cached. The
 key is the names reported: a replaced executable at the same path, or a
 use of the same password by an intruder inside that program, counts as a
 repeat while windows with repeats follow one another, as for any alert. On
@@ -863,7 +881,8 @@ a server it is not merely counted in the digest, since a program that
 suddenly holds an administrator's password matters; on a client it is, as
 any logon there. Where a field is in doubt, or the threat would be stored
 as a hash (above, the storage bound), the logon is an ordinary one and
-each notifies. One stored before this rule stays so.
+each notifies. One stored before this rule, or of type 11 before it covered
+that type, stays so.
 
 **Known program logons (kvakk#55).** A service that checks its password
 for as long as it runs would send a summary every window. Once such a
@@ -875,7 +894,7 @@ is a known logon instead (kind 47): stored, never notifying, and counted in
 the digest under `DOMAIN\account by "program" as DOMAIN\caller`, as the
 entry spells them. Any other logon keeps the decision it has without the
 entry: one that differs in one of the three, is on another host, is of
-another type or logon process, or has a field in doubt.
+a type or logon process kind 50 does not cover, or has a field in doubt.
 
 - `account` is `TargetDomainName\TargetUserName` and `caller` is
   `SubjectDomainName\SubjectUserName`, both spelled and compared as the
@@ -901,7 +920,10 @@ kvakk knows such a logon by the names Windows reports, so adding an entry
 accepts every logon under those names, whatever it is for: one by a
 replaced executable at the same path, one by anybody who can make that
 program log the account on, and one to another account later created under
-the same name (its SID is not compared). Therefore never list a program
+the same name (its SID is not compared). It also accepts a cached logon
+(type 11): while the server cannot reach a domain controller, Windows may
+accept a password since changed in the domain, or an account since disabled
+there, and the digest does not tell those logons apart. Therefore never list a program
 that runs what others give it, such as `powershell.exe`, `svchost.exe` or
 `w3wp.exe`, nor one in a folder ordinary users can write to. Only the count
 in the digest still shows a change, and the digest is never pushed to the
@@ -1139,8 +1161,9 @@ The sender sends:
   for it alone, and just before `System`, so that a 17147 is as a rule sent
   ahead of the stop that follows it. It is not when both are written between
   the two reads, when `Application` could not be read or is more than one
-  slice behind, or when a run is cut between the two ("Turns" under "What the
-  sender owes") and the next one sends its own posts first.
+  slice behind, when a run is cut between the two ("Turns" under "What the
+  sender owes") and an older sender's next run sends its own posts first, or when
+  the 17147's first try fails or is still under way in one run as the stop is sent.
 - **A 7036 the sender cannot read.** One whose `Binary` is missing or
   cannot be decoded is not sent as a 7036: the sender cannot tell whether
   it was a SQL Server stop, so it reports that about itself, so a changed
@@ -1424,9 +1447,15 @@ an RFC 3339 time (its `UtcTime`, else its record time), and these
 | `minutes` | the `minutes` setting in force, a plain decimal |
 
 The detector is state the sender keeps (`activity` in `state.json`, in
-one shape both senders read and write). The anchor, the activity and the
-reports a read queues are written together, under the capture lock, once
-the read's checks hold; a read whose checks fail contributes nothing to
+one shape both senders read and write). Each process's `files` holds
+`[effective, real]` pairs and `notes` holds `[folder, effective, real]`
+triples, times in milliseconds since 1970 UTC. Both are oldest first by
+record order, each folder at its latest write, even where effective
+times tie. The folder index stays in memory. Each turn saves the whole
+state and can reuse the encoded activity until it changes.
+
+The anchor, the activity and the reports a read queues are written
+together, under the capture lock, once the read's checks hold; a read whose checks fail contributes nothing to
 it. A gap (see "Collection gaps"), or a channel read that fails, starts
 the detector afresh, as does a change of its settings. That is saved at once,
 for a failed read before it is reported, where it can be saved. A read that was only
@@ -1492,13 +1521,17 @@ runs alike, with its fields as for any event:
   whatever the "Audit Audit Policy Change" setting says.
 - From `Microsoft-Windows-Windows Firewall With Advanced Security/Firewall`,
   provider `Microsoft-Windows-Windows Firewall With Advanced Security`:
-  2003 (a profile setting changed), 2004, 2071 and 2097 (a rule added),
-  2005, 2073 and 2099 (a rule changed), 2006 and 2052 (a rule deleted).
-  Windows builds differ in which of these numbers they write for one
-  operation, so the sender selects all of them. Server 2022 has
+  2003 and 2082 (a profile setting changed), 2004, 2071 and 2097 (a rule
+  added), 2005, 2073 and 2099 (a rule changed), 2006 and 2052 (a rule
+  deleted). Windows builds differ in which of these numbers they write for
+  one operation, and a sender sends only those the `channels` of its host's
+  config list, so the config must list all of them. A number it leaves out
+  is passed over without a word. Server 2022 has
   been seen writing 2097, 2099 and 2006 for an add, a change and a delete,
   and Server 2019 2004, 2005 and 2006, one number per operation; other
-  builds can write the others. This channel is new to the
+  builds can write the others. Windows 11 defines 2082 from 22H2 on, with
+  the fields of 2003 and an `ErrorCode`, which kvakk stores but neither
+  judges nor shows. This channel is new to the
   sender: it starts with no anchor (see "What the sender owes", under **No
   anchor**) and is then read like any other.
 
@@ -1557,7 +1590,7 @@ kvakk decides:
 | 5013 | critical | `value ` and the compact JSON array of `Value` and `Changed Type`, `null` for a missing `Changed Type` (`value ["x = 1",null]`), so no `Value` can impersonate another pair; `defect: Changed Type repeated` for a repeated one | `Value`, `Changed Type` |
 | 4719, only adding auditing (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing; the digest lists it (below) |
 | 4719, other | critical | `SubcategoryGuid` lowercased without braces, a space, then the `AuditPolicyChanges` tokens trimmed, sorted, deduplicated and joined by `,`; `defect: SubcategoryGuid invalid` if it is not one GUID, with or without braces, or is all zeros | `SubjectUserName`, `SubjectDomainName`, `SubcategoryGuid`, `AuditPolicyChanges` (its `%%8448` to `%%8451` also in words) |
-| Firewall 2003 | warning | `profile ` and the JSON array of the value lists of `Profiles`, `SettingType`, `SettingValue`, `SettingValueString` | the setting's fields, `ModifyingUser`, `ModifyingApplication` |
+| Firewall 2003, 2082 | warning | `profile ` and the JSON array of the value lists of `Profiles`, `SettingType`, `SettingValue`, `SettingValueString` | the setting's fields, `ModifyingUser`, `ModifyingApplication` |
 | Firewall rule events, Defender's engine rewriting its rules (below) | counted, not alerted | none (no R5 key) | nothing; the digest puts the count with the platform update |
 | Firewall rule events, an IPBan block rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a Windows Firewall service rule (below) | counted, not alerted | none (no R5 key) | nothing |
@@ -1601,8 +1634,8 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
 
 - **Defender's engine rewriting its rules**: on a platform update
   Defender deletes its WinDefend rules and adds them again with the new
-  platform path, under rule names Windows localizes. A rule event (not
-  2003) whose `ModifyingUser`, present once, is exactly `S-1-5-18` and
+  platform path, under rule names Windows localizes. A rule event (never a
+  profile setting change) whose `ModifyingUser`, present once, is exactly `S-1-5-18` and
   whose `ModifyingApplication`, present once, is
   `<drive>:\ProgramData\Microsoft\Windows Defender\Platform\<version>\MsMpEng.exe`
   (each component compared ASCII case-insensitively, the version at
@@ -1622,7 +1655,7 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   (`ipban` under its `[[host]]`, the executable's path as the firewall
   logs it, for example `C:\Program Files\IPBan\DigitalRuby.IPBan.exe`;
   absent by default, and refused if it names the svchost path below): a
-  rule event (any add, change or delete number above, not 2003) whose
+  rule event (any add, change or delete number above) whose
   `RuleName`, present once, starts with `IPBan_Block_` (case-sensitive)
   and whose `ModifyingApplication`, present once, is exactly the
   configured path, byte for byte. IPBan rewrites these on every ban. Its
@@ -1636,7 +1669,7 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   IPBan's Emerging Threats blocklist, loaded into rules named
   `IPBan_EmergingThreats_*` on every refresh of the downloaded list, is
   counted the same way when IPBan itself writes it as SYSTEM: a rule event
-  (not 2003) whose `RuleName`, present once, starts with
+  (as above) whose `RuleName`, present once, starts with
   `IPBan_EmergingThreats_` (case-sensitive), whose `ModifyingApplication`,
   present once, is exactly the configured path, whose `ModifyingUser`,
   present once, is exactly `S-1-5-18`, and, for an add or a change, whose
@@ -1685,7 +1718,7 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   new version, a browser's updater changes, deletes and adds the
   browser's own rules (Brave's mDNS rule, in one update). Judged after
   the rules above, so Edge's mDNS add stays that rule's: a rule event
-  (not 2003) whose `ModifyingUser`, present once, is exactly `S-1-5-18`;
+  (as above) whose `ModifyingUser`, present once, is exactly `S-1-5-18`;
   whose `RuleId` is present once and non-empty; whose
   `ModifyingApplication`, present once, is any file at least one folder
   below one of these updaters' folders; and, for an add or a change,
@@ -1939,23 +1972,37 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   5007. kvakk counts it, in its own kind, beside the platform update line
   when the same post carries a platform update (above) on that host, or
   the store took one in from that host no more than 10 minutes before
-  the post arrived, whose event `time` is within 2 minutes of the
-  flag's. On a server, a set with no such update yet, a readable `time`
-  and no R5 window open for its warning's key is held, in a kind of its
-  own, under that key for 7 minutes from its arrival (2 minutes for the
-  update's event plus one periodic sender run), the deadline stored with
-  the hold; later sets of the same key join it without moving the
-  deadline, and so does any other change setting the same value, since
-  it shares the warning's key. A later post from that host carrying a
+  the post arrived (or after, where kvakk's clock was since set back by
+  no more than that), whose event `time` is within 2 minutes of the
+  flag's. There is no limit on how many updates are kept for this, but
+  whatever kvakk stores, a post of any host or a record of its own,
+  retires for good every earlier update that arrived more than 10
+  minutes from it by kvakk's clock, either way: one received before the
+  clock was set back further explains nothing later, also once the clock
+  comes back to it. One record stored under a clock briefly wrong by
+  more than that is enough to retire it, and a flag it would have
+  explained is then judged as one with no update. An update sent again
+  explains the flags in the post that carries it, but counts from its
+  first arrival for later posts. On a server, a set with no such update
+  yet, a readable `time` and no R5 window open for its warning's key is
+  held, in a kind of its own, under that key for 7 minutes from its
+  arrival (2 minutes for the update's event plus one periodic sender
+  run), the deadline stored with the hold. Later sets of the same key
+  with no such update join it without moving the deadline, and so does
+  any other change setting the same value, since it shares the warning's
+  key, in a later post or, in either order, in the post of the set that
+  opened it. Such a change opens no hold: with none pending, or with the
+  pending one resolved by its own post, and no set held beside it there,
+  it is judged as below. A later post from that host carrying a
   platform update not stored before whose `time` is within 2 minutes of
   every change the hold took in, arriving by the deadline set when the
   hold opened, resolves it: the digest counts the changes beside that
   update, and nothing is pushed. One update must explain them all; a
-  hold some update explains only in part pages whole. Otherwise, at the
-  deadline, the hold pages once as the warning those sets would have
-  raised ("Defender
-  setting changed", naming how many it held), opening that key's R5
-  window. Every other such set is judged as below, a warning: one under
+  hold some update explains only in part pages whole. Otherwise, once the
+  deadline has passed or kvakk's clock was set back to more than 7
+  minutes before the hold opened, the hold pages once as the warning
+  those sets would have raised ("Defender setting changed", naming how
+  many it held), opening that key's R5 window. Every other such set is judged as below, a warning: one under
   an open window counts in it, and on a client it is counted like any
   warning. One with an update counts even if the value stays set, which
   no event or heartbeat shows. Its threat is that of any 5007. Every
@@ -2204,10 +2251,18 @@ rightly: it was built by a running sender within those two minutes.
   events and state alike, are counted rather than alerted
   (`requirements.md` point 17).
 - **Current state** is the fresh heartbeat with the latest `sent`, the
-  later in the store among equals. A current heartbeat whose `sent` lies
-  more than two minutes ahead of kvakk's clock at a later arrival (both
-  clocks were ahead and have been set back) is retired: the next fresh
-  heartbeat becomes current whatever its `sent`. Ordering by `sent` is a
+  later in the store among equals. When kvakk stores anything, a post of
+  any host or a record of its own, every current heartbeat whose `sent` is
+  more than two minutes ahead of that arrival is retired for good: kvakk's
+  clock has been set back. The next fresh heartbeat of its host becomes
+  current whatever its `sent`, also once the clock has come back to within
+  two minutes of the retired one, and until then the host has no current
+  state. A retired heartbeat is no baseline for the queue (below) either;
+  the state rules' episodes stay open. A step back during which nothing is
+  stored retires nothing, so a later replay decides alike. The store
+  cannot tell a clock set right from one briefly wrong, so one stored
+  record of any host under a wrong clock is enough for the tradeoff that
+  follows, for every host whose current heartbeat it retires. Ordering by `sent` is a
   tradeoff: a sender clock stepped back while an earlier heartbeat reaches
   kvakk after a later one can make the older observation current, ending a
   live alert (a mail one included) while the sender still reports the
@@ -2215,7 +2270,7 @@ rightly: it was built by a running sender within those two minutes.
   is stored and alerted (see "The answers") but never fresh, so it never
   becomes current state nor the baseline for the queue (below). It is
   what the digest shows, and the queue rule compares the `queue` of
-  successive current heartbeats. A host removed from the config loses its
+  successive current heartbeats, the earlier not retired. A host removed from the config loses its
   current state at the next start, so if it is enrolled again it has none,
   and no baseline for the queue, until its first fresh heartbeat.
 - **The queue** (kvakk#25). The sender sends its heartbeat before it
@@ -2285,8 +2340,11 @@ rightly: it was built by a running sender within those two minutes.
   keeps what it was owed, so its first current heartbeat that shows a
   condition gone clears the old alert (a queue growth stored before
   kvakk#25 needs a baseline, so no earlier than its second current
-  heartbeat). A rule the config stops checking (Tamper
-  Protection no longer required) is never reported cleared.
+  heartbeat). Dropping the requirement for Tamper Protection leaves
+  an open episode alone, as does a further `tamper` false reading. A
+  current heartbeat reporting `tamper` true clears it even while the
+  requirement is off. With the requirement back on, a relapse alerts
+  at once.
 - **Linux storage.** Pool health and filesystem fill are state rules
   like the rest, one per resource: a pool's by its `guid`, a
   filesystem's by its `mount` (each longer than 1,024 UTF-8 bytes, or
@@ -2350,10 +2408,42 @@ what earlier runs queued goes out whatever becomes of the reading
 (kvakk-sender 3.15.0, PowerShell, and 4.11.0, compiled); a failure there does
 not stop the reading, nor does a heartbeat that can be neither sent nor queued.
 Reports of what stands in the way of the reading go out before it, ahead of the
-queue ("What the sender owes", under **Stopped reads**). On an event-triggered
-run it sends the triggering events first and builds no heartbeat. With the
-rule under "One reader", a stuck queue or an earlier run still sending
-cannot keep the heartbeat out, and a heartbeat cannot delay a detection.
+queue ("What the sender owes", under **Stopped reads**). An event-triggered
+run builds no heartbeat: it reads the channels, then drains the queue.
+
+A drain sends **new posts first**: the `events` posts no run has tried yet, in
+queue order, whichever run captured them, and then the oldest post there is
+(kvakk-sender 3.18.0, PowerShell, and 4.14.0, compiled). It looks at the queue
+again before each post, so what any run captures meanwhile goes before the
+backlog, and what a run captured before it was killed goes first in the next. A
+try kvakk does not acknowledge leaves an empty file beside the post, named as
+the post with `.tried` for `.json`, and the post then waits its turn among the
+rest. So each has one such early try, or one more where the mark could not be
+written or was lost. A new post that is not acknowledged, that another run is
+sending or that cannot be read keeps no other new one back. A queued heartbeat
+has had its try and is never new. The halves of a split post are.
+
+**A refused name holds up no other** (kvakk-sender 3.20.0, PowerShell, and
+4.16.0, compiled). Among the posts that have had their early try, a drain ends
+at the first that kvakk does not acknowledge, that another run is sending or
+that cannot be read. A 403 is the exception: the post stays queued, byte for
+byte, and for the rest of the run the drains pass over the others that carry
+the same `host` and go on to the oldest that carries another. So once a name
+is refused in a run, the fresh heartbeat's refusal included, only the early
+tries of new posts are still made under it, the posts under the names kvakk
+takes go out oldest first, and the refused ones follow by
+themselves once kvakk takes their name. Until then they count in the
+heartbeat's `queue`. The same holds for a name whose confirmation could not be
+written ("A sender on the tailnet").
+
+With the rule under "One reader", a stuck queue or an earlier run still sending
+cannot keep the heartbeat out, and a queued heartbeat or a post that has had its
+try delays a detection by no more than the one request a drain has under way. New
+posts before it take a request each, and a drain ends with the run's time ("Time
+to send"), which leaves it to the next. The sender is not told which record
+triggered a run, so the trigger goes in queue order among the new posts. An older sender
+puts only the posts a run captured itself first; it leaves the marks alone, and
+a mark whose post is gone is deleted by the next drain that finds it.
 
 ### The answer carries kvakk's health
 
@@ -2578,8 +2668,8 @@ Linux reporter owes, beyond "The answers" and "Resending":
   sending anything, so a fault outlives a receiver outage, a crash or a
   reboot. A ZED hook sends one post per event it takes, with that one
   event; it takes only the classes under "Severity" and ignores the rest.
-- **Triggering events first.** As for the Windows sender's event-triggered
-  run ("Order on the wire"), a post never yet attempted is tried before
+- **Triggering events first.** As for the Windows sender ("Order on the
+  wire"), a post never yet attempted is tried before
   older queued posts are retried oldest first; a queued post that stays
   unacknowledged ends that replay until the next run. One sender at a
   time sends queued posts, so a post is never deliberately sent twice at
@@ -2639,7 +2729,13 @@ kvakk does not try to.
 
 Every post is safe to resend, by its `id` (see "The answers"). A queued
 post is resent byte for byte as first written, never rebuilt, so its `id`
-and `sent` stay as they were. The queue is resent in order, oldest first.
+and `sent` stay as they were. Even a damaged events post is sent as is.
+Only a readable one can be split. A 200 must echo the exact id.
+The queue is resent in order, oldest first, after
+the posts not tried yet ("Order on the wire"); it stops at the first post that
+kvakk does not acknowledge or that another run is sending, until the next run,
+but for posts under a name kvakk refuses with 403, which the Windows senders
+pass over.
 
 ## Tailnet and classes
 
@@ -2756,15 +2852,48 @@ a node no `[[host]]` pins, the name it enrolls under. The reference
 Windows and Linux reporters accept an explicit `host` for a pin. With
 no explicit host, they derive the first label of their own
 `Self.DNSName` in `tailscale status --json`, ASCII-lowercased and
-checked against the host-name grammar. They retain the latest candidate
-in `tailnet-host.json` and use it when the CLI supplies no usable name.
-A stored answer confirms the name carried by that post, so a rename in
-the tailnet then changes neither side. Posts it queued under a name the
-node was renamed away from before any post was stored are refused here
-(the name was never bound) and hold up its queue; the owner pins the
-node under that name, or removes those posts from the queue, their
-events then undelivered. Before it ever learns a name it captures
-nothing.
+checked against the host-name grammar. They retain a candidate in
+`tailnet-host.json`. A stored answer confirms the name carried by that post,
+so a rename in the tailnet then changes neither side. Before it ever learns a
+name it captures nothing.
+
+The Linux reporter derives the candidate afresh until one is confirmed, and
+uses the retained one when the CLI supplies no usable name. The Windows
+senders (kvakk-sender 3.20.0, PowerShell, and 4.16.0, compiled) keep to these
+rules, so that a lost answer, a rename and overlapping runs do not part the
+sender from the name kvakk has bound:
+
+- **One name until it is refused.** The first post published under a name
+  retains it, and from then on it is used and none derived, since kvakk may
+  have stored that post though its answer was lost. Only a 403 to a post under
+  the retained, unconfirmed name makes the sender derive one again, at most
+  once a run, and retain another for what it reports from then on.
+- **Queued before it is sent.** Until a name is confirmed the fresh heartbeat
+  too is queued before it is sent, still ahead of everything else, so a run
+  killed before the answer leaves the very post kvakk may have stored. A
+  report posted without the queue ("Stopped reads") is the exception.
+- **Named as it is published.** The name is read under the lock under which a
+  post is numbered and published, and is changed only under it, so no run
+  publishes a post under a name that another has replaced. An older sender
+  running beside does not keep to this.
+- **Confirmed on disk before the post goes.** A stored post whose confirmation
+  could not be written stays queued and is sent again, a retry for kvakk, until
+  it can, or until another name is confirmed. The write is tried once a run for
+  each name, three times over, and meanwhile new events are sent once each and
+  stay too, so the heartbeat's `queue` grows.
+- **A file that cannot be used** is not taken for an absent one, since a
+  confirmed name could then be replaced: after three tries the run ends with
+  exit code 1 and captures nothing, which the owner sees as a silent host. The
+  owner repairs `tailnet-host.json`, or deletes it to have the name derived anew.
+
+What is left, accepted: posts queued under a name the node was renamed away
+from before any post was stored are refused here (the name was never bound).
+They hold up no others ("Order on the wire"), but stay until the owner pins
+the node under that name, or removes them from the queue, their events then
+undelivered. A 403 does not say whether the name or the node's class was
+refused, so a node renamed while it has no class can leave a name that was
+bound by a lost answer; the post that bound it is still queued, is asked about
+again in each run whose drain comes to it, and then confirms that name.
 
 **Class at each post.** The node's class is worked out from its pin,
 tags and owner on every request (`requirements.md` point 15) and stored
@@ -3354,7 +3483,11 @@ refused. A short name is completed by `open` and `claim` from all that is
 open, and by `release` and `resolve` from the names the claim was made with;
 one that fits none or several is refused, and those are listed. `claim`
 sends a whole name whether it is listed or not, and kvakk says what became
-of it.
+of it. When given only whole names, `open` and `claim` stop reading pages
+as soon as they have found them all. Even one short name needs every page
+to rule out another match. The commands keep the matching rows or titles,
+the names needed to report ambiguity and a key for each alert seen to
+detect a repeated page.
 
 **How much is resolved** is said, since it is for good: `--only`, or `--all`,
 which is all the claim was made with but what a command here has already
@@ -3485,6 +3618,11 @@ sent again or renewed can have lost some of its kvakks to others: they are
 listed, though the command exits 0 while it holds any and has time left. An alert's
 time and a claim's are in UTC, with how long ago, and times left to the
 nearest minute.
+
+The full `open` list keeps a preview or a JSON line per alert until it
+has every page, then writes one alert at a time, oldest first. It counts
+each short name once across the list and shows the whole name wherever
+two or more would look alike.
 
 After the last page, `open` checks how long each holder has left at one
 moment for the whole list. Where it cannot tell or no time is left by that

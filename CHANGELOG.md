@@ -87,6 +87,16 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- kvakk-sender 3.21.0 (PowerShell) and 4.17.0 (compiled) keep file
+  activity in queues and index the latest README.md write by folder.
+  They reuse the encoded counts when saving an unrelated channel.
+  The saved windows and the reports stay the same.
+
+- `kvakk open` and `kvakk claim` keep less in memory for long lists and
+  stop reading pages once they find all the whole names requested, unless
+  a short name also needs checking. `kvakk --verdicts` writes one resolution
+  at a time after reading the ledger and store.
+
 - An alert the phone does not get is noticed better (kvakk#65). A message of
   priority 4 no ntfy stream has taken for over 5 minutes now makes health
   degraded, as one of priority 5 does after 2, so the watcher mails that it
@@ -156,8 +166,10 @@ All notable changes to kvakk are recorded here. The format follows
   program's path or an account read as another one. Letters of any script read as
   before, a note is still published as written, and nothing
   stored or matched changes.
-- A type 2 logon that a program asked Windows for, such as a service
-  checking a password, no longer reads "console": the alert names the
+- A logon that a program asked Windows for, such as a service checking a
+  password, no longer reads "console" (type 2) or only "cached" (type 11,
+  where Windows accepted cached credentials, as when no domain controller
+  can be reached, kvakk#66): the alert names the
   program and the account it ran as. Its repeats within the dedup window
   are counted in one summary per account, program and caller instead of
   each notifying (kvakk#54). New kind 50; an older kvakk cannot read a
@@ -174,6 +186,22 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- The receiver logs the ids of new publications made while settling a
+  changed watch at startup. The store log now describes pages for pending
+  holds without calling every one a collection gap.
+- The daily digest finds the newest version of each reporter in one pass
+  over the hosts and skips comparisons when retrying without version lag.
+
+- kvakk-sender 3.19.0 (PowerShell) and 4.15.0 (compiled) keep events
+  that fit in a 512 KiB post, report malformed event times as unreadable,
+  and keep queue numbering across failed metadata checks. Both bound the
+  wait for helper output and require one Defender status. The compiled
+  sender now refuses null `tailnet` and `run_budget_seconds` values too.
+- The PowerShell sender sends even damaged queue files for a definitive
+  answer, checks echoed ids and README.md names exactly, removes partial
+  writes, and includes sleep in uptime on PowerShell 7.7. Malformed
+  Defender flags now trigger a retry instead of appearing as enabled.
+
 - The receiver's startup log labels its count as configured hosts. The
   watch shown by `--hosts` can also include hosts enrolled automatically.
 - Deleting an `IPBan_EmergingThreats_*` firewall rule warns also when
@@ -185,6 +213,26 @@ All notable changes to kvakk are recorded here. The format follows
   channel name is empty counts as one of any channel, a post without a list of
   events counts as a loss, and evidence from before a loss no longer counts
   when it arrives after it. Such events warn. No sender change.
+- After kvakk's clock was set back and ran on, a heartbeat from before the
+  step could become a host's current state again and keep newer ones out:
+  the digest showed its state and judged version lag by it, and the queue
+  rule compared with its count. Whatever kvakk stores now retires for good,
+  also across a restart, every host's current heartbeat sent more than two
+  minutes after that record's arrival. The stored records stay as they are.
+  No sender change.
+- A changed Windows Firewall profile setting warns also under event 2082,
+  the number Windows 11 has for it since 22H2 beside 2003. A sender passes
+  over a number its config does not list, so such a change went unreported.
+  Upgrade the receiver first, since an older one alerts at critical on 2082;
+  then add 2082 to the firewall channel in the `channels` of each sender's
+  config, as in the updated example. This needs no sender upgrade.
+- A Defender change that sets the network sensor flag over the value of
+  another setting warns at once when no set of Defender's own waits beside
+  it. Such a change could wait 7 minutes by itself, and a platform update
+  in a later post could count it as Defender's own. No sender change.
+- Every platform update of the last 10 minutes explains a network sensor
+  flag, not only a host's latest 64. One received before kvakk's clock was
+  set back by more than 10 minutes no longer does. No sender change.
 - A malformed Defender platform folder no longer counts as an install.
   Exclusion alerts keep both managed lists as written, including leading
   zeroes, and omit individual entries' placeholder data.
@@ -286,6 +334,32 @@ All notable changes to kvakk are recorded here. The format follows
   as it is. It may get a new member, `reading`, which an older sender ignores and
   drops. The scheduled tasks must end a run after 5 minutes, as before. No
   receiver change.
+- A detection could wait behind older queued posts, an unanswered heartbeat
+  for one, when another run than the one it triggered had captured it, or when
+  its run was killed before sending. kvakk-sender 3.18.0 (PowerShell) and 4.14.0
+  (compiled) send every events post not tried yet before the rest of the queue,
+  whichever run captured it. One tried in vain gets an empty file beside it in
+  the queue folder, ending in `.tried`, which an older sender leaves alone. One
+  queued file that cannot be read no longer keeps newer events back, and in the
+  PowerShell sender a post that another run finishes at that moment no longer
+  ends the run. No receiver change.
+- A Windows sender with the automatic tailnet name could go on under a name
+  kvakk refuses, for good, when the first answer was lost and the node then
+  renamed, when two runs overlapped, or when `tailnet-host.json` could not be
+  written. kvakk-sender 3.20.0 (PowerShell) and 4.16.0 (compiled) keep the first
+  name until kvakk refuses it, keep a stored post queued until its name is
+  confirmed on disk, and refuse to run on a `tailnet-host.json` they cannot use.
+  Before the name is confirmed, a rename is thus followed only after one refused
+  post, which alerts. No receiver change.
+- Posts queued under a name kvakk refuses with 403 no longer hold up the ones
+  behind them in the same versions, on the tailnet or with a token. They stay
+  queued, and go once kvakk takes the name.
+- The same versions check `config.json` before they capture anything: `url` must
+  be HTTPS, or plain HTTP to `127.0.0.1` or `[::1]`, which goes to no proxy, and
+  `host` must be a host name. The PowerShell sender queued posts without one,
+  which kvakk never takes. Check each config before the upgrade, since a sender
+  that refuses it reports nothing: on the tailnet leave `host` out for the
+  automatic name, as null and an empty string are refused now.
 - A subscription or poll whose reader takes nothing ends after 120 seconds
   without progress, where its connection could stay for as long as the
   reader did.

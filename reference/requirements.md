@@ -62,7 +62,10 @@ There are two implementations, one state folder and one wire behaviour:
   PowerShellCore/Operational, the channel that logging exists for.
 
 The config keys `run_budget_seconds`, `defender_retry_seconds` and
-`tailnet` take defaults only when absent. Both senders refuse explicit nulls.
+`tailnet` take defaults only when absent, and `host` may be absent only with
+`tailnet`. Both senders refuse explicit nulls, a `host` that is no host name,
+and a `url` that is neither HTTPS nor plain HTTP to `127.0.0.1` or `[::1]`
+(with `tailnet`, one that is not plain HTTP), before they capture anything.
 
 They share the trigger query (`subscription.xml`) and the channel
 selection that goes with it (`config.example.json`), and every file of
@@ -103,7 +106,10 @@ the task does, against a test receiver. Only the Windows-only commands are stood
 (`reporters/windows/stub/`): Get-WinEvent with raw event XML, the .NET
 call that gives a log's metadata, and Get-CimInstance with Defender's `MSFT_MpComputerStatus` and
 `MSFT_MpThreat`, in the sender's Defender child process too. HTTP, JSON,
-the queue, the state file and the locks are the script's own. A crash
+the queue, the state file and the locks are the script's own. Off Windows
+the suite can add 260 seconds to the age both senders use to cap the run
+budget (`KVAKK_STUB_AGED`). It checks that an events run that old gives
+its first turn, leaves the post queued and starts no second turn. A crash
 between a split's writes and the original's removal is a real kill at
 that unlink through strace's signal injection, so the gate also needs
 strace and fails without it. `scripts/session.py local` runs it against
@@ -409,7 +415,8 @@ Requirements, not design; how it's built is this project's business.
     (as defined in `protocol.md`, "Logons") notify or count once, including
     for staff and clients. Both records are kept. A type 2 logon that a
     program asked Windows for, such as a service checking a password
-    (kvakk#54), names the program instead of the console and alerts once
+    (kvakk#54), or a type 11 one, where Windows accepted cached credentials
+    for it (kvakk#66), names the program, never the console, and alerts once
     per account, program and caller within R5's window, with a count
     (`protocol.md`, "Logons", under **Program logons**). The config can
     list those three for a host (kvakk#55): once the owner has accepted

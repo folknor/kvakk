@@ -63,41 +63,6 @@ Both take a restart with a respelled entry between events seconds apart by
 their own times. A separation of matching identity from label covers them
 only if it reaches `src/unlocks.rs`. Read in the source, not reproduced.
 
-## RULES-014 - A Tamper Protection requirement turned off can still produce a clearing
-
-Source scope: classify, timeline.
-
-`reference/protocol.md`, "POST heartbeat", says a rule the config stops
-checking is never reported cleared. The code distinguishes dropping the
-requirement from later observing protection on. The text misses that
-distinction.
-
-Open a TamperOff episode with a current false reading on a host that
-requires it. Restart with `tamper = false`. A further false reading leaves
-the episode alone, as the ledger test
-`the_tamper_expectation_is_fixed_at_commit` would suggest. Now send a
-current true reading with the requirement still off.
-
-`rules::state` consults the expectation when opening. In contrast,
-`StateRule::is_recovered` tests only for a true reading. The ledger sends
-that live key to `Windows::decide`, which records a clearing for the open
-episode. `rules::shown` emits it at Info. The existing test checks the
-findings alone and never exercises the true reading or the clearing.
-
-I would keep the positive-evidence behavior and correct the protocol.
-The config edit itself proves nothing, but a current true reading proves
-the condition ended. Test the clearing and a subsequent relapse after
-re-enabling the requirement.
-
-The timeline report's account of the same:
-
-"State rules" says a rule the config stops checking is never reported
-cleared. Open TamperOff, restart with tamper false, then receive a
-current sample reporting tamper true. StateRule::is_recovered checks
-the sample alone and Windows::decide closes the old episode. The
-recovery is genuine positive evidence. If that is intended, narrow the
-documentation to say that changing the config alone never clears it.
-
 ## RULES-020 - Fill messages say past a level that is inclusive
 
 Source scope: timeline.
@@ -108,14 +73,3 @@ level. Use "at or above" in all three. A separate case worth wording
 explicitly is a reading of 85 after 95. The critical episode is still
 open by design, but the digest's "85% full, critical level reached"
 does not distinguish the earlier peak from the current reading.
-
-## RULES-021 - Module comments still describe withdrawn or incomplete time decisions
-
-Source scope: timeline.
-
-The digest module introduction and Writer::settle still describe a
-daily proof of phone delivery. R6 and reference/delivery.md explicitly
-withdrew that claim. The deadman module introduction calls silence the
-only decision driven by time, despite summaries, hold pages and digests.
-
-The delivery report names the same comment in `Writer::settle`.

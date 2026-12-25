@@ -221,6 +221,13 @@ frame's file offset. Replay uses the dedup decisions stored in each frame.
 Each frame must have one mark per distinct R5 key determined by its
 record and the held stops it ended. The subject, stored verdicts and findings, and their code
 semantics determine those keys. Replay retains the stored window deadlines and classification.
+Whether a heartbeat became current, its findings and a queue it found back
+at zero are stored decisions too, never decided again. An older kvakk
+could make a heartbeat current again that `protocol.md` "POST heartbeat"
+retires for good, and so store the next fresh one as not current, or compare a queue
+with the retired one's. Those records and their digests stay as stored, and
+after replay such a host can have no current state until its next fresh
+heartbeat.
 A keyed alert appears only when its frame opened that key's window, and
 only the first occurrence of the key in the frame appears.
 
@@ -319,9 +326,11 @@ is kept in three places, each with its own readers:
   with `since=all`. The phone's app keeps what it received for as long as
   the app is set to.
 - The system journal, where it captures kvakk's stderr, gets no alert
-  text. Each publication is logged
-  by id, priority, record sequence number and part only, enough to find it
-  in the store. Stream lifecycle lines carry route, stream id and
+  text. Each new publication is logged by id, priority, record sequence
+  number and part only, enough to find it in the store. This includes
+  publications made while settling the old watch at startup. Replay
+  alone adds no such lines. If publications leave retention before the
+  logger reads them, it reports how many it skipped. Stream lifecycle lines carry route, stream id and
   positions. A collision line names both messages' subjects, which are
   host names, machine names, `ntfy`, or a refused node's ID or peer's
   address (and, for a logon, the event's place in its post), not alert
@@ -371,7 +380,9 @@ alert the store lacks, and `by` is `null` if none was given.
 It shows whole entries as recovery would keep them, and so perhaps one whose
 append is still in flight, or that kvakk is still trying to store after a
 write that failed. It checks them as `--history` does. A ledger that
-was moved away is not read. Without `data/claims` it fails. A failure exits
+was moved away is not read. Without `data/claims` it fails. The command keeps
+the selected resolutions and their alerts in memory until the reads finish,
+then formats and writes one resolution at a time. A failure exits
 nonzero, and one to read has printed nothing on stdout.
 
 ## Watched hosts

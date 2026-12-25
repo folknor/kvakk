@@ -27,28 +27,6 @@ Verification: checked on a ZFS 2.4.5 host (kvakk#30): `zpool list -Hp` output, a
 
 Identity: after a pin gives an enrolled node's host a different name, the node's earlier names stay accepted in `host` on the tailnet listener so its queued posts drain, but retries, event identities and R5 windows are keyed by the new host key. A body queued under the old name that was already stored there is therefore stored again as new under the new name, and its events alert again. A config rename of a token host does the same today (history stays under the old name). protocol.md "The tailnet listener" says the history stays under the old name but not that an old queued body is stored again. Either state it where the rename is described, or answer such a post as a retry of the stored one by consulting the earlier name's identities.
 
-## HYGIENE-289 - Each post holds its host's slot through a detached task
-
-Source scope: ingress.
-
-`hold_host_slot` adds a detached task and second oneshot to each post
-and note. The writer already owns the global permit until processing
-finishes. Carrying both permits together in the command would release
-them together even after handler cancellation and remove the extra
-scheduling delay before the HTTP answer. Preserve the existing tests
-for slots held beyond an answer timeout.
-
-## HYGIENE-290 - The digest's version comparison is quadratic in the hosts
-
-Source scope: timeline.
-
-lag::compare_fleet rescans all eligible hosts for each reporter and
-reparses every matching version. With one common reporter name this
-makes quadratic work on the store writer. Compute one maximum per
-name in the same pass as the Tailscale maximum, preserving the byte
-tie-break for equal versions. The oversized-digest retry also computes
-the entire comparison again before discarding it.
-
 ## HYGIENE-291 - An events post judges the SQL and firewall history more than once
 
 Source scope: timeline, settings.
@@ -82,39 +60,3 @@ depends on distinct events, independent of fleet size. If profiling shows
 pressure, index both time boundaries and preserve inclusive equality,
 rollback behavior, commit-only expiry and deterministic batch ordering.
 I found no separate range or default mismatch in src/timing.rs.
-
-## HYGIENE-294 - The senders' file activity bookkeeping does avoidable work
-
-Source scope: windows-senders.
-
-The largest supported files window retains 100000 pairs for one process.
-Every subsequent hit can shift almost that whole array in Process::file
-or Add-FileActivity. Notes scan up to 10000 folders per write. Rust
-complete also clones the entire detector for every unrelated channel,
-even for empty slices. Every turn save serializes it again. A deque for
-files, an indexed recency list for folders and staging only Sysmon
-changes would bound work much better. Preserve the existing serialized
-order and verify identical reports across slice boundaries. These are
-costs evident in the algorithms, not measured throughput claims.
-
-## HYGIENE-295 - The journal calls every settled page a collection gap page
-
-`Writer::settle` in `src/ledger.rs` logs "committed {count} collection gap
-pages" for whatever `Windows::pages_due` returns: collection gaps, but also
-network sensor flag holds and SQL Server stop holds that ran out, and SQL
-Server stops beyond those a host may have held. One such hold is enough for
-the journal to name a collection gap that never was. The doc comment on
-`settle` calls them "Collection-gap pages" too. `scripts/session.py` waits
-for the string "committed 1 collection gap pages", so it changes with the
-log line. Read in the source, not reproduced.
-
-## HYGIENE-297 - No sender test reaches the latest start of a turn
-
-Both senders start no post, and no turn but the first, once a run is 260
-seconds old (`LAST_START` in `sender/src/run.rs`, `$LastStart` in
-`reporters/windows/kvakk-sender.ps1`), and give the first turn although the
-budget is then spent. No test in `reporters/windows/test_kvakk_sender.py`
-reaches that age, and none is known to isolate the first turn on a spent
-budget, since the budget counts only from when `capture.lock` is had. A
-change that dropped the cut, or the first turn's exemption from it, could
-pass the suite. Testing it needs a way to shorten the limit or to age a run.

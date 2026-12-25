@@ -38,7 +38,7 @@ use crate::{
         Claim, Clearing, Detail, Effect, Enrollment, Frame, Key, Observation, Outcome, Page,
         PeerRefusal, Post, Principal, Record, Silence, Verdict, What, Window,
     },
-    settings::{self, Change, FirewallOperation},
+    settings::{self, Change, FirewallFamily, FirewallOperation},
     site::HostRules,
     sqlstop,
     storage::{Filesystem, Level, ONLINE, Pool, Storage},
@@ -535,32 +535,6 @@ pub(crate) fn bounded_threat(threat: String) -> String {
         out
     } else {
         threat
-    }
-}
-
-/// The families of firewall rules whose events their own rule alone judges:
-/// it counts one or the event warns, whatever a later rule or the rule's
-/// history says ([`crate::ledger`]'s package rules). An ordinary
-/// [`Kind::FirewallChanged`] looks the same once stored, so the history asks
-/// here, of the stored body too. The memory of what a rule was guards more
-/// than these ([`settings::protected_rule`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FirewallFamily {
-    /// Defender's own, by [`settings::names_windefend`].
-    WinDefend,
-    /// IPBan's downloaded blocklist, by [`settings::names_emerging_threats`].
-    EmergingThreats,
-}
-
-impl FirewallFamily {
-    pub(crate) fn of(operation: FirewallOperation, fields: Fields<'_>) -> Option<Self> {
-        if settings::names_windefend(operation, fields) {
-            Some(Self::WinDefend)
-        } else if settings::names_emerging_threats(fields) {
-            Some(Self::EmergingThreats)
-        } else {
-            None
-        }
     }
 }
 

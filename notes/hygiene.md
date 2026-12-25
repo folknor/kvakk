@@ -108,16 +108,6 @@ the journal to name a collection gap that never was. The doc comment on
 for the string "committed 1 collection gap pages", so it changes with the
 log line. Read in the source, not reproduced.
 
-## HYGIENE-296 - The package evidence doc comment leaves out the family exception
-
-The doc comment on `RuleEvidence::Package` in `src/settings.rs` says a
-`package_rule` add makes the ID the package's unless something else ever
-named it, and the one on `Delete` says it is counted when the ID is the
-package's. Both leave out that `rule_evidence` in `src/ledger.rs` turns an
-add of a `rules::FirewallFamily` (WinDefend, IPBan's Emerging Threats list)
-into a taint and drops a delete of one. `package_evidence` alone still
-answers `Package` for such an add, so another caller would miss the rule.
-
 ## HYGIENE-297 - No sender test reaches the latest start of a turn
 
 Both senders start no post, and no turn but the first, once a run is 260

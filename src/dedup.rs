@@ -79,9 +79,11 @@
 //! in its post to explain it, is stored as
 //! [`crate::rules::Kind::DefenderUpdateFlagHeld`] and held on the exact
 //! key its warning would have had, for [`FLAG_HOLD`] from its arrival,
-//! fixed in the stored deadline. Later sets of the same key join; none
-//! moves the deadline. A flag under an R5 window already open is counted in
-//! it instead. A later events post from the host whose new platform
+//! fixed in the stored deadline. Later sets of the same key join, and so
+//! does any other change with that warning key, which never opens a hold of
+//! its own; none moves the deadline. (An older kvakk let one open a hold, so
+//! replay does not ask what opened it.) A flag under an R5 window already
+//! open is counted in it instead. A later events post from the host whose new platform
 //! update is within [`FLAG_NEAR`], by the sender's times, of every flag
 //! the hold took in resolves it by the deadline: the digest counts the
 //! flags beside the update, and replay checks the stored offset against
@@ -570,10 +572,13 @@ impl Windows {
                 && !self.open.get(bytes).is_some_and(|(_, o)| o.holds(at)))
     }
 
-    /// Whether a new network sensor flag set under `key` arriving at `at`
-    /// is held: a hold is pending for it, or no window holds at `at`. A
-    /// flag under an open window is counted in it like any repeat.
-    pub(crate) fn flag_holding(&self, key: &Key, at: Ticks) -> bool {
+    /// Whether a warning that may wait, a network sensor flag set or a SQL
+    /// Server stop, can be held under `key` arriving at `at`: a hold is
+    /// pending for it, or no window holds at `at`. One under an open window
+    /// is counted in it like any repeat. True also with no hold pending, so
+    /// it is no answer to whether an event that may only join one is held:
+    /// that is [`Self::pending`]'s.
+    pub(crate) fn can_hold_warning(&self, key: &Key, at: Ticks) -> bool {
         let bytes = key_bytes(key);
         self.holds.contains_key(bytes) || !self.open.get(bytes).is_some_and(|(_, o)| o.holds(at))
     }

@@ -975,7 +975,7 @@ pub(crate) fn defender_firewall_rule(operation: FirewallOperation, fields: Field
 /// warns as an ordinary rule event and is never judged by the other
 /// exceptions: a WinDefend rule written by anything but Defender's engine
 /// as SYSTEM alerts.
-pub(crate) fn names_windefend(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+fn names_windefend(operation: FirewallOperation, fields: Fields<'_>) -> bool {
     matches!(
         operation,
         FirewallOperation::Added | FirewallOperation::Changed
@@ -1021,10 +1021,37 @@ pub(crate) const IPBAN_EMERGING_THREATS_PREFIX: &str = "IPBan_EmergingThreats_";
 /// one it does not count warns as an ordinary rule event, so neither the
 /// Windows Firewall service rule nor IPBan's hash memory can absorb a
 /// write by another actor or an allow conversion.
-pub(crate) fn names_emerging_threats(fields: Fields<'_>) -> bool {
+fn names_emerging_threats(fields: Fields<'_>) -> bool {
     fields
         .all("RuleName")
         .any(|n| n.starts_with(IPBAN_EMERGING_THREATS_PREFIX))
+}
+
+/// The families of firewall rules whose events their own rule alone judges:
+/// it counts one or the event warns, whatever a later rule or the rule's
+/// history says ([`package_evidence`]). An ordinary
+/// [`crate::rules::Kind::FirewallChanged`] looks the same once stored, so the
+/// history asks here, of the stored body too. The memory of what a rule was
+/// guards more than these ([`protected_rule`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirewallFamily {
+    /// Defender's own, by [`names_windefend`]: never a delete, which names
+    /// no service.
+    WinDefend,
+    /// IPBan's downloaded blocklist, by [`names_emerging_threats`].
+    EmergingThreats,
+}
+
+impl FirewallFamily {
+    pub(crate) fn of(operation: FirewallOperation, fields: Fields<'_>) -> Option<Self> {
+        if names_windefend(operation, fields) {
+            Some(Self::WinDefend)
+        } else if names_emerging_threats(fields) {
+            Some(Self::EmergingThreats)
+        } else {
+            None
+        }
+    }
 }
 
 /// Whether a rule event is IPBan itself refreshing its Emerging Threats
@@ -1417,31 +1444,40 @@ pub(crate) fn office_rule(operation: FirewallOperation, fields: Fields<'_>) -> b
 /// the ledger links it to the package by its `RuleId` alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuleEvidence {
-    /// A [`package_rule`] add: the ID is the package's, unless something
-    /// else ever named it.
+    /// A [`package_rule`] add of no [`FirewallFamily`]: the ID is the
+    /// package's, unless something else ever named it.
     Package,
     /// Any other add, and any change: the ID is never the package's again.
     Taint,
-    /// A delete by `svchost.exe` as SYSTEM: counted when the ID is the
-    /// package's.
+    /// A delete by `svchost.exe` as SYSTEM, of no [`FirewallFamily`]:
+    /// counted when the ID is the package's.
     Delete,
 }
 
 /// A rule event's [`RuleEvidence`] and the `RuleId` it is about, which must
-/// be present once and non-empty. A delete by any other writer or user,
-/// a profile change, and an event without one `RuleId` give none.
+/// be present once and non-empty. A delete by any other writer or user, one
+/// of a [`FirewallFamily`], a profile change, and an event without one
+/// `RuleId` give none.
+///
+/// In the order the rules judge in: an add of a family is no package's even
+/// where [`package_rule`] matches it, and nothing may count a family's delete
+/// by its history.
 pub(crate) fn package_evidence(
     operation: FirewallOperation,
     fields: Fields<'_>,
 ) -> Option<(&str, RuleEvidence)> {
     let rule = fields.one("RuleId").ok().filter(|r| !r.is_empty())?;
+    let family = FirewallFamily::of(operation, fields).is_some();
     let evidence = match operation {
-        FirewallOperation::Added if package_rule(operation, fields) => RuleEvidence::Package,
+        FirewallOperation::Added if !family && package_rule(operation, fields) => {
+            RuleEvidence::Package
+        }
         FirewallOperation::Added | FirewallOperation::Changed => RuleEvidence::Taint,
         FirewallOperation::Deleted
-            if fields
-                .one("ModifyingApplication")
-                .is_ok_and(|a| a == SVCHOST)
+            if !family
+                && fields
+                    .one("ModifyingApplication")
+                    .is_ok_and(|a| a == SVCHOST)
                 && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID) =>
         {
             RuleEvidence::Delete
@@ -2389,6 +2425,52 @@ mod tests {
         let pairs = [("ServiceName", "x"), ("ServiceName", "WINDEFEND")];
         assert!(names_windefend(Added, Fields(&pairs)));
         assert!(!names_windefend(Deleted, Fields(&pairs)));
+    }
+
+    #[test]
+    fn a_family_with_its_own_rule_is_never_a_packages() {
+        use FirewallOperation::{Added, Changed, Deleted, Profile};
+        const TEAMS: &str = "C:\\Program Files\\WindowsApps\\MSTeams_25290.205.3863.3390_x64__8wekyb3d8bbwe\\ms-teams.exe";
+        let judge = |operation, named: (&str, &str), writer: &str| {
+            let pairs = [
+                ("RuleId", "{R}"),
+                named,
+                ("ModifyingUser", SYSTEM_SID),
+                ("ModifyingApplication", writer),
+                ("ApplicationPath", TEAMS),
+            ];
+            package_evidence(operation, Fields(&pairs)).map(|(rule, evidence)| {
+                assert_eq!(rule, "{R}");
+                evidence
+            })
+        };
+        let plain = ("RuleName", "Microsoft Teams");
+        let threats = ("RuleName", "IPBan_EmergingThreats_0");
+        let defender = ("ServiceName", "windefend");
+        let (package, taint, delete) = (
+            Some(RuleEvidence::Package),
+            Some(RuleEvidence::Taint),
+            Some(RuleEvidence::Delete),
+        );
+        for (operation, named, expected) in [
+            (Added, plain, package),
+            (Added, threats, taint),
+            (Added, defender, taint),
+            (Changed, plain, taint),
+            (Changed, threats, taint),
+            (Deleted, plain, delete),
+            (Deleted, threats, None),
+            // Only an add or a change is a WinDefend rule by its service.
+            (Deleted, defender, delete),
+            (Profile, plain, None),
+        ] {
+            assert_eq!(
+                judge(operation, named, SVCHOST),
+                expected,
+                "{operation:?} {named:?}"
+            );
+        }
+        assert_eq!(judge(Deleted, plain, "C:\\other.exe"), None);
     }
 
     #[test]

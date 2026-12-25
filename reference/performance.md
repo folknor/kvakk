@@ -16,7 +16,9 @@ Memory also depends on what the hosts report. For each host the index
 keeps every distinct combination of IPBan rule ID and property hash,
 a flag for each firewall rule ID recording whether all its adds and
 changes were package adds, and the latest failure time for each channel
-reported unreadable. When a watch gives a host name to another node,
+reported unreadable. It also keeps the time of every new Defender
+platform update, however many there are, until a record of any host is
+stored more than 10 minutes from the update's arrival, either way. When a watch gives a host name to another node,
 kvakk drops these indexes for that host, including its retry and event
 history. The records stay on disk.
 

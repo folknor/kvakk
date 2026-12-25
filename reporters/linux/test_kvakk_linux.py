@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -485,7 +486,111 @@ class Delivery(Base):
         self.assertEqual(self.rx.bodies("linux")[0]["events"][0]["failtype"], "EmailTest")
 
 
+class Sweep(Base):
+    def test_only_stale_reporter_temporaries_in_their_own_directories(self):
+        seq = "1".zfill(20)
+        for directory, targets in (
+            (self.spool.state, ["sequence", "tailnet-host.json"]),
+            (self.spool.queue, [seq + "ab.linux.new", seq + ".heartbeat.tried"]),
+            (self.spool.rejected, [seq + ".heartbeat.fresh"]),
+        ):
+            suffix = "." + uuid.uuid4().hex
+            old = ["." + name + suffix for name in targets]
+            keep = [".keep", ".unrelated" + suffix, ".sequence.bad",
+                    "." + seq + ".linux.fresh" + suffix]
+            for name in old + keep:
+                path = os.path.join(directory, name)
+                open(path, "xb").close()
+                os.utime(path, (0, 0))
+            recent = "." + targets[0] + "." + uuid.uuid4().hex
+            open(os.path.join(directory, recent), "xb").close()
+            self.spool.sweep()
+            self.assertEqual(sorted(n for n in os.listdir(directory) if n.startswith(".")),
+                             sorted(keep + [recent]))
+
+    def test_vanished_temporary_does_not_stop_heartbeat(self):
+        path = os.path.join(self.spool.state, ".sequence." + uuid.uuid4().hex)
+        open(path, "xb").close()
+        os.utime(path, (0, 0))
+        unlink = os.unlink
+
+        def vanish(name):
+            unlink(name)
+            unlink(name)
+
+        with patch.object(os, "unlink", vanish):
+            self.assertEqual(kl.periodic(self.cfg), kl.DONE)
+        self.assertFalse(os.path.exists(path))
+
+    def test_clock_jump_during_capture(self):
+        sweeper = kl.Spool(self.cfg.state)
+        locking = threading.Event()
+        rename = os.rename
+        sweeps = []
+
+        def lock():
+            locking.set()
+            return self.spool.spool_lock()
+
+        def during_write(src, dst):
+            if dst.endswith(".linux.new"):
+                sweeps.append(worker.submit(sweeper.sweep))
+                self.assertTrue(locking.wait(2))
+                self.assertFalse(sweeps[0].done())
+            rename(src, dst)
+
+        with ThreadPoolExecutor(1) as worker, patch.object(sweeper, "spool_lock", lock), \
+                patch.object(os, "rename", during_write), \
+                patch.object(time, "time", return_value=time.time() + 2 * kl.STALE_TEMP):
+            name = self.spool.add("linux", b"captured")
+            sweeps[0].result(timeout=2)
+        self.assertEqual(self.spool.read(name), b"captured")
+
+
 class Heartbeat(Base):
+    def test_two_periodic_callers_while_hook_awaits_answer(self):
+        waiting = {"linux": threading.Event(), "heartbeat": threading.Event()}
+        release = threading.Event()
+
+        def answer(endpoint, body):
+            waiting[endpoint].set()
+            release.wait(8)
+            return stored(endpoint, body["id"])
+
+        self.rx.answer = answer
+        with ThreadPoolExecutor(3) as workers:
+            try:
+                hook = workers.submit(kl.hook, self.cfg, kl.zed_event(ZED_ENV))
+                self.assertTrue(waiting["linux"].wait(2))
+                first = workers.submit(kl.periodic, self.cfg)
+                self.assertTrue(waiting["heartbeat"].wait(2))
+                second = workers.submit(kl.periodic, self.cfg)
+                self.assertIsNone(second.result(timeout=2))
+                self.assertEqual([e for e, _, _ in self.rx.requests], ["linux", "heartbeat"])
+            finally:
+                release.set()
+            hook.result()
+            self.assertEqual(first.result(), kl.DONE)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(kl.periodic(self.cfg), kl.DONE)
+
+    def test_bind_mount_and_remount_on_the_same_device(self):
+        # Real directories on one device. Only the kernel mount IDs and
+        # the capacity reading are stood in for.
+        self.cfg.filesystems = [self.root]
+        stats = os.statvfs_result((4096, 4096, 100, 5, 5, 0, 0, 0, 0, 0))
+
+        def measure(fd):
+            self.assertTrue(os.path.samestat(os.fstat(fd), os.stat(self.root)))
+            return stats
+
+        with patch.object(os, "fstatvfs", side_effect=measure) as read:
+            with patch.object(kl, "_mount_id", side_effect=[12, 7, 12]):
+                self.assertEqual(kl.filesystems(self.cfg), [{"mount": self.root, "used": 95}])
+            with patch.object(kl, "_mount_id", side_effect=[12, 7, 13]):
+                self.assertEqual(kl.filesystems(self.cfg), [])
+            self.assertEqual(read.call_count, 2)
+
     def test_fresh_first_then_queue(self):
         old = kl.envelope(self.cfg, events=[{"source": "zed"}])
         self.spool.add("linux", kl.encode(old), tried=True)

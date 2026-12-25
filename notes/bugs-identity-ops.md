@@ -27,16 +27,6 @@ The reverse sequence (client, temporary server pin, unpin, client tag) misses th
 
 Invalidate the observation baseline when a committed watch changes the effective class for the same node. Compare with the live class before folding the watch, including rises since the last watch. Do not reset on every watch edit, which would repeat warnings. Test both sequences with a reopen between each step, another restart after the first resumed post and a control where an unrelated host changes during an existing drop. Check the stored effect, deadline, digest and --hosts. Preserve the decisions already stored in historical frames.
 
-## OPS-002 - Linux can report the underlying filesystem as a recovered mount
-
-Source scope: identity-ops.
-
-"Linux reporters" promises to omit an unmounted path. "Linux storage" makes one current reading below the warning threshold clear every open fill level for that mount.
-
-In reporters/linux/kvakk_linux.py, filesystems samples the path four ways. Suppose /srv is mounted and 95 percent full. The first ismount and stat see it. It is unmounted during maintenance, statvfs reads the parent volume at 6 percent, then the same device is mounted back before the second ismount and stat. Both device checks agree. The reporter sends 6 percent for /srv and kvakk can announce a false recovery. A mock returning matching outer checks and those middle statistics produced that reading.
-
-Read the statistics from an open directory descriptor and verify that descriptor's mount identity against the watched mount before accepting it. Linux mount IDs also distinguish same-device bind mounts that os.path.ismount can omit. Test an intervening remount of the same device and a stable bind mount.
-
 ## OPS-003 - A pool's reported fault disappears when its capacity is unreadable
 
 Source scope: classify, identity-ops.
@@ -76,22 +66,6 @@ Requirements 18 and the heartbeat contract give pool health and fill independent
 Keep omission for unknown fill. To convey independently known health, coordinate an optional health-only reading between receiver and reporter, with the receiver accepting it first. Never substitute zero, which would clear a fill episode. Test that unhealthy status alerts while the previous fill episode stays open.
 
 notes/hygiene.md has a neighbour with another mechanism: the reporter is silent when `zpool` itself fails.
-
-## OPS-004 - The Linux temporary-file sweep removes unrelated files and races writers
-
-Source scope: identity-ops.
-
-Spool.sweep promises to remove temporary files left by a crash. It unlinks every regular dotfile older than an hour in the state root, queue and rejected directories. A mocked directory containing only .unrelated produced an unlink in all three. A retained .keep or operator metadata meets the predicate. The state root is configurable.
-
-The sweep also runs outside spool.lock. A forward wall-clock correction during a write can make a live temporary file look old. If the writer renames it between isfile and getmtime or unlink, FileNotFoundError escapes periodic before the heartbeat. If the sweep wins, the writer's rename fails instead. Restrict cleanup to the exact temporary names _write creates, serialize with writers and tolerate a vanished entry. Test unrelated old files and a clock jump during capture.
-
-## OPS-005 - The Linux two-request limit assumes a single periodic invocation
-
-Source scope: identity-ops.
-
-"Linux reporters" and the module's delivery description promise at most one fresh heartbeat and one queued request in flight. periodic calls post_outcome before acquiring send.lock. Two overlapping heartbeat invocations can therefore both be in send while a hook owns send.lock. The supplied timer normally serializes its own service, but a manual heartbeat during the service is the same documented command and shares the same state. The extra request can consume the host's allowance and cause retries.
-
-Give periodic runs a separate nonblocking lock in the state directory. Keep the fresh heartbeat independent of queued delivery. Test two periodic callers while a hook is waiting for its answer.
 
 ## OPS-010 - The listening log counts configured hosts as all hosts
 

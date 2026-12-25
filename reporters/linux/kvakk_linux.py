@@ -34,9 +34,10 @@ cannot take the lock leaves its post to the holder, which looks again before
 it exits, and the next heartbeat run sends whatever is left. A hook spends at
 most HOOK_BUDGET seconds sending, so zed and smartd are not held up. At most
 two requests are in flight from this reporter: the fresh heartbeat and the
-lock holder's one. kvakk's answers are acted on as "The answers" says: its own
-200 removes a post, its own 400 or 413 moves it to rejected/ (or splits it),
-anything else leaves it queued.
+send lock holder's one. A separate periodic lock lets an overlapping
+heartbeat invocation exit successfully without sending. As "The answers"
+says, only kvakk's own 200 removes a post. Its own 400 or 413 moves it to
+rejected/ (or splits it) and anything else leaves it queued.
 
 The fresh heartbeat is sent before it is written anywhere, and is queued only
 when its answer leaves it unacknowledged; one lost to a crash in flight is
@@ -57,6 +58,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -350,6 +352,12 @@ class Spool:
     def spool_lock(self):
         return self._lock("spool.lock", fcntl.LOCK_EX)
 
+    def periodic_lock(self):
+        try:
+            return self._lock("periodic.lock", fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+
     def send_lock(self, wait):
         """The send lock's descriptor, or None if another holds it. `wait` is
         how long to keep trying."""
@@ -479,12 +487,30 @@ class Spool:
 
     def sweep(self):
         """Remove temporary files a crash left behind."""
+        self._locked(self._sweep)
+
+    def _sweep(self):
+        # Match _write's destination and UUID4 suffix in each directory.
+        # Only linux posts split, and only fresh heartbeats bypass the queue.
+        suffix = r"\.[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}"
+        targets = (
+            (self.state, r"sequence|tailnet-host\.json"),
+            (self.queue, r"[0-9]{20}(?:[ab]*\.linux\.(?:new|tried)|\.heartbeat\.tried)"),
+            (self.rejected, r"[0-9]{20}\.heartbeat\.fresh"),
+        )
         cutoff = time.time() - STALE_TEMP
-        for d in (self.state, self.queue, self.rejected):
-            for n in os.listdir(d):
-                p = os.path.join(d, n)
-                if n.startswith(".") and os.path.isfile(p) and os.path.getmtime(p) < cutoff:
-                    os.unlink(p)
+        for directory, target in targets:
+            pattern = re.compile(rf"\.(?:{target}){suffix}")
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not pattern.fullmatch(entry.name):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                            os.unlink(entry.path)
+                    except FileNotFoundError:
+                        continue
 
 
 def tailnet_candidate():
@@ -771,6 +797,40 @@ def pools(cfg):
     return out
 
 
+def _mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+        for line in info:
+            if line.startswith(b"mnt_id:"):
+                return int(line.split(b":", 1)[1])
+    raise OSError("mount ID unavailable")
+
+
+def _mounted_stats(mount):
+    # Pin the mount through the final lookup so its ID cannot be reused.
+    # Resolve .. from that very directory. A bind mount crosses a mount
+    # boundary even on the same device; at / the parent is itself.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(mount, flags)
+    try:
+        identity = _mount_id(fd)
+        parent = os.open("..", flags, dir_fd=fd)
+        try:
+            if _mount_id(parent) == identity and not os.path.sameopenfile(fd, parent):
+                raise OSError("not mounted")
+        finally:
+            os.close(parent)
+        stats = os.fstatvfs(fd)
+        current = os.open(mount, flags)
+        try:
+            if _mount_id(current) != identity or not os.path.sameopenfile(fd, current):
+                raise OSError("mount changed while measured")
+        finally:
+            os.close(current)
+        return stats
+    finally:
+        os.close(fd)
+
+
 def filesystems(cfg):
     """Fill of each watched mount point that is mounted now, as df counts it:
     used over used plus what an unprivileged user may still write, rounded
@@ -779,17 +839,8 @@ def filesystems(cfg):
     out = []
     for mount in cfg.filesystems:
         try:
-            if not os.path.ismount(mount):
-                warn(f"{mount} is not mounted; left out")
-                continue
-            dev = os.stat(mount).st_dev
-            st = os.statvfs(mount)
-            # Unmounted in between, statvfs would have read the filesystem
-            # underneath; the device then differs or the mount is gone.
-            if not os.path.ismount(mount) or os.stat(mount).st_dev != dev:
-                warn(f"{mount} changed while measured; left out")
-                continue
-        except OSError as e:
+            st = _mounted_stats(mount)
+        except (OSError, ValueError) as e:
             warn(f"{mount}: {e}; left out")
             continue
         used = st.f_blocks - st.f_bfree
@@ -817,8 +868,19 @@ def heartbeat_body(cfg, spool):
 
 def periodic(cfg):
     """The fresh heartbeat first, outside the queue, queued only if its
-    answer leaves it unacknowledged; then the queue."""
+    answer leaves it unacknowledged; then the queue. Return None if another
+    periodic run already holds the lock."""
     spool = Spool(cfg.state)
+    lock = spool.periodic_lock()
+    if lock is None:
+        return None
+    try:
+        return _periodic(cfg, spool)
+    finally:
+        os.close(lock)
+
+
+def _periodic(cfg, spool):
     spool.sweep()
     body = heartbeat_body(cfg, spool)
     data = encode(body)
@@ -867,7 +929,7 @@ def main(argv):
         hook(cfg, smartd_event(env))
     else:
         outcome = periodic(cfg)
-        return 0 if outcome == DONE else 1
+        return 0 if outcome in (DONE, None) else 1
     return 0
 
 

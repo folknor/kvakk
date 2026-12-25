@@ -4288,6 +4288,34 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_event_pages_at_once_with_its_record_whatever_the_grace() {
+        let d = dir("ledger-unreadable-event");
+        let timing = crate::timing::DEFAULT;
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, timing, &clock);
+        let channel = crate::contract::channels::DEFENDER_CHANNEL;
+        let body = format!(
+            r#"{{"id":"u1","host":"qa","sent":"{0}","sender":"s","events":[{{"channel":"kvakk-sender","provider":"kvakk-sender","id":5,"record":0,"time":"{0}","level":1,"fields":[["channel","{channel}"],["record","4711"],["event","1116"],["error","unexpected end"]]}}]}}"#,
+            now_text(0)
+        );
+        send(&mut w, Endpoint::Events, &body);
+        drop(w);
+        let f = frames(&d);
+        assert!(f[0].dedup.holds.is_empty());
+        let alerts = crate::text::alerts(&f[0]);
+        assert_eq!(alerts.len(), 1);
+        for part in [
+            "an event could not be read",
+            channel,
+            "record \"4711\"",
+            "event \"1116\"",
+            "unexpected end",
+        ] {
+            assert!(alerts[0].text.contains(part), "{part}: {}", alerts[0].text);
+        }
+    }
+
+    #[test]
     fn a_gap_read_again_in_its_grace_is_a_digest_line_and_one_that_lasts_pages() {
         let d = dir("ledger-gap-grace");
         let timing = crate::timing::DEFAULT;

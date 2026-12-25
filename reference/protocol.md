@@ -291,6 +291,17 @@ One or more Windows events, in the order the sender read them, at most 500.
 | `message` | string, optional | The rendered message, if Windows could render it |
 | `fields` | array of `[name, value]` string pairs | Every `EventData` `Data` element, or for `UserData` every leaf element, in the XML's order: `name` the `Name` attribute (`Data`) or the element name (`UserData`), `""` for a `Data` without one; `value` the element's text. Repeated names stay repeated. Taken from the XML, not from the rendered message |
 
+Windows writes characters into an event that XML 1.0 does not allow, as they
+were in a command line or a file name. The senders replace each before they
+parse, judge and send the event, so in `fields` and `message` a control
+character other than tab, line feed and carriage return arrives as its
+visible picture, U+2400 plus its code (U+0007 as U+2407), and an unpaired
+surrogate, U+FFFE or U+FFFF as U+FFFD. In the XML a numeric reference to such
+a character is replaced alike; in `message`, which is not XML, text that looks
+like one stays as it is. An event is therefore judged and sent the same with
+such a character as without it, but for the character (kvakk#64; kvakk-sender
+3.12.0, PowerShell, and 4.8.0, compiled).
+
 kvakk alerts on the events the senders send (R2), except those the
 sections below count in the digest without alerting (staff logons, known
 processes, known LSASS accesses, routine settings families) or store only (excluded logons,
@@ -373,8 +384,10 @@ The sender's delivery is at least once: every selected event reaches kvakk,
 and kvakk's duplicate rule absorbs a repeat.
 
 - **Cursor.** Per channel, the sender keeps an anchor: the `record` and
-  `time` of the last record it processed, including records it filtered out,
-  or none. It reads records above the anchor's record.
+  `time` of the last record it processed, including records it filtered out
+  and records it could not read, or none. It reads records above the
+  anchor's record. The `time` is taken from the record's XML without parsing
+  it, and is empty when the record does not give one.
 - **Queue before cursor.** The anchor moves only after every selected event
   through that record is durably queued. A crash between queueing and moving
   the anchor re-reads and re-queues those events; kvakk absorbs the repeat.
@@ -409,28 +422,79 @@ and kvakk's duplicate rule absorbs a repeat.
 
 What escapes the continuity check: a channel cleared and refilled between
 the checks so that the new record with the anchor's number has the
-anchor's time to the 100 ns. That is accepted.
+anchor's time to the 100 ns. That is accepted. So is the case of an anchor
+with no time, below.
+
+### Records that cannot be read
+
+No single record stops its channel (kvakk#64). A record the sender would
+have sent or counted and cannot read or parse, for whatever reason, is
+reported once, as id 5 under "Collection gaps", and the anchor moves past it
+like past any other. It is not a failed read of the channel: no id 2, the
+channel's `read` time moves, and file activity counting goes on.
+
+- **Which records.** One that cannot be fetched, since what it was is not
+  known, and one whose event ID the sender selects or cannot tell and whose
+  XML cannot be had, does not parse, or lacks one of the System values above
+  (kvakk would refuse the event). A record
+  whose event ID is known and not selected is passed over without a word,
+  readable or not.
+- **The record or the channel.** When a read fails at a record, the sender
+  first makes sure that the channel answers otherwise: past that record,
+  or at its oldest or newest. Then it asks for that one record again. If it
+  still fails, the numbers in the log's own metadata say whether the channel
+  holds it. If it does, the record is unreadable; if not, it is gone, and the
+  continuity check decides. If the channel gives nothing else either, or its
+  metadata cannot be read, the channel failed: id 2, and the anchor stays.
+- **As the anchor.** The time of a record that cannot be fetched is not
+  known, so its anchor has none, and the continuity check then goes by the
+  number alone. An anchor saved with a time, whose record can no longer be
+  read or no longer gives its time, does not hold: nothing shows it is still
+  the same record, so the sender reports id 1 and reads again from the
+  oldest record.
+- **After an update.** A sender that an older version left stuck on such a
+  record needs nothing done to its state: it reads on from its anchor.
+
+What this leaves, accepted:
+
+- A read that times out (the compiled sender's, after 120 seconds) is always
+  the channel's failure, also when one record causes it every time.
+- A channel in which nothing answers, neither any record nor the read past
+  them, is a failed channel, though it hold a single bad record.
+- A log cleared and refilled past an anchor that has no time is not noticed.
+- With no anchor, a newest record that gives no number is numbered from the
+  log's metadata, read a moment later, so reading starts at the first newest
+  number that could be established.
+- A crash between queueing a record's report and moving the anchor reports
+  that record twice if its time is not known, the moment noticed then being
+  another, or if the other sender carries on, whose `error` is worded
+  differently.
 
 ### Collection gaps
 
 The sender reports anything that means events may have gone unread, as an
 event in an `events` post with `channel` and `provider` `kvakk-sender`,
-`record` 0, `level` 1, and `time` the moment it noticed:
+`record` 0, `level` 1, and `time` the moment it noticed, or for an id 5 the
+time of the record it is about, where that is known:
 
 | `id` | When | `fields` |
 |---|---|---|
-| 1 | The continuity check failed | `channel`, `anchor record`, `anchor time`, `oldest`, `newest` (empty when the channel is empty) |
+| 1 | The continuity check failed, or could not be made because the anchor's record can no longer be read | `channel`, `anchor record`, `anchor time`, `oldest`, `newest` (empty when the channel is empty) |
 | 2 | The sender could not read a channel | `channel`, `error` |
+| 5 | The sender could not read one record, and has moved past it ("Records that cannot be read") | `channel`, `record` (its number), `event` (its event ID, empty when that cannot be known), `error` (at most 300 characters) |
 
 Id 3 is a file activity report and id 4 a 7036 the sender could not read
-(both in "Sysmon and services"), not gaps.
+(both in "Sysmon and services"), not gaps. A kvakk older than id 5 alerts on
+one as an unrecognised event, at critical too, without its fields.
 
-kvakk alerts both at critical: a gap is the situation in which a detection
+kvakk alerts all three at critical: a gap is the situation in which a detection
 could have been missed. A gap that coincides with a log-cleared event for
 that channel is still a gap, alerted on its own: events may have been
 cleared before the sender read them, and whatever backup the clear made,
-if any, is then the only copy. Neither is ever folded into another event.
-An id 1, and an id 2 without `channel`, page at once.
+if any, is then the only copy. None is ever folded into another event.
+An id 1, an id 5, and an id 2 without `channel`, page at once. An id 5 is
+never held, and opens and ends no episode (both below), since no later read
+brings its record back.
 
 An id 2 naming a channel is held for the collection-gap grace
 (`gap_grace_minutes` in `[timing]`, 10 minutes by default; 0 pages at

@@ -14,11 +14,23 @@ Driven by the folder in $env:KVAKK_STUB:
                   "defender": {"status": {...}, "threats": [{...}],
                    "error": "...", "sleep": seconds},
                   "holds": [{"kind": "...", "nth": n}]}
+                 A record's number and event ID are found in its XML, or given
+                 beside it as "record" and "id" where the XML has none to
+                 find; "xml16", the XML as hex of UTF-16LE, stands in for
+                 "xml" where that cannot be JSON. A record can fail in the
+                 ways Windows' can: "fetch_error" (a read breaks at it),
+                 "system_error": true (it has no number and event ID to
+                 read), "render_error" (ToXml throws) and "message_error"
+                 (its message cannot be formatted, which Get-WinEvent, and
+                 only it, reports as an error of the read). A channel with
+                 "no_metadata": true gives nulls for its record numbers
   calls.log      one JSON line per call: pid, kind, log, xpath, class
   held-<kind>-<nth>-<pid>     written when a call stops at a hold
   release-<kind>-<nth>        the call goes on once this exists
 Kinds: newest (*), oldest (* -Oldest), mark (EventRecordID=n), range
-(EventRecordID >= n), toxml (an event's ToXml), cim (any CIM query).
+(EventRecordID >= n), extent (the log's metadata, asked for with
+Get-StubLogInformation, which stands in for a .NET call), toxml (an
+event's ToXml), cim (any CIM query).
 A hold's nth counts calls of that kind in this process.
 #>
 
@@ -49,18 +61,45 @@ function Step([string]$kind, [hashtable]$info) {
     }
 }
 
-function New-StubEvent([string]$xml, $message) {
-    $doc = [xml]$xml
-    $sys = $doc.Event.System
+# A record of the scenario: its place in the log (Number), the event a fetch
+# gives, and the errors of fetching it and of formatting its message.
+function New-StubRecord([Collections.IDictionary]$r) {
+    $xml = if ($r['xml16']) { [Text.Encoding]::Unicode.GetString([Convert]::FromHexString($r['xml16'])) } else { [string]$r['xml'] }
+    # Without a parse, as Windows needs none.
+    $number = if ($null -ne $r['record']) { [long]$r['record'] } else { [long][regex]::Match($xml, '<EventRecordID>\s*(\d+)').Groups[1].Value }
+    $id = if ($null -ne $r['id']) { [int]$r['id'] } else { [int][regex]::Match($xml, '<EventID>\s*(\d+)').Groups[1].Value }
+    $readable = -not $r['system_error']
     $o = [pscustomobject]@{
-        Id       = [int]$sys.EventID
-        RecordId = [long]$sys.EventRecordID
-        Xml      = $xml
-        Message  = $message
+        Id           = $(if ($readable) { $id })
+        RecordId     = $(if ($readable) { $number })
+        Xml          = $xml
+        Message      = $r['message']
+        RenderError  = $r['render_error']
+        MessageError = $r['message_error']
     }
-    $o | Add-Member -MemberType ScriptMethod -Name ToXml -Value { Step 'toxml' @{ record = $this.RecordId }; $this.Xml }
-    $o | Add-Member -MemberType ScriptMethod -Name FormatDescription -Value { $this.Message }
-    $o
+    $o | Add-Member -MemberType ScriptMethod -Name ToXml -Value {
+        Step 'toxml' @{ record = $this.RecordId }
+        if ($this.RenderError) { throw [Exception]::new($this.RenderError) }
+        $this.Xml
+    }
+    $o | Add-Member -MemberType ScriptMethod -Name FormatDescription -Value {
+        if ($this.MessageError) { throw [Exception]::new($this.MessageError) }
+        $this.Message
+    }
+    [pscustomobject]@{ Number = $number; Event = $o; FetchError = $r['fetch_error']; MessageError = $r['message_error'] }
+}
+
+# The log's metadata, as .NET's EventLogInformation has it on Windows.
+function Get-StubLogInformation {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$LogName)
+    Step 'extent' @{ log = $LogName }
+    $ch = (Get-Scenario)['channels'][$LogName]
+    if ($null -eq $ch) { throw "stub: no log $LogName" }
+    if ($ch['error']) { throw [Exception]::new($ch['error']) }
+    if ($ch['no_metadata']) { return [pscustomobject]@{ RecordCount = $null; OldestRecordNumber = $null } }
+    $numbers = @(foreach ($r in @($ch['records'])) { if ($r) { (New-StubRecord $r).Number } }) | Sort-Object
+    [pscustomobject]@{ RecordCount = @($numbers).Count; OldestRecordNumber = @($numbers)[0] }
 }
 
 function Get-WinEvent {
@@ -86,12 +125,12 @@ function Get-WinEvent {
             'NoMatchingLogsFound,Microsoft.PowerShell.Commands.GetWinEventCommand', 'ObjectNotFound', $LogName))
     }
     if ($ch['error']) { throw [Exception]::new($ch['error']) }
-    $all = @(foreach ($r in @($ch['records'])) { if ($r) { New-StubEvent $r['xml'] $r['message'] } })
+    $all = @(foreach ($r in @($ch['records'])) { if ($r) { New-StubRecord $r } })
     $hits = switch ($kind) {
-        'newest' { @($all | Sort-Object RecordId -Descending) }
-        'oldest' { @($all | Sort-Object RecordId) }
-        'mark' { @($all | Where-Object RecordId -EQ $from) }
-        'range' { @($all | Where-Object RecordId -GE $from | Sort-Object RecordId -Descending:(-not $Oldest)) }
+        'newest' { @($all | Sort-Object Number -Descending) }
+        'oldest' { @($all | Sort-Object Number) }
+        'mark' { @($all | Where-Object Number -EQ $from) }
+        'range' { @($all | Where-Object Number -GE $from | Sort-Object Number -Descending:(-not $Oldest)) }
     }
     $hits = @($hits | Select-Object -First $MaxEvents)
     if (-not $hits.Count) {
@@ -99,7 +138,14 @@ function Get-WinEvent {
             [Exception]::new('No events were found that match the specified selection criteria.'),
             'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand', 'ObjectNotFound', $null))
     }
-    $hits
+    # As the real one: an error of one record is not terminating by itself,
+    # and the records before it are already out.
+    foreach ($h in $hits) {
+        foreach ($e in $h.FetchError, $h.MessageError) {
+            if ($e) { $PSCmdlet.WriteError([Management.Automation.ErrorRecord]::new([Exception]::new($e), $e, 'NotSpecified', $null)) }
+        }
+        if (-not $h.FetchError) { $h.Event }
+    }
 }
 
 function Get-CimInstance {
@@ -135,4 +181,4 @@ function Get-CimInstance {
     }
 }
 
-Export-ModuleMember -Function Get-WinEvent, Get-CimInstance
+Export-ModuleMember -Function Get-WinEvent, Get-StubLogInformation, Get-CimInstance

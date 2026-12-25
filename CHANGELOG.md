@@ -117,6 +117,18 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- One event with a character XML 1.0 does not allow no longer stops the
+  Windows sender from reading its channel (kvakk#64); anyone who could start
+  a process could cause it. kvakk-sender 3.12.0 (PowerShell) and 4.8.0
+  (compiled) make such a character visible, U+0007 as U+2407, and judge and
+  send the event like any other. A record that cannot be read for any other
+  reason is reported once, as `kvakk-sender` 5 with its channel, record and
+  event ID, and passed. A sender that is stuck carries on from its anchor
+  after the update and sends what it missed; its state needs no edit. kvakk
+  alerts on the new report at once, at critical, as a collection gap. Sender
+  and receiver may be upgraded in either order: an older kvakk calls the
+  report an unrecognised event, also critical. No new stored code. See
+  "Records that cannot be read" in `reference/protocol.md`.
 - A subscription or poll whose reader takes nothing ends after 120 seconds
   without progress, where its connection could stay for as long as the
   reader did.

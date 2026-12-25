@@ -11,11 +11,17 @@
 //! one, then the channel is read again from its oldest record. A gap is
 //! queued before the anchor changes, so a crash cannot turn it into a quiet
 //! start.
+//!
+//! No one record stops its channel (contract "Records that cannot be read",
+//! kvakk#64). One that cannot be parsed, rendered or fetched is reported
+//! (sender event 5) and the anchor moves on, onto it if it is the last. Its
+//! time may then be unknown, and is kept as "". Only a channel that gives no
+//! other record either, or a read that runs out of time, is a failed read.
 
 use std::{path::PathBuf, time::Duration};
 
 use crate::{
-    error::Result,
+    error::{Error, Result},
     event::{self, Parsed, WireEvent, pair},
     eventlog::{self, Record},
     files,
@@ -36,28 +42,177 @@ pub(crate) const EVENTS_WAIT: Duration = Duration::from_secs(120);
 /// Records per read slice; the anchor is saved after each.
 const SLICE: usize = 2000;
 
-/// A record's `System/TimeCreated/@SystemTime`, freshly rendered.
-fn record_time(r: &Record) -> Result<String> {
-    Ok(Parsed::new(&r.xml()?)?.time.unwrap_or_default())
+/// Characters of an error an unreadable record's report carries.
+const ERROR_MAX: usize = 300;
+
+/// A record's `System/TimeCreated/@SystemTime`, freshly rendered; "" when it
+/// cannot be known.
+fn record_time(r: &Record) -> String {
+    r.xml()
+        .ok()
+        .and_then(|xml| event::time_of(&xml).map(str::to_owned))
+        .unwrap_or_default()
 }
 
-/// Is the record numbered `record` still in the channel with this time?
-fn mark_holds(channel: &str, record: u64, time: &str) -> Result<bool> {
-    match eventlog::mark(channel, record)? {
-        Some(r) => Ok(record_time(&r)? == time),
-        None => Ok(false),
+/// Whether a record that has the time `now` can be the one kept under its
+/// number with the time `kept`. One kept without a time goes by its number; a
+/// time that was known and is not any more shows nothing.
+fn time_holds(now: &str, kept: &str) -> bool {
+    kept.is_empty() || now == kept
+}
+
+/// One record number, asked for by itself.
+enum Fetched {
+    Here(Record),
+    Absent,
+    /// In the channel, which gives other records, but not this one.
+    Unreadable(Error),
+}
+
+/// Fetches the record numbered `record`. An error is the channel's, not
+/// this record's.
+fn fetch(channel: &str, record: u64) -> Result<Fetched> {
+    let found = |r: Option<Record>| r.map_or(Fetched::Absent, Fetched::Here);
+    let first = match eventlog::mark(channel, record) {
+        Ok(r) => return Ok(found(r)),
+        Err(e) if e.is_timeout() => return Err(e),
+        Err(e) => e,
+    };
+    if !answers(channel, record)? {
+        return Err(first);
+    }
+    // Asked again now that the channel is known to answer, so a failure of
+    // the channel that has just passed is not taken for the record's.
+    let again = match eventlog::mark(channel, record) {
+        Ok(r) => return Ok(found(r)),
+        Err(e) if e.is_timeout() => return Err(e),
+        Err(e) => e,
+    };
+    match eventlog::extent(channel) {
+        Ok(Some((oldest, newest))) if (oldest..=newest).contains(&record) => {
+            Ok(Fetched::Unreadable(again))
+        }
+        Ok(_) => Ok(Fetched::Absent),
+        Err(_) => Err(again),
     }
 }
 
+/// Does the channel answer apart from the record numbered `record`: the
+/// next number, with a record or with nothing, or else its oldest or newest
+/// record?
+fn answers(channel: &str, record: u64) -> Result<bool> {
+    let next =
+        eventlog::range(channel, record + 1, 1).map(|r| r.is_some_and(|r| r.broken.is_none()));
+    if passed(next)? {
+        return Ok(true);
+    }
+    Ok(passed(eventlog::oldest(channel).map(|r| r.is_some()))?
+        || passed(eventlog::newest(channel).map(|r| r.is_some()))?)
+}
+
+/// An error is no answer, but one that ran out of time ends the asking.
+fn passed(answer: Result<bool>) -> Result<bool> {
+    match answer {
+        Err(e) if e.is_timeout() => Err(e),
+        other => Ok(other.unwrap_or(false)),
+    }
+}
+
+/// Is the record numbered `record` still in the channel with this time?
+/// One that could be read when it was anchored and cannot be now does not
+/// hold: nothing shows it is the same record. One already unreadable then
+/// (an unknown time) holds by its number.
+fn mark_holds(channel: &str, record: u64, time: &str) -> Result<bool> {
+    Ok(match fetch(channel, record)? {
+        Fetched::Here(r) => time_holds(&record_time(&r), time),
+        Fetched::Absent => false,
+        Fetched::Unreadable(_) => time.is_empty(),
+    })
+}
+
+/// The number and time of the channel's newest or oldest record, `None`
+/// when it is empty. Where the record itself does not give its number, the
+/// log's metadata does.
+fn end_record(channel: &str, newest: bool) -> Result<Option<(u64, String)>> {
+    let found = if newest {
+        eventlog::newest(channel)
+    } else {
+        eventlog::oldest(channel)
+    };
+    let failed = match found {
+        Ok(None) => return Ok(None),
+        Ok(Some(r)) => match r.record_id {
+            Some(n) => return Ok(Some((n, record_time(&r)))),
+            None => Error::new("a record without a readable number"),
+        },
+        Err(e) if e.is_timeout() => return Err(e),
+        Err(e) => e,
+    };
+    match eventlog::extent(channel) {
+        Ok(Some((first, last))) => {
+            let number = if newest { last } else { first };
+            Ok(Some((number, String::new())))
+        }
+        _ => Err(failed),
+    }
+}
+
+/// A record of a slice, or why there is none under that number.
+struct Item {
+    number: u64,
+    record: Result<Record>,
+}
+
+impl Item {
+    fn time(&self) -> String {
+        self.record.as_ref().map(record_time).unwrap_or_default()
+    }
+}
+
+struct Slice {
+    items: Vec<Item>,
+    /// Whether the channel ended here. A full slice, or one cut at a record
+    /// that could not be fetched, has more after it.
+    end: bool,
+}
+
 /// Records numbered `from` and above, oldest first, if the first is
-/// exactly `from` and each next one follows by one. `None` when they do not
-/// or the results went stale.
-fn read_from(channel: &str, from: u64) -> Result<Option<Vec<Record>>> {
-    let Some(records) = eventlog::range(channel, from, SLICE)? else {
+/// exactly `from` and each next one follows by one; a record whose number
+/// cannot be read has the one it follows to. `None` when they do not or the
+/// results went stale.
+fn read_from(channel: &str, from: u64) -> Result<Option<Slice>> {
+    let Some(read) = eventlog::range(channel, from, SLICE)? else {
         return Ok(None);
     };
-    let follows = records.iter().zip(from..).all(|(r, n)| r.record_id == n);
-    Ok(follows.then_some(records))
+    let one = |record| Slice {
+        items: vec![Item {
+            number: from,
+            record,
+        }],
+        end: false,
+    };
+    match read.broken {
+        // Broken at its first record: that one by itself.
+        Some(e) if read.records.is_empty() => match fetch(channel, from)? {
+            Fetched::Here(r) => Ok(Some(one(Ok(r)))),
+            Fetched::Unreadable(e) => Ok(Some(one(Err(e)))),
+            Fetched::Absent => Err(e),
+        },
+        broken => {
+            let end = broken.is_none() && read.records.len() < SLICE;
+            let mut items = Vec::with_capacity(read.records.len());
+            for (r, number) in read.records.into_iter().zip(from..) {
+                if r.record_id.is_some_and(|n| n != number) {
+                    return Ok(None);
+                }
+                items.push(Item {
+                    number,
+                    record: Ok(r),
+                });
+            }
+            Ok(Some(Slice { items, end }))
+        }
+    }
 }
 
 struct Capture<'a> {
@@ -149,16 +304,15 @@ impl Capture<'_> {
         let (mut ar, mut at) = (anchor.record, anchor.time);
         let mut sliced = false;
         while mark_holds(ch, ar, &at)? {
-            let Some(records) = read_from(ch, ar + 1)? else {
+            let Some(slice) = read_from(ch, ar + 1)? else {
                 break;
             };
             if !mark_holds(ch, ar, &at)? {
                 break;
             }
-            let n = records.len();
-            self.complete(ch, ids, &records)?;
+            self.complete(ch, ids, &slice.items)?;
             sliced = true;
-            if n < SLICE {
+            if slice.end {
                 return Ok(true);
             }
             if self.run.over_budget() {
@@ -179,28 +333,26 @@ impl Capture<'_> {
     /// No anchor: from the newest record onward, the newest itself included
     /// (it may be the detection that triggered this run). Not a gap.
     fn first_read(&mut self, ch: &str, ids: &[u32]) -> Result<bool> {
-        let Some(newest) = eventlog::newest(ch)? else {
+        let Some((newest, t)) = end_record(ch, true)? else {
             return Ok(true);
         };
-        let t = record_time(&newest)?;
-        if let Some(records) = read_from(ch, newest.record_id)?
-            && !records.is_empty()
-            && mark_holds(ch, newest.record_id, &t)?
+        if let Some(slice) = read_from(ch, newest)?
+            && !slice.items.is_empty()
+            && mark_holds(ch, newest, &t)?
         {
-            self.complete(ch, ids, &records)?;
-            return Ok(records.len() < SLICE);
+            self.complete(ch, ids, &slice.items)?;
+            return Ok(slice.end);
         }
         Ok(false)
     }
 
     /// Continuity failed: cleared, wrapped past the anchor, or renumbered.
     fn recover(&mut self, ch: &str, ids: &[u32], ar: u64, at: &str) -> Result<bool> {
-        let oldest = eventlog::oldest(ch)?;
-        let newest = eventlog::newest(ch)?;
-        if oldest.as_ref().is_none_or(|o| o.record_id != ar + 1) {
-            let id = |r: &Option<Record>| {
-                r.as_ref()
-                    .map_or_else(String::new, |r| r.record_id.to_string())
+        let oldest = end_record(ch, false)?;
+        let newest = end_record(ch, true)?;
+        if oldest.as_ref().is_none_or(|(o, _)| *o != ar + 1) {
+            let id = |r: &Option<(u64, String)>| {
+                r.as_ref().map_or_else(String::new, |(n, _)| n.to_string())
             };
             let gap = WireEvent::sender(
                 1,
@@ -220,7 +372,7 @@ impl Capture<'_> {
             self.state.reset_activity();
             self.save()?;
         }
-        let (Some(oldest), Some(_)) = (&oldest, &newest) else {
+        let (Some((or, ot)), Some(_)) = (&oldest, &newest) else {
             // Truly empty only if both samples say so; if they disagree the
             // log is being refilled right now: keep the anchor.
             if oldest.is_none() && newest.is_none() {
@@ -233,14 +385,13 @@ impl Capture<'_> {
         };
         // Read again from the sampled oldest, inclusive: it must be the first
         // record read and still be there afterwards.
-        let (or, ot) = (oldest.record_id, record_time(oldest)?);
-        if let Some(records) = read_from(ch, or)?
-            && let Some(first) = records.first()
-            && record_time(first)? == ot
-            && mark_holds(ch, or, &ot)?
+        if let Some(slice) = read_from(ch, *or)?
+            && let Some(first) = slice.items.first()
+            && time_holds(&first.time(), ot)
+            && mark_holds(ch, *or, ot)?
         {
-            self.complete(ch, ids, &records)?;
-            return Ok(records.len() < SLICE);
+            self.complete(ch, ids, &slice.items)?;
+            return Ok(slice.end);
         }
         log!("{ch} : log moved during recovery; again next run");
         Ok(false)
@@ -248,28 +399,55 @@ impl Capture<'_> {
 
     /// Queues the selected events of a verified slice (and for Sysmon the
     /// file activity reports it reaches), then moves the anchor and the
-    /// activity together to its last record.
-    fn complete(&mut self, ch: &str, ids: &[u32], records: &[Record]) -> Result<()> {
+    /// activity together to its last record. A record the sender would have
+    /// read and cannot is reported instead (sender event 5); one whose event
+    /// ID it does not read is passed over unseen.
+    fn complete(&mut self, ch: &str, ids: &[u32], items: &[Item]) -> Result<()> {
         let sysmon = ch == SYSMON_CHANNEL;
         // A copy, committed only with the anchor.
         let mut activity = self.state.activity_for(&self.run.config.activity);
         let mut out = Vec::new();
-        for r in records {
-            let wanted = ids.contains(&r.event_id);
-            let counted = sysmon && r.event_id == 11;
-            if !wanted && !counted {
+        for item in items {
+            let r = match &item.record {
+                Ok(r) => r,
+                Err(e) => {
+                    out.push(unreadable(ch, item, None, e));
+                    continue;
+                }
+            };
+            let read = |id: u32| ids.contains(&id) || (sysmon && id == 11);
+            if r.event_id.is_some_and(|id| !read(id)) {
                 continue;
             }
-            let p = Parsed::new(&r.xml()?)?;
+            let mut known = r.event_id;
+            let parsed = r.xml().and_then(|xml| {
+                let p = Parsed::new(&xml)?;
+                let id = known.map_or_else(|| p.event_id(), Ok)?;
+                known = Some(id);
+                if read(id) {
+                    p.whole()?;
+                }
+                Ok((id, p))
+            });
+            let (event_id, p) = match parsed {
+                Ok((id, _)) if !read(id) => continue,
+                Ok(found) => found,
+                Err(e) => {
+                    out.push(unreadable(ch, item, known, &e));
+                    continue;
+                }
+            };
+            let wanted = ids.contains(&event_id);
+            let counted = sysmon && event_id == 11;
             let reports = if counted && select::provider_ok(ch, 11, &p) {
                 activity.count(&p)
             } else {
                 Vec::new()
             };
-            if wanted && select::select(ch, r.event_id, &p) {
+            if wanted && select::select(ch, event_id, &p) {
                 out.push(p.into_wire(r.message()));
             } else if wanted
-                && r.event_id == 7036
+                && event_id == 7036
                 && ch == SYSTEM
                 && select::provider_ok(ch, 7036, &p)
                 && let Err(why) = event::decode_7036(p.binary.as_deref())
@@ -283,11 +461,11 @@ impl Capture<'_> {
             self.queue(out)?;
             log!("{ch} : {n} event(s) queued");
         }
-        if let Some(last) = records.last() {
+        if let Some(last) = items.last() {
             // After the posts are durable.
             let anchor = Anchor {
-                record: last.record_id,
-                time: record_time(last)?,
+                record: last.number,
+                time: last.time(),
             };
             self.state.anchors.insert(ch.to_owned(), anchor);
             if sysmon {
@@ -298,6 +476,32 @@ impl Capture<'_> {
         }
         Ok(())
     }
+}
+
+/// A record the sender cannot read, reported about itself (sender event 5).
+/// Its time is the record's own, so a re-read gives the identical event, or
+/// now where that is not known.
+fn unreadable(ch: &str, item: &Item, event_id: Option<u32>, why: &Error) -> WireEvent {
+    let why: String = event::visible(&why.to_string())
+        .chars()
+        .take(ERROR_MAX)
+        .collect();
+    let number = item.number.to_string();
+    log!("{ch} : record {number} could not be read, reported: {why}");
+    let time = Some(item.time())
+        .filter(|t| time::parse_rfc3339(t).is_some())
+        .unwrap_or_else(|| time::format_utc(time::now()));
+    let event_id = event_id.map_or_else(String::new, |id| id.to_string());
+    WireEvent::sender(
+        5,
+        time,
+        vec![
+            pair("channel", ch),
+            pair("record", number),
+            pair("event", event_id),
+            pair("error", why),
+        ],
+    )
 }
 
 /// A 7036 the sender cannot read, reported about itself (sender event 4).

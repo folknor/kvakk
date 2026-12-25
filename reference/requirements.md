@@ -97,8 +97,8 @@ release of a line that `reporters/windows/powershell-lines.psd1` accepts,
 with PSScriptAnalyzer 1.25.0. A missing tool, a preview, or a line not
 accepted fails the gate. Each case runs the script in a fresh process as
 the task does, against a test receiver. Only the Windows-only commands are stood in for
-(`reporters/windows/stub/`): Get-WinEvent with raw event XML, and
-Get-CimInstance with Defender's `MSFT_MpComputerStatus` and
+(`reporters/windows/stub/`): Get-WinEvent with raw event XML, the .NET
+call that gives a log's metadata, and Get-CimInstance with Defender's `MSFT_MpComputerStatus` and
 `MSFT_MpThreat`, in the sender's Defender child process too. HTTP, JSON,
 the queue, the state file and the locks are the script's own. A crash
 between a split's writes and the original's removal is a real kill at
@@ -235,6 +235,12 @@ Behaviour:
 - Reads events with record-ID cursors (per channel), so a missed trigger
   is caught by the next heartbeat run. Delivery is at least once; kvakk
   absorbs a repeat (`protocol.md`, "POST events", under **Duplicate events**).
+- No single event stops a channel, whatever is in it (kvakk#64), since
+  anyone who can start a process can put any character into one. A
+  character XML does not allow is replaced by a visible one and the event
+  judged and sent like any other. A record that cannot be read at all is
+  reported once, by channel, record and event ID, and passed
+  (`protocol.md`, "Records that cannot be read").
 
 ## The receiver (this project)
 
@@ -252,8 +258,8 @@ Requirements, not design; how it's built is this project's business.
 2. **Alert at once** on the events the senders send. Severity at least
    two levels: critical (1006, 1015, 1116-1119, protection disabled, log
    cleared, point 12's process and file events, a service change the
-   sender could not tell from a SQL Server stop, and any event kvakk does
-   not recognise) and warning (ASR blocks, stale signatures, a SQL Server
+   sender could not tell from a SQL Server stop, a collection gap, an event
+   the sender could not read, and any event kvakk does not recognise) and warning (ASR blocks, stale signatures, a SQL Server
    stop, point 13's other changes). Point 13's weakening settings changes
    are critical. Logons (point 11) notify below both. Some events are
    counted in the digest and never alerted: staff and known logons (point 11),

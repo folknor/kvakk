@@ -788,6 +788,8 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         Kind::DefenderThreat => &["Threat Name", "Path", "Process Name"],
         Kind::ProtectionDisabled => &["Product Name", "Product Version"],
         Kind::LogCleared => &["SubjectUserName", "Channel", "BackupPath"],
+        // One unreadable event: which one, by its log's record number and ID.
+        Kind::CollectionGap if id == 5 => &["channel", "record", "event", "error"],
         Kind::CollectionGap => &[
             "channel",
             "anchor record",

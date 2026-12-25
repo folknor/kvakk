@@ -76,7 +76,8 @@ enum Kind: u8, inventory KINDS {
     ProtectionDisabled = 2,
     /// An event log was cleared.
     LogCleared = 3,
-    /// The sender reported a continuity failure or unreadable channel.
+    /// The sender reported a continuity failure (`kvakk-sender` 1), an
+    /// unreadable channel (2) or an unreadable event (5, kvakk#64).
     CollectionGap = 4,
     /// Defender blocked an action under an attack surface reduction rule.
     /// Its stored threat is the rule (kvakk#46), and under the LSASS rule
@@ -609,6 +610,12 @@ pub(crate) fn fixed_event(channel: &str, provider: &str, id: u64) -> Option<(Kin
         (SENDER, SENDER, 4) => (
             Kind::SqlStopCheckFailed,
             "the sender could not tell whether a service change was a SQL Server stop",
+        ),
+        // Never held under the grace, as a 2 is: the sender has moved past
+        // the record, so no later read brings it back.
+        (SENDER, SENDER, 5) => (
+            Kind::CollectionGap,
+            "collection gap: an event could not be read",
         ),
         (SYSMON_CHANNEL, SYSMON_PROVIDER, 1) => (Kind::ProcessStart, "suspicious process started"),
         (SYSMON_CHANNEL, SYSMON_PROVIDER, 11) => (Kind::FileDrop, "ransomware file created"),
@@ -2595,6 +2602,8 @@ mod tests {
             alert(Severity::Warning)
         );
         assert_eq!(k(SENDER, SENDER, 4), Kind::SqlStopCheckFailed);
+        assert_eq!(k(SENDER, SENDER, 5), Kind::CollectionGap);
+        assert_eq!(k(SENDER, SENDER, 6), Kind::Unrecognised);
         assert_eq!(
             Kind::SqlStopCheckFailed.disposition(),
             alert(Severity::Critical)

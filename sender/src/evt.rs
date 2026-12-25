@@ -7,21 +7,29 @@
 //! 2), and results gone stale under the reader (`ERROR_EVT_QUERY_RESULT_STALE`,
 //! the channel cleared or wrapped while it was read) discard the read
 //! without an error: capture's continuity check decides what that means.
+//! An error part way keeps the events before it ([`Read::broken`]), except a
+//! timeout, which fails the read.
 
-use std::{cell::RefCell, collections::HashMap, io, sync::OnceLock};
+use std::{cell::RefCell, collections::HashMap, io, rc::Rc, sync::OnceLock};
 
 use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, GetLastError},
     System::EventLog::{
-        EVT_HANDLE, EVT_VARIANT, EvtClose, EvtCreateRenderContext, EvtFormatMessage,
-        EvtFormatMessageEvent, EvtNext, EvtOpenPublisherMetadata, EvtQuery, EvtQueryChannelPath,
-        EvtQueryForwardDirection, EvtQueryReverseDirection, EvtRender, EvtRenderContextSystem,
-        EvtRenderEventValues, EvtRenderEventXml, EvtSystemEventID, EvtSystemEventRecordId,
-        EvtSystemProviderName, EvtVarTypeString, EvtVarTypeUInt16, EvtVarTypeUInt64,
+        EVT_HANDLE, EVT_LOG_PROPERTY_ID, EVT_VARIANT, EvtClose, EvtCreateRenderContext,
+        EvtFormatMessage, EvtFormatMessageEvent, EvtGetLogInfo, EvtLogNumberOfLogRecords,
+        EvtLogOldestRecordNumber, EvtNext, EvtOpenChannelPath, EvtOpenLog,
+        EvtOpenPublisherMetadata, EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection,
+        EvtQueryReverseDirection, EvtRender, EvtRenderContextSystem, EvtRenderEventValues,
+        EvtRenderEventXml, EvtSystemEventID, EvtSystemEventRecordId, EvtSystemProviderName,
+        EvtVarTypeString, EvtVarTypeUInt16, EvtVarTypeUInt64,
     },
 };
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    event::from_units,
+    eventlog::Read,
+};
 
 /// `ERROR_EVT_QUERY_RESULT_STALE` and `ERROR_EVT_QUERY_RESULT_INVALID_POSITION`.
 const STALE: [u32; 2] = [15011, 15012];
@@ -57,7 +65,8 @@ impl Drop for Handle {
     }
 }
 
-// SAFETY: event log handles are not tied to the thread that opened them.
+// SAFETY: only the render context is ever shared between threads; a query,
+// which belongs to its thread, and its events are held through an Rc.
 unsafe impl Send for Handle {}
 // SAFETY: as above; the render context is only read.
 unsafe impl Sync for Handle {}
@@ -76,10 +85,24 @@ fn system_context() -> Result<EVT_HANDLE> {
 }
 
 pub(crate) struct Event {
-    pub(crate) event_id: u32,
-    pub(crate) record_id: u64,
+    /// `None`, like the number, when Windows cannot give it.
+    pub(crate) event_id: Option<u32>,
+    pub(crate) record_id: Option<u64>,
     provider: Option<String>,
+    // Before the query, since fields drop in this order.
     handle: Handle,
+    /// The query that gave the event. Closing one closes its events' handles
+    /// too, by `EvtClose`'s documentation, so it stays open until the last of
+    /// them is gone.
+    _query: Rc<Handle>,
+}
+
+/// What [`Event`] keeps of an event's System values.
+#[derive(Default)]
+struct SystemValues {
+    event_id: Option<u32>,
+    record_id: Option<u64>,
+    provider: Option<String>,
 }
 
 /// Reads a NUL-terminated UTF-16 string.
@@ -99,8 +122,8 @@ unsafe fn from_wide(p: *const u16) -> Option<String> {
     String::from_utf16(unsafe { std::slice::from_raw_parts(p, n) }).ok()
 }
 
-impl Event {
-    fn new(handle: Handle) -> Result<Self> {
+impl SystemValues {
+    fn new(handle: &Handle) -> Result<Self> {
         let ctx = system_context()?;
         let mut used = 0_u32;
         let mut count = 0_u32;
@@ -149,10 +172,10 @@ impl Event {
             |id: i32, ty: i32| value(id).filter(|v| i32::try_from(v.Type).is_ok_and(|t| t == ty));
         // SAFETY: each union field is read only under its type tag.
         let event_id = typed(EvtSystemEventID, EvtVarTypeUInt16)
-            .map_or(0, |v| u32::from(unsafe { v.Anonymous.UInt16Val }));
+            .map(|v| u32::from(unsafe { v.Anonymous.UInt16Val }));
         // SAFETY: as above.
         let record_id = typed(EvtSystemEventRecordId, EvtVarTypeUInt64)
-            .map_or(0, |v| unsafe { v.Anonymous.UInt64Val });
+            .map(|v| unsafe { v.Anonymous.UInt64Val });
         // SAFETY: a string value points into `values`' buffer, alive here.
         let provider = typed(EvtSystemProviderName, EvtVarTypeString)
             .and_then(|v| unsafe { from_wide(v.Anonymous.StringVal) });
@@ -160,8 +183,26 @@ impl Event {
             event_id,
             record_id,
             provider,
-            handle,
         })
+    }
+}
+
+impl Event {
+    /// Never fails: an event whose System values cannot be read is still
+    /// one, and stops no read of the others.
+    fn new(handle: Handle, query: Rc<Handle>) -> Self {
+        let SystemValues {
+            event_id,
+            record_id,
+            provider,
+        } = SystemValues::new(&handle).unwrap_or_default();
+        Self {
+            event_id,
+            record_id,
+            provider,
+            handle,
+            _query: query,
+        }
     }
 
     /// The event's XML, rendered afresh.
@@ -201,8 +242,7 @@ impl Event {
         if ok == 0 {
             return Err(os_error("an event's XML", last_error()));
         }
-        let end = buf.iter().position(|u| *u == 0).unwrap_or(buf.len());
-        String::from_utf16(&buf[..end]).map_err(|_| Error::new("an event's XML is not UTF-16"))
+        Ok(from_units(&buf))
     }
 
     /// The event's message, if Windows can render it: a failure leaves the
@@ -266,8 +306,7 @@ fn format_message(publisher: EVT_HANDLE, event: EVT_HANDLE) -> Option<String> {
     if ok == 0 {
         return None;
     }
-    let end = buf.iter().position(|u| *u == 0).unwrap_or(buf.len());
-    String::from_utf16(&buf[..end]).ok()
+    Some(from_units(&buf))
 }
 
 /// How a query's results ended.
@@ -276,6 +315,8 @@ enum Ended {
     Done,
     /// The results went stale under the reader.
     Stale,
+    /// An error at the next event; those before it were read.
+    Broken(Error),
 }
 
 /// Up to `max` events of `channel` matching `xpath`, in either direction.
@@ -298,7 +339,7 @@ fn query(channel: &str, xpath: &str, reverse: bool, max: usize) -> Result<(Vec<E
     if results == 0 {
         return Err(os_error(&format!("query {channel}"), last_error()));
     }
-    let results = Handle(results);
+    let results = Rc::new(Handle(results));
     let mut out = Vec::new();
     while out.len() < max {
         let want = BATCH.min(max - out.len());
@@ -319,49 +360,95 @@ fn query(channel: &str, xpath: &str, reverse: bool, max: usize) -> Result<(Vec<E
         if ok == 0 {
             return match last_error() {
                 ERROR_NO_MORE_ITEMS => Ok((out, Ended::Done)),
-                ERROR_TIMEOUT => Err(Error::new(format!(
+                ERROR_TIMEOUT => Err(Error::timeout(format!(
                     "reading {channel} timed out after {} s",
                     NEXT_TIMEOUT_MS / 1000
                 ))),
                 code if STALE.contains(&code) => Ok((out, Ended::Stale)),
-                code => Err(os_error(&format!("read {channel}"), code)),
+                code => Ok((
+                    out,
+                    Ended::Broken(os_error(&format!("read {channel}"), code)),
+                )),
             };
         }
-        // Take ownership of every returned handle first, so an error on one
-        // still closes the rest.
-        let owned: Vec<Handle> = handles[..returned as usize]
-            .iter()
-            .map(|h| Handle(*h))
-            .collect();
-        for h in owned {
-            out.push(Event::new(h)?);
-        }
+        out.extend(
+            handles[..returned as usize]
+                .iter()
+                .map(|h| Event::new(Handle(*h), Rc::clone(&results))),
+        );
     }
     Ok((out, Ended::Done))
 }
 
+/// The one event of a query for one.
+fn single(channel: &str, xpath: &str, reverse: bool) -> Result<Option<Event>> {
+    let (events, ended) = query(channel, xpath, reverse, 1)?;
+    match (events.into_iter().next(), ended) {
+        (None, Ended::Broken(e)) => Err(e),
+        (event, _) => Ok(event),
+    }
+}
+
 pub(crate) fn newest(channel: &str) -> Result<Option<Event>> {
-    Ok(query(channel, "*", true, 1)?.0.into_iter().next())
+    single(channel, "*", true)
 }
 
 pub(crate) fn oldest(channel: &str) -> Result<Option<Event>> {
-    Ok(query(channel, "*", false, 1)?.0.into_iter().next())
+    single(channel, "*", false)
 }
 
 pub(crate) fn mark(channel: &str, record: u64) -> Result<Option<Event>> {
     let xpath = format!("*[System[EventRecordID={record}]]");
-    Ok(query(channel, &xpath, false, 1)?
-        .0
-        .into_iter()
-        .find(|e| e.record_id == record))
+    Ok(single(channel, &xpath, false)?.filter(|e| e.record_id.is_none_or(|n| n == record)))
 }
 
-pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Option<Vec<Event>>> {
+pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Option<Read>> {
     let xpath = format!("*[System[EventRecordID >= {from}]]");
-    match query(channel, &xpath, false, max)? {
-        (events, Ended::Done) => Ok(Some(events)),
-        (_, Ended::Stale) => Ok(None),
+    let (records, ended) = query(channel, &xpath, false, max)?;
+    Ok(match ended {
+        Ended::Done => Some(Read {
+            records,
+            broken: None,
+        }),
+        Ended::Broken(e) => Some(Read {
+            records,
+            broken: Some(e),
+        }),
+        Ended::Stale => None,
+    })
+}
+
+fn log_number(log: &Handle, property: EVT_LOG_PROPERTY_ID) -> Result<u64> {
+    let mut value = EVT_VARIANT::default();
+    let mut used = 0_u32;
+    let size = u32::try_from(size_of::<EVT_VARIANT>())
+        .map_err(|_| Error::new("log property too large"))?;
+    // SAFETY: the buffer is one EVT_VARIANT of `size` bytes.
+    let ok = unsafe { EvtGetLogInfo(log.0, property, size, &raw mut value, &raw mut used) };
+    if ok == 0 {
+        return Err(os_error("the log's metadata", last_error()));
     }
+    if !i32::try_from(value.Type).is_ok_and(|t| t == EvtVarTypeUInt64) {
+        return Err(Error::new("the log's metadata has no such number"));
+    }
+    // SAFETY: read under its type tag.
+    Ok(unsafe { value.Anonymous.UInt64Val })
+}
+
+pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
+    let path = wide(channel);
+    // SAFETY: a NUL-terminated channel name; the local session.
+    let log = unsafe { EvtOpenLog(0, path.as_ptr(), EvtOpenChannelPath) };
+    if log == 0 {
+        return Err(os_error(&format!("open {channel}"), last_error()));
+    }
+    let log = Handle(log);
+    let count = log_number(&log, EvtLogNumberOfLogRecords)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let oldest = log_number(&log, EvtLogOldestRecordNumber)?;
+    Ok(Some((oldest, oldest.saturating_add(count - 1))))
 }
 
 /// Against the host's own Application channel, which every Windows has and
@@ -380,9 +467,11 @@ mod tests {
             panic!("the Application channel reads");
         };
         assert!(oldest.record_id <= newest.record_id);
-        let slice = range(APPLICATION, oldest.record_id, 5).ok().flatten();
-        let ids: Vec<u64> = slice.iter().flatten().map(|e| e.record_id).collect();
-        assert_eq!(ids.first(), Some(&oldest.record_id), "oldest first");
+        let first = oldest.record_id.unwrap_or_default();
+        let slice = range(APPLICATION, first, 5).ok().flatten();
+        let slice = slice.map(|r| r.records).unwrap_or_default();
+        let ids: Vec<u64> = slice.iter().filter_map(|e| e.record_id).collect();
+        assert_eq!(ids.first(), Some(&first), "oldest first");
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
         assert!(ids.len() <= 5);
     }
@@ -394,15 +483,35 @@ mod tests {
         };
         let xml = newest.xml().unwrap_or_default();
         let parsed = crate::event::Parsed::new(&xml).ok();
-        assert_eq!(parsed.as_ref().map(|p| p.record), Some(newest.record_id));
+        let number = newest.record_id.unwrap_or_default();
+        assert_eq!(parsed.as_ref().map(|p| p.record), Some(number));
         assert_eq!(
-            parsed.map(|p| p.id),
-            Some(i64::from(newest.event_id)),
+            parsed.as_ref().map(|p| p.id),
+            newest.event_id.map(i64::from),
             "the System values and the XML agree"
         );
-        let mark = mark(APPLICATION, newest.record_id).ok().flatten();
+        assert!(crate::event::time_of(&xml).is_some());
+        assert_eq!(
+            parsed.and_then(|p| p.time).as_deref(),
+            crate::event::time_of(&xml),
+            "the time read without a parse is the parsed one"
+        );
+        let mark = mark(APPLICATION, number).ok().flatten();
         assert_eq!(mark.map(|m| m.record_id), Some(newest.record_id));
         assert!(matches!(mark_absent(), Ok(None)));
+    }
+
+    #[test]
+    fn the_logs_metadata_agrees_with_its_records() {
+        let number = |e: Result<Option<Event>>| e.ok().flatten().and_then(|e| e.record_id);
+        // Other programs write to the channel meanwhile, so its end is
+        // bounded from both sides, and its start may only move up.
+        let (first, low) = (number(oldest(APPLICATION)), number(newest(APPLICATION)));
+        let extent = extent(APPLICATION).ok().flatten();
+        let high = number(newest(APPLICATION));
+        assert!(first.is_some() && low.is_some());
+        assert!(extent.map(|e| e.0) >= first);
+        assert!(extent.map(|e| e.1) >= low && extent.map(|e| e.1) <= high);
     }
 
     fn mark_absent() -> Result<Option<Event>> {
@@ -412,7 +521,7 @@ mod tests {
     #[test]
     fn nothing_matched_is_empty_and_a_missing_channel_is_an_error() {
         let past_end = range(APPLICATION, u64::MAX >> 1, 10).ok().flatten();
-        assert!(past_end.is_some_and(|v| v.is_empty()));
+        assert!(past_end.is_some_and(|r| r.records.is_empty() && r.broken.is_none()));
         assert!(newest("kvakk-no-such-channel/Operational").is_err());
     }
 }

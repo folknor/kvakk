@@ -63,7 +63,11 @@ an exclusive lock, checked against the queue again once taken.
 
 The anchor is the last record processed (read), including records filtered
 out; every selected record up to it is durably queued before it moves
-(contract "Cursor", "Queue before cursor").
+(contract "Cursor", "Queue before cursor"). No one record stops its channel
+(contract "Records that cannot be read", kvakk#64): characters XML does not
+allow are replaced before an event is parsed, and a record that still cannot
+be parsed, rendered or fetched is reported (sender event 5) and passed. The
+anchor's time is "" for a record whose time could not be read.
 
 File activity counting needs Sysmon to log the file creations it counts:
 the host's Sysmon configuration must include *.sorry and README.md, and
@@ -104,7 +108,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.11.0'
+$ReporterVersion = '3.12.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -389,11 +393,39 @@ function Invoke-Drain([string[]]$Only) {
 
 # ---------------------------------------------------------------- events
 
+# Windows writes an event's text into its XML as it is, characters XML 1.0
+# does not allow included, and any program can put one in an event, such as a
+# control character in its command line (kvakk#64). What stands for them: a
+# control character's picture (U+2407 for 0x07), U+FFFD for an unpaired
+# surrogate, U+FFFE and U+FFFF. Never a \ or /, which would move a path's
+# final component. Whole-string replaces only, no script block per character:
+# thousands of events full of them must fit in a run.
+$Controls = @(0..31 | Where-Object { $_ -notin 9, 10, 13 })
+$Replacement = [string][char]0xFFFD
+$DisallowedText = [regex]'[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]'
+# A numeric reference to one that is no control character.
+$DisallowedRef = [regex]'&#(?:x0*(?i:d[89a-f][0-9a-f]{2}|fff[ef])|0*(?:5529[6-9]|55[3-9][0-9]{2}|56[0-9]{3}|57[0-2][0-9]{2}|573[0-3][0-9]|5734[0-3]|6553[45]));'
+
+function ConvertTo-VisibleText([string]$s) {
+    if (-not $DisallowedText.IsMatch($s)) { return $s }
+    foreach ($c in $Controls) { $s = $s.Replace([char]$c, [char](0x2400 + $c)) }
+    $DisallowedText.Replace($s, $Replacement)
+}
+
+# An event's XML as a parser takes it: the same for references to such
+# characters.
+function ConvertTo-CleanXml([string]$xml) {
+    $xml = ConvertTo-VisibleText $xml
+    if (-not $xml.Contains('&#')) { return $xml }
+    foreach ($c in $Controls) { $xml = [regex]::Replace($xml, ('&#(?:x0*(?i:{0:x})|0*{0});' -f $c), [string][char](0x2400 + $c)) }
+    $DisallowedRef.Replace($xml, $Replacement)
+}
+
 $script:Ns = $null
 function Get-EventXml($e) {
     $doc = [Xml.XmlDocument]::new()
     $doc.PreserveWhitespace = $true                   # whitespace-only field text is data too
-    $doc.LoadXml($e.ToXml())
+    $doc.LoadXml((ConvertTo-CleanXml $e.ToXml()))
     if (-not $script:Ns) {
         $script:Ns = [Xml.XmlNamespaceManager]::new($doc.NameTable)
         $script:Ns.AddNamespace('e', 'http://schemas.microsoft.com/win/2004/08/events/event')
@@ -401,9 +433,41 @@ function Get-EventXml($e) {
     $doc
 }
 
+# A record's System/TimeCreated/@SystemTime as its XML spells it, '' when it
+# cannot be known. Found without parsing, so a record whose XML does not
+# parse still has its time: System comes first and Windows escapes < in text,
+# so no event's text can stand for it.
+$TimeCreated = [regex]'<TimeCreated[^>]*?SystemTime\s*=\s*(?:"([^">]*)"|''([^''>]*)'')'
 function Get-RecordTime($e) {
-    (Get-EventXml $e).SelectSingleNode('/e:Event/e:System/e:TimeCreated/@SystemTime', $script:Ns).Value
+    if ($null -eq $e) { return '' }
+    try { $m = $TimeCreated.Match($e.ToXml()) } catch { return '' }
+    $m.Groups[1].Value + $m.Groups[2].Value
 }
+
+# Can a record that has the time $now be the one kept under its number with the
+# time $kept? One kept without a time goes by its number; a time that was known
+# and is not any more shows nothing.
+function Test-KeptTime([string]$now, [string]$kept) { -not $kept -or (Test-Same $now $kept) }
+
+# The text of a System value an event cannot do without; throws when the XML
+# has none, since [int] would read that as 0.
+function Get-SystemText([Xml.XmlNode]$sys, [string]$xpath) {
+    $n = $sys.SelectSingleNode($xpath, $script:Ns)
+    $text = if ($n -is [Xml.XmlAttribute]) { $n.Value } elseif ($n) { $n.InnerText }   # an attribute's InnerText reads as $null
+    if ([string]::IsNullOrWhiteSpace($text)) { throw "event XML has no $($xpath.Replace('e:', ''))" }
+    $text
+}
+
+# The same as a number, which is never negative.
+function Get-SystemNumber([Xml.XmlNode]$sys, [string]$xpath) {
+    $n = [long](Get-SystemText $sys $xpath)
+    if ($n -lt 0) { throw "event XML: $($xpath.Replace('e:', '')) is negative: $n" }
+    $n
+}
+
+# A record's own number or event ID, $null when Windows cannot give it.
+function Get-RecordNumber($e) { try { $e.RecordId } catch { $null } }
+function Get-RecordEventId($e) { try { $e.Id } catch { $null } }
 
 # Contract "POST events": fields as [name, value] pairs in XML order; Data
 # without a Name gives ""; UserData: every leaf element, by element name.
@@ -914,24 +978,46 @@ function Remove-ExpiredActivity([Collections.IDictionary]$act) {
     }
 }
 
-function ConvertTo-EventRecord($e, [Xml.XmlDocument]$doc, [object[]]$fields) {
-    $sys = $doc.SelectSingleNode('/e:Event/e:System', $script:Ns)
+# The System values of an event as it is sent, without its fields. Throws when
+# one is missing or malformed: kvakk refuses such an event.
+function Get-SystemValue([Xml.XmlNode]$sys) {
     $rec = [ordered]@{
-        channel  = $sys.SelectSingleNode('e:Channel', $script:Ns).InnerText
-        provider = $sys.SelectSingleNode('e:Provider/@Name', $script:Ns).Value
-        id       = [int]$sys.SelectSingleNode('e:EventID', $script:Ns).InnerText
-        record   = [long]$sys.SelectSingleNode('e:EventRecordID', $script:Ns).InnerText
-        time     = $sys.SelectSingleNode('e:TimeCreated/@SystemTime', $script:Ns).Value
-        level    = [int]$sys.SelectSingleNode('e:Level', $script:Ns).InnerText
-        fields   = $fields
+        channel  = Get-SystemText $sys 'e:Channel'
+        provider = Get-SystemText $sys 'e:Provider/@Name'
+        id       = Get-SystemNumber $sys 'e:EventID'
+        record   = Get-SystemNumber $sys 'e:EventRecordID'
+        time     = Get-SystemText $sys 'e:TimeCreated/@SystemTime'
+        level    = Get-SystemNumber $sys 'e:Level'
     }
-    try { $m = $e.FormatDescription(); if ($m) { $rec.message = $m } } catch { $null = $_ }   # optional
+    if ($null -eq (ConvertTo-Millis $rec.time)) { throw "event XML: SystemTime is not a time: $($rec.time)" }
+    $rec
+}
+
+function ConvertTo-EventRecord($e, [Collections.IDictionary]$rec, [object[]]$fields) {
+    $rec.fields = $fields
+    try { $m = $e.FormatDescription(); if ($m) { $rec.message = ConvertTo-VisibleText $m } } catch { $null = $_ }   # optional
     $rec
 }
 
 function New-GapEvent([int]$id, [object[]]$pairs) {
     [ordered]@{ channel = 'kvakk-sender'; provider = 'kvakk-sender'; id = $id; record = 0
         time = (Get-UtcString (Get-Date)); level = 1; fields = @($pairs | ForEach-Object { , [string[]]$_ }) }
+}
+
+# A record of $ch the sender cannot read, reported about itself (sender event
+# 5). Its time is the record's own, so a re-read gives the identical event, or
+# now where that is not known. $id is $null when it cannot be known.
+function New-UnreadableRecord([string]$ch, [long]$number, $id, [string]$time, [string]$why) {
+    $why = ConvertTo-VisibleText $why
+    if ($why.Length -gt 300) { $why = ConvertTo-VisibleText $why.Substring(0, 300) }
+    Write-SenderLog "$ch : record $number could not be read, reported: $why"
+    if ($null -eq (ConvertTo-Millis $time)) { $time = Get-UtcString (Get-Date) }
+    [ordered]@{ channel = 'kvakk-sender'; provider = 'kvakk-sender'; id = 5; record = 0; time = $time; level = 1
+        fields = @(
+            , [string[]]@('channel', $ch)
+            , [string[]]@('record', [string]$number)
+            , [string[]]@('event', [string]$id)
+            , [string[]]@('error', $why)) }
 }
 
 # A post body built from already-serialised events: the envelope's JSON with
@@ -973,25 +1059,137 @@ function Add-EventPost([object[]]$records) {
     $paths
 }
 
+function Test-NoMatch($failure) { $failure.FullyQualifiedErrorId -match 'NoMatchingEventsFound' }
+
+# The first record $xpath matches, or $null.
 function Get-OneRecord([string]$ch, [string]$xpath, [switch]$Oldest) {
-    try { Get-WinEvent -LogName $ch -FilterXPath $xpath -MaxEvents 1 -Oldest:$Oldest -ErrorAction Stop }
-    catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $null } else { throw } }
+    try { $r = Get-WinEvent -LogName $ch -FilterXPath $xpath -MaxEvents 1 -Oldest:$Oldest -ErrorAction Stop }
+    catch {
+        if (Test-NoMatch $_) { return $null }
+        $failure = $_
+        try { $r = Read-WithoutMessage $ch $xpath -Oldest:$Oldest } catch { throw $failure }
+    }
+    $r
 }
 
-# Is the record with this number still in the channel with this time?
+# The same past Get-WinEvent, which formats every record's message and fails
+# on one that cannot be formatted, though the record itself reads. Only for a
+# read that failed: on Windows the .NET reader below it, which formats none,
+# one record at a time, so the next one's failure is not this one's.
+function Read-WithoutMessage([string]$ch, [string]$xpath, [switch]$Oldest) {
+    if ($IsWindows) {
+        $q = [Diagnostics.Eventing.Reader.EventLogQuery]::new($ch, [Diagnostics.Eventing.Reader.PathType]::LogName, $xpath)
+        $q.ReverseDirection = -not $Oldest
+        $reader = [Diagnostics.Eventing.Reader.EventLogReader]::new($q)
+        $reader.BatchSize = 1
+        try { return $reader.ReadEvent() } finally { $reader.Dispose() }
+    }
+    $failures = $null
+    $r = @(Get-WinEvent -LogName $ch -FilterXPath $xpath -MaxEvents 1 -Oldest:$Oldest -ErrorAction SilentlyContinue -ErrorVariable failures)
+    if ($r.Count) { return $r[0] }
+    if ($failures) { throw $failures[0] }
+}
+
+# The channel's oldest and newest record numbers as its log's own metadata
+# has them, which fetches no record; nothing when it is empty. Read from .NET,
+# since the PowerShell lines differ over Get-WinEvent's list of logs; off
+# Windows only the tests' stub module has the command.
+function Get-Extent([string]$ch) {
+    $log = if ($IsWindows) { [Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.GetLogInformation($ch, [Diagnostics.Eventing.Reader.PathType]::LogName) }
+    else { Get-StubLogInformation -LogName $ch -ErrorAction Stop }
+    if ($null -eq $log.RecordCount -or ($log.RecordCount -gt 0 -and $null -eq $log.OldestRecordNumber)) { throw "the metadata of $ch has no record numbers" }
+    if ($log.RecordCount -gt 0) { [long]$log.OldestRecordNumber; [long]$log.OldestRecordNumber + [long]$log.RecordCount - 1 }
+}
+
+# Does the channel answer apart from record $record: the next number, with a
+# record or with nothing, or else its oldest or newest record?
+function Test-Answer([string]$ch, [long]$record) {
+    try { $null = Get-OneRecord $ch "*[System[EventRecordID >= $($record + 1)]]" -Oldest; return $true } catch { $null = $_ }
+    try { if (Get-OneRecord $ch '*' -Oldest) { return $true } } catch { $null = $_ }
+    try { [bool](Get-OneRecord $ch '*') } catch { $false }
+}
+
+# Record $record asked for by itself: @{ record }, @{} when the channel has
+# none, or @{ why } when it has it, and gives other records, but not this one.
+# Throws when the channel, not the record, is what fails.
+function Read-One([string]$ch, [long]$record) {
+    $xpath = "*[System[EventRecordID=$record]]"
+    $first = $null
+    try { $r = Get-OneRecord $ch $xpath } catch { $first = $_ }
+    if ($first) {
+        if (-not (Test-Answer $ch $record)) { throw $first }
+        # Asked again now that the channel is known to answer, so a failure of
+        # the channel that has just passed is not taken for the record's.
+        try { $r = Get-OneRecord $ch $xpath }
+        catch {
+            $again = $_
+            try { $extent = @(Get-Extent $ch) } catch { throw $again }
+            if ($extent.Count -and $record -ge $extent[0] -and $record -le $extent[1]) {
+                return @{ why = $again.Exception.GetBaseException().Message }
+            }
+            return @{}
+        }
+    }
+    if ($r) { @{ record = $r } } else { @{} }
+}
+
+# Is the record with this number still in the channel with this time? One that
+# could be read when it was anchored and cannot be now does not hold: nothing
+# shows it is the same record. One already unreadable then (time '') holds by
+# its number.
 function Test-Mark([string]$ch, [long]$record, [string]$time) {
-    $r = Get-OneRecord $ch "*[System[EventRecordID=$record]]"
-    [bool]($r -and (Get-RecordTime $r) -ceq $time)
+    $one = Read-One $ch $record
+    if ($one.Contains('why')) { return -not $time }
+    $one.Contains('record') -and (Test-KeptTime (Get-RecordTime $one.record) $time)
+}
+
+# The number and time of the channel's newest or oldest record as
+# @{ record; time }, or $null when it is empty. Where the record itself does
+# not give its number, the log's metadata does.
+function Get-EndRecord([string]$ch, [switch]$Oldest) {
+    try {
+        $r = Get-OneRecord $ch '*' -Oldest:$Oldest
+        if (-not $r) { return $null }
+        $n = Get-RecordNumber $r
+        if ($null -ne $n) { return @{ record = [long]$n; time = (Get-RecordTime $r) } }
+        throw 'a record without a readable number'
+    } catch {
+        $failure = $_
+        try { $extent = @(Get-Extent $ch) } catch { throw $failure }
+        if (-not $extent.Count) { throw $failure }
+        @{ record = $(if ($Oldest) { $extent[0] } else { $extent[1] }); time = '' }
+    }
 }
 
 # Read records with numbers >= $from, unfiltered, oldest first, requiring the
-# first to be exactly $from and each next one +1. Returns @{ ok; records }.
+# first to be exactly $from and each next one +1; one whose number cannot be
+# read has the one it follows to. Returns @{ ok; end; records }: records as
+# @{ number; record }, or @{ number; why } for one that cannot be fetched;
+# end when the channel ended there. A full slice, or one cut at a record that
+# could not be fetched, has more after it.
 function Read-From([string]$ch, [long]$from) {
-    $evs = try { @(Get-WinEvent -LogName $ch -FilterXPath "*[System[EventRecordID >= $from]]" -Oldest -MaxEvents $MaxReadPerChannel -ErrorAction Stop) }
-           catch { if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { @() } else { throw } }
+    $evs = [Collections.Generic.List[object]]::new()
+    $failure = $null
+    try {
+        Get-WinEvent -LogName $ch -FilterXPath "*[System[EventRecordID >= $from]]" -Oldest -MaxEvents $MaxReadPerChannel -ErrorAction Stop |
+            ForEach-Object { $evs.Add($_) }
+    } catch { if (-not (Test-NoMatch $_)) { $failure = $_ } }
+    if ($failure -and -not $evs.Count) {
+        # Broken at its first record: that one by itself.
+        $one = Read-One $ch $from
+        if (-not $one.Count) { throw $failure }
+        $one.number = $from
+        return @{ ok = $true; end = $false; records = @($one) }
+    }
+    $records = [Collections.Generic.List[object]]::new()
     $expect = $from
-    foreach ($e in $evs) { if ($e.RecordId -ne $expect) { return @{ ok = $false; records = $evs } }; $expect++ }
-    @{ ok = $true; records = $evs }
+    foreach ($e in $evs) {
+        $n = Get-RecordNumber $e
+        if ($null -ne $n -and $n -ne $expect) { return @{ ok = $false; end = $false; records = @() } }
+        $records.Add(@{ number = $expect; record = $e })
+        $expect++
+    }
+    @{ ok = $true; end = (-not $failure -and $evs.Count -lt $MaxReadPerChannel); records = $records.ToArray() }
 }
 
 # Anchors, file activity and read times in one file, so they move together.
@@ -1065,32 +1263,44 @@ function Get-ActivityCopy {
 
 # Queue the selected events of a verified read (and, for Sysmon, the file
 # activity reports it reaches), then move the anchor and the activity
-# together to its last record. Returns the queue paths.
+# together to its last record. A record the sender would have read and cannot
+# is reported instead (sender event 5); one whose event ID it does not read is
+# passed over unseen. Returns the queue paths.
 function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
     $paths = @()
     $count = $ch -ceq $SysmonChannel
     # A copy, committed only with the anchor.
     $act = if ($count) { Get-ActivityCopy } else { $null }
     $out = [Collections.Generic.List[object]]::new()
-    foreach ($e in $records) {
-        $wanted = $e.Id -in $ids
-        if (-not $wanted -and -not ($count -and $e.Id -eq 11)) { continue }
-        $doc = Get-EventXml $e
-        $fields = Get-EventField $doc
-        if ($wanted -and (Select-Event $ch $e.Id $fields $doc)) { $out.Add((ConvertTo-EventRecord $e $doc $fields)) }
-        elseif ($wanted -and $e.Id -eq 7036 -and (Test-Same $ch 'System') -and (Test-Provider $ch 7036 $doc)) {
-            $bin = Read-7036Binary $doc
-            if ($bin.Reason) { $out.Add((New-Unreadable7036 $fields $doc $bin.Reason)) }
-        }
-        if ($count -and $e.Id -eq 11 -and (Test-Provider $ch 11 $doc)) {
-            $rt = $doc.SelectSingleNode('/e:Event/e:System/e:TimeCreated/@SystemTime', $script:Ns).Value
-            foreach ($r in @(Add-FileActivity $act $fields ([long]$e.RecordId) $rt)) { $out.Add($r) }
-        }
+    foreach ($item in $records) {
+        if ($item.Contains('why')) { $out.Add((New-UnreadableRecord $ch $item.number $null '' $item.why)); continue }
+        $e = $item.record
+        $known = Get-RecordEventId $e
+        if ($null -ne $known -and $known -notin $ids -and -not ($count -and $known -eq 11)) { continue }
+        try {
+            $doc = Get-EventXml $e
+            $sys = $doc.SelectSingleNode('/e:Event/e:System', $script:Ns)
+            if (-not $sys) { throw 'event XML has no Event/System' }
+            if ($null -eq $known) { $known = Get-SystemNumber $sys 'e:EventID' }
+            $id = [int]$known
+            $wanted = $id -in $ids
+            if (-not $wanted -and -not ($count -and $id -eq 11)) { continue }
+            $values = Get-SystemValue $sys
+            $fields = Get-EventField $doc
+            if ($wanted -and (Select-Event $ch $id $fields $doc)) { $out.Add((ConvertTo-EventRecord $e $values $fields)) }
+            elseif ($wanted -and $id -eq 7036 -and (Test-Same $ch 'System') -and (Test-Provider $ch 7036 $doc)) {
+                $bin = Read-7036Binary $doc
+                if ($bin.Reason) { $out.Add((New-Unreadable7036 $fields $doc $bin.Reason)) }
+            }
+            if ($count -and $id -eq 11 -and (Test-Provider $ch 11 $doc)) {
+                foreach ($r in @(Add-FileActivity $act $fields $item.number (Get-RecordTime $e))) { $out.Add($r) }
+            }
+        } catch { $out.Add((New-UnreadableRecord $ch $item.number $known (Get-RecordTime $e) $_.Exception.GetBaseException().Message)) }
     }
     if ($out.Count) { $paths += Add-EventPost $out.ToArray(); Write-SenderLog "$ch : $($out.Count) event(s) queued" }
     if ($records.Count) {
         $last = $records[-1]
-        $script:Anchors[$ch] = [ordered]@{ record = [long]$last.RecordId; time = Get-RecordTime $last }   # after the posts are durable
+        $script:Anchors[$ch] = [ordered]@{ record = [long]$last.number; time = (Get-RecordTime $last.record) }   # after the posts are durable
         if ($count) { Remove-ExpiredActivity $act; $script:ActivityState = $act }
         Save-State
     }
@@ -1109,13 +1319,12 @@ function Invoke-CaptureChannel([string]$ch, [int[]]$ids) {
     if (-not $a) {
         # No anchor: from the newest record onward, the newest itself included
         # (it may be the detection that triggered this run). Not a gap.
-        $newest = Get-OneRecord $ch '*'
+        $newest = Get-EndRecord $ch
         if (-not $newest) { $script:ReadComplete = $true; return $paths }   # empty
-        $t = Get-RecordTime $newest
-        $read = Read-From $ch ([long]$newest.RecordId)
-        if ($read.ok -and $read.records.Count -and (Test-Mark $ch ([long]$newest.RecordId) $t)) {
+        $read = Read-From $ch $newest.record
+        if ($read.ok -and $read.records.Count -and (Test-Mark $ch $newest.record $newest.time)) {
             $paths += Complete-Read $ch $ids $read.records
-            $script:ReadComplete = $read.records.Count -lt $MaxReadPerChannel
+            $script:ReadComplete = $read.end
         }
         return $paths
     }
@@ -1129,17 +1338,17 @@ function Invoke-CaptureChannel([string]$ch, [int[]]$ids) {
         if (-not ($read.ok -and (Test-Mark $ch $ar $at))) { break }
         $paths += Complete-Read $ch $ids $read.records
         $sliced = $true
-        if ($read.records.Count -lt $MaxReadPerChannel) { $script:ReadComplete = $true; return $paths }   # read to the end
+        if ($read.end) { $script:ReadComplete = $true; return $paths }   # read to the end
         if ($Clock.Elapsed -gt $RunBudget) { return $paths }                                              # deferred
         $ar = [long]$script:Anchors[$ch].record; $at = [string]$script:Anchors[$ch].time
     }
     if ($sliced) { return $paths }   # continuity broke after progress: recover from the new anchor next run
     # Continuity failed: cleared, wrapped past the anchor, or renumbered.
-    $oldest = Get-OneRecord $ch '*' -Oldest
-    $newest = Get-OneRecord $ch '*'
-    if (-not ($oldest -and [long]$oldest.RecordId -eq $ar + 1)) {
+    $oldest = Get-EndRecord $ch -Oldest
+    $newest = Get-EndRecord $ch
+    if (-not ($oldest -and $oldest.record -eq $ar + 1)) {
         $g = New-GapEvent 1 @(@('channel', $ch), @('anchor record', [string]$ar), @('anchor time', $at),
-            @('oldest', $(if ($oldest) { [string]$oldest.RecordId } else { '' })), @('newest', $(if ($newest) { [string]$newest.RecordId } else { '' })))
+            @('oldest', $(if ($oldest) { [string]$oldest.record } else { '' })), @('newest', $(if ($newest) { [string]$newest.record } else { '' })))
         $paths += Add-EventPost @($g)                    # durable before the anchor changes
         Clear-Count; Save-State                          # saved at once: a recovery that stops short keeps the reset
     }
@@ -1152,11 +1361,11 @@ function Invoke-CaptureChannel([string]$ch, [int[]]$ids) {
     }
     # Re-read from the sampled oldest, inclusive: it must be the first record
     # read and still be there afterwards; otherwise try again next run.
-    $or = [long]$oldest.RecordId; $ot = Get-RecordTime $oldest
+    $or = $oldest.record; $ot = $oldest.time
     $read = Read-From $ch $or
-    if ($read.ok -and $read.records.Count -and (Get-RecordTime $read.records[0]) -ceq $ot -and (Test-Mark $ch $or $ot)) {
+    if ($read.ok -and $read.records.Count -and (Test-KeptTime (Get-RecordTime $read.records[0].record) $ot) -and (Test-Mark $ch $or $ot)) {
         $paths += Complete-Read $ch $ids $read.records
-        $script:ReadComplete = $read.records.Count -lt $MaxReadPerChannel
+        $script:ReadComplete = $read.end
     } else { Write-SenderLog "$ch : log moved during recovery; again next run" }
     $paths
 }

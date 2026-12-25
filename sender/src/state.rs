@@ -20,7 +20,8 @@ use crate::{
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Anchor {
     pub(crate) record: u64,
-    /// `System/TimeCreated/@SystemTime` as the record's XML spells it.
+    /// `System/TimeCreated/@SystemTime` as the record's XML spells it, or
+    /// "" for a record it could not be read from.
     pub(crate) time: String,
 }
 

@@ -11,15 +11,24 @@
 //!   log between calls: `{"channels": {"<name>": {"records": [{"xml":
 //!   "...", "message": "..."}], "error": "<on every query>"}}, "defender":
 //!   {"status": {...}, "threats": [{...}], "error": "...", "sleep":
-//!   seconds}, "holds": [{"kind": "...", "nth": n}]}`
+//!   seconds}, "holds": [{"kind": "...", "nth": n}]}`. A record's number and
+//!   event ID are found in its XML, or given beside it as `"record"` and
+//!   `"id"` where the XML has none to find; `"xml16"`, the XML as hex of
+//!   UTF-16LE, stands in for `"xml"` where that cannot be JSON. A record can
+//!   fail in the ways Windows' can: `"fetch_error"` (a read breaks at it),
+//!   `"fetch_timeout"` (the same, out of time; compiled sender only),
+//!   `"system_error": true` (it has no number and event ID to read),
+//!   `"render_error"` (no XML) and `"message_error"` (no message, which in
+//!   `Get-WinEvent` breaks the read); a channel with `"no_metadata": true`
+//!   gives no numbers of its own
 //! - `calls.log`: one JSON line per call: pid, kind, nth, and log and
 //!   xpath, record, or namespace and class
 //! - `held-<kind>-<nth>-<pid>`: written when a call stops at a hold
 //! - `release-<kind>-<nth>`: the call goes on once this exists
 //!
 //! Kinds: newest, oldest, mark (one record by number), range (from a
-//! number on), toxml (an event's XML), cim (any WMI query). A hold's nth
-//! counts calls of that kind in this process.
+//! number on), extent (the log's metadata), toxml (an event's XML), cim (any
+//! WMI query). A hold's nth counts calls of that kind in this process.
 
 use std::{collections::HashMap, io::Write, path::PathBuf, sync::Mutex, time::Duration};
 
@@ -28,6 +37,8 @@ use serde_json::{Map, Value};
 use crate::{
     defender::{Status, Threat},
     error::{Error, Result},
+    event::from_units,
+    eventlog::Read,
     time,
 };
 
@@ -87,16 +98,16 @@ fn step(kind: &str, info: Map<String, Value>) -> Result<()> {
 }
 
 pub(crate) struct Event {
-    pub(crate) event_id: u32,
-    pub(crate) record_id: u64,
-    xml: String,
+    pub(crate) event_id: Option<u32>,
+    pub(crate) record_id: Option<u64>,
+    xml: std::result::Result<String, String>,
     message: Option<String>,
 }
 
 impl Event {
     pub(crate) fn xml(&self) -> Result<String> {
         step("toxml", info([("record", self.record_id.into())]))?;
-        Ok(self.xml.clone())
+        self.xml.clone().map_err(Error::new)
     }
 
     pub(crate) fn message(&self) -> Option<String> {
@@ -108,16 +119,71 @@ fn info<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
     pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }
 
-fn system_number(doc: &roxmltree::Document<'_>, name: &str) -> Result<u64> {
-    doc.descendants()
-        .find(|n| n.has_tag_name(name))
-        .and_then(|n| n.text())
-        .and_then(|t| t.trim().parse().ok())
+/// A System number of a record: given beside its XML, else the element's
+/// text, found without a parse, as Windows needs none.
+fn system_number(r: &Value, given: &str, xml: &str, name: &str) -> Result<u64> {
+    if let Some(n) = r[given].as_u64() {
+        return Ok(n);
+    }
+    xml.split_once(&format!("<{name}>"))
+        .and_then(|(_, rest)| rest.split_once('<'))
+        .and_then(|(t, _)| t.trim().parse().ok())
         .ok_or_else(|| Error::new(format!("stand-in: no {name}")))
 }
 
+fn units(hex: &str) -> Result<Vec<u16>> {
+    hex.as_bytes()
+        .chunks(4)
+        .map(|c| {
+            std::str::from_utf8(c)
+                .ok()
+                .and_then(|c| u16::from_str_radix(c, 16).ok())
+                .map(u16::swap_bytes)
+                .ok_or_else(|| Error::new("stand-in: xml16 is not hex"))
+        })
+        .collect()
+}
+
+/// A record of the scenario: its place in the log, and what fetching it
+/// gives.
+struct Stored {
+    number: u64,
+    fetched: Result<Event>,
+}
+
+impl Stored {
+    fn new(r: &Value) -> Result<Self> {
+        let xml = match r["xml16"].as_str() {
+            Some(hex) => from_units(&units(hex)?),
+            None => r["xml"].as_str().unwrap_or_default().to_owned(),
+        };
+        let number = system_number(r, "record", &xml, "EventRecordID")?;
+        let event_id = u32::try_from(system_number(r, "id", &xml, "EventID")?)
+            .map_err(|_| Error::new("stand-in: EventID out of range"))?;
+        let readable = r["system_error"].as_bool() != Some(true);
+        let fetched = if let Some(e) = r["fetch_timeout"].as_str() {
+            Err(Error::timeout(e))
+        } else if let Some(e) = r["fetch_error"].as_str() {
+            Err(Error::new(e))
+        } else {
+            Ok(Event {
+                event_id: readable.then_some(event_id),
+                record_id: readable.then_some(number),
+                xml: r["render_error"]
+                    .as_str()
+                    .map_or(Ok(xml), |e| Err(e.to_owned())),
+                message: r["message"]
+                    .as_str()
+                    .filter(|_| r["message_error"].is_null())
+                    .map(str::to_owned),
+            })
+        };
+        Ok(Self { number, fetched })
+    }
+}
+
 /// The channel's records, after logging the call.
-fn records(channel: &str, kind: &str, xpath: &str) -> Result<Vec<Event>> {
+fn records(channel: &str, kind: &str, xpath: &str) -> Result<Vec<Stored>> {
     step(
         kind,
         info([("log", channel.into()), ("xpath", xpath.into())]),
@@ -131,51 +197,77 @@ fn records(channel: &str, kind: &str, xpath: &str) -> Result<Vec<Event>> {
     if let Some(e) = ch["error"].as_str().filter(|e| !e.is_empty()) {
         return Err(Error::new(e));
     }
-    let mut out = Vec::new();
-    for r in ch["records"].as_array().into_iter().flatten() {
-        let xml = r["xml"].as_str().unwrap_or_default().to_owned();
-        let doc = roxmltree::Document::parse(&xml).map_err(|e| Error::new(e.to_string()))?;
-        let event_id = u32::try_from(system_number(&doc, "EventID")?)
-            .map_err(|_| Error::new("stand-in: EventID out of range"))?;
-        let record_id = system_number(&doc, "EventRecordID")?;
-        out.push(Event {
-            event_id,
-            record_id,
-            message: r["message"].as_str().map(str::to_owned),
-            xml,
-        });
-    }
-    Ok(out)
+    ch["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(Stored::new)
+        .collect()
 }
 
 pub(crate) fn newest(channel: &str) -> Result<Option<Event>> {
-    Ok(records(channel, "newest", "*")?
+    records(channel, "newest", "*")?
         .into_iter()
-        .max_by_key(|e| e.record_id))
+        .max_by_key(|e| e.number)
+        .map(|e| e.fetched)
+        .transpose()
 }
 
 pub(crate) fn oldest(channel: &str) -> Result<Option<Event>> {
-    Ok(records(channel, "oldest", "*")?
+    records(channel, "oldest", "*")?
         .into_iter()
-        .min_by_key(|e| e.record_id))
+        .min_by_key(|e| e.number)
+        .map(|e| e.fetched)
+        .transpose()
 }
 
 pub(crate) fn mark(channel: &str, record: u64) -> Result<Option<Event>> {
     let xpath = format!("*[System[EventRecordID={record}]]");
-    Ok(records(channel, "mark", &xpath)?
+    records(channel, "mark", &xpath)?
         .into_iter()
-        .find(|e| e.record_id == record))
+        .find(|e| e.number == record)
+        .map(|e| e.fetched)
+        .transpose()
 }
 
-pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Option<Vec<Event>>> {
+pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Option<Read>> {
     let xpath = format!("*[System[EventRecordID >= {from}]]");
-    let mut hits: Vec<Event> = records(channel, "range", &xpath)?
+    let mut hits: Vec<Stored> = records(channel, "range", &xpath)?
         .into_iter()
-        .filter(|e| e.record_id >= from)
+        .filter(|e| e.number >= from)
         .collect();
-    hits.sort_by_key(|e| e.record_id);
+    hits.sort_by_key(|e| e.number);
     hits.truncate(max);
-    Ok(Some(hits))
+    let mut read = Read {
+        records: Vec::new(),
+        broken: None,
+    };
+    for e in hits {
+        match e.fetched {
+            Ok(e) => read.records.push(e),
+            Err(e) if e.is_timeout() => return Err(e),
+            Err(e) => {
+                read.broken = Some(e);
+                break;
+            }
+        }
+    }
+    Ok(Some(read))
+}
+
+pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
+    let numbers: Vec<u64> = records(channel, "extent", "")?
+        .iter()
+        .map(|e| e.number)
+        .collect();
+    if scenario()?["channels"][channel]["no_metadata"].as_bool() == Some(true) {
+        return Err(Error::new("the log's metadata has no such number"));
+    }
+    Ok(numbers
+        .iter()
+        .min()
+        .copied()
+        .zip(numbers.iter().max().copied()))
 }
 
 /// One WMI class as the stand-in answers it.

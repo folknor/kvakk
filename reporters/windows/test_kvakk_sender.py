@@ -68,7 +68,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.11.0"
+PS_VERSION = "3.12.0"
 EXE = "--exe" in sys.argv[1:]
 
 
@@ -638,6 +638,340 @@ class Capture(Base):
         recs = [e["record"] for e in self.rx.events() if e["channel"] == "Security"]
         self.assertEqual(recs, [5, 1, 2], "nothing of the discarded read, the new log after id 1")
         self.assertEqual(len(self.gaps(1)), 1)
+
+
+class BadRecords(Base):
+    """kvakk#64: a character XML 1.0 does not allow hides no event, and no
+    one record stops its channel."""
+
+    channels = {"Security": [1102, 4719], SYSMON: [1, 11]}
+    BUILD = "C:\\x\\MSBuild.exe"
+
+    def process(self, record, command, **extra):
+        return {**event(SYSMON, record, 1, [("Image", self.BUILD), ("CommandLine", command)]), **extra}
+
+    def unreadable(self, channel=None):
+        """The id 5 reports, as (channel, record, event ID)."""
+        out = []
+        for e in self.gaps(5):
+            self.assertEqual([n for n, _ in e["fields"]], ["channel", "record", "event", "error"])
+            f = dict(e["fields"])
+            self.assertTrue(f["error"])
+            self.assertLessEqual(len(f["error"]), 300)
+            if channel in (None, f["channel"]):
+                out.append((f["channel"], int(f["record"]), f["event"]))
+        return out
+
+    def sent(self, channel):
+        return [e["record"] for e in self.rx.events() if e["channel"] == channel]
+
+    def anchored(self, channel, recs):
+        """Runs once over `recs`, so the anchor is on the last of them."""
+        self.records(channel, recs)
+        self.run_sender("events")
+        self.rx.requests.clear()
+
+    def settled(self, channel, record):
+        """The channel is read to its end, on `record`, with no gap, and one
+        more pass sends nothing again."""
+        self.assertEqual((self.gaps(1), self.gaps(2)), ([], []), self.log())
+        self.assertEqual(self.read_state()["anchors"][channel]["record"], record)
+        before = len(self.rx.events())
+        self.run_sender("events")
+        self.assertEqual(self.rx.events()[before:], [])
+        self.assertIn(channel, self.read_state()["read"])
+
+    def test_a_disallowed_character_is_shown_and_the_event_sent(self):
+        first = event(SYSMON, 1, 5)
+        self.anchored(SYSMON, [first])
+        raw = event(SYSMON, 4, 1, [("Image", self.BUILD), ("CommandLine", "x")])["xml"]
+        self.records(SYSMON, [
+            first,
+            self.process(2, "a\x07b\x1b\t\x0c\x7f\ufffe\uffffc", message="m\x07&#7;"),
+            # Several in a row, by reference too, and text that only looks
+            # like a reference.
+            {"xml": event(SYSMON, 3, 1, [("Image", self.BUILD), ("CommandLine", "@")])["xml"].replace(
+                "@", "&#7;&#x001B;&#xD800;&#65535;&#x41;&amp;#7;")},
+            # An unpaired surrogate, a pair and a NUL, which JSON cannot carry
+            # to both senders.
+            {"xml16": raw.replace(">x<", ">\ud83dq\U0001f600\0z<").encode("utf-16-le", "surrogatepass").hex()},
+            self.process(5, "last\x01")])
+        self.run_sender("events")
+        got = [e for e in self.rx.events() if e["channel"] == SYSMON]
+        self.assertEqual([dict(e["fields"])["CommandLine"] for e in got],
+                         ["a\u2407b\u241b\t\u240c\x7f\ufffd\ufffdc", "\u2407\u241b\ufffd\ufffdA&#7;",
+                          "\ufffdq\U0001f600\u2400z", "last\u2401"])
+        self.assertEqual([(e["record"], e["time"]) for e in got], [(r, rtime(r)) for r in (2, 3, 4, 5)])
+        self.assertEqual(got[0]["message"], "m\u2407&#7;")
+        self.assertEqual(self.unreadable(), [])
+        self.settled(SYSMON, 5)
+        self.assertEqual(self.read_state()["anchors"][SYSMON], {"record": 5, "time": rtime(5)})
+
+    def test_a_disallowed_character_changes_no_judgment(self):
+        self.config(file_activity={"files": 2, "notes": 2, "minutes": 10})
+        first = event(SYSMON, 1, 5)
+        self.anchored(SYSMON, [first])
+        guid = "{11111111-2222-3333-4444-555555555555}"
+
+        def file(record, target):
+            return event(SYSMON, record, 11, [("ProcessGuid", guid), ("Image", "C:\\x\\e.exe"),
+                                              ("UtcTime", "2025-01-01 00:00:01.000"), ("TargetFilename", target)])
+        self.records(SYSMON, [
+            first, file(2, "C:\\d\x07\\a\x02.sorry"), file(3, "C:\\d\\b\x03.txt"),
+            # Not selected without the character, so not with it.
+            event(SYSMON, 4, 1, [("Image", "C:\\x\\cmd.exe"), ("CommandLine", "\x07")])])
+        self.run_sender("events")
+        self.assertEqual(self.sent(SYSMON), [2])
+        report, = self.gaps(3)
+        self.assertEqual((dict(report["fields"])["count"], dict(report["fields"])["target"]),
+                         ("2", "C:\\d\\b\u2403.txt"))
+        self.settled(SYSMON, 4)
+
+    def test_a_stuck_sender_reads_on_from_its_anchor(self):
+        # What a sender before the fix leaves: the anchor before the bad
+        # record, and its last good read time.
+        old = "2025-01-01T00:00:00.0000000Z"
+        self.write_state({"anchors": {SYSMON: {"record": 7, "time": rtime(7)}}, "read": {SYSMON: old}})
+        self.records(SYSMON, [event(SYSMON, r, 5) for r in range(5, 8)]
+                     + [self.process(8, "\x07"), self.process(9, "ok"), event(SYSMON, 10, 5), self.process(11, "\x07")])
+        self.run_sender("events")
+        self.assertEqual(self.sent(SYSMON), [8, 9, 11])
+        self.assertNotEqual(self.read_state()["read"][SYSMON], old)
+        self.settled(SYSMON, 11)
+
+    def broken(self, channel, record, number):
+        """A record whose XML is cut off in its data: no parser reads it."""
+        e = event(channel, record, number, [("a", "b")])
+        return {"xml": e["xml"].partition("</Data>")[0]}
+
+    def test_records_that_do_not_parse_are_reported_once_and_passed(self):
+        self.anchored("Security", [event("Security", 1, 4719)])
+        self.records("Security", [event("Security", 1, 4719), self.broken("Security", 2, 1102),
+                                  self.broken("Security", 3, 4719), event("Security", 4, 1102),
+                                  # Not read by its ID: passed over unseen.
+                                  self.broken("Security", 5, 4688),
+                                  {**event("Security", 6, 1102), "render_error": "no XML"},
+                                  self.broken("Security", 7, 1102)])
+        self.run_sender("events")
+        self.assertEqual(self.sent("Security"), [4])
+        self.assertEqual(self.unreadable(), [("Security", 2, "1102"), ("Security", 3, "4719"),
+                                             ("Security", 6, "1102"), ("Security", 7, "1102")])
+        # Its own time, or the moment noticed for one that has none.
+        times = [e["time"] for e in self.gaps(5)]
+        self.assertEqual([times[i] for i in (0, 1, 3)], [rtime(r) for r in (2, 3, 7)])
+        self.assertGreater(times[2], "2026")
+        self.assertIn("record 2 could not be read", self.log())
+        self.settled("Security", 7)
+        self.records("Security", [self.broken("Security", 7, 1102), event("Security", 8, 1102)])
+        self.run_sender("events")
+        self.assertEqual(self.sent("Security"), [4, 8])
+        self.settled("Security", 8)
+
+    def test_a_first_read_starts_at_a_newest_record_that_does_not_parse(self):
+        self.records("Security", [event("Security", 1, 1102), self.broken("Security", 2, 1102)])
+        self.run_sender("events")
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([], [("Security", 2, "1102")]))
+        self.settled("Security", 2)
+
+    def test_the_newest_record_without_any_xml_is_a_valid_anchor(self):
+        lost = {**event("Security", 2, 1102), "render_error": "no XML"}
+        self.anchored("Security", [event("Security", 1, 4719)])
+        self.records("Security", [event("Security", 1, 4719), lost])
+        self.run_sender("events")
+        self.assertEqual(self.unreadable(), [("Security", 2, "1102")])
+        self.settled("Security", 2)
+        self.assertEqual(self.read_state()["anchors"]["Security"], {"record": 2, "time": ""})
+        # The next records follow it, whether or not it reads by then.
+        self.records("Security", [event("Security", r, 1102) for r in (2, 3)])
+        self.run_sender("events")
+        self.assertEqual(self.sent("Security"), [3])
+        self.settled("Security", 3)
+
+    def test_records_that_cannot_be_fetched_are_reported_once_and_passed(self):
+        gone = "The data is invalid"
+        self.anchored("Security", [event("Security", 1, 4719)])
+        log = [event("Security", 1, 4719), event("Security", 2, 1102)]
+        log += [{**event("Security", r, 1102), "fetch_error": gone} for r in (3, 4, 5)]
+        log += [event("Security", 6, 1102), {**event("Security", 7, 1102), "fetch_error": gone}]
+        self.records("Security", log)
+        self.run_sender("events")
+        self.assertEqual(self.sent("Security"), [2, 6])
+        self.assertEqual(self.unreadable(), [("Security", r, "") for r in (3, 4, 5, 7)])
+        self.assertEqual({dict(e["fields"])["error"] for e in self.gaps(5)}, {gone})
+        self.settled("Security", 7)
+        self.records("Security", log + [event("Security", 8, 1102)])
+        self.run_sender("events")
+        self.assertEqual(self.sent("Security"), [2, 6, 8])
+        self.settled("Security", 8)
+
+    def test_a_first_read_starts_at_a_newest_record_that_cannot_be_fetched(self):
+        self.records("Security", [event("Security", 1, 1102),
+                                  {**event("Security", 2, 1102), "fetch_error": "The data is invalid"}])
+        self.run_sender("events")
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([], [("Security", 2, "")]))
+        self.settled("Security", 2)
+
+    def test_a_record_without_readable_system_values_is_judged_from_its_xml(self):
+        self.anchored("Security", [event("Security", 1, 4719)])
+        self.records("Security", [event("Security", 1, 4719)]
+                     + [{**event("Security", r, n), "system_error": True} for r, n in ((2, 1102), (3, 4688))]
+                     + [{**self.broken("Security", 4, 1102), "system_error": True}])
+        self.run_sender("events")
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([2], [("Security", 4, "")]))
+        self.settled("Security", 4)
+
+    def test_a_message_that_cannot_be_formatted_costs_only_the_message(self):
+        self.anchored("Security", [event("Security", 1, 4719)])
+        self.records("Security", [event("Security", 1, 4719)] + [
+            {**event("Security", r, 1102), "message": "m", **({"message_error": "bad insert"} if r != 3 else {})}
+            for r in (2, 3, 4)])
+        self.run_sender("events")
+        got = [(e["record"], e.get("message")) for e in self.rx.events()]
+        self.assertEqual(got, [(2, None), (3, "m"), (4, None)])
+        self.settled("Security", 4)
+
+    def test_an_anchor_no_longer_readable_is_a_gap_and_not_a_stop(self):
+        # Nothing shows the record is the one anchored: the log is read again
+        # from its oldest record, and kvakk absorbs the repeats.
+        self.anchored("Security", [event("Security", r, 4719) for r in (1, 2)])
+        log = [event("Security", 1, 4719), {**event("Security", 2, 4719), "fetch_error": "The data is invalid"},
+               event("Security", 3, 1102)]
+        self.records("Security", log)
+        self.run_sender("events")
+        self.run_sender("events")
+        self.assertEqual((len(self.gaps(1)), self.gaps(2)), (1, []))
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([1, 3], [("Security", 2, "")]))
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 3)
+
+    def test_an_anchor_whose_time_is_no_longer_known_is_a_gap(self):
+        # It is there by number, but may be another record's: the log could
+        # have been cleared and refilled past it.
+        good = [event("Security", r, 4719) for r in (1, 2)]
+        timeless = {"xml": good[1]["xml"].replace(f' SystemTime="{rtime(2)}"', "")}
+        for lost in ({**good[1], "render_error": "no XML"}, timeless):
+            self.anchored("Security", good)
+            self.records("Security", [event("Security", 1, 1102), lost, event("Security", 3, 1102)])
+            self.run_sender("events")
+            self.assertEqual((len(self.gaps(1)), self.gaps(2)), (1, []))
+            self.assertEqual((self.sent("Security"), self.unreadable()), ([1, 3], [("Security", 2, "4719")]))
+            self.tearDown()
+            self.setUp()
+
+    def test_an_event_missing_a_system_value_is_reported_and_not_sent_malformed(self):
+        # kvakk refuses an event without one, and an ID read as 0 would pass
+        # the record over in silence.
+        self.anchored("Security", [event("Security", 1, 4719)])
+
+        def without(record, part, **more):
+            xml = event("Security", record, 1102)["xml"]
+            self.assertIn(part, xml)
+            return {"xml": xml.replace(part, ""), "record": record, "id": 1102, **more}
+        self.records("Security", [
+            event("Security", 1, 4719), event("Security", 2, 1102),
+            without(3, f'<TimeCreated SystemTime="{rtime(3)}"/>'), without(4, "<Level>4</Level>"),
+            without(5, "<EventID>1102</EventID>"), without(6, "<EventID>1102</EventID>", system_error=True),
+            without(7, "<Channel>Security</Channel>"), without(8, "<EventRecordID>8</EventRecordID>"),
+            without(9, f' Name="{PROVIDERS["Security"]}"'), without(10, "T00:00:10"),
+            # The ID is in the XML alone, and the report still has it.
+            without(11, "<Level>4</Level>", system_error=True),
+            {"xml": event("Security", 12, 1102)["xml"].replace("<Level>4<", "<Level>-1<")},
+            event("Security", 13, 1102)])
+        self.run_sender("events")
+        self.assertEqual(self.sent("Security"), [2, 13])
+        self.assertEqual(self.unreadable(), [("Security", r, "" if r == 6 else "1102") for r in range(3, 13)])
+        self.settled("Security", 13)
+
+    def test_a_record_is_not_judged_without_the_logs_metadata(self):
+        # Nothing then shows whether the channel holds the record: the
+        # channel failed, and the anchor stays.
+        self.anchored("Security", [event("Security", 1, 4719)])
+        log = [event("Security", 1, 4719), {**event("Security", 2, 1102), "fetch_error": "The data is invalid"},
+               event("Security", 3, 1102)]
+        self.records("Security", log)
+        self.scenario["channels"]["Security"]["no_metadata"] = True
+        self.save()
+        self.run_sender("events")
+        self.assertEqual((len(self.gaps(2)), self.gaps(1), self.unreadable()), (1, [], []))
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 1)
+        self.records("Security", log)
+        self.run_sender("events")
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([3], [("Security", 2, "")]))
+
+    def test_a_failure_that_passes_while_a_record_is_judged_reports_nothing(self):
+        # Record 2 fails, the channel turns out to answer, and by then the
+        # record does too.
+        self.anchored("Security", [event("Security", 1, 4719)])
+        os.remove(os.path.join(self.stub, "calls.log"))
+        self.records("Security", [event("Security", 1, 4719), {**event("Security", 2, 1102), "fetch_error": "busy"}])
+        self.scenario["holds"] = [{"kind": "range", "nth": 2}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("range", 2)
+        self.scenario["holds"] = []
+        self.records("Security", [event("Security", r, n) for r, n in ((1, 4719), (2, 1102))])
+        self.release("range", 2)
+        self.assertEqual(p.wait(60), 0, self.log())
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([2], []))
+        self.settled("Security", 2)
+
+    def test_a_channel_that_gives_no_record_is_a_failed_read(self):
+        self.anchored("Security", [event("Security", 1, 4719)])
+        read = self.read_state()["read"]["Security"]
+        self.records("Security", [{**event("Security", r, 1102), "fetch_error": "The device is not ready"}
+                                  for r in (1, 2, 3)])
+        self.run_sender("events")
+        gap, = self.gaps(2)
+        self.assertEqual(gap["fields"], [["channel", "Security"], ["error", "The device is not ready"]])
+        self.assertEqual((self.gaps(1), self.unreadable()), ([], []))
+        state = self.read_state()
+        self.assertEqual((state["anchors"]["Security"]["record"], state["read"]["Security"]), (1, read))
+
+    def test_a_read_out_of_time_is_never_taken_for_a_bad_record(self):
+        if not EXE:
+            self.skipTest("only the compiled sender's reads have a bound")
+        self.anchored("Security", [event("Security", 1, 4719)])
+        self.records("Security", [event("Security", 1, 4719),
+                                  {**event("Security", 2, 1102), "fetch_timeout": "timed out"},
+                                  event("Security", 3, 1102)])
+        self.run_sender("events")
+        self.assertEqual((len(self.gaps(2)), self.unreadable()), (1, []))
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 1)
+
+    def test_thousands_of_control_characters_fit_in_a_run(self):
+        # As long a command line as Windows takes, in every record of a
+        # backlog: a slice must commit well inside the task's time limit.
+        first = event(SYSMON, 1, 5)
+        self.anchored(SYSMON, [first])
+        self.records(SYSMON, [first] + [self.process(r, "\x07" * 32000) for r in range(2, 102)])
+        started = time.monotonic()
+        self.run_sender("events")
+        self.assertLess(time.monotonic() - started, 60)
+        self.settled(SYSMON, 101)
+
+    def test_either_sender_carries_on_from_the_other_ones_unreadable_anchor(self):
+        if not EXE:
+            self.skipTest("the compiled sender is built on the --exe pass")
+        ps = [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        exe = [SENDER_EXE, "events"]
+        reports = []
+        for order in ((ps, exe), (exe, ps)):
+            log = [event("Security", 1, 4719)]
+            for cmd, batch in ((order[0], []),
+                               (order[0], [{**event("Security", 2, 1102), "fetch_error": "The data is invalid"}]),
+                               (order[1], [self.broken("Security", 3, 1102)]),
+                               (order[0], [event("Security", 4, 1102, [("a", "\x07")])])):
+                log += batch
+                self.records("Security", log)
+                p = subprocess.run(cmd, env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=180, check=False)
+                self.assertEqual(p.returncode, 0, f"{p.stdout!r} {p.stderr!r} {self.log()!r}")
+            self.assertEqual((self.gaps(1), self.gaps(2)), ([], []))
+            self.assertEqual(self.sent("Security"), [1, 4])
+            reports.append((self.unreadable(), [e["fields"] for e in self.rx.events() if e["record"] == 4]))
+            self.tearDown()
+            self.setUp()
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(reports[0], ([("Security", 2, ""), ("Security", 3, "1102")], [[["a", "\u2407"]]]))
 
 
 class ReadTimes(Base):

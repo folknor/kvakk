@@ -54,12 +54,18 @@ pub(crate) const fn duration_from_ticks(ticks: u64) -> Duration {
 /// replay and the watcher's wall-clock checks. No lint or text check bans
 /// direct reads: the legitimate exceptions would outnumber what it guards.
 pub(crate) fn now() -> Ticks {
-    let ticks =
-        |d: Duration| i64::try_from(d.as_nanos() / u128::from(NANOS_PER_TICK)).unwrap_or(i64::MAX);
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => ticks(d),
-        Err(e) => -ticks(e.duration()),
-    }
+    system_ticks(SystemTime::now())
+}
+
+fn system_ticks(instant: SystemTime) -> Ticks {
+    let nanos =
+        |d: Duration| i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos());
+    let elapsed = match instant.duration_since(UNIX_EPOCH) {
+        Ok(d) => nanos(d),
+        Err(e) => -nanos(e.duration()),
+    };
+    let ticks = elapsed.div_euclid(i128::from(NANOS_PER_TICK));
+    Ticks::try_from(ticks).unwrap_or(if ticks < 0 { Ticks::MIN } else { Ticks::MAX })
 }
 
 /// Parses the contract's time: `YYYY-MM-DDTHH:MM:SS`, then optionally `.`
@@ -218,6 +224,21 @@ mod tests {
             Some(951_868_801 * TICKS_PER_SECOND)
         );
         assert_eq!(parse("1969-12-31T23:59:59Z"), Some(-TICKS_PER_SECOND));
+    }
+
+    #[test]
+    fn system_clock_floors_partial_ticks_across_the_epoch() {
+        for (ns, before, after) in [
+            (0, 0, 0),
+            (1, -1, 0),
+            (99, -1, 0),
+            (100, -1, 1),
+            (101, -2, 1),
+        ] {
+            let delta = Duration::from_nanos(ns);
+            assert_eq!(system_ticks(UNIX_EPOCH - delta), before);
+            assert_eq!(system_ticks(UNIX_EPOCH + delta), after);
+        }
     }
 
     #[test]

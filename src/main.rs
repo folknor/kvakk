@@ -99,7 +99,13 @@ const TAILNET_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60
 /// The daemon's fatal error goes to its log; `kvakk deploy` and usage are
 /// command-line output, read by a person or by an install hook.
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return cli_error("kvakk: arguments must be valid UTF-8", ExitCode::from(2));
+    };
     match args.as_slice() {
         [] => daemon(Role::Receiver),
         [a] if a == "--watcher" => daemon(Role::Watcher),

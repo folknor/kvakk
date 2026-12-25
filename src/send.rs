@@ -16,7 +16,8 @@
 //! bytes again verbatim. If that write fails the exit is [`IOERR`]
 //! instead, so a caller never keeps a cut body as pending. A resend writes
 //! nothing to stdout: its caller keeps the file it read until a resend
-//! exits 0, and never redirects a resend's output onto it.
+//! exits 0 (accepted) or 1 (definitively refused), and never redirects a
+//! resend's output onto it.
 //!
 //! A kill or crash between the post and the exit can lose the bytes; a
 //! caller that needs more keeps its own queue.

@@ -3,6 +3,7 @@
 import contextlib
 import importlib
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,12 @@ class Operations(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stderr)
         self.assertNotIn("a" * 64, result.stdout + result.stderr)
         return result.stdout
+
+    def test_non_utf8_argument_is_a_usage_error(self):
+        for args in [("open",), ("note",), ("note", "--to", "http://localhost:1", "--resend")]:
+            result = subprocess.run(["kvakk", *args, b"\xff"], capture_output=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, b"")
 
     def test_host_only(self):
         self.path.chmod(0o640)
@@ -145,4 +152,12 @@ class Operations(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if "--workspace-bin" in sys.argv:
+        sys.argv.remove("--workspace-bin")
+        directory = HERE.parent / (os.environ.get("CARGO_TARGET_DIR") or "target") / "debug"
+        if not (directory / "kvakk").is_file():
+            sys.exit(f"missing receiver in {directory}")
+        os.environ["PATH"] = os.pathsep.join([str(directory), os.environ["PATH"]])
+    if not unittest.main(exit=False).result.wasSuccessful():
+        sys.exit(1)
+    print("operations tests ok")

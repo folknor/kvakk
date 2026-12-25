@@ -3,9 +3,10 @@
 //! (`reference/protocol.md`, "Sysmon and services").
 //!
 //! The sender selects these events by the predicates the contract states;
-//! kvakk does not judge them again (every one but a SQL Server stop is
-//! critical whatever the predicate said). What kvakk decides here, once, at
-//! commit, is each event's R5 threat, so a storm folds into meaningful
+//! kvakk does not repeat those checks. A Sysmon 1 matching a known process
+//! for its host is counted. The remaining events are critical except for
+//! SQL Server stops. At commit kvakk decides each alerted event's R5
+//! threat here, so a storm folds into meaningful
 //! buckets. A file-activity report is the exception: its threat is built
 //! from its own fields, so those are validated first and a malformed one
 //! gets a bounded defect word instead of an arbitrary key.

@@ -22,12 +22,12 @@ install_feature_check = "always"
 
 # Clippy and the tests over every member. The workspace's default member is
 # the receiver alone, so that deploy's plain build at the root builds only
-# it; the check names all three. The compiled sender's binary is built before
-# the tests, for the windows-senders script check below.
+# it; the check names all three. The operations and Windows sender checks use
+# the receiver and compiled sender built here.
 [[check]]
 name = "workspace"
 packages = ["kvakk", "kvakk-sender", "wmi-bindgen"]
-build_packages = ["kvakk-sender"]
+build_packages = ["kvakk", "kvakk-sender"]
 harness = "nextest"
 
 # Rustdoc is the one compiler pass clippy and the tests never run, so a broken
@@ -206,9 +206,8 @@ message = "read the wall clock through crate::time"
 # second and run before clippy, so a mistake they see fails the check at once.
 # The Linux reporter's suite starts at the same time but runs in the background,
 # beside clippy, rustdoc and the builds, and is joined before the Rust tests.
-# The two Windows suites run after the Rust tests, since the compiled sender's
-# needs the binary the check builds, and beside each other, since both spend
-# half a minute in waits the senders really wait out. No Rust test therefore
+# Operations and Windows tests run after the Rust tests, since they need
+# the binaries the check builds. No Rust test therefore
 # shares the machine with a suite. The suites share nothing but the CPU: each
 # case has a receiver on a port the kernel picks and a folder of its own under
 # .test-scratch/, which Git ignores, and no suite writes a source or a target
@@ -266,3 +265,10 @@ command = "python3 -B scripts/test_store_bench.py"
 expect = "store benchmark tests ok"
 match = "last-line"
 stage = "background"
+
+[[script_check]]
+name = "operations"
+command = "python3 -B scripts/test_ops.py --workspace-bin"
+expect = "operations tests ok"
+match = "last-line"
+stage = "post-test"

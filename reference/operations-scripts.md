@@ -11,6 +11,8 @@ reservation belongs to the generator alone.
 `scripts/set-site-rules.py` require Python 3.11 or later with `tomlkit`
 installed and a matching receiver binary named `kvakk` on PATH.
 Run `python3 -B scripts/test_ops.py` with the same prerequisites.
+`brokkr check` runs this suite with the receiver it builds. Its
+`python3` needs Python 3.11 or later and `tomlkit`.
 
 The editors take an exclusive advisory lock on the config's directory
 before reading. It remains held across replacement, so concurrent editors

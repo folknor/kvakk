@@ -65,7 +65,7 @@ impl DataFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Root {
     dir: PathBuf,
-    data: PathBuf,
+    resolved_data: Option<PathBuf>,
 }
 
 impl Root {
@@ -77,9 +77,10 @@ impl Root {
         if !dir.is_dir() {
             return Err(format!("{} is not a directory", dir.display()));
         }
-        // A missing data directory stays unresolved: lock refuses it.
-        let data = std::fs::canonicalize(dir.join(DIR)).unwrap_or_else(|_| dir.join(DIR));
-        Ok(Self { dir, data })
+        // Keep the original path for read-only diagnostics. A writer must
+        // start over if the directory becomes available after this point.
+        let resolved_data = std::fs::canonicalize(dir.join(DIR)).ok();
+        Ok(Self { dir, resolved_data })
     }
 
     /// The working directory, as the receiver's root.
@@ -94,7 +95,9 @@ impl Root {
     }
 
     pub(crate) fn data(&self) -> PathBuf {
-        self.data.clone()
+        self.resolved_data
+            .clone()
+            .unwrap_or_else(|| self.dir.join(DIR))
     }
 
     pub(crate) fn file(&self, file: DataFile) -> PathBuf {
@@ -135,6 +138,12 @@ pub(crate) fn lock(root: &Root) -> Result<WriterLock, String> {
             "{} is missing or not a directory; create it before starting \
              (deploy local_dirs creates it for the receiver; the watcher setup \
              creates it manually)",
+            dir.display()
+        ));
+    }
+    if root.resolved_data.is_none() {
+        return Err(format!(
+            "{} could not be resolved at startup",
             dir.display()
         ));
     }
@@ -220,6 +229,32 @@ mod tests {
         assert!(root.config().is_absolute());
         assert!(matches!(probe(&root), Probe::MissingDirectory));
         assert!(lock(&root).is_err());
+    }
+
+    #[test]
+    fn a_dangling_data_link_cannot_become_a_writer_root() {
+        let base = crate::journal::tests::dir("data-link");
+        let target = base.join("first");
+        let link = base.join(DIR);
+        std::os::unix::fs::symlink(&target, &link).expect("dangling link");
+        let root = Root::at(&base).expect("root");
+        assert!(matches!(probe(&root), Probe::MissingDirectory));
+        std::fs::create_dir(&target).expect("target");
+        assert!(lock(&root).is_err());
+        assert!(!target.join(DataFile::Lock.name()).exists());
+
+        let resolved = Root::at(&base).expect("resolved root");
+        let _held = lock(&resolved).expect("lock");
+        std::fs::remove_file(&link).expect("unlink");
+        std::os::unix::fs::symlink(&base, &link).expect("retarget");
+        assert!(matches!(probe(&resolved), Probe::Held));
+        assert_eq!(
+            resolved.file(DataFile::Store),
+            target
+                .canonicalize()
+                .expect("target")
+                .join(DataFile::Store.name())
+        );
     }
 
     #[test]

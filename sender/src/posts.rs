@@ -27,9 +27,7 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Posts are kept to this many bytes, whole body: the contract asks
 /// clients to stay within 512 KiB.
-const POST_MAX: usize = 500 * 1024;
-/// The envelope and `"events":[]`, generously.
-const ENVELOPE_OVERHEAD: usize = 400;
+const POST_MAX: usize = 512 * 1024;
 /// How long a run waits for queue.lock.
 const QUEUE_LOCK_WAIT: Duration = Duration::from_secs(30);
 
@@ -96,13 +94,12 @@ pub(crate) fn enqueue(root: &Root, kind: &str, id: &str, bytes: &[u8]) -> Result
     let lock = files::lock(&root.queue_lock(), QUEUE_LOCK_WAIT)?
         .ok_or_else(|| Error::new("queue.lock not available in 30 s"))?;
     let counter = root.file("queue.counter");
-    let last = if counter.exists() {
-        let text = files::read_text(&counter)?;
-        text.trim()
-            .parse::<u64>()
-            .map_err(|_| Error::new(format!("queue.counter is not a number: {text}")))?
-    } else {
-        0
+    let last = match std::fs::read(&counter) {
+        Ok(bytes) => files::text(bytes)
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or_else(|| Error::new("queue.counter is not a number"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
     };
     let n = last + 1;
     files::write_durable(&counter, n.to_string().as_bytes())?;
@@ -124,16 +121,21 @@ pub(crate) fn queue_events(
     paths: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut batch: Vec<String> = Vec::new();
-    let mut size = ENVELOPE_OVERHEAD;
+    // GUIDs and sent have fixed widths. Measure the actual escaped host
+    // and boot once, and use that boot throughout this capture slice.
+    let boot = crate::boot::time();
+    let boot = boot.as_deref();
+    let overhead = event_post::<String>(host, boot, &[])?.1.len();
+    let mut size = overhead;
     for mut e in events {
         let mut j = serde_json::to_string(&e)?;
-        if j.len() + ENVELOPE_OVERHEAD > POST_MAX && e.message.is_some() {
+        if j.len() + overhead > POST_MAX && e.message.is_some() {
             e.message = None;
             j = serde_json::to_string(&e)?;
         }
-        let b = j.len() + 1;
-        if b + ENVELOPE_OVERHEAD > POST_MAX {
-            let (id, bytes) = event_post(host, crate::boot::time().as_deref(), &[j])?;
+        let b = j.len();
+        if b + overhead > POST_MAX {
+            let (id, bytes) = event_post(host, boot, &[j])?;
             files::write_durable(&root.rejected().join(queue_name(0, "events", &id)), &bytes)?;
             let ch = e.channel.as_deref().unwrap_or_default();
             log!(
@@ -142,21 +144,21 @@ pub(crate) fn queue_events(
             );
             continue;
         }
-        if !batch.is_empty() && (batch.len() >= EVENTS_MAX || size + b > POST_MAX) {
-            paths.push(flush(root, host, &mut batch)?);
-            size = ENVELOPE_OVERHEAD;
+        if !batch.is_empty() && (batch.len() >= EVENTS_MAX || size + 1 + b > POST_MAX) {
+            paths.push(flush(root, host, boot, &mut batch)?);
+            size = overhead;
         }
+        size += usize::from(!batch.is_empty()) + b;
         batch.push(j);
-        size += b;
     }
     if !batch.is_empty() {
-        paths.push(flush(root, host, &mut batch)?);
+        paths.push(flush(root, host, boot, &mut batch)?);
     }
     Ok(())
 }
 
-fn flush(root: &Root, host: &str, batch: &mut Vec<String>) -> Result<PathBuf> {
-    let (id, bytes) = event_post(host, crate::boot::time().as_deref(), batch)?;
+fn flush(root: &Root, host: &str, boot: Option<&str>, batch: &mut Vec<String>) -> Result<PathBuf> {
+    let (id, bytes) = event_post(host, boot, batch)?;
     batch.clear();
     enqueue(root, "events", &id, &bytes)
 }

@@ -8,7 +8,7 @@
     "Security": [1102, 4624, 4719, 4778],
     "System": [104, 7036],
     "Application": [17147],
-    "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall": [2003, 2004, 2005, 2006, 2052, 2071, 2073, 2097, 2099],
+    "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall": [2003, 2004, 2005, 2006, 2052, 2071, 2073, 2082, 2097, 2099],
     "Microsoft-Windows-Sysmon/Operational": [1, 11]
   }
 }

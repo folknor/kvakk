@@ -237,9 +237,9 @@ const THREAT: &str = "MSFT_MpThreat";
 
 pub(crate) fn defender_status() -> Result<Status> {
     let all = instances(STATUS)?;
-    let s = all
-        .first()
-        .ok_or_else(|| Error::new(format!("{STATUS} has no instance")))?;
+    let [s] = all.as_slice() else {
+        return Err(Error::new(format!("expected one {STATUS} instance")));
+    };
     let boolean = |name: &str| Value::get(s, STATUS, name)?.boolean(&format!("{STATUS}.{name}"));
     let updated = "AntivirusSignatureLastUpdated";
     let v = Value::get(s, STATUS, updated)?;

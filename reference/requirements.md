@@ -61,6 +61,9 @@ There are two implementations, one state folder and one wire behaviour:
   servers keep on, every run of it writes dozens of records of itself to
   PowerShellCore/Operational, the channel that logging exists for.
 
+The config keys `run_budget_seconds`, `defender_retry_seconds` and
+`tailnet` take defaults only when absent. Both senders refuse explicit nulls.
+
 They share the trigger query (`subscription.xml`) and the channel
 selection that goes with it (`config.example.json`), and every file of
 the state folder, read and written the same way, locks and sharing
@@ -154,7 +157,8 @@ servers, before a release of a sender is called supported there: the
 trigger query through the native query engine on real Defender, Security
 and Sysmon events, trigger delivery and overlapping runs, the token and
 queue ACLs, HTTPS with normal certificate validation on the oldest
-supported Windows, the HTTP fault cases against a real network, Defender
+supported Windows, the HTTP fault cases against a real network, agreement of both senders'
+`boot` after resume from sleep, Defender
 with its protections on (the compiled sender gets no exclusion: whether
 Defender blocks or quarantines the unsigned executable is found out
 there, before any server runs it), and how much PowerShellCore log a day
@@ -208,7 +212,10 @@ of runs writes. Nothing of it is repeated under `powershell.exe`.
   `MSFT_MpThreat`) instead, in a child process the run kills at its
   deadline: under PowerShell 7 the cmdlets load through the Windows
   PowerShell compatibility layer, which floods the PowerShellCore log. A
-  failed, hung or malformed query is read once more after the sender's
+  status read requires exactly one instance with boolean protection flags.
+  The deadlines for Defender and Tailscale include reading the helper's
+  output even after it exits. A failed, hung or malformed Defender query
+  is read once more after the sender's
   `defender_retry_seconds` (default 15), and a retry that succeeds
   replaces the first error, so Defender still starting after boot or a
   resume pages only if it is not answering by then; one that fails twice

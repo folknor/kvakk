@@ -13,7 +13,7 @@ use crate::error::Result;
 const POLL: Duration = Duration::from_millis(25);
 
 pub(crate) struct Finished {
-    /// `None` when the child overran its deadline and was killed.
+    /// `None` when the process or its output overran the deadline.
     pub(crate) status: Option<ExitStatus>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
@@ -45,13 +45,20 @@ pub(crate) fn run(mut cmd: Command, deadline: Duration) -> Result<Finished> {
     let err = child.stderr.take().map(drain);
     let started = Instant::now();
     let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break Some(s);
+        // Descendants can inherit either pipe and outlive a successful
+        // child. Only join readers that have finished within the deadline.
+        let exited = child.try_wait()?;
+        if exited.is_some()
+            && out.as_ref().is_none_or(thread::JoinHandle::is_finished)
+            && err.as_ref().is_none_or(thread::JoinHandle::is_finished)
+        {
+            break exited;
         }
         if started.elapsed() >= deadline {
-            // Already gone is as good as killed.
-            child.kill().ok();
-            child.wait()?;
+            if exited.is_none() {
+                child.kill().ok();
+                child.wait()?;
+            }
             break None;
         }
         thread::sleep(POLL);

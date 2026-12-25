@@ -135,8 +135,6 @@ struct Raw {
     url: Option<String>,
     host: Option<String>,
     channels: Option<Channels>,
-    run_budget_seconds: Option<Value>,
-    tailnet: Option<Value>,
 }
 
 /// The channels object in document order.
@@ -174,7 +172,8 @@ impl Config {
         let doc: serde_json::Map<String, Value> =
             serde_json::from_str(&text).map_err(|e| Error::new(format!("config.json: {e}")))?;
         let activity = file_activity(&doc)?;
-        let budget = match raw.run_budget_seconds {
+        // Only absent keys take defaults. Option<Value> would lose explicit nulls.
+        let budget = match doc.get("run_budget_seconds") {
             None => BUDGET_MAX_SECONDS,
             Some(v) => v
                 .as_u64()
@@ -183,7 +182,6 @@ impl Config {
                     Error::new("run_budget_seconds must be a whole number from 1 to 240")
                 })?,
         };
-        // From the document, not `Raw`: a null there would read as absent.
         let defender_retry = match doc.get("defender_retry_seconds") {
             None => DEFENDER_RETRY_DEFAULT_SECONDS,
             Some(v) => v
@@ -193,7 +191,7 @@ impl Config {
                     Error::new("defender_retry_seconds must be a whole number from 1 to 30")
                 })?,
         };
-        let tailnet = match raw.tailnet {
+        let tailnet = match doc.get("tailnet") {
             None => false,
             Some(v) => v
                 .as_bool()

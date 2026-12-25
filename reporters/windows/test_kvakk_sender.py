@@ -68,7 +68,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.18.0"
+PS_VERSION = "3.19.0"
 EXE = "--exe" in sys.argv[1:]
 
 
@@ -175,7 +175,12 @@ class Receiver:
                 endpoint = self.path.removeprefix("/v1/")
                 with outer.lock:
                     outer.requests.append((endpoint, data, self.headers.get("Authorization")))
-                a = outer.answer(endpoint, json.loads(data))
+                try:
+                    body = json.loads(data)
+                except json.JSONDecodeError:
+                    a = refused(400)
+                else:
+                    a = outer.answer(endpoint, body)
                 if a == "drop":
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.close_connection = True
@@ -446,7 +451,7 @@ class Heartbeat(Base):
         # one works (kvakk#40): the heartbeat carries the state, not the
         # error.
         self.config(defender_retry_seconds=8)
-        self.scenario["defender"] = {"error": "Invalid namespace"}
+        self.scenario["defender"]["status"]["RealTimeProtectionEnabled"] = "False"
         self.save()
         p = self.start()
         deadline = time.monotonic() + 60
@@ -465,6 +470,33 @@ class Heartbeat(Base):
         sent = datetime.datetime.strptime(hb["sent"][:26], "%Y-%m-%dT%H:%M:%S.%f").replace(
             tzinfo=datetime.timezone.utc)
         self.assertGreaterEqual(sent, retried)
+
+    def test_defender_rejects_a_string_in_a_boolean_property(self):
+        self.scenario["defender"]["status"]["IsTamperProtected"] = "False"
+        self.save()
+        self.run_sender()
+        self.assertEqual(set(self.rx.bodies("heartbeat")[0]["defender"]), {"error"})
+        self.assertEqual(sum(c.get("class") == "MSFT_MpComputerStatus" for c in self.calls()), 2)
+
+    def test_defender_requires_exactly_one_status(self):
+        self.scenario["defender"]["status"] = [DEFENDER_OK["status"]] * 2
+        self.save()
+        self.run_sender()
+        self.assertEqual(set(self.rx.bodies("heartbeat")[0]["defender"]), {"error"})
+        self.assertIn("expected one", self.rx.bodies("heartbeat")[0]["defender"]["error"])
+
+    def test_null_is_no_default(self):
+        for key in ("run_budget_seconds", "tailnet", "defender_retry_seconds"):
+            self.config(**{key: None})
+            self.run_sender("events", code=1)
+            self.assertIn(key, self.log())
+
+    @waits(10)
+    def test_the_cli_deadline_includes_inherited_output(self):
+        open(os.path.join(self.files, "Tailscale", "tailscale.exe.inherit"), "w").close()
+        self.run_sender()
+        self.assertNotIn("tailscale", self.rx.bodies("heartbeat")[0]["version"])
+        self.assertIn("timed out", self.log())
 
     def test_defender_retry_must_be_a_whole_number_in_range(self):
         for bad in (0, 31, None):
@@ -527,6 +559,9 @@ class Answers(Base):
         self.run_sender()
         self.assertEqual(self.rx.requests[-1][1], first)
         self.assertEqual(self.queued(), [])
+
+    def test_an_ignorable_character_changes_the_echoed_id(self):
+        self.kept_then_resent(lambda e, b: stored(e, b["id"] + "\u00ad"))
 
     def test_lost_answer(self):
         self.kept_then_resent(lambda e, b: "drop")
@@ -1140,6 +1175,47 @@ class BadRecords(Base):
             self.assertEqual((self.sent("Security"), self.unreadable()), ([1, 3], [("Security", 2, "4719")]))
             self.tearDown()
             self.setUp()
+
+    def test_only_wire_times_and_decimal_system_numbers_are_sent(self):
+        first = event("Security", 1, 4719)
+        self.anchored("Security", [first])
+        records = [first]
+        for n, suffix in enumerate(("+00:00", "+00:00", "z", "+99:99"), 2):
+            xml = event("Security", n, 1102)["xml"].replace(rtime(n), rtime(n)[:-1] + suffix)
+            records.append({"xml": xml.replace("<Level>4</Level>", "") if n == 3 else xml})
+        records.append({"xml": event("Security", 6, 1102)["xml"].replace(">4</Level>", ">0x10</Level>")})
+        records.append(event("Security", 7, 1102))
+        self.records("Security", records)
+        start = datetime.datetime.now(datetime.timezone.utc)
+        self.run_sender("events")
+        self.assertEqual(self.sent("Security"), [7])
+        self.assertEqual(self.unreadable(), [("Security", r, "1102") for r in range(2, 7)])
+        for gap in self.gaps(5)[:4]:
+            self.assertTrue(gap["time"].endswith("Z"))
+            self.assertGreaterEqual(datetime.datetime.fromisoformat(gap["time"]), start)
+        self.assertEqual(self.gaps(5)[4]["time"], rtime(6))
+
+    def test_singleton_size_includes_the_envelope_and_no_comma(self):
+        records = [event("Security", 1, 4719)]
+        self.anchored("Security", records)
+        records.append({**event("Security", 2, 1102), "message": "m"})
+        self.records("Security", records)
+        self.run_sender("events")
+        sample, = self.rx.events()
+        length = len(json.dumps(sample, separators=(",", ":")))
+        overhead = len(self.rx.requests[0][1]) - length
+        self.rx.requests.clear()
+        limit = 512 * 1024
+        sizes = [511599, 511600, 511601, limit - overhead, limit - overhead + 1]
+        for n, size in enumerate(sizes, 3):
+            records.append({**event("Security", n, 1102), "message": "m" * (size - length + 1)})
+        records.append(event("Security", 8, 1102, [("big", "x" * limit)]))
+        self.records("Security", records)
+        self.run_sender("events")
+        self.assertEqual(self.sent("Security"), list(range(3, 8)))
+        self.assertEqual([len(d) for _, d, _ in self.rx.requests[:4]], [overhead + n for n in sizes[:4]])
+        self.assertNotIn("message", self.rx.events()[-1])
+        self.assertEqual(len(self.rejected()), 1)
 
     def test_an_event_missing_a_system_value_is_reported_and_not_sent_malformed(self):
         # kvakk refuses an event without one, and an ID read as 0 would pass
@@ -2093,6 +2169,14 @@ class Sysmon(Base):
                 out.append((f["reason"], int(f["count"]), f["ProcessGuid"].strip("{}")[:1], f["first"], int(f["record"])))
         return out
 
+    def test_a_soft_hyphen_in_readme_is_no_note(self):
+        self.config(file_activity={"notes": 1})
+        guid = "aaaaaaaa-1111-2222-3333-444444444444"
+        self.assertEqual(self.capture([[self.file(2, guid, 0, "C:\\d\\READ\u00adME.md")]]), [])
+        process = self.read_state()["activity"]["processes"]["{%s}" % guid]
+        self.assertIsNone(process["notes_burst"])
+        self.assertEqual(process["notes"], [])
+
     def test_a_steady_writer_never_reports_and_a_burst_does(self):
         self.config(file_activity={"files": 3, "minutes": 10})
         steady = [self.file(r, "a" * 8 + "-1111-2222-3333-444444444444", (r - 2) * 300) for r in range(2, 12)]
@@ -2479,6 +2563,35 @@ class Queue(Base):
         with open(os.path.join(self.state, "queue.counter"), "w") as f:
             f.write(str(name_no))
         return post
+
+    def test_damaged_post_is_sent_unchanged_and_the_next_drains(self):
+        self.queue_post(1)
+        name, = self.queued()
+        with open(os.path.join(self.state, "queue", name), "wb") as f:
+            f.write(b'{"events":[')
+        good = self.queue_post(1, 2)
+        self.run_sender("events")
+        first, second = self.rx.requests
+        self.assertEqual(first[1], b'{"events":[')
+        self.assertEqual(json.loads(second[1]), good)
+        self.assertEqual((self.queued(), self.rejected()), ([], [name]))
+
+    def test_a_failed_metadata_probe_cannot_restart_the_counter(self):
+        self.queue_post(1, 42)
+        path = os.path.join(self.state, "queue.counter")
+        self.rx.answer = lambda e, b: (503, b"")
+        # A preliminary existence check would fail once, then the write
+        # would succeed. A direct open can read the old number.
+        p = self.start(cmd=[STRACE, "-f", "-qq", "-o", os.devnull, "-P", path,
+                            "-e", "inject=newfstatat,statx:when=1:error=EIO", *sender_cmd("periodic")])
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        self.assertEqual([int(n[:12]) for n in self.queued()], [42, 43])
+
+    def test_a_failed_flush_leaves_no_temporary_file(self):
+        p = self.start(cmd=[STRACE, "-f", "-qq", "-o", os.devnull,
+                            "-e", "inject=fsync:error=ENOSPC", *sender_cmd("events")])
+        self.assertEqual(p.wait(timeout=120), 1, self.log())
+        self.assertFalse([n for n in os.listdir(self.state) if ".tmp-" in n])
 
     @waits(30)
     def test_stalled_answer_to_a_queued_post_is_cut_off_and_kept(self):
@@ -2904,6 +3017,18 @@ class OperatorContract(unittest.TestCase):
         with open(SENDER, encoding="utf-8") as f:
             lines = [x for x in f.read().splitlines() if re.match(r"^\$ReporterVersion = '[0-9.]+'", x)]
         self.assertEqual(lines, [f"$ReporterVersion = '{REPORTER_VERSION}'"])
+
+    def test_example_selects_every_firewall_operation(self):
+        import re
+        with open(os.path.join(HERE, "config.example.json"), encoding="utf-8") as f:
+            selected = json.load(f)["channels"][FIREWALL]
+        # Read the receiver's match arms. Fail if their form changes,
+        # rather than silently checking only a subset.
+        with open(os.path.join(ROOT, "src", "settings.rs"), encoding="utf-8") as f:
+            operation = f.read().split("impl FirewallOperation {", 1)[1]
+        arms = operation.split("fn from_id(", 1)[1].split("match id {", 1)[1].split("}", 1)[0]
+        self.assertRegex(arms, r"^\s*(?:[0-9 |]+=> Some\(Self::\w+\),\s*)+_ => None,\s*$")
+        self.assertLessEqual(set(map(int, re.findall(r"[0-9]+", arms))), set(selected))
 
     def test_subscription_shape(self):
         import xml.dom.minidom

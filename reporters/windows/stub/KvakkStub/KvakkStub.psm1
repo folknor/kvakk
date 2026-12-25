@@ -198,7 +198,7 @@ function Get-CimInstance {
         [pscustomobject]$o
     }
     switch -CaseSensitive ($ClassName) {
-        'MSFT_MpComputerStatus' { & $shape $d['status'] }
+        'MSFT_MpComputerStatus' { foreach ($s in @($d['status'])) { & $shape $s } }
         'MSFT_MpThreat' { foreach ($t in @($d['threats'])) { if ($t) { & $shape $t } } }
         default { throw "stub: class $ClassName" }
     }

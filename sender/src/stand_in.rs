@@ -312,7 +312,15 @@ fn cim(class: &str) -> Result<Value> {
 
 pub(crate) fn defender_status() -> Result<Status> {
     let d = cim("MSFT_MpComputerStatus")?;
-    let s = &d["status"];
+    let s = match &d["status"] {
+        Value::Array(all) => {
+            let [one] = all.as_slice() else {
+                return Err(Error::new("expected one MSFT_MpComputerStatus instance"));
+            };
+            one
+        }
+        one => one,
+    };
     Ok(Status {
         realtime: s["RealTimeProtectionEnabled"].as_bool(),
         behavior: s["BehaviorMonitorEnabled"].as_bool(),

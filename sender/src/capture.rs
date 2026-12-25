@@ -1131,7 +1131,7 @@ fn unreadable(ch: &str, item: &Item, event_id: Option<u32>, why: &Error) -> Wire
     let number = item.number().to_string();
     log!("{ch} : record {number} could not be read, reported: {why}");
     let time = Some(item.time())
-        .filter(|t| time::parse_rfc3339(t).is_some())
+        .filter(|t| time::is_wire_time(t))
         .unwrap_or_else(|| time::format_utc(time::now()));
     let event_id = event_id.map_or_else(String::new, |id| id.to_string());
     WireEvent::sender(

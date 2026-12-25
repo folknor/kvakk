@@ -254,7 +254,7 @@ impl Parsed {
             return Err(Error::new("event XML: a negative EventID or Level"));
         }
         let time = self.time.as_deref().unwrap_or_default();
-        if time::parse_rfc3339(time).is_none() {
+        if !time::is_wire_time(time) {
             return Err(Error::new(format!(
                 "event XML: SystemTime is not a time: {time}"
             )));

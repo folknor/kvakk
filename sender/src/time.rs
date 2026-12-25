@@ -165,6 +165,18 @@ pub(crate) fn parse_exact(s: &str) -> Option<i64> {
     ticks_of(&b[..10], &b[11..19], fraction)
 }
 
+/// A SystemTime copied unchanged must already have the contract's UTC
+/// spelling. Year zero has the calendar of 2000 but is outside local dates.
+pub(crate) fn is_wire_time(s: &str) -> bool {
+    if s.as_bytes().get(10) != Some(&b'T') || !s.ends_with('Z') {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix("0000") {
+        return parse_rfc3339(&format!("2000{rest}")).is_some();
+    }
+    parse_rfc3339(s).is_some()
+}
+
 /// An RFC 3339 time with zero to nine fractional digits and `Z` or a
 /// `+hh:mm`/`-hh:mm` offset, as ticks in UTC.
 pub(crate) fn parse_rfc3339(s: &str) -> Option<i64> {
@@ -176,7 +188,12 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<i64> {
         (body, 0)
     } else if b.len() >= 25 && matches!(b[b.len() - 6], b'+' | b'-') && b[b.len() - 3] == b':' {
         let tail = &b[b.len() - 6..];
-        let minutes = digits(&tail[1..3])? * 60 + digits(&tail[4..])?;
+        let hours = digits(&tail[1..3])?;
+        let mins = digits(&tail[4..])?;
+        if hours > 23 || mins > 59 {
+            return None;
+        }
+        let minutes = hours * 60 + mins;
         let sign = if tail[0] == b'-' { -1 } else { 1 };
         (&b[..b.len() - 6], sign * minutes * 60 * TICKS_PER_SECOND)
     } else {

@@ -10,7 +10,8 @@
 //!   never tried first, then oldest first; beside an events post tried in vain
 //!   an empty file of its name with `.tried` for `.json`
 //! - `queue.counter`: the last queue number given out
-//! - `rejected\`: posts kvakk refused with its own 400 or 413 refusal body
+//! - `rejected\`: posts kvakk refused with its own 400 or 413 refusal body,
+//!   and single events too large even without their message
 //! - `capture.lock`: held while reading channels and moving anchors, never
 //!   across network I/O (contract "One reader")
 //! - `queue.lock`: held while a queue file is numbered and published, and

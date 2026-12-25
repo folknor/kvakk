@@ -10,4 +10,6 @@ case "$1" in
     *) answer=$0.out ;;
 esac
 [ -f "$answer" ] || exit 1
+# Exit normally with a descendant holding both redirected pipes.
+if [ -f "$0.inherit" ]; then sleep 16 & fi
 exec cat "$answer"

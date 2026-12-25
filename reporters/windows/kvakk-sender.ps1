@@ -64,7 +64,8 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                  events post tried in vain an empty file of its name with
                  .tried for .json: not part of the post's name, which an older
                  sender would then not know and leave in the queue for good
-  rejected\      posts kvakk refused with its own 400/413 refusal body
+  rejected\      posts kvakk refused with its own 400/413 refusal body,
+                 and single events too large even without their message
   capture.lock   held while reading channels and moving anchors; never across
                  network I/O (contract "One reader")
   queue.lock     held while a queue file is numbered and published
@@ -122,7 +123,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.18.0'
+$ReporterVersion = '3.19.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -138,7 +139,7 @@ $LastStart = [TimeSpan]::FromSeconds(260)        # how old a run gets before it 
 $StateTries = 3                                  # how often what holds up a capture is tried, a second apart
 $MaxPasses = 3                                   # how many captures of a run may end for a report
 $MaxEventsPerPost = 500                          # contract: at most 500
-$MaxPostBytes = 500KB                            # contract: keep posts to 512 KiB (whole body)
+$MaxPostBytes = 512KB                            # contract: keep posts to 512 KiB (whole body)
 $MaxReadPerChannel = 2000                        # records per read slice; the anchor is saved after each
 $LookbackMinutes = 10                            # how far back the first read of a channel goes: periodic runs come every
                                                  # 5 minutes, and as much again for a late start
@@ -155,6 +156,8 @@ if ($IsWindows) {
     Add-Type -Namespace Kvakk -Name Native -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
 public static extern bool MoveFileEx(string from, string to, int flags);
+[DllImport("kernel32.dll")]
+public static extern ulong GetTickCount64();
 '@
 }
 # On Windows MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH: the rename is
@@ -171,8 +174,10 @@ function Move-Durable([string]$from, [string]$to) {
 function Write-Durable([string]$path, [byte[]]$bytes) {
     $tmp = "$path.tmp-$PID-$([guid]::NewGuid().ToString('N'))"
     $fs = [IO.FileStream]::new($tmp, 'CreateNew', 'Write', 'None')
-    try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
-    try { Move-Durable $tmp $path }
+    try {
+        try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+        Move-Durable $tmp $path
+    }
     catch { [IO.File]::Delete($tmp); throw }
 }
 
@@ -278,7 +283,12 @@ function Add-ToQueue([string]$kind, [string]$id, [byte[]]$bytes) {
     if (-not $ql) { throw 'queue.lock not available in 30 s' }
     try {
         $cp = Join-Path $Root 'queue.counter'
-        $n = 1 + $(if (Test-Path -LiteralPath $cp) { [long][IO.File]::ReadAllText($cp) } else { 0 })
+        try { $last = [long]::Parse([IO.File]::ReadAllText($cp), [Globalization.CultureInfo]::InvariantCulture) }
+        catch {
+            if ($_.Exception.GetBaseException() -isnot [IO.FileNotFoundException]) { throw }
+            $last = 0L
+        }
+        $n = $last + 1
         Write-Durable $cp $Utf8.GetBytes([string]$n)
         $path = Join-Path $QueueDir ('{0:D12}-{1}-{2}.json' -f $n, $kind, $id)
         Write-Durable $path $bytes
@@ -295,7 +305,8 @@ function New-Envelope([string]$HostName = $script:HostName) {
 # is set. Off Windows only the tests' stub module has the command; $null there
 # when no boot is given.
 function Get-BootTime {
-    if ($IsWindows) { return Get-UtcString ([datetime]::UtcNow.AddMilliseconds(-[Environment]::TickCount64)) }
+    # Win32 includes sleep even on runtimes whose managed counter excludes it.
+    if ($IsWindows) { return Get-UtcString ([datetime]::UtcNow.AddMilliseconds(-[double][Kvakk.Native]::GetTickCount64())) }
     Get-StubBootTime
 }
 
@@ -306,8 +317,7 @@ function New-EventEnvelope([string]$HostName, $boot) {
     $env
 }
 
-# kvakk's answers are exactly one JSON object with unique member names; anything
-# else (an array, duplicates, a proxy's page) is not kvakk's and moves nothing.
+# For answers, helper results and splits, require one JSON object with unique names.
 # Every object at any depth: member names unique, compared ordinally.
 function Test-UniqueName([Text.Json.JsonElement]$el) {
     switch ($el.ValueKind) {
@@ -323,7 +333,7 @@ function Test-UniqueName([Text.Json.JsonElement]$el) {
     $true
 }
 
-function Read-KvakkAnswer([string]$content) {
+function Read-UniqueObject([string]$content) {
     try {
         $doc = [Text.Json.JsonDocument]::Parse($content)
         try {
@@ -355,16 +365,16 @@ function Get-HttpClient {
 # Returns 'stored', 'rejected', 'split' (413 refusal on a multi-event post) or
 # 'retry'. Every attempt's outcome is logged with the time the request went
 # out and how long it took, so the log answers which posts reached kvakk.
-function Send-Body([string]$kind, [string]$id, [byte[]]$bytes, [int]$eventCount) {
+function Send-Body([string]$kind, [string]$id, [byte[]]$bytes, [ref]$split) {
     if ($NoSend) { return 'retry' }
     $out = Get-UtcString (Get-Date)
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $r = Send-BodyOnce $kind $id $bytes $eventCount
+    $r = Send-BodyOnce $kind $id $bytes $split
     Write-SenderLog ("send {0} {1}: out {2}, {3} ms, {4} {5}" -f $kind, $id, $out, $sw.ElapsedMilliseconds, $script:LastStatus, $r)
     $r
 }
 
-function Send-BodyOnce([string]$kind, [string]$id, [byte[]]$bytes, [int]$eventCount) {
+function Send-BodyOnce([string]$kind, [string]$id, [byte[]]$bytes, [ref]$split) {
     $script:LastStatus = 'no-answer'
     try {
         $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, $script:Url + $kind)
@@ -379,14 +389,24 @@ function Send-BodyOnce([string]$kind, [string]$id, [byte[]]$bytes, [int]$eventCo
         Write-SenderLog "send $kind ${id}: $($_.Exception.Message)"
         return 'retry'
     }
-    $j = Read-KvakkAnswer ([string]$content)
-    if ($code -eq 200 -and $j -and $j['ok'] -is [bool] -and $j['ok'] -and $j['id'] -is [string] -and $j['id'] -ceq $id) {
+    $j = Read-UniqueObject ([string]$content)
+    if ($code -eq 200 -and $j -and $j['ok'] -is [bool] -and $j['ok'] -and $j['id'] -is [string] -and (Test-Same $j['id'] $id)) {
         if ($script:AutoName -and -not $script:NameConfirmed) { Confirm-TailnetName $bytes }
         return 'stored'
     }
     if ($code -in 400, 413 -and $j -and $j['ok'] -is [bool] -and -not $j['ok'] -and $j['refused'] -is [string]) {
         Write-SenderLog "send $kind ${id}: $code refused: $($j['refused'])"
-        if ($code -eq 413 -and $kind -eq 'events' -and $eventCount -gt 1) { return 'split' }
+        # Only a queued post refused for size needs parsing. Even a damaged
+        # file goes to kvakk byte for byte and can get a definitive refusal.
+        if ($code -eq 413 -and $kind -eq 'events' -and $null -ne $split) {
+            try { $post = Read-UniqueObject ([Text.UTF8Encoding]::new($false, $true).GetString($bytes)) }
+            catch { return 'rejected' }
+            if ($post -and $post['events'] -is [array] -and $post['events'].Count -gt 1 -and
+                $post['host'] -is [string] -and ($null -eq $post['boot'] -or $post['boot'] -is [string])) {
+                $split.Value = $post
+                return 'split'
+            }
+        }
         return 'rejected'
     }
     Write-SenderLog "send $kind ${id}: HTTP $code, not kvakk's answer; kept"
@@ -433,12 +453,8 @@ function Send-QueuedFile([string]$path, [switch]$New) {
         if ($New -and [IO.File]::Exists($mark)) { return 'busy' }
         $bytes = [byte[]]::new($fs.Length)
         $read = 0; while ($read -lt $bytes.Length) { $read += $fs.Read($bytes, $read, $bytes.Length - $read) }
-        $events = $null; $count = 0; $parentHost = $null; $parentBoot = $null
-        if ($kind -eq 'events') {
-            $post = Read-JsonText $Utf8.GetString($bytes)
-            $events = @($post['events']); $count = $events.Count; $parentHost = [string]$post['host']; $parentBoot = $post['boot']
-        }
-        $result = Send-Body $kind $id $bytes $count
+        $parent = $null
+        $result = Send-Body $kind $id $bytes ([ref]$parent)
         switch ($result) {
             'stored' { [IO.File]::Delete($f.FullName) }
             'rejected' { Move-Durable $f.FullName (Join-Path $RejectDir $f.Name) }
@@ -446,9 +462,10 @@ function Send-QueuedFile([string]$path, [switch]$New) {
                 # Each half is a new post with a new id under the parent's
                 # host and boot, not today's: the events stay with the name
                 # and the boot they were queued under.
+                $events = $parent['events']; $count = $events.Count
                 $half = [int][math]::Floor($count / 2)
                 foreach ($part in @(, $events[0..($half - 1)]) + @(, $events[$half..($count - 1)])) {
-                    $env = New-EventEnvelope $parentHost $parentBoot; $env.events = @($part)
+                    $env = New-EventEnvelope $parent['host'] $parent['boot']; $env.events = @($part)
                     $null = Add-ToQueue 'events' $env.id (ConvertTo-Byte $env)
                 }
                 [IO.File]::Delete($f.FullName)                 # after both halves are durable
@@ -601,7 +618,9 @@ function Get-SystemText([Xml.XmlNode]$sys, [string]$xpath) {
 
 # The same as a number, which is never negative.
 function Get-SystemNumber([Xml.XmlNode]$sys, [string]$xpath) {
-    $n = [long](Get-SystemText $sys $xpath)
+    $text = (Get-SystemText $sys $xpath).Trim()
+    if ($text -cnotmatch '\A[+-]?[0-9]+\z') { throw "event XML: $xpath is not a number: $text" }
+    $n = [long]::Parse($text, [Globalization.CultureInfo]::InvariantCulture)
     if ($n -lt 0) { throw "event XML: $($xpath.Replace('e:', '')) is negative: $n" }
     $n
 }
@@ -796,6 +815,7 @@ function ConvertTo-Millis([string]$s) {
     $ms = [long]([DateTimeOffset]::new($d, [TimeSpan]::Zero).ToUnixTimeSeconds()) * 1000
     if ($Matches[3]) { $ms += [long]($Matches[3] + '00').Substring(0, 3) }
     if (-not $Matches[4]) {
+        if ([long]$Matches[6] -gt 23 -or [long]$Matches[7] -gt 59) { return $null }
         $off = ([long]$Matches[6] * 60 + [long]$Matches[7]) * 60000
         $ms -= $(if ($Matches[5] -ceq '-') { - $off } else { $off })
     }
@@ -1107,7 +1127,7 @@ function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [lon
     }
 
     # Notes: distinct folders a README.md was written into, within the window.
-    if ((Get-FinalName $tf) -ceq 'readme.md') {
+    if (Test-Same (Get-FinalName $tf) 'readme.md') {
         if ($p['notes_burst'] -and $e - $p['notes_burst']['last_hit'] -ge $window) { $p['notes_burst'] = $null }
         $i = $tf.LastIndexOf('\')
         $dir = ConvertTo-AsciiLower $(if ($i -ge 0) { $tf.Substring(0, $i) } else { '' })
@@ -1142,6 +1162,14 @@ function Remove-ExpiredActivity([Collections.IDictionary]$act) {
     }
 }
 
+# A time copied unchanged into a post must already be UTC as the wire spells it.
+function Test-WireTime([string]$s) {
+    if ($s -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z\z') { return $false }
+    # Year zero shares 2000's calendar but is outside DateTime.
+    if ($s.StartsWith('0000', [StringComparison]::Ordinal)) { $s = '2000' + $s.Substring(4) }
+    $null -ne (ConvertTo-Millis $s)
+}
+
 # The System values of an event as it is sent, without its fields. Throws when
 # one is missing or malformed: kvakk refuses such an event.
 function Get-SystemValue([Xml.XmlNode]$sys) {
@@ -1153,7 +1181,7 @@ function Get-SystemValue([Xml.XmlNode]$sys) {
         time     = Get-SystemText $sys 'e:TimeCreated/@SystemTime'
         level    = Get-SystemNumber $sys 'e:Level'
     }
-    if ($null -eq (ConvertTo-Millis $rec.time)) { throw "event XML: SystemTime is not a time: $($rec.time)" }
+    if (-not (Test-WireTime $rec.time)) { throw "event XML: SystemTime is not a time: $($rec.time)" }
     $rec
 }
 
@@ -1175,7 +1203,7 @@ function New-UnreadableRecord([string]$ch, [long]$number, $id, [string]$time, [s
     $why = ConvertTo-VisibleText $why
     if ($why.Length -gt 300) { $why = ConvertTo-VisibleText $why.Substring(0, 300) }
     Write-SenderLog "$ch : record $number could not be read, reported: $why"
-    if ($null -eq (ConvertTo-Millis $time)) { $time = Get-UtcString (Get-Date) }
+    if (-not (Test-WireTime $time)) { $time = Get-UtcString (Get-Date) }
     [ordered]@{ channel = 'kvakk-sender'; provider = 'kvakk-sender'; id = 5; record = 0; time = $time; level = 1
         fields = @(
             , [string[]]@('channel', $ch)
@@ -1186,39 +1214,42 @@ function New-UnreadableRecord([string]$ch, [long]$number, $id, [string]$time, [s
 
 # A post body built from already-serialised events: the envelope's JSON with
 # "events":[...] spliced in, so each event is serialised once.
-function New-EventPostBytes([string[]]$eventJson) {
-    $env = New-EventEnvelope $script:HostName (Get-BootTime)
+function New-EventPostBytes([string[]]$eventJson, $boot = (Get-BootTime)) {
+    $env = New-EventEnvelope $script:HostName $boot
     $head = ($env | ConvertTo-Json -Compress)
     $text = $head.Substring(0, $head.Length - 1) + ',"events":[' + ($eventJson -join ',') + ']}'
     @{ id = $env.id; bytes = $Utf8.GetBytes($text) }
 }
-$EnvelopeOverhead = 400                          # envelope + "events":[] , generous
 
 # Queue events as posts within the event count and the whole-body byte limit.
 # An event too big alone loses its optional 'message'; if still too big it
 # is written straight to rejected\ (counted in heartbeats, so kvakk alerts),
 # never left to block the queue. The files go to $script:Done.paths.
 function Add-EventPost([object[]]$records) {
-    $batch = [Collections.Generic.List[string]]::new(); $size = $EnvelopeOverhead
+    # Fixed-width id and sent. Keep the same boot as the measured envelope.
+    $boot = Get-BootTime
+    $overhead = (New-EventPostBytes @() $boot).bytes.Length
+    $batch = [Collections.Generic.List[string]]::new(); $size = $overhead
     foreach ($r in $records) {
         $j = $r | ConvertTo-Json -Depth 12 -Compress
-        if ($Utf8.GetByteCount($j) + $EnvelopeOverhead -gt $MaxPostBytes -and $r.Contains('message')) {
+        if ($Utf8.GetByteCount($j) + $overhead -gt $MaxPostBytes -and $r.Contains('message')) {
             $r.Remove('message'); $j = $r | ConvertTo-Json -Depth 12 -Compress
         }
-        $b = $Utf8.GetByteCount($j) + 1
-        if ($b + $EnvelopeOverhead -gt $MaxPostBytes) {
-            $q = New-EventPostBytes @($j)
+        $b = $Utf8.GetByteCount($j)
+        if ($b + $overhead -gt $MaxPostBytes) {
+            $q = New-EventPostBytes @($j) $boot
             Write-Durable (Join-Path $RejectDir ('000000000000-events-{0}.json' -f $q.id)) $q.bytes
             Write-SenderLog "event $($r.channel)/$($r.record) too large ($b bytes): to rejected\"
             continue
         }
-        if ($batch.Count -and ($batch.Count -ge $MaxEventsPerPost -or $size + $b -gt $MaxPostBytes)) {
-            $q = New-EventPostBytes $batch.ToArray(); $script:Done.paths += Add-ToQueue 'events' $q.id $q.bytes
-            $batch = [Collections.Generic.List[string]]::new(); $size = $EnvelopeOverhead
+        if ($batch.Count -and ($batch.Count -ge $MaxEventsPerPost -or $size + 1 + $b -gt $MaxPostBytes)) {
+            $q = New-EventPostBytes $batch.ToArray() $boot; $script:Done.paths += Add-ToQueue 'events' $q.id $q.bytes
+            $batch = [Collections.Generic.List[string]]::new(); $size = $overhead
         }
+        if ($batch.Count) { $size++ }   # comma between events
         $batch.Add($j); $size += $b
     }
-    if ($batch.Count) { $q = New-EventPostBytes $batch.ToArray(); $script:Done.paths += Add-ToQueue 'events' $q.id $q.bytes }
+    if ($batch.Count) { $q = New-EventPostBytes $batch.ToArray() $boot; $script:Done.paths += Add-ToQueue 'events' $q.id $q.bytes }
 }
 
 # A channel that could not be read (sender event 2).
@@ -1253,7 +1284,7 @@ function Add-UrgentReport([object[]]$reports) {
 function Send-Unqueued([object[]]$reports) {
     try {
         $q = New-EventPostBytes @($reports | ForEach-Object { $_ | ConvertTo-Json -Depth 12 -Compress })
-        if ((Send-Body 'events' $q.id $q.bytes $reports.Count) -ne 'stored') { Write-SenderLog "report neither queued nor stored: $($q.id)" }
+        if ((Send-Body 'events' $q.id $q.bytes) -ne 'stored') { Write-SenderLog "report neither queued nor stored: $($q.id)" }
     } catch { Write-SenderLog "report neither queued nor sent: $($_.Exception.Message)" }
 }
 
@@ -2126,51 +2157,67 @@ function Invoke-Collection([int]$waitSec) {
 # the two deadlines and the wait add up to 60 + 30 + 30 s at most, plus child
 # start and cleanup, leaving the periodic run time to capture.
 function Get-DefenderState {
-    $d = Read-DefenderState $CmdletTimeoutSec 1
+    $d = Read-DefenderState $CmdletTimeoutSec
     if (-not $d.Contains('error')) { return $d }
     Write-SenderLog "Defender state read failed, retrying in $DefenderRetrySec s: $($d.error)"
     Start-Sleep -Seconds $DefenderRetrySec
-    Read-DefenderState $DefenderRetryTimeoutSec 2
+    Read-DefenderState $DefenderRetryTimeoutSec
 }
 
-# One read in its own child, killed after $TimeoutSec; each attempt has its own
-# output files, so a killed child still holding them never meets the next one.
-function Read-DefenderState([int]$TimeoutSec, [int]$Attempt) {
-    $out = Join-Path $Root "defender-$PID-$Attempt.json"
+# Process exit and both pipes share one deadline. A descendant may still
+# hold a pipe after the direct child has exited successfully.
+function Invoke-Helper([string]$exe, [string[]]$arguments, [int]$seconds) {
+    $si = [Diagnostics.ProcessStartInfo]::new($exe)
+    foreach ($a in $arguments) { $si.ArgumentList.Add($a) }
+    $si.UseShellExecute = $false
+    $si.RedirectStandardOutput = $true
+    $si.RedirectStandardError = $true
+    $si.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($si)
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $stdout = $p.StandardOutput.ReadToEndAsync()
+        $stderr = $p.StandardError.ReadToEndAsync()
+        $limit = $seconds * 1000
+        if (-not $p.WaitForExit($limit)) { $p.Kill($true); throw "query timed out after $seconds s" }
+        $left = [int][math]::Max(0L, $limit - $timer.ElapsedMilliseconds)
+        if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), $left)) {
+            throw "output timed out after $seconds s"
+        }
+        if ($p.ExitCode -ne 0) { throw "exit $($p.ExitCode): $($stderr.Result.Trim())" }
+        $stdout.Result
+    } finally { $p.Dispose() }
+}
+
+function Read-DefenderState([int]$TimeoutSec) {
     $cmd = @'
 $ErrorActionPreference = 'Stop'
 $ns = 'root/Microsoft/Windows/Defender'
-$s = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -OperationTimeoutSec 50
+$status = @(Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -OperationTimeoutSec 50)
+if ($status.Count -ne 1) { throw "expected one MSFT_MpComputerStatus instance" }
+$s = $status[0]
 $t = @(Get-CimInstance -Namespace $ns -ClassName MSFT_MpThreat -OperationTimeoutSec 50)
 # A missing value is an error, never a silent false that would read as
 # protection off.
-foreach ($n in 'RealTimeProtectionEnabled', 'BehaviorMonitorEnabled', 'IsTamperProtected', 'AntivirusSignatureLastUpdated') {
-  if ($null -eq $s.$n) { throw "MSFT_MpComputerStatus.$n is missing" }
+foreach ($n in 'RealTimeProtectionEnabled', 'BehaviorMonitorEnabled', 'IsTamperProtected') {
+  if ($s.$n -isnot [bool]) { throw "MSFT_MpComputerStatus.$n is missing or malformed" }
 }
+if ($s.AntivirusSignatureLastUpdated -isnot [datetime]) { throw "MSFT_MpComputerStatus.AntivirusSignatureLastUpdated is missing or malformed" }
 foreach ($x in $t) { if ($x.IsActive -isnot [bool]) { throw "MSFT_MpThreat.IsActive is missing on threat $($x.ThreatID)" } }
-[ordered]@{ realtime = [bool]$s.RealTimeProtectionEnabled; behavior = [bool]$s.BehaviorMonitorEnabled
-  tamper = [bool]$s.IsTamperProtected
+[ordered]@{ realtime = $s.RealTimeProtectionEnabled; behavior = $s.BehaviorMonitorEnabled
+  tamper = $s.IsTamperProtected
   signatures = $s.AntivirusSignatureLastUpdated.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", [Globalization.CultureInfo]::InvariantCulture)
   threats = @($t | Where-Object IsActive).Count } | ConvertTo-Json -Compress
 '@
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
     try {
-        # Launch inside the try: a failed launch is a defender.error, not a lost heartbeat.
-        $p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $enc `
-            -RedirectStandardOutput $out -RedirectStandardError "$out.err" -NoNewWindow -PassThru
-        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-            # Kill is asynchronous: give the child a moment to let go of its files.
-            $p.Kill($true); $null = $p.WaitForExit(5000)
-            return [ordered]@{ error = "Defender state query timed out after $TimeoutSec s" }
-        }
-        # On Unix the timed wait can finish before the redirected streams drain.
-        $p.WaitForExit()
-        if ($p.ExitCode -ne 0) { return [ordered]@{ error = ([IO.File]::ReadAllText("$out.err")).Trim() } }
-        $d = Read-JsonText ([IO.File]::ReadAllText($out))
-        if (-not ($d -is [Collections.IDictionary])) { return [ordered]@{ error = 'Defender state unreadable' } }
+        $text = Invoke-Helper (Get-Process -Id $PID).Path @('-NoProfile', '-NonInteractive', '-EncodedCommand', $enc) $TimeoutSec
+        $d = Read-UniqueObject $text
+        if (-not $d -or $d.Count -ne 5 -or $d['realtime'] -isnot [bool] -or $d['behavior'] -isnot [bool] -or
+            $d['tamper'] -isnot [bool] -or $d['signatures'] -isnot [string] -or -not (Test-UtcString $d['signatures']) -or
+            -not (Test-Whole $d['threats']) -or $d['threats'] -lt 0) { throw 'Defender state unreadable' }
         $d
     } catch { [ordered]@{ error = $_.Exception.Message } }
-    finally { Remove-Item -LiteralPath $out, "$out.err" -Force -ErrorAction SilentlyContinue }
 }
 
 # What the installed Tailscale CLI prints for these arguments, or $null when
@@ -2182,16 +2229,7 @@ function Invoke-Tailscale([string[]]$arguments) {
         if (-not $env:ProgramFiles) { return $null }
         $exe = Join-Path (Join-Path $env:ProgramFiles 'Tailscale') 'tailscale.exe'
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
-        $si = [Diagnostics.ProcessStartInfo]::new($exe)
-        foreach ($a in $arguments) { $si.ArgumentList.Add($a) }
-        $si.UseShellExecute = $false
-        $si.RedirectStandardOutput = $true
-        $si.CreateNoWindow = $true
-        $p = [Diagnostics.Process]::Start($si)
-        $text = $p.StandardOutput.ReadToEndAsync()
-        if (-not $p.WaitForExit($TailscaleTimeoutSec * 1000)) { $p.Kill($true); Write-SenderLog "$what timed out"; return $null }
-        if ($p.ExitCode -ne 0) { Write-SenderLog "$what exited $($p.ExitCode)"; return $null }
-        $text.GetAwaiter().GetResult()
+        Invoke-Helper $exe $arguments $TailscaleTimeoutSec
     } catch { Write-SenderLog "$what unavailable: $($_.Exception.Message)"; $null }
 }
 
@@ -2355,7 +2393,7 @@ try {
         try {
             $hb = New-Heartbeat
             $bytes = ConvertTo-Byte $hb
-            $r = Send-Body 'heartbeat' $hb.id $bytes 0
+            $r = Send-Body 'heartbeat' $hb.id $bytes
             if ($r -eq 'rejected') { Write-Durable (Join-Path $RejectDir ('000000000000-heartbeat-{0}.json' -f $hb.id)) $bytes }
             elseif ($r -ne 'stored') { $null = Add-ToQueue 'heartbeat' $hb.id $bytes }
         } catch { Write-SenderLog "heartbeat failed: $($_.Exception.Message)"; $script:Failures += $_.Exception.Message; $r = 'retry' }

@@ -8,7 +8,8 @@
 //! (overlapping runs are safe: [`files`]), each a fresh process:
 //!
 //! ```text
-//! kvakk-sender.exe periodic   every 5 min: fresh heartbeat, capture, drain
+//! kvakk-sender.exe periodic   every 5 min: fresh heartbeat, early drain on a
+//!                             definitive answer, capture, drain
 //! kvakk-sender.exe events     on an event trigger (subscription.xml):
 //!                             capture, drain; no heartbeat
 //! --no-send                   queue everything, send nothing (testing)

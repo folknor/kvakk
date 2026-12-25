@@ -1367,12 +1367,12 @@ mod tests {
         let (ingest, mut rx, stop) = fixture("server-drain-clean", 4);
         let (address, serving) = start(ingest, stop.subscribe(), Duration::from_secs(10)).await;
         let client = send(address);
-        let Command::Post { reply, permit, .. } = held_post(&mut rx).await else {
+        let Command::Post { reply, permits, .. } = held_post(&mut rx).await else {
             panic!("post expected");
         };
         stop.send_replace(true);
         closed(address).await;
-        drop(permit);
+        drop(permits);
         drop(reply.send(Answer::Stored {
             id: "a".to_owned(),
             counts: None,

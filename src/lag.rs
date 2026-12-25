@@ -11,7 +11,7 @@
 //! lists, and the result is stored in the digest; nothing here is read
 //! again once that digest is stored.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap};
 
 use serde_json::Value;
 
@@ -140,66 +140,64 @@ fn compare(a: &[u32], b: &[u32]) -> Ordering {
         .unwrap_or(Ordering::Equal)
 }
 
-/// The newest of `seen` (versions under the grammar), spelled as the byte
-/// smallest of the equal newest, so the choice does not depend on order.
-fn newest<'a>(seen: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let mut best: Option<(Vec<u32>, &str)> = None;
-    for s in seen {
-        let Some(v) = version(s) else { continue };
-        let better = match &best {
-            None => true,
-            Some((bv, bs)) => match compare(&v, bv) {
-                Ordering::Greater => true,
-                Ordering::Equal => s < *bs,
-                Ordering::Less => false,
-            },
+/// The numerically newest version, keeping the byte-smallest spelling
+/// on ties so the choice does not depend on host order.
+#[derive(Default)]
+struct Newest<'a>(Option<(Vec<u32>, &'a str)>);
+
+impl<'a> Newest<'a> {
+    fn include(&mut self, spelling: &'a str) {
+        let Some(parts) = version(spelling) else {
+            return;
         };
-        if better {
-            best = Some((v, s));
+        if self.0.as_ref().is_none_or(|(best, text)| {
+            compare(&parts, best)
+                .then_with(|| text.cmp(&spelling))
+                .is_gt()
+        }) {
+            self.0 = Some((parts, spelling));
         }
     }
-    best.map(|(_, s)| s)
+
+    fn behind(&self, own: &str) -> Option<Behind> {
+        let (best, text) = self.0.as_ref()?;
+        compare(&version(own)?, best).is_lt().then(|| Behind {
+            own: own.to_owned(),
+            newest: (*text).to_owned(),
+        })
+    }
 }
 
-/// Each compared host's lag, in the order given. A host is compared, and
-/// counts towards the newest, only if `eligible` (watched, neither silent
-/// nor long absent, with a current heartbeat); reporter versions are
-/// compared within one reporter name.
-pub(crate) fn compare_fleet(hosts: &[(bool, Option<&Versions>)]) -> Vec<Lag> {
-    let compared = || {
-        hosts
-            .iter()
-            .filter_map(|(eligible, v)| eligible.then_some(*v).flatten())
-    };
-    let tailscale = newest(compared().filter_map(|v| v.tailscale.as_deref()));
-    hosts
-        .iter()
-        .map(|(eligible, v)| {
-            let Some(v) = eligible.then_some(*v).flatten() else {
-                return Lag::default();
-            };
-            let behind = |own: &str, newest: Option<&str>| {
-                let b = Behind {
-                    own: own.to_owned(),
-                    newest: newest?.to_owned(),
-                };
-                b.valid().then_some(b)
-            };
-            Lag {
-                reporter: v.reporter.as_ref().and_then(|(name, own)| {
-                    let top = newest(compared().filter_map(|w| match &w.reporter {
-                        Some((n, ver)) if n == name => Some(ver.as_str()),
-                        _ => None,
-                    }));
-                    Some((name.clone(), behind(own, top)?))
-                }),
-                tailscale: v
-                    .tailscale
-                    .as_deref()
-                    .and_then(|own| behind(own, tailscale)),
-            }
-        })
-        .collect()
+/// One pass over eligible hosts gives the newest Tailscale version and
+/// the newest version of each reporter.
+#[derive(Default)]
+pub(crate) struct Fleet<'a> {
+    reporters: HashMap<&'a str, Newest<'a>>,
+    tailscale: Newest<'a>,
+}
+
+impl<'a> Fleet<'a> {
+    pub(crate) fn include(&mut self, versions: &'a Versions) {
+        if let Some((name, ver)) = &versions.reporter {
+            self.reporters.entry(name).or_default().include(ver);
+        }
+        if let Some(ver) = &versions.tailscale {
+            self.tailscale.include(ver);
+        }
+    }
+
+    pub(crate) fn lag(&self, versions: &Versions) -> Lag {
+        Lag {
+            reporter: versions.reporter.as_ref().and_then(|(name, own)| {
+                let behind = self.reporters.get(name.as_str())?.behind(own)?;
+                Some((name.clone(), behind))
+            }),
+            tailscale: versions
+                .tailscale
+                .as_deref()
+                .and_then(|own| self.tailscale.behind(own)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -243,20 +241,16 @@ mod tests {
     }
 
     #[test]
-    fn hosts_behind_the_newest_eligible_are_listed() {
+    fn hosts_behind_the_newest_are_listed() {
         let a = reporting("r", "1.4", Some("1.78.0"));
         let b = reporting("r", "1.4.0.0", Some("1.76.1"));
         let c = reporting("r", "1.3.9", None);
         let other = reporting("s", "0.1", Some("1.80"));
-        let gone = reporting("r", "9.0", Some("9.0"));
-        let lags = compare_fleet(&[
-            (true, Some(&a)),
-            (true, Some(&b)),
-            (true, Some(&c)),
-            (true, Some(&other)),
-            (false, Some(&gone)),
-            (true, None),
-        ]);
+        let mut fleet = Fleet::default();
+        for v in [&b, &c, &a, &other] {
+            fleet.include(v);
+        }
+        let lags = [&a, &b, &c, &other, &Versions::default()].map(|v| fleet.lag(v));
         let behind = |own: &str, newest: &str| Behind {
             own: own.to_owned(),
             newest: newest.to_owned(),
@@ -270,10 +264,9 @@ mod tests {
             Some(("r".to_owned(), behind("1.3.9", "1.4")))
         );
         assert_eq!(lags[2].tailscale, None);
-        // Alone under its name, ineligible, or reporting nothing: no lag.
+        // Alone under its name or reporting nothing: no lag.
         assert!(lags[3].is_empty());
         assert!(lags[4].is_empty());
-        assert!(lags[5].is_empty());
         assert!(lags.iter().all(Lag::valid));
         assert!(!behind("1.4", "1.4.0").valid());
     }

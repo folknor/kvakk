@@ -1341,32 +1341,24 @@ impl Drop for Subscriber {
     }
 }
 
-/// Logs each publication pushed from now on to stderr, off the store
+/// Logs each publication pushed after replay to stderr, off the store
 /// thread. Ordinary lines carry the id, priority, sequence and part.
 /// Collision diagnostics also carry the publication subjects, including for
 /// collisions found during startup replay. Titles and messages stay in the
 /// store and the retained log (delivery.md, "Retained history").
 ///
-/// The starting position is taken when this is called, not when the future
-/// is first polled, so a publication pushed after the call and before the
-/// first poll is still logged. Pending collision diagnostics, startup
-/// replay's among them, are drained whatever the position.
+/// The writer takes the starting position before settling the old watch.
+/// Pending collision diagnostics, startup replay's among them, are drained
+/// whatever the position.
 ///
 /// The writes are synchronous ([`crate::log`]): a stalled stderr blocks the
 /// worker running this, and every other caller of `log::emit` on the shared
 /// stderr lock. Moving this task off the runtime would end the runtime's
 /// direct wait on its writes but not the indirect one through that lock, so
 /// it stays where it is.
-pub(crate) fn log(outbox: Arc<Outbox>) -> impl Future<Output = ()> {
-    let changes = outbox.changes();
-    let pos = outbox.end();
-    log_from(outbox, changes, pos)
-}
-
-/// The batch the publication logger reads from the log at a time.
-const LOG_BATCH: usize = 64;
-
-async fn log_from(outbox: Arc<Outbox>, mut changes: watch::Receiver<u64>, mut pos: u64) {
+pub(crate) async fn log(outbox: Arc<Outbox>, mut pos: u64) {
+    const LOG_BATCH: usize = 64;
+    let mut changes = outbox.changes();
     loop {
         let (collisions, skipped_collisions) = {
             let mut health = lock(&outbox.health);

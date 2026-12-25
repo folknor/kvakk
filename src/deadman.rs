@@ -3,8 +3,8 @@
 //! ([`crate::timing::Timing::silent_after`], fifteen minutes by default)
 //! goes silent, and its next fresh heartbeat is "back".
 //!
-//! Silence is the one decision made by the passage of time rather than by a
-//! post, and it is stored like every other: the writer commits a
+//! Like summaries, hold pages and digests, silence can fall due without a
+//! post. The writer commits a
 //! [`Record::Silence`](crate::record::Record::Silence) when a deadline has
 //! passed, and the fresh heartbeat that ends it carries `back` in its own
 //! record. Replay folds both in, so after a restart kvakk knows which hosts

@@ -890,7 +890,7 @@ def collection_gap_cases(k, r):
 
     r.start("collection gap pages after grace")
     report_gap("System", "persistent read failure")
-    r.check(k.wait_journal("committed 1 collection gap pages", 90),
+    r.check(k.wait_journal("committed pages for pending holds: 1", 90),
             "the receiver commits a page by the deadline plus timer margin")
     k.expect_messages(1, 5, "rotating_light",
                       contains=["collection gap", "System", "not read again within",

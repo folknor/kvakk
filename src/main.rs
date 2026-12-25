@@ -345,8 +345,8 @@ fn spawn_store(
         .map_err(|e| format!("cannot start the store thread: {e}"))
 }
 
-/// Has the writer store the watched hosts and waits for it.
-async fn start_watch(tx: &tokio::sync::mpsc::Sender<ledger::Command>) -> Result<(), String> {
+/// Starts the watch and returns the journal cursor after replay.
+async fn start_watch(tx: &tokio::sync::mpsc::Sender<ledger::Command>) -> Result<u64, String> {
     let (done, started) = tokio::sync::oneshot::channel();
     tx.send(ledger::Command::Start { done })
         .await
@@ -484,11 +484,11 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
         // The watched hosts are stored only once kvakk is sure to serve, and
         // before it does, so no post is decided against the old set. Once
         // Start is queued, wait for the writer even if shutdown is requested.
-        start_watch(&tx).await?;
+        let after_replay = start_watch(&tx).await?;
+        tokio::spawn(publish::log(Arc::clone(&outbox), after_replay));
         if *stop.borrow() {
             return Ok(true);
         }
-        tokio::spawn(publish::log(Arc::clone(&outbox)));
         // After the start above, which stores the identity they read. The
         // thread ends with ingest, its last handle. No exit below waits for
         // it: whatever was answered was synced, whoever got no answer

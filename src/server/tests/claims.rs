@@ -612,10 +612,10 @@ async fn a_stalled_reader_loses_its_place_at_the_deadline() {
         crate::time::rfc3339(crate::time::now())
     );
     let note = p.request(1, &raw("POST /v1/note", &note)).await;
-    let Some(Command::Note { reply, permit, .. }) = p.writer.recv().await else {
+    let Some(Command::Note { reply, permits, .. }) = p.writer.recv().await else {
         panic!("a note expected");
     };
-    drop((reply, permit));
+    drop((reply, permits));
     let beat = p
         .request(9, &raw("POST /v1/heartbeat", &heartbeat_body()))
         .await;
@@ -626,10 +626,10 @@ async fn a_stalled_reader_loses_its_place_at_the_deadline() {
         key: "h0".to_owned(),
         names: vec!["h0".to_owned()],
     }));
-    let Some(Command::Post { reply, permit, .. }) = p.writer.recv().await else {
+    let Some(Command::Post { reply, permits, .. }) = p.writer.recv().await else {
         panic!("a post expected");
     };
-    drop((reply, permit));
+    drop((reply, permits));
     assert!(at.elapsed() < Duration::from_secs(1), "a post waited");
     drop((note, beat));
 

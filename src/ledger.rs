@@ -271,6 +271,10 @@ impl StoreHealth {
     }
 }
 
+/// Host (or machine) and global slots, held until the writer finishes
+/// with the body even if the handler stops waiting for its answer.
+pub(crate) type BodySlots = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
 pub(crate) enum Command {
     Post {
         host: String,
@@ -279,9 +283,7 @@ pub(crate) enum Command {
         prepared: Prepared,
         /// The identity it came with.
         via: Via,
-        /// The body's buffering permit, released once the writer is done
-        /// with the bytes, whatever became of the request.
-        permit: OwnedSemaphorePermit,
+        permits: BodySlots,
         reply: oneshot::Sender<Answer>,
     },
     /// A machine's note, read and conforming ([`crate::note`]).
@@ -289,8 +291,7 @@ pub(crate) enum Command {
         machine: crate::config::Machine,
         body: Vec<u8>,
         note: crate::note::Note,
-        /// As for a post: released once the writer is done with the bytes.
-        permit: OwnedSemaphorePermit,
+        permits: BodySlots,
         reply: oneshot::Sender<Answer>,
     },
     /// The tailnet listener's step 1 for a node: its class observation is
@@ -308,9 +309,10 @@ pub(crate) enum Command {
     },
     /// kvakk is about to serve: store the publication identity if there is
     /// none, publish the replayed frames again, and settle the old watch
-    /// before committing a changed watch, then answer.
+    /// before committing a changed watch. Answer with the position just
+    /// after replay so the journal includes new publications from settlement.
     Start {
-        done: oneshot::Sender<Result<(), String>>,
+        done: oneshot::Sender<Result<u64, String>>,
     },
     /// Wakes an idle writer to check the dead-man's deadlines.
     Tick,
@@ -1792,11 +1794,11 @@ impl Writer {
                     body,
                     prepared,
                     via,
-                    permit,
+                    permits,
                     reply,
                 } => {
                     let answer = self.post(host, endpoint, body, prepared, &via);
-                    drop(permit);
+                    drop(permits);
                     // A client that went away still had its post committed.
                     notify(reply, answer);
                 }
@@ -1804,11 +1806,11 @@ impl Writer {
                     machine,
                     body,
                     note,
-                    permit,
+                    permits,
                     reply,
                 } => {
                     let answer = self.note(&machine, body, note);
-                    drop(permit);
+                    drop(permits);
                     notify(reply, answer);
                 }
                 Command::Admit { admission, reply } => {
@@ -1852,7 +1854,7 @@ impl Writer {
     fn start(
         &mut self,
         draw_identity: impl FnOnce() -> Result<[u8; 16], String>,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         if self.index.identity.is_none() {
             let bytes = draw_identity()?;
             let arrival = (self.clock)();
@@ -1868,6 +1870,7 @@ impl Writer {
                     .collect(),
             );
         }
+        let after_replay = self.outbox.end();
         let keys = self.watch_entries()?;
         if self.index.roster.deadman.changed(&keys)
             || self.index.roster.nodes.watch() != keys.as_slice()
@@ -1924,7 +1927,7 @@ impl Writer {
                 }
             }
         }
-        Ok(())
+        Ok(after_replay)
     }
 
     /// The watch the config and the store make, sorted by key: every
@@ -2269,7 +2272,7 @@ impl Writer {
     /// the watched hosts, each of which can go silent once. On a poisoned
     /// store it returns a fresh sample and commits nothing.
     ///
-    /// Collection-gap pages ([`crate::dedup`]) come next, after the
+    /// Pages for pending holds ([`crate::dedup`]) come next, after the
     /// silences: a hold measures from its report, a silence from the last
     /// fresh heartbeat, so either can fall due first. A page that fails to
     /// commit ends the pass like a silence.
@@ -2298,8 +2301,7 @@ impl Writer {
         }
         let mut digested = false;
         // Set once a digest listing version lag was refused as too large:
-        // it is decided again without the lag, which is routine and must
-        // never cost the owner the daily proof the chain works.
+        // retry without the version comparisons to keep the rest of the digest.
         let mut without_lag = false;
         loop {
             let arrival = (self.clock)();
@@ -2317,7 +2319,10 @@ impl Writer {
                     let count = pages.len();
                     match self.commit(Record::GapPages(pages), arrival, &[]) {
                         Ok(frame) => {
-                            crate::log::info!("store", "committed {count} collection gap pages");
+                            crate::log::info!(
+                                "store",
+                                "committed pages for pending holds: {count}"
+                            );
                             self.publish(&frame);
                         }
                         Err(_) => return None,
@@ -2408,12 +2413,7 @@ impl Writer {
         arrival: Ticks,
         without_lag: bool,
     ) -> (Digest, (Ticks, u64, usize, bool)) {
-        let (mut digest, total) = self.digest(slot, skipped, arrival);
-        if without_lag {
-            for h in &mut digest.hosts {
-                h.lag = crate::lag::Lag::default();
-            }
-        }
+        let (digest, total) = self.digest(slot, skipped, arrival, without_lag);
         let lagging = digest.hosts.iter().any(|h| !h.lag.is_empty());
         // The store's journal lines are operator diagnostics, not owner
         // text, so they stay here rather than in text.rs.
@@ -2432,7 +2432,13 @@ impl Writer {
     /// up to. [`crate::digest`] picks the hosts, their order and their log
     /// clears; this only looks each one up. Changes nothing; the caller
     /// moves the baseline to that total once the digest is stored.
-    fn digest(&self, slot: Ticks, skipped: u32, arrival: Ticks) -> (Digest, u64) {
+    fn digest(
+        &self,
+        slot: Ticks,
+        skipped: u32,
+        arrival: Ticks,
+        without_lag: bool,
+    ) -> (Digest, u64) {
         let hosts = self.index.recent.hosts(slot, |k| Look {
             name: self.display_name(k).to_owned(),
             class: self
@@ -2454,10 +2460,13 @@ impl Writer {
                 .map(|c| c.findings.clone()),
             // The same heartbeat's versions: compared, like the state, as
             // the fleet stands when the digest is committed.
-            versions: self
-                .index
-                .current_at(k, arrival)
-                .map(|c| c.versions.clone()),
+            versions: if without_lag {
+                None
+            } else {
+                self.index
+                    .current_at(k, arrival)
+                    .map(|c| c.versions.clone())
+            },
         });
         let total = self.unauthorized.total();
         let (before, since) = self.reported;
@@ -3428,10 +3437,10 @@ mod tests {
         // arrival of the heartbeats that found the queue empty.
         let w = pinned(&d, Class::Server, &clock);
         let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
-        let (digest, _) = w.digest(slot, 0, slot);
+        let (digest, _) = w.digest(slot, 0, slot, false);
         assert_eq!(digest.hosts[0].drains, 2);
         // The window before, which holds none of these heartbeats.
-        let (earlier, _) = w.digest(slot - TICKS_PER_DAY, 0, slot - TICKS_PER_DAY);
+        let (earlier, _) = w.digest(slot - TICKS_PER_DAY, 0, slot - TICKS_PER_DAY, false);
         assert_eq!(earlier.hosts[0].drains, 0);
     }
 
@@ -3562,14 +3571,14 @@ mod tests {
     #[test]
     fn the_tamper_expectation_is_fixed_at_commit() {
         let (mut w, d) = writer("ledger-tamper");
-        let body = |id: &str| {
+        let body = |id: &str, tamper: bool| {
             format!(
-                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"defender":{{"realtime":true,"behavior":true,"tamper":false,"signatures":"{}","threats":0}}}}"#,
+                r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"defender":{{"realtime":true,"behavior":true,"tamper":{tamper},"signatures":"{}","threats":0}}}}"#,
                 now_text(0),
                 now_text(0)
             )
         };
-        send(&mut w, Endpoint::Heartbeat, &body("t1"));
+        send(&mut w, Endpoint::Heartbeat, &body("t1", false));
         drop(w);
         let mut index = Index::default();
         let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
@@ -3584,10 +3593,31 @@ mod tests {
             },
         )]);
         let mut w = at_noon(journal, index, hosts, Replayed::default());
-        send(&mut w, Endpoint::Heartbeat, &body("t2"));
+        send(&mut w, Endpoint::Heartbeat, &body("t2", false));
+        send(&mut w, Endpoint::Heartbeat, &body("t3", true));
         drop(w);
-        let all: Vec<Vec<StateFinding>> = frames(&d).iter().map(state_findings).collect();
-        assert_eq!(all, vec![vec![StateFinding::TamperOff], vec![]]);
+        let mut w = reopen(&d);
+        send(&mut w, Endpoint::Heartbeat, &body("t4", false));
+        drop(w);
+        let f = frames(&d);
+        let all: Vec<Vec<StateFinding>> = f.iter().map(state_findings).collect();
+        assert_eq!(
+            all,
+            vec![
+                vec![StateFinding::TamperOff],
+                vec![],
+                vec![],
+                vec![StateFinding::TamperOff]
+            ]
+        );
+        assert!(crate::text::alerts(&f[1]).is_empty());
+        assert!(f[1].dedup.cleared.is_empty());
+        assert_eq!(f[2].dedup.cleared.len(), 1);
+        let recovery = crate::text::alerts(&f[2]);
+        assert_eq!(recovery.len(), 1);
+        assert_eq!(recovery[0].severity, rules::Severity::Info);
+        assert!(recovery[0].text.contains("Tamper Protection"));
+        assert_eq!(crate::text::alerts(&f[3]).len(), 1);
     }
 
     #[test]
@@ -4872,7 +4902,7 @@ mod tests {
     /// that warned, and those a restart explained.
     fn sql_counts(w: &Writer) -> (u32, u32) {
         let slot = crate::time::parse("2026-12-15T06:00:00Z").expect("time");
-        let (digest, _) = w.digest(slot, 0, slot);
+        let (digest, _) = w.digest(slot, 0, slot, false);
         let qa = digest.hosts.iter().find(|h| h.host == "qa").expect("qa");
         let of = |kind| {
             let row = qa.events.iter().find(|(k, _)| *k == kind);
@@ -6199,6 +6229,61 @@ mod tests {
     }
 
     #[test]
+    fn startup_logs_the_due_summary_but_skips_the_replayed_alert() {
+        let (mut w, d) = writer("ledger-startup-log");
+        w.start(|| Ok([1; 16])).expect("start");
+        send(&mut w, Endpoint::Events, &ev("p", &[1, 2]));
+        let old = w.outbox.poll(&publish::Since::All);
+        assert_eq!(old.len(), 1);
+        drop(w);
+
+        let later = noon() + 2 * crate::time::TICKS_PER_HOUR;
+        let mut kept = publish::Replay::at(
+            later,
+            tokio::time::Instant::now(),
+            publish::Retention::default(),
+        );
+        let mut index = Index::default();
+        let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+        let journal = Journal::open(&store, |f| {
+            index.apply(&f)?;
+            kept.frame(&f, &str::to_owned);
+            Ok(())
+        })
+        .expect("open");
+        // Adding a host makes startup settle the previous watch.
+        let hosts = HashMap::from([(
+            "qa".to_owned(),
+            HostView {
+                name: "qa".to_owned(),
+                defender: Defender::Absent,
+                class: Class::Server,
+                node: None,
+            },
+        )]);
+        let mut w = Writer::with_clock(
+            journal,
+            index,
+            links(),
+            hosts,
+            kept.finish(),
+            Box::new(move || later),
+        );
+        let pos = w
+            .start(|| panic!("identity already stored"))
+            .expect("restart");
+        let retained = w.outbox.poll(&publish::Since::All);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].p.id, old[0].p.id);
+        let (logged, next, skipped) = w.outbox.read(pos, 64);
+        assert_eq!(skipped, 0);
+        assert_eq!(next, w.outbox.end());
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0].p.id, retained[1].p.id);
+        assert!(logged[0].p.message.contains("1 more"));
+    }
+
+    #[test]
     fn alerts_are_published_and_replay_publishes_them_again() {
         let (mut w, d) = server_01_writer("ledger-publish");
         w.start(|| Ok([1; 16])).expect("start");
@@ -6944,7 +7029,7 @@ AAAAAAAAAAAAAAAA";
     /// The digest row of "qa", as a digest decided at `arrival` has it.
     fn row_of_qa(w: &Writer, arrival: Ticks) -> crate::record::HostDigest {
         let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
-        let (digest, _) = w.digest(slot, 0, arrival);
+        let (digest, _) = w.digest(slot, 0, arrival, false);
         digest
             .hosts
             .into_iter()
@@ -7194,7 +7279,7 @@ AAAAAAAAAAAAAAAA";
         );
         let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
         let check = |w: &Writer| {
-            let (digest, _) = w.digest(slot, 0, now + 2);
+            let (digest, _) = w.digest(slot, 0, now + 2, false);
             let lag = |k: &str| {
                 digest
                     .hosts
@@ -7216,6 +7301,9 @@ AAAAAAAAAAAAAAAA";
                 }
             );
             assert!(lag("qb").is_empty());
+            let (retry, _) = w.due_digest(slot, 0, now + 2, true);
+            assert_eq!(retry.hosts.len(), digest.hosts.len());
+            assert!(retry.hosts.iter().all(|h| h.lag.is_empty()));
         };
         check(&w);
         drop(w);
@@ -7275,7 +7363,7 @@ AAAAAAAAAAAAAAAA";
         let w = pinned(&d, Class::Client, &clock);
         assert_eq!(w.index.quiet["qa"].len(), 1);
         let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
-        let (digest, _) = w.digest(slot, 0, slot);
+        let (digest, _) = w.digest(slot, 0, slot, false);
         let h = &digest.hosts[0];
         assert_eq!(h.class, Class::Client);
         assert_eq!(h.quieted, vec![(Kind::AsrBlock, 1)]);
@@ -7394,7 +7482,7 @@ AAAAAAAAAAAAAAAA";
             matches!(&f[4].record, Record::Watch(keys) if keys.len() == 1 && keys[0].key == "qa")
         );
         let w = reopen(&d);
-        let (digest, _) = w.digest(dg.slot, 0, now);
+        let (digest, _) = w.digest(dg.slot, 0, now, false);
         assert_eq!(digest.hosts.len(), 1);
         assert_eq!(digest.hosts[0].host, "qa");
     }
@@ -7417,7 +7505,7 @@ AAAAAAAAAAAAAAAA";
             w.start(|| Ok([1; 16])),
             Err("cannot store the watched set".to_owned())
         );
-        let (digest, _) = w.digest(now, 0, now);
+        let (digest, _) = w.digest(now, 0, now, false);
         assert_eq!(digest.hosts.len(), 1);
         assert_eq!(digest.hosts[0].host, "old");
     }
@@ -7593,7 +7681,7 @@ AAAAAAAAAAAAAAAA";
     }
 
     #[tokio::test]
-    async fn the_thread_releases_the_permit() {
+    async fn the_thread_releases_both_permits_before_replying() {
         let (w, _d) = writer("ledger-thread");
         let (tx, rx) = mpsc::channel(4);
         let thread = std::thread::spawn(move || {
@@ -7601,7 +7689,11 @@ AAAAAAAAAAAAAAAA";
             w.run(rx);
         });
         let sem = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
+        let host = Arc::new(Semaphore::new(1));
+        let permits = (
+            Arc::clone(&host).try_acquire_owned().expect("host"),
+            Arc::clone(&sem).try_acquire_owned().expect("global"),
+        );
         let body = ev("a", &[1]);
         let (reply, answer) = oneshot::channel();
         tx.send(Command::Post {
@@ -7610,13 +7702,14 @@ AAAAAAAAAAAAAAAA";
             prepared: prepared(Endpoint::Events, &body),
             body: body.into_bytes(),
             via: Via::Token,
-            permit,
+            permits,
             reply,
         })
         .await
         .expect("send");
         assert_eq!(answer.await.expect("answer"), stored("a", Some((1, 0))));
         assert_eq!(sem.available_permits(), 1);
+        assert_eq!(host.available_permits(), 1);
         drop(tx);
         thread.join().expect("join");
     }
@@ -7863,7 +7956,7 @@ AAAAAAAAAAAAAAAA";
         assert_eq!(w.index.roster.deadman.class("lap"), Some(Class::Server));
         let later = noon() + TICKS_PER_DAY;
         let (slot, skipped) = w.index.recent.due(later).expect("a digest due");
-        let (digest, _) = w.digest(slot, skipped, later);
+        let (digest, _) = w.digest(slot, skipped, later, false);
         let lap = digest.hosts.iter().find(|h| h.host == "lap").expect("lap");
         assert_eq!((lap.rises, lap.class), (1, Class::Server));
     }

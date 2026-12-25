@@ -69,7 +69,7 @@ use crate::{
     content::{self, Endpoint},
     contract::{API_PREFIX, BODY_MAX, Health, HeartbeatAnswer},
     exchange::{Incoming, Request, Response, full},
-    ledger::{Admission, Admitted, Answer, Command, StoreHealth, Via},
+    ledger::{Admission, Admitted, Answer, BodySlots, Command, StoreHealth, Via},
     publish::Outbox,
     record::{Claim, PeerRefusal, Principal, Record},
     site::SiteRules,
@@ -94,25 +94,6 @@ const BODIES: usize = 8;
 /// every host then get 503 until there is room) or grow the store's
 /// in-memory indexes for everyone.
 const BODIES_PER_HOST: usize = 2;
-/// The writer's reply channel and the handler's answer channel. The writer
-/// releases the global permit before replying. The host's slot is kept until
-/// then, even if the HTTP handler is canceled or reaches its answer deadline.
-fn hold_host_slot(
-    host_permit: tokio::sync::OwnedSemaphorePermit,
-) -> (oneshot::Sender<Answer>, oneshot::Receiver<Answer>) {
-    let (writer_reply, writer_answer) = oneshot::channel();
-    let (answer_tx, answer) = oneshot::channel();
-    drop(tokio::spawn(async move {
-        let answer = match writer_answer.await {
-            Ok(answer) => answer,
-            Err(_) => Answer::Unavailable,
-        };
-        drop(host_permit);
-        drop(answer_tx.send(answer));
-    }));
-    (writer_reply, answer)
-}
-
 /// The body gate key prefix of a node admitted to enroll; no host name
 /// holds a space.
 const PROVISIONAL: &str = "node ";
@@ -323,7 +304,7 @@ impl Ingest {
             Via::Token | Via::Node(_) => host.clone(),
         };
         let host_bodies = self.host_body_gate(&gate).await;
-        let Some((host_permit, permit)) =
+        let Some(permits) =
             acquire_body_slots(Arc::clone(&self.bodies), host_bodies, admission).await
         else {
             return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
@@ -338,8 +319,7 @@ impl Ingest {
         if let Some(record) = claim_refusal(&via, &host, endpoint, &names, map.get("host")) {
             drop(map);
             drop(body);
-            drop(permit);
-            drop(host_permit);
+            drop(permits);
             self.record(record, conn, deadline).await;
             return Ok(status(StatusCode::FORBIDDEN));
         }
@@ -350,14 +330,14 @@ impl Ingest {
             .for_host(&crate::config::HostKey::from_name(&host));
         let prepared = content::prepare(endpoint, &map, &rules);
         drop(map);
-        let (writer_reply, answer) = hold_host_slot(host_permit);
+        let (writer_reply, answer) = oneshot::channel();
         let cmd = Command::Post {
             host,
             endpoint,
             body,
             prepared,
             via,
-            permit,
+            permits,
             reply: writer_reply,
         };
         if !matches!(
@@ -424,8 +404,7 @@ impl Ingest {
         let gate = self
             .host_body_gate(&format!("{MACHINE}{}", machine.key))
             .await;
-        let Some((host_permit, permit)) =
-            acquire_body_slots(Arc::clone(&self.bodies), gate, admission).await
+        let Some(permits) = acquire_body_slots(Arc::clone(&self.bodies), gate, admission).await
         else {
             return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
         };
@@ -441,12 +420,12 @@ impl Ingest {
             Err(why) => return Ok(refusal(StatusCode::BAD_REQUEST, &why)),
         };
         drop(map);
-        let (writer_reply, answer) = hold_host_slot(host_permit);
+        let (writer_reply, answer) = oneshot::channel();
         let cmd = Command::Note {
             machine,
             body,
             note,
-            permit,
+            permits,
             reply: writer_reply,
         };
         if !matches!(
@@ -858,10 +837,7 @@ async fn acquire_body_slots(
     bodies: Arc<Semaphore>,
     host_bodies: Arc<Semaphore>,
     deadline: Instant,
-) -> Option<(
-    tokio::sync::OwnedSemaphorePermit,
-    tokio::sync::OwnedSemaphorePermit,
-)> {
+) -> Option<BodySlots> {
     let host_permit = timeout_at(deadline, host_bodies.acquire_owned())
         .await
         .ok()?
@@ -1134,7 +1110,7 @@ pub(crate) mod tests {
         let (ingest, mut rx, _stop) = fixture("ingest-held-reply", 4);
         let start = Instant::now();
         let task = request(&ingest, post(0, None));
-        // Held, with its reply sender and permit, through the deadline.
+        // Held, with its reply sender and permits, through the deadline.
         let held = next(&mut rx).await;
         let (response, at) = task.await.expect("task");
         assert_eq!(status_of(&response), "503");
@@ -1156,10 +1132,10 @@ pub(crate) mod tests {
     async fn stored_post_answers_200() {
         let (ingest, mut rx, _stop) = fixture("ingest-stored", 4);
         let task = request(&ingest, post(0, None));
-        let Command::Post { reply, permit, .. } = next(&mut rx).await else {
+        let Command::Post { reply, permits, .. } = next(&mut rx).await else {
             panic!("post expected");
         };
-        drop(permit);
+        drop(permits);
         drop(reply.send(Answer::Stored {
             id: "a".to_owned(),
             counts: None,
@@ -1190,10 +1166,10 @@ pub(crate) mod tests {
         tokio::time::sleep_until(release).await;
         assert_pending(&third);
         assert!(rx.is_empty(), "the third post was admitted early");
-        let Command::Post { reply, permit, .. } = a else {
+        let Command::Post { reply, permits, .. } = a else {
             panic!("post expected");
         };
-        drop(permit);
+        drop(permits);
         drop(reply.send(Answer::Unavailable));
         let c = next(&mut rx).await;
         assert!(matches!(c, Command::Post { .. }));
@@ -1424,7 +1400,7 @@ pub(crate) mod tests {
             host,
             via,
             reply,
-            permit,
+            permits,
             ..
         } = next(&mut rx).await
         else {
@@ -1432,7 +1408,7 @@ pub(crate) mod tests {
         };
         assert_eq!(host, "h1");
         assert!(matches!(via, Via::Node(ref id) if id == PINNED));
-        drop(permit);
+        drop(permits);
         drop(reply.send(Answer::Stored {
             id: "a".to_owned(),
             counts: None,

@@ -1,13 +1,13 @@
 //! Requirement R6's daily digest: per host its last fresh heartbeat, its
 //! current state, new events of an alerting or counted kind received in the 24 hours
 //! before the digest's slot (log clears listed with who cleared what, the
-//! contract's "Log-cleared events"), or "all quiet". It proves the whole
-//! chain works: the owner notices when it does not arrive.
+//! contract's "Log-cleared events"), or "all quiet". The owner reads it
+//! with `kvakk --history`. It never goes to the phone.
 //!
 //! A digest is a decision made by the passage of time, stored like a
 //! silence: when a slot (daily, 06:00 UTC unless configured) has come due, the writer computes
 //! every value the digest reports from its index and commits a
-//! [`Record::Digest`]; the publication is rendered from that record alone
+//! [`Record::Digest`]; history renders that record
 //! ([`crate::text`] words it, [`crate::publish`] cuts it into
 //! publications). After downtime only the latest due slot gets a
 //! digest, which says how many were missed. Events count by kvakk's
@@ -80,7 +80,7 @@ pub(crate) struct Look {
     pub(crate) silent: bool,
     /// Its current heartbeat's findings, if one is current.
     pub(crate) state: Option<Vec<StateFinding>>,
-    /// What that current heartbeat's `version` reported, if one is current.
+    /// Current heartbeat versions, omitted on a retry without lag.
     pub(crate) versions: Option<Versions>,
 }
 
@@ -592,34 +592,38 @@ impl Recent {
     /// supplies what this history does not hold. Versions are compared
     /// among the hosts that are not silent and have a current heartbeat.
     pub(crate) fn hosts(&self, slot: Ticks, look: impl Fn(&str) -> Look) -> Vec<HostDigest> {
+        fn eligible(l: &Look) -> Option<&Versions> {
+            l.versions.as_ref().filter(|_| !l.silent)
+        }
         let mut watched: Vec<(Look, &str)> = self.watched().map(|k| (look(k), k)).collect();
         watched.sort_unstable_by(|(a, ka), (b, kb)| (&a.name, ka).cmp(&(&b.name, kb)));
-        let lags = lag::compare_fleet(
-            &watched
-                .iter()
-                .map(|(l, _)| (!l.silent, l.versions.as_ref()))
-                .collect::<Vec<_>>(),
-        );
+        let mut fleet = lag::Fleet::default();
+        for (l, _) in &watched {
+            if let Some(v) = eligible(l) {
+                fleet.include(v);
+            }
+        }
         let mut room = CLEARS_TOTAL;
         let mut audit_room = AUDITS_TOTAL;
         let mut strength_room = STRENGTHENED_TOTAL;
         let mut lsass_room = crate::asr::KNOWN_TOTAL;
         watched
-            .into_iter()
-            .zip(lags)
-            .map(|((l, k), lag)| {
+            .iter()
+            .map(|(l, k)| {
                 let rooms = Rooms {
                     clears: room,
                     audits: audit_room,
                     strengthened: strength_room,
                     lsass: lsass_room,
                 };
-                let mut host = self.host(k, slot, &l, rooms);
+                let mut host = self.host(k, slot, l, rooms);
                 room -= host.clears.len();
                 audit_room -= host.audits.len();
                 strength_room -= host.strengthened.len();
                 lsass_room -= host.lsass.len();
-                host.lag = lag;
+                if let Some(v) = eligible(l) {
+                    host.lag = fleet.lag(v);
+                }
                 host
             })
             .collect()
@@ -904,6 +908,24 @@ mod tests {
             strengthened: STRENGTHENED_TOTAL,
             lsass: crate::asr::KNOWN_TOTAL,
         }
+    }
+
+    #[test]
+    fn silent_hosts_neither_set_the_newest_version_nor_lag() {
+        let mut r = Recent::default();
+        for k in ["1", "2", "3"] {
+            r.hosts.entry(k.to_owned()).or_default();
+        }
+        let hosts = r.hosts(AT, |k| Look {
+            silent: k != "2",
+            versions: Some(Versions {
+                reporter: Some(("r".to_owned(), k.to_owned())),
+                tailscale: Some(k.to_owned()),
+            }),
+            ..look()
+        });
+        assert_eq!(hosts.len(), 3);
+        assert!(hosts.iter().all(|host| host.lag.is_empty()));
     }
 
     #[test]

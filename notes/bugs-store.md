@@ -131,34 +131,6 @@ Source scope: store.
 
 Require successful resolution for a writer before taking the lock and derive all subsequent paths from that same resolved root. Preserve any missing-directory diagnostics needed by the read-only commands. Test by making the target available between root construction and locking.
 
-## STORE-005 - The benchmark generator can drop a promised weekly detection
-
-Source scope: store.
-
-The method in `reference/performance.md` promises a weekly detection per host and the workload requested by the generation command.
-
-`schedule` selects one detection batch. The resend branch in `generate_store` can replace that exact batch with the previous events. I reproduced the generator's unsigned 64-bit random draws in memory for one host, 120 batches a day and mean five events. On zero-based day 98 the selected batch is 91 and takes the resend branch with a previous batch available. No new detection is produced that week. Reserve the detection batch before choosing resends and assert the weekly total.
-
-## STORE-006 - The benchmark reuses or mixes stores made with other parameters
-
-Source scope: store.
-
-The generator header says existing cases are refused. `resume` actually reads only the start and next day. `scripts/store-bench.py generate` skips the entire run when an existing progress file says done, even if the requested parameters have changed. It reports success for the old store. An unfinished case can mix workloads, and the in-memory previous batch is lost at each process boundary. Persist and compare the workload specification and generator version, distinguish completed cases from resumable ones, and make the previous-batch choice reproducible across resumes.
-
-The identity-ops report has this too, at the end of its account of the failed benchmark launch, next in this document.
-
-## STORE-007 - A failed benchmark launch aborts the measurement
-
-Source scope: store, identity-ops.
-
-In `scripts/store-bench.py::run_once`, if the receiver exits before listening and `proc.poll()` observes it, that call has already reaped the child. The unconditional `os.wait4` then raises `ChildProcessError` instead of returning the promised miss and exit status. Use one owner for reaping and collecting usage, including early exits. Test with a child that exits immediately.
-
-The identity-ops report's account of the same:
-
-scripts/store-bench.py promises to report a readiness miss and exit status. run_once calls Popen.poll in the read loop and again before SIGTERM. If the child has already exited, poll reaps it. The unconditional os.wait4 then raises ChildProcessError. I reproduced that sequence with a short-lived failing child. The run loses the result and skips subsequent repetitions. Lines already consumed before EOF are also missing from the diagnostic tail.
-
-Use one owner for child collection, for example wait4 with WNOHANG and a saved result, and retain the stderr tail throughout. Exercise immediate failure, normal readiness and deadline expiry. The generate command also treats any completed progress marker for CASE as success even if HOSTS, DAYS, BATCHES, EVENTS or MESSAGE changed. Persist and compare the generation inputs before resuming or reusing a case.
-
 ## STORE-008 - The performance reference understates what grows with the store
 
 Source scope: store.
@@ -170,9 +142,3 @@ Source scope: store.
 Source scope: store.
 
 `time::now` truncates the magnitude of a pre-epoch duration before negating it. One nanosecond before the epoch becomes tick zero, whereas parsing `1969-12-31T23:59:59.999999999Z` gives tick -1 and Unix second -1. This is a conversion inconsistency at negative sub-tick instants, with little relevance to the live receiver. Use floor division on signed elapsed nanoseconds and check the two sides of the epoch.
-
-## STORE-010 - The benchmark accepts a mean of zero events
-
-Source scope: store.
-
-The bench's `Spec::parse` accepts a mean of zero events. With a nonempty batch schedule, `events` computes twice that mean minus one in unsigned arithmetic. The range is invalid before sampling starts. Reject zero for a requested nonempty workload and reject message selectors outside the documented 0 or 1.

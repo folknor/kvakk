@@ -10,7 +10,8 @@ with KVAKK_GENERATE set, again until its progress file says done (each run
 stays inside brokkr's per-test cap), which writes research/stores/CASE/: a config.toml
 for HOSTS hosts and a store of DAYS days ending now, BATCHES event posts per
 host per day of on average EVENTS events each, with rendered messages when
-MESSAGE is 1.
+MESSAGE is 1 (0 omits bookkeeping messages). Only an unfinished case with
+the same parameters and generator version can resume.
 
 measure builds the release receiver and starts it RUNS times (default 3)
 in research/stores/CASE with HOME there too, alternating a cold page cache
@@ -22,6 +23,7 @@ not listening within 30 seconds, deploy's readiness deadline, is reported
 as a miss and stopped.
 """
 
+import json
 import os
 import re
 import selectors
@@ -47,10 +49,13 @@ def generate(args: list[str]) -> int:
     began = time.monotonic()
     # Each run generates whole days for a bounded time and records where it
     # stopped, inside brokkr's per-test cap; the last reaches the wall clock.
-    while not (progress.exists() and progress.read_text().split()[2:] == ["done"]):
+    # Always let Rust validate an existing case, including a completed one.
+    while True:
         code = subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
         if code != 0:
             return code
+        if json.loads(progress.read_bytes())["done"]:
+            break
     print(f"{args[0]}: generated in {time.monotonic() - began:.0f} s")
     return 0
 
@@ -101,16 +106,17 @@ def run_once(binary: str, case: Path, cold: bool) -> dict:
     sel.register(proc.stderr, selectors.EVENT_READ)
     replayed = listening = hwm = None
     records = None
-    buffer = b""
+    buffer = tail = b""
     while listening is None:
         left = DEADLINE - (time.monotonic() - start)
-        if left <= 0 or proc.poll() is not None:
+        if left <= 0:
             break
         if not sel.select(timeout=left):
             continue
         chunk = os.read(proc.stderr.fileno(), 65536)
         if not chunk:
             break
+        tail = (tail + chunk)[-4096:]
         buffer += chunk
         while b"\n" in buffer:
             line, buffer = buffer.split(b"\n", 1)
@@ -122,14 +128,18 @@ def run_once(binary: str, case: Path, cold: bool) -> dict:
             if "listening on" in text and listening is None:
                 listening = now
                 hwm = vm_hwm(proc.pid)
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGTERM)
+    sel.close()
+    # EOF tells us about early exit. Popen.poll and even send_signal can
+    # reap the child, losing wait4's usage. Its PID stays ours until wait4.
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     stopped = time.monotonic()
-    # Drain stderr so the child never blocks on a full pipe while stopping;
-    # what it logs while stopping is shown if it exits unclean.
-    tail = b""
+    # Drain while stopping, keeping diagnostics from both sides of SIGTERM.
     while chunk := os.read(proc.stderr.fileno(), 65536):
         tail = (tail + chunk)[-4096:]
+    proc.stderr.close()
     _, status, usage = os.wait4(proc.pid, 0)
     proc.returncode = os.waitstatus_to_exitcode(status)
     if proc.returncode != 0:

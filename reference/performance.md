@@ -21,15 +21,24 @@ simulated clock (the `generate_store` test, `src/ledger/generate.rs`), so
 every frame is decided, checked and appended by the one commit path, and
 the store ends at the wall clock, its last heartbeats current. Per host: a
 heartbeat every 5 minutes as a Windows sender builds it; event batches
-spread over the day, each a run of Defender 5007 bookkeeping changes with
-rendered messages; once a week a Defender detection that alerts; one post
-in a hundred retried byte for byte, one batch in fifty sent again under a
-new `id`.
+spread over the day, each a run of Defender 5007 bookkeeping changes.
+`MESSAGE` is 1 to include their rendered messages or 0 to omit them.
+With event batches the mean must be positive and one batch each week
+carries a new Defender detection. Each post has a 1 in 100 chance of a
+byte-for-byte retry. Each ordinary batch with a predecessor has a 1 in 50
+chance of repeating its events under a new `id`.
+
+Generation resumes only at a saved day boundary. The progress file keeps
+the generator version, workload, start, next day, store length and each
+host's last batch so resends work across runs. Use a new case name for a
+completed case, a changed workload or version, an old progress format, or
+a store whose length has changed since the checkpoint.
 
 `scripts/store-bench.py measure` starts the release receiver on the store
 with a fresh process per run and reports spawn to the `records replayed`
 line, spawn to `listening`, VmHWM at listening, the whole run's peak RSS
-from `wait4`, and the stop after SIGTERM. Runs alternate a page cache
+from `wait4`, exit status and the stop after SIGTERM. An early exit or
+a 30-second timeout counts as a miss and repetitions continue. Runs alternate a page cache
 dropped for the store (`POSIX_FADV_DONTNEED`) and a warm one.
 
 Calibration: the pilot, five Windows servers over about two days, gave

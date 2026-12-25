@@ -259,3 +259,10 @@ command = "python3 -B scripts/check_doc_links.py"
 expect = "document conventions ok"
 match = "last-line"
 stage = "pre-clippy"
+
+[[script_check]]
+name = "store-bench"
+command = "python3 -B scripts/test_store_bench.py"
+expect = "store benchmark tests ok"
+match = "last-line"
+stage = "background"

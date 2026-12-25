@@ -8,7 +8,7 @@
 //! `<case> <hosts> <days> <batches per host per day> <events per batch> <message 0|1>`,
 //! and writes `research/stores/<case>/` (gitignored): a `config.toml` naming
 //! the hosts with placeholder tokens, and `data/` with the store. An
-//! existing case directory is refused.
+//! existing case must be an unfinished run of the same workload and version.
 //!
 //! Per host: a heartbeat every 5 minutes as a Windows sender builds it
 //! (Defender state, channels read, versions); event batches spread over the
@@ -40,6 +40,7 @@ use crate::{
 };
 
 /// What one generated store holds.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Spec {
     case: String,
     hosts: usize,
@@ -56,12 +57,22 @@ impl Spec {
             panic!("KVAKK_GENERATE: <case> <hosts> <days> <batches> <events> <message 0|1>");
         };
         let number = |s: &str| s.parse::<u32>().expect("KVAKK_GENERATE: a number");
+        let batches = number(batches);
+        let events = number(events);
+        assert!(
+            batches == 0 || events > 0,
+            "KVAKK_GENERATE: batches require a positive mean"
+        );
+        assert!(
+            matches!(*message, "0" | "1"),
+            "KVAKK_GENERATE: message must be 0 or 1"
+        );
         Self {
             case: (*case).to_owned(),
             hosts: number(hosts) as usize,
             days: i64::from(number(days)),
-            batches: number(batches),
-            events: number(events),
+            batches,
+            events,
             message: *message == "1",
         }
     }
@@ -72,6 +83,10 @@ impl Spec {
 struct Rng(u64);
 
 impl Rng {
+    fn for_day(day: i64) -> Self {
+        Rng(0x9e37_79b9_7f4a_7c15 ^ day.unsigned_abs().wrapping_mul(0x2545_f491))
+    }
+
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -183,24 +198,50 @@ enum What {
     Batch { detect: bool },
 }
 
-/// The case's start and the first day this run generates. The first run
-/// creates the case and fixes the start; every later one goes on from the
-/// day after the last one finished.
-fn resume(root: &Path, spec: &Spec) -> (Ticks, i64) {
+/// Bump when the workload or checkpoint format changes. RNG and sender
+/// counters restart each day. Only the last batch crosses a day boundary.
+const VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Progress {
+    version: u32,
+    spec: Spec,
+    start: Ticks,
+    day: i64,
+    bytes: u64,
+    previous: HashMap<usize, String>,
+    done: bool,
+}
+
+fn resume(root: &Path, spec: Spec) -> Progress {
     if !root.exists() {
-        std::fs::create_dir_all(root.join("data")).expect("create the case directory");
+        std::fs::create_dir_all(root.parent().expect("stores")).expect("create stores");
+        std::fs::create_dir(root).expect("create a new case");
+        std::fs::create_dir(root.join("data")).expect("create data");
         write_config(root, spec.hosts);
-        return (crate::time::now() - spec.days * TICKS_PER_DAY, 0);
+        return Progress {
+            version: VERSION,
+            start: crate::time::now() - spec.days * TICKS_PER_DAY,
+            spec,
+            day: 0,
+            bytes: 0,
+            previous: HashMap::new(),
+            done: false,
+        };
     }
-    let text = std::fs::read_to_string(root.join("progress")).expect("read progress");
-    let mut parts = text.split_whitespace();
-    let mut next = || {
-        parts
-            .next()
-            .and_then(|p| p.parse::<i64>().ok())
-            .expect("progress")
-    };
-    (next(), next())
+    let text = std::fs::read(root.join("progress")).expect("existing case without progress");
+    let progress: Progress = serde_json::from_slice(&text).expect("invalid or obsolete progress");
+    assert_eq!(progress.version, VERSION, "generator version changed");
+    assert_eq!(progress.spec, spec, "different workload for existing case");
+    assert!(!progress.done, "case already complete");
+    // A killed run can leave a partial day after the last checkpoint.
+    let store = crate::data::in_dir(&root.join("data"), DataFile::Store);
+    assert_eq!(
+        std::fs::metadata(store).expect("existing store").len(),
+        progress.bytes,
+        "store changed since checkpoint"
+    );
+    progress
 }
 
 /// Replays the case's store and starts a writer on it reading `clock`.
@@ -286,6 +327,28 @@ fn events(s: &mut Sender, at: Ticks, detect: bool, spec: &Spec, rng: &mut Rng) -
     events
 }
 
+/// Only an ordinary batch may be replaced with a resend. A detection
+/// must have a fresh record even when the previous batch is available.
+fn event_batch(
+    sender: &mut Sender,
+    due: &Due,
+    detect: bool,
+    spec: &Spec,
+    rng: &mut Rng,
+    previous: &mut HashMap<usize, String>,
+) -> (String, bool) {
+    if !detect
+        && rng.below(50) == 0
+        && let Some(events) = previous.get(&due.host)
+    {
+        return (batch(sender, due.at, events), true);
+    }
+    let fresh = events(sender, due.at, detect, spec, rng);
+    let body = batch(sender, due.at, &fresh);
+    previous.insert(due.host, fresh);
+    (body, false)
+}
+
 #[test]
 fn generate_store() {
     let Ok(text) = std::env::var("KVAKK_GENERATE") else {
@@ -297,7 +360,10 @@ fn generate_store() {
         .join("stores")
         .join(&spec.case);
     let progress = root.join("progress");
-    let (start, first_day) = resume(&root, &spec);
+    let mut state = resume(&root, spec);
+    let spec = &state.spec;
+    let start = state.start;
+    let first_day = state.day;
     let Mode::Receiver(config) = Mode::load(&root.join("config.toml")).expect("load config") else {
         panic!("a receiver config");
     };
@@ -307,7 +373,6 @@ fn generate_store() {
     let clock = Arc::new(AtomicI64::new(start + first_day * TICKS_PER_DAY));
     let mut writer = open(&root, &config, &clock);
 
-    let mut previous: HashMap<usize, String> = HashMap::new();
     let (mut posts, mut retries, mut resent) = (0u64, 0u64, 0u64);
     let began = std::time::Instant::now();
     let mut day = first_day;
@@ -320,8 +385,8 @@ fn generate_store() {
             break false;
         }
         let mut senders = senders(&config, day);
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ day.unsigned_abs().wrapping_mul(0x2545_f491));
-        for d in schedule(&spec, day, base, &mut rng) {
+        let mut rng = Rng::for_day(day);
+        for d in schedule(spec, day, base, &mut rng) {
             if d.at > end {
                 break;
             }
@@ -331,16 +396,10 @@ fn generate_store() {
             let (endpoint, body) = match d.what {
                 What::Heartbeat => (Endpoint::Heartbeat, heartbeat(s, d.at)),
                 What::Batch { detect } => {
-                    if rng.below(50) == 0
-                        && let Some(events) = previous.get(&d.host)
-                    {
-                        resent += 1;
-                        (Endpoint::Events, batch(s, d.at, &events.clone()))
-                    } else {
-                        let events = events(s, d.at, detect, &spec, &mut rng);
-                        previous.insert(d.host, events.clone());
-                        (Endpoint::Events, batch(s, d.at, &events))
-                    }
+                    let (body, duplicate) =
+                        event_batch(s, &d, detect, spec, &mut rng, &mut state.previous);
+                    resent += u64::from(duplicate);
+                    (Endpoint::Events, body)
                 }
             };
             let name = s.name.clone();
@@ -375,9 +434,12 @@ fn generate_store() {
     }
     let bytes = writer.journal.end();
     drop(writer);
+    state.day = day;
+    state.bytes = bytes;
+    state.done = done;
     std::fs::write(
-        &progress,
-        format!("{start} {day}{}\n", if done { " done" } else { "" }),
+        progress,
+        serde_json::to_vec(&state).expect("encode progress"),
     )
     .expect("write progress");
     crate::log::info!(
@@ -412,4 +474,105 @@ fn write_config(root: &Path, hosts: usize) {
     )
     .expect("write");
     std::fs::write(root.join("config.toml"), text).expect("write config.toml");
+}
+
+#[test]
+fn workload_inputs() {
+    for text in ["case 1 1 1 0 0", "case 1 1 1 1 2", "case 1 1 0 0 no"] {
+        assert!(std::panic::catch_unwind(|| Spec::parse(text)).is_err());
+    }
+    assert_eq!(Spec::parse("case 1 1 0 0 0").batches, 0);
+}
+
+#[test]
+fn only_the_same_unfinished_case_resumes() {
+    let root = crate::journal::tests::dir("benchmark").join("case");
+    let spec = || Spec::parse("case 1 2 3 4 1");
+    let mut state = resume(&root, spec());
+    state.day = 1;
+    state.previous.insert(0, "last batch".to_owned());
+    std::fs::write(root.join("data/store"), []).expect("store");
+    let save = |state: &Progress| {
+        std::fs::write(
+            root.join("progress"),
+            serde_json::to_vec(state).expect("encode"),
+        )
+        .expect("save");
+    };
+    save(&state);
+    let mut resumed = resume(&root, spec());
+    assert_eq!(resumed.previous, state.previous);
+    assert_eq!(resumed.day, 1);
+    assert_eq!(resumed.start, state.start);
+    let mut sender = Sender {
+        name: "server-00".to_owned(),
+        record: 0,
+        posts: 0,
+    };
+    let due = Due {
+        at: state.start + TICKS_PER_DAY,
+        host: 0,
+        what: What::Batch { detect: false },
+    };
+    // The first draw after the checkpoint selects a resend.
+    let (body, duplicate) = event_batch(
+        &mut sender,
+        &due,
+        false,
+        &state.spec,
+        &mut Rng(0),
+        &mut resumed.previous,
+    );
+    assert!(duplicate);
+    assert!(body.contains("last batch"));
+    let refused = |input: &str| {
+        assert!(std::panic::catch_unwind(|| resume(&root, Spec::parse(input))).is_err());
+    };
+    for input in [
+        "case 2 2 3 4 1",
+        "case 1 3 3 4 1",
+        "case 1 2 4 4 1",
+        "case 1 2 3 5 1",
+        "case 1 2 3 4 0",
+    ] {
+        refused(input);
+    }
+    state.bytes = 1;
+    save(&state);
+    refused("case 1 2 3 4 1");
+    state.bytes = 0;
+    state.version += 1;
+    save(&state);
+    refused("case 1 2 3 4 1");
+    state.version = VERSION;
+    state.done = true;
+    save(&state);
+    refused("case 1 2 3 4 1");
+}
+
+#[test]
+fn each_week_has_one_new_detection_even_on_a_resend_draw() {
+    let spec = Spec::parse("case 1 7 120 5 0");
+    let mut previous = HashMap::new();
+    let mut detections = 0;
+    // Day 98 used to resend an earlier batch in place of the detection.
+    for day in 98_i64..105 {
+        let mut sender = Sender {
+            name: "server-00".to_owned(),
+            record: 0,
+            posts: 0,
+        };
+        let mut rng = Rng::for_day(day);
+        for due in schedule(&spec, day, day * TICKS_PER_DAY, &mut rng) {
+            if let What::Batch { detect } = due.what {
+                let (body, duplicate) =
+                    event_batch(&mut sender, &due, detect, &spec, &mut rng, &mut previous);
+                if !duplicate {
+                    detections += body.matches(r#""id":1116"#).count();
+                }
+            }
+            rng.below(100);
+        }
+    }
+    assert_eq!(detections, 1);
 }

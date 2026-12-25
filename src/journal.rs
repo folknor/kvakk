@@ -14,14 +14,17 @@
 //! whole frames and at most one partial frame at the end: a short header,
 //! or a valid header whose payload runs past the end. That tail is cut off,
 //! and nothing it held was answered. A complete frame at the end is kept
-//! even if its writer died before the sync, and the file is synced on open.
+//! even if its writer died before the sync or the sync failed, and is
+//! written once more and synced before it counts ([`Framed::recover`]).
 //! Anything else wrong (a header or payload that fails its CRC, a payload
 //! that does not decode, a sequence number out of step, inconsistent dedup
 //! decisions, a complete frame with an unsupported payload format) is
 //! damage a process exit cannot cause, and kvakk refuses to start, naming
 //! the offset, rather than guess what to cut. Power loss is not claimed: a
 //! damaged tail it leaves either refuses the start or, if it looks like a
-//! partial frame, is cut like one.
+//! partial frame, is cut like one. That holds for power lost while a start
+//! writes the last frame again too, though that frame may have been safely
+//! on disk.
 //!
 //! The framing, the append and the recovery are [`Framed`]'s, whatever the
 //! payload: the store holds [`Frame`]s ([`Journal`]), and the claims'
@@ -129,18 +132,10 @@ pub(crate) trait Stored: Sized {
     fn decode(bytes: &[u8]) -> Option<Self>;
     /// What the journal is called in diagnostics, and their subsystem.
     const JOURNAL: &'static str;
-    /// Whether opening writes the last whole frame once more before it syncs.
-    /// After a failed sync Linux takes the pages it could not write for
-    /// clean: a new process reads the frame, syncs with success, and the
-    /// disk never got it. Written again, the same bytes are dirty again, and
-    /// that sync tells the truth. No other frame can be in doubt, since
-    /// nothing is appended after a sync that failed.
-    const REWRITE_LAST: bool;
 }
 
 impl Stored for Frame {
     const JOURNAL: &'static str = "store";
-    const REWRITE_LAST: bool = false;
 
     fn seq(&self) -> u64 {
         self.seq
@@ -245,17 +240,8 @@ impl<F: Stored> Framed<F> {
         } = scan(&journal.file, size, &mut |f| replay(f).map(|()| true))
             .map_err(|e| format!("{shown}: {e}"))?;
         journal.next_seq = next_seq;
-        let rewritten = if F::REWRITE_LAST && !last.is_empty() {
-            // The very bytes that passed the scan: read again, they could be
-            // others.
-            let frame = framed(&last);
-            journal.file.write_all_at(&frame, end - frame.len() as u64)
-        } else {
-            Ok(())
-        };
-        rewritten
-            .and_then(|()| journal.file.set_len(end))
-            .and_then(|()| journal.file.sync_all())
+        journal
+            .recover(&last, end)
             .map_err(|e| format!("{shown}: cannot recover: {e}"))?;
         if size > end {
             crate::log::emit(
@@ -270,6 +256,47 @@ impl<F: Stored> Framed<F> {
         journal.len = end;
         journal.synced.store(end, Ordering::Release);
         Ok(journal)
+    }
+
+    /// Makes what a scan kept, up to `end`, durable: writes its last frame,
+    /// the payload `last` (empty for none), once more, cuts what follows and
+    /// syncs.
+    ///
+    /// After a failed sync Linux can take the pages it could not write for
+    /// clean: a new process reads the frame, syncs with success, and the
+    /// disk never got it. Written again, the same bytes are dirty again, and
+    /// that sync tells the truth. No frame before the last can be in doubt:
+    /// each was synced, by its append or by an open, before the next was
+    /// appended. Only a kvakk that did not do this for the store, up to
+    /// 2.0.0, can have appended after one that was; that is not repaired.
+    ///
+    /// A process that dies in here leaves the same bytes at every instant,
+    /// and the next start does it all again. So it does after any error,
+    /// and until one start gets through, the frame does not count as stored.
+    /// That includes a disk without room, which can refuse even this write
+    /// where writing over a block takes a new one (copy on write). The
+    /// store then fails the start rather than answer, publish and decide on
+    /// a frame that may not be on disk; it could store nothing new either,
+    /// and the watcher reports an unreachable receiver.
+    fn recover(&self, last: &[u8], end: u64) -> io::Result<()> {
+        if !last.is_empty() {
+            // The very bytes that passed the scan: read again, they could be
+            // others.
+            let frame = framed(last);
+            let at = end - frame.len() as u64;
+            #[cfg(test)]
+            if let Some(errno) = tests::fault(tests::Recovery::Write) {
+                self.file.write_all_at(&frame[..frame.len() / 2], at)?;
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            self.file.write_all_at(&frame, at)?;
+        }
+        self.file.set_len(end)?;
+        #[cfg(test)]
+        if let Some(errno) = tests::fault(tests::Recovery::Sync) {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        self.file.sync_all()
     }
 
     /// The journal's file, to ask about its filesystem.
@@ -802,6 +829,39 @@ pub(crate) mod tests {
         d
     }
 
+    /// The steps of [`Framed::recover`] a test can make fail.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Recovery {
+        /// The write of the last frame, half done.
+        Write,
+        /// The sync after a write and a cut that went through.
+        Sync,
+    }
+
+    std::thread_local! {
+        static FAULT: std::cell::Cell<Option<(Recovery, i32)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Makes `step` of the next recovery on this thread fail with `errno`.
+    pub(crate) fn fail_recovery(step: Recovery, errno: i32) {
+        FAULT.set(Some((step, errno)));
+    }
+
+    /// The error `step` is to fail with, once.
+    pub(crate) fn fault(step: Recovery) -> Option<i32> {
+        let (_, errno) = FAULT.get().filter(|(s, _)| *s == step)?;
+        FAULT.set(None);
+        Some(errno)
+    }
+
+    /// Bytes this thread has handed to write calls.
+    pub(crate) fn written() -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io").expect("io");
+        let line = io.lines().find_map(|l| l.strip_prefix("wchar: "));
+        line.expect("wchar").parse().expect("a number")
+    }
+
     fn frame(seq: u64, arrival: Ticks) -> Frame {
         Frame {
             seq,
@@ -902,6 +962,98 @@ pub(crate) mod tests {
             assert_eq!(seen, vec![frame(1, 10)], "cut at {cut}");
             assert_eq!(std::fs::read(&path).expect("read"), whole);
             j.append(&frame(2, 11)).expect("append after recovery");
+        }
+    }
+
+    /// A process that dies after a sync failed leaves a frame the next one
+    /// can read and the disk may lack. It is written again, alone and as it
+    /// was, before it counts.
+    #[test]
+    fn a_start_writes_the_last_frame_again() {
+        let d = dir("again");
+        let path = store_path(&d);
+        let at = written();
+        let (mut j, _) = open(&d).expect("open");
+        assert_eq!(written(), at, "an empty store has no last frame");
+        j.append(&frame(1, 10)).expect("append");
+        let first = j.end();
+        j.fail_sync = Some(libc::EIO);
+        assert!(matches!(j.append(&frame(2, 11)), Err(AppendError::Io(_))));
+        assert_eq!(j.end(), first);
+        drop(j);
+        let whole = std::fs::read(&path).expect("read");
+        let last = whole.len() as u64 - first;
+        // Whole, and with part of another behind it.
+        for tail in [0, HEADER + 2] {
+            let mut left = whole.clone();
+            left.extend_from_slice(&whole[..tail]);
+            std::fs::write(&path, &left).expect("write");
+            let at = written();
+            let mut seen = Vec::new();
+            let j = Journal::open(&path, |f| {
+                seen.push(f);
+                Ok(())
+            })
+            .expect("reopen");
+            // Nothing else is written here but the log line for a cut.
+            if tail == 0 {
+                assert_eq!(written() - at, last);
+            } else {
+                assert!(written() - at >= last);
+            }
+            assert_eq!(seen, vec![frame(1, 10), frame(2, 11)]);
+            assert_eq!(j.end(), whole.len() as u64);
+            assert_eq!(std::fs::read(&path).expect("read"), whole);
+        }
+        // A tail with no whole frame before it is only cut.
+        std::fs::write(&path, &whole[..HEADER + 2]).expect("write");
+        let (j, seen) = open(&d).expect("reopen");
+        assert!(seen.is_empty());
+        assert_eq!((j.end(), j.next_seq()), (0, 1));
+        assert_eq!(std::fs::read(&path).expect("read"), b"");
+    }
+
+    /// A start whose own write or sync fails opens nothing, and the next
+    /// owes the last frame all the same.
+    #[test]
+    fn a_start_that_cannot_write_the_last_frame_again_fails() {
+        for (step, errno) in [
+            (Recovery::Write, libc::ENOSPC),
+            (Recovery::Write, libc::EIO),
+            (Recovery::Sync, libc::EIO),
+        ] {
+            let d = dir("again-fails");
+            let path = store_path(&d);
+            let (mut j, _) = open(&d).expect("open");
+            j.append(&frame(1, 10)).expect("append");
+            let first = j.end();
+            j.append(&frame(2, 11)).expect("append");
+            drop(j);
+            let whole = std::fs::read(&path).expect("read");
+            let mut torn = whole.clone();
+            torn.extend_from_slice(&whole[..HEADER + 2]);
+            std::fs::write(&path, &torn).expect("write");
+            fail_recovery(step, errno);
+            let Err(e) = open(&d) else {
+                panic!("opened though its {step:?} failed")
+            };
+            assert!(e.contains("cannot recover"), "{e}");
+            // The tail is still there, or cut by a start that failed later.
+            let left = std::fs::read(&path).expect("read");
+            assert_eq!(
+                left,
+                if step == Recovery::Write {
+                    torn
+                } else {
+                    whole.clone()
+                }
+            );
+            std::fs::write(&path, &whole).expect("write");
+            let at = written();
+            let (j, seen) = open(&d).expect("the next start");
+            assert_eq!(written() - at, whole.len() as u64 - first);
+            assert_eq!(seen, vec![frame(1, 10), frame(2, 11)]);
+            assert_eq!(j.synced().load(Ordering::Acquire), whole.len() as u64);
         }
     }
 

@@ -58,8 +58,9 @@ receiver: missing heartbeats, which alert.
   the append-only store in `data/store`. kvakk syncs new records to disk
   before acknowledging storage or publishing alerts. Exact retries reuse
   the stored outcome. Records are framed with CRCs. At startup kvakk
-  truncates an incomplete final frame, refuses other damage and replays
-  the intact records. A single writer lock
+  truncates an incomplete final frame, refuses other damage, replays
+  the intact records and writes the last one to disk once more, since a
+  failed sync can leave it readable but not stored. A single writer lock
   (`data/kvakk.lock`) keeps a second instance out.
 - **Rules.** Each event gets a kind and a disposition: alert at critical,
   alert at warning, notify (logons, below both), count in the digest, or

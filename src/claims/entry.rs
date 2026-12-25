@@ -89,7 +89,6 @@ pub(super) struct Granted {
 
 impl Stored for Entry {
     const JOURNAL: &'static str = "claims";
-    const REWRITE_LAST: bool = true;
 
     fn seq(&self) -> u64 {
         self.seq

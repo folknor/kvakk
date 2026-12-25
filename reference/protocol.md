@@ -177,9 +177,13 @@ A request is handled in this order, and the first failing step answers:
    post gets no answer of kvakk's (a dropped connection or Caddy's 502),
    and its outcome is unknown. The append may have left a complete frame,
    which the next start recovers and publishes, so the resend is then a
-   retry. If the record fails kvakk's own check before the append, kvakk
-   answers 503, nothing is stored, and later posts that require an append
-   get 503 until a restart. A post whose body and decisions together
+   retry. A frame can read as complete and not be on the disk after a sync
+   that failed, so every start first writes the last one once more, the
+   same bytes in the same place, and syncs it. If that fails, for want of
+   room too, kvakk does not start, and systemd tries again. If the record
+   fails kvakk's own check before the append, kvakk answers 503, nothing
+   is stored, and later posts that require an append get 503 until a
+   restart. A post whose body and decisions together
    would exceed the store's frame limit is answered 413 with kvakk's refusal
    body; nothing is stored, kvakk logs it, and the store stays writable.
    A body under 1 MiB comes near that limit only in pathological cases.
@@ -2829,8 +2833,9 @@ that is stored, and only then goes on, room permitting. A request answered 503, 
 someone has given up on, can so be stored later than its answer. Only an entry
 that kvakk itself finds wrong, a panic, and a thread that cannot be started
 end claims until the next start.
-As it starts, kvakk writes the last entry once more: after a sync that failed,
-the entry can read as stored and not be on the disk.
+Each time kvakk opens the journal it writes the last entry once more, as it
+does the store's last frame ("The answers", step 5); if that fails, claims
+pause as above.
 
 The journal says where in the store it began, and what was there before. A
 store restored to a later point than that keeps working: what the restore

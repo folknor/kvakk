@@ -117,6 +117,15 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- After a disk write or sync that failed, a restarted kvakk could count an
+  alert as stored that the disk never got, and lose it once the host
+  restarted (kvakk#59). Every start now writes the store's last record once
+  more, the same bytes in the same place, and syncs it before it counts. If
+  that fails kvakk does not start, and systemd tries again; on a file system
+  that copies on write, such as Btrfs or ZFS, a full disk can cause it. A
+  record that an older kvakk counted so, and stored others after, is not
+  repaired. The store's format and message ids are as before. No sender
+  change.
 - One event with a character XML 1.0 does not allow no longer stops the
   Windows sender from reading its channel (kvakk#64); anyone who could start
   a process could cause it. kvakk-sender 3.12.0 (PowerShell) and 4.8.0

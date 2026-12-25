@@ -355,8 +355,9 @@ impl Service {
         let end = self.setup.synced.load(Ordering::Acquire);
         if self.running.is_none() {
             // Opening can always be tried again: it grants nothing, and
-            // recovery only cuts what was never answered. Not at every
-            // request, since a refusal can take reading all of a journal.
+            // recovery only cuts what was never answered and writes the last
+            // entry as it was. Not at every request, since a refusal can
+            // take reading all of a journal.
             self.due()?;
             let opened = (self.boot)()
                 .map_err(Fault::from)

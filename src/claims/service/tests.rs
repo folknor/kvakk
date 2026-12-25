@@ -4,7 +4,10 @@ use super::*;
 use crate::{
     claims::{ClaimId, Kvakks, Label, Message, State, Verdict, Why},
     data::{DataFile, in_dir},
-    journal::{Journal, tests::dir},
+    journal::{
+        Journal,
+        tests::{Recovery, dir, fail_recovery, written},
+    },
     record::{Dedup, Evidence, Silence},
     rules::Class,
     time::{TICKS_PER_MINUTE, Ticks},
@@ -779,34 +782,31 @@ fn an_entry_in_doubt_is_settled_before_anything_is_decided() {
     }
 }
 
-/// A process that dies after a sync failed leaves an entry the next one can
-/// read and the disk may lack. It is written again before it counts.
+/// Claims whose journal cannot be recovered wait, and the same service opens
+/// it again from the start: nothing of the failed try stays, and the last
+/// entry is written again before it counts.
 #[test]
-fn a_start_writes_the_last_entry_again() {
-    // Bytes this thread has handed to write calls.
-    let written = || -> u64 {
-        let io = std::fs::read_to_string("/proc/thread-self/io").expect("io");
-        let line = io.lines().find_map(|l| l.strip_prefix("wchar: "));
-        line.expect("wchar").parse().expect("a number")
-    };
-    let b = Bench::new("claims-again");
-    drop(b.start());
+fn a_recovery_that_failed_is_tried_again() {
+    let mut b = Bench::new("claims-again");
+    let mut s = b.start();
+    b.put(silence("qa"));
+    let all = open(&mut s);
+    assert!(matches!(s.ask(&who(1), &claim(1, &all)), Answer::Holds(_)));
+    drop(s);
     let path = in_dir(&b.dir, DataFile::Claims);
     let before = std::fs::read(&path).expect("read");
-    let last = {
-        // The boot entry is the last: a format byte, three numbers, a tag
-        // and an id, behind a header.
-        12 + 1 + 24 + 1 + 16
-    };
-    let at = written();
-    drop(Framed::open(&path, |_: Entry| Ok(())).expect("open"));
-    assert_eq!(written() - at, last);
-    assert_eq!(std::fs::read(&path).expect("read"), before);
-    // The alert store is opened as it ever was.
-    let store = in_dir(&b.dir, DataFile::Store);
-    let at = written();
-    drop(Journal::open(&store, |_| Ok(())).expect("open"));
-    assert_eq!(written(), at);
+    for (step, errno) in [(Recovery::Write, libc::ENOSPC), (Recovery::Sync, libc::EIO)] {
+        fail_recovery(step, errno);
+        let mut s = b.start();
+        assert!(s.running.is_none(), "{step:?}");
+        let at = written();
+        assert!(matches!(
+            s.ask(&who(2), &claim(2, &all)),
+            Answer::Refused(w) if matches!(&w[..], [(_, Why::Held(h))] if h.machine == "ops-1")
+        ));
+        assert!(written() > at, "the last entry is written again");
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+    }
 }
 
 /// Moved, removed, replaced or written to by something else, the journal is

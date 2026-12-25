@@ -93,44 +93,6 @@ Source scope: identity-ops.
 
 Give periodic runs a separate nonblocking lock in the state directory. Keep the fresh heartbeat independent of queued delivery. Test two periodic callers while a hook is waiting for its answer.
 
-## OPS-006 - Config editors confuse machine names with host names
-
-Source scope: identity-ops.
-
-Config::check_unique explicitly allows a machine and host to share a name. scripts/rename-host.py, scripts/set-staff.py and scripts/set-site-rules.py search for a literal name line across the file. None establishes that the line belongs to a host.
-
-- With only a machine named qa and a host named nas, renaming qa to lab changes the machine and reports success. With a machine and host both named qa, the script refuses a unique host rename.
-- Put the machine first with both named qa. The staff and ipban edits insert host-only fields into the machine table. RawMachine rejects them on the next load. A known-process table appended there can instead attach to the preceding host array entry.
-- Renaming nas to QA while a host qa exists passes the literal conflict check. The receiver rejects the duplicate normalized host key.
-
-Resolve one host by parsed table and normalized key. Verify that only its intended fields changed and the result loads before replacing the file. Include the legacy agent table in fixtures.
-
-## OPS-007 - Valid TOML edits can leave duplicate keys, broken arrays or old settings
-
-Source scope: identity-ops.
-
-The same editors assume key order and a one-line spelling. In an in-memory run with ipban before name, set_ipban returned success and left both old and new keys. tomllib refused the result. set-staff likewise misses staff before name, and removing a multiline staff array deletes only its opening line. A removal with staff before name reports zero accounts while preserving the old list. A known process whose command line uses double quotes evades the literal comparison with the helper's single-quoted equivalent.
-
-All three promise to preserve mode. Passing the original bits to os.open still applies umask, so 0640 becomes 0600 under 0077. They also read before reserving the .new path. Two editors can read the same original and successfully replace it in succession, silently undoing the first edit.
-
-Use one table-aware editing implementation. Lock across read, validation and replacement, preserve mode explicitly and compare parsed values. Check multiline arrays, keys before name, equivalent string spellings and two coordinated writers.
-
-## OPS-008 - store-posts.py gives character offsets for byte offsets
-
-Source scope: identity-ops.
-
-scripts/store-posts.py promises byte offsets. It decodes the entire binary store with replacement, then uses character indices for both FROM_OFFSET and output. With a two-byte UTF-8 character before an envelope the tool printed 1 and found nothing when started at the correct byte offset 2. Binary framing can cause the same drift. Search in bytes and retain the physical position.
-
-Both examples used in-memory byte streams. A shared reader over the existing checked journal snapshot would also distinguish post bodies from incidental JSON and avoid decoding the remaining store for every match.
-
-## OPS-009 - show-event.py can print another record
-
-Source scope: identity-ops.
-
-scripts/show-event.py locates a record number, searches backward for a compact object starting with channel and never checks the decoded record. With adjacent objects {"channel":"A","record":1,"id":10} and {"id":20,"channel":"B","record":2}, asking for 2 printed channel A and id 10. The wire contract permits both member orders and whitespace. The backward search can even cross posts. Decode each envelope once and match each event's own record.
-
-Both examples used in-memory byte streams. A shared reader over the existing checked journal snapshot would also distinguish post bodies from incidental JSON and avoid decoding the remaining store for every match.
-
 ## OPS-010 - The listening log counts configured hosts as all hosts
 
 Source scope: identity-ops.
@@ -142,15 +104,3 @@ src/main.rs passes config.hosts().len() to the listening log in src/server.rs. A
 Source scope: identity-ops.
 
 src/config.rs check_server accepts an empty DNS label such as smtp..example.org. It only checks total length and the character set. The deploy hook promises to reject invalid watcher configuration before restarting. This spelling passes Mode::load, so the hook can stop a working watcher before mail setup or delivery discovers the error. Share server-name validation with the mail transport preflight. No live SMTP connection is needed.
-
-## OPS-012 - make-config.py collapses a host named ntfy with the phone's token
-
-Source scope: identity-ops.
-
-scripts/make-config.py uses the same output namespace for host names and ntfy. A roster containing the valid host name ntfy collapses two entries in the token dictionary, passes its uniqueness check, writes a config that Config::check_unique rejects and fails creating the second file of that name. Validate output names and normalized host keys before writing.
-
-## OPS-013 - check_doc_links.py folds whitespace on one side and skips some files
-
-Source scope: identity-ops.
-
-scripts/check_doc_links.py promises to fold whitespace when comparing headings. It folds the citation but only strips backticks from the heading. A heading with two internal spaces fails a citation with one. The file filter also excludes shell hooks and service units despite the stated coverage of every Git-visible file outside the listed exceptions. Share the normalization and align the coverage claim with files actually scanned.

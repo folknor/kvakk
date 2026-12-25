@@ -11,6 +11,8 @@ import secrets
 import sys
 from pathlib import Path
 
+from host_config import host_key
+
 # Replace these example entries with the receiver's sender roster.
 HOSTS = [
     ("server-01", {}),
@@ -35,10 +37,15 @@ def main() -> int:
     if secret_dir.exists() and any(secret_dir.iterdir()):
         print(f"refusing: {secret_dir} is not empty", file=sys.stderr)
         return 1
-    os.umask(0o077)
-    secret_dir.mkdir(mode=0o700, exist_ok=True)
-
     names = [name for name, _ in HOSTS] + ["ntfy"]
+    try:
+        keys = {host_key(name) for name in names}
+    except ValueError:
+        print("refusing: invalid host name", file=sys.stderr)
+        return 1
+    if len(keys) != len(names):
+        print("refusing: duplicate host or reserved ntfy name", file=sys.stderr)
+        return 1
     tokens = {name: secrets.token_hex(32) for name in names}
     if len(set(tokens.values())) != len(tokens):
         print("refusing: duplicate token drawn", file=sys.stderr)
@@ -50,6 +57,8 @@ def main() -> int:
         lines += [f"{k} = {v}" for k, v in extra.items()]
         lines.append("")
     lines += ["[ntfy]", f'token = "{tokens["ntfy"]}"', "", "[logins]", "exclude = []", ""]
+    os.umask(0o077)
+    secret_dir.mkdir(mode=0o700, exist_ok=True)
     write_private(config, "\n".join(lines))
 
     for name in names:

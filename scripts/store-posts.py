@@ -9,33 +9,22 @@ sent, and whether it is a heartbeat or an events post with how many
 events. Read-only; prints nothing else of the body.
 """
 
-import json
 import sys
+from pathlib import Path
+
+from store_posts import envelopes
 
 
 def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    data = open(sys.argv[1], "rb").read()
     start = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-    text = data.decode("utf-8", "replace")
-    decoder = json.JSONDecoder()
-    i = text.find("{", start)
     found = 0
-    while i >= 0:
-        try:
-            obj, end = decoder.raw_decode(text, i)
-        except ValueError:
-            i = text.find("{", i + 1)
-            continue
-        if isinstance(obj, dict) and "host" in obj and "sent" in obj:
-            found += 1
-            kind = f"events {len(obj['events'])}" if isinstance(obj.get("events"), list) else "heartbeat"
-            print(f"{i}: host {obj.get('host')!r} id {obj.get('id')!r} sent {obj.get('sent')!r} {kind}")
-            i = text.find("{", end)
-        else:
-            i = text.find("{", i + 1)
+    for offset, obj in envelopes(Path(sys.argv[1]).read_bytes(), start):
+        found += 1
+        kind = f"events {len(obj['events'])}" if isinstance(obj.get("events"), list) else "heartbeat"
+        print(f"{offset}: host {obj.get('host')!r} id {obj.get('id')!r} sent {obj.get('sent')!r} {kind}")
     if not found:
         print("no post envelopes from that offset")
     return 0

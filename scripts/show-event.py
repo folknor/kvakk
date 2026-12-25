@@ -3,15 +3,16 @@
 
 Usage: show-event.py STORE RECORD [FIELD ...]
 
-Scans the store's bytes for JSON event objects carrying "record":RECORD and
+Scans the store's bytes for post envelopes with events matching RECORD and
 prints their channel, provider, id and the named fields (default: the 4624
 logon fields kvakk judges), each value with its repr so stray bytes show.
 Read-only; prints nothing else of the body.
 """
 
-import json
-import re
 import sys
+from pathlib import Path
+
+from store_posts import envelopes
 
 DEFAULT = ["LogonType", "TargetUserSid", "TargetUserName", "TargetDomainName"]
 
@@ -22,23 +23,25 @@ def main() -> int:
         return 2
     path, record = sys.argv[1], sys.argv[2]
     names = sys.argv[3:] or DEFAULT
-    data = open(path, "rb").read()
-    decoder = json.JSONDecoder()
+    wanted = int(record)
     found = 0
-    needle = re.compile(rb'"record"\s*:\s*' + re.escape(record.encode()) + rb"\b")
-    for m in needle.finditer(data):
-        start = data.rfind(b'{"channel"', 0, m.start())
-        if start < 0:
+    for _, post in envelopes(Path(path).read_bytes()):
+        events = post.get("events")
+        if not isinstance(events, list):
             continue
-        try:
-            event, _ = decoder.raw_decode(data[start:].decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        found += 1
-        print(f"event {found}: {event.get('channel')!r} {event.get('provider')!r} id {event.get('id')}")
-        for name, value in event.get("fields", []):
-            if name in names:
-                print(f"  {name} = {value!r}")
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            number = event.get("record")
+            if type(number) is not int or number != wanted:
+                continue
+            found += 1
+            print(f"event {found}: {event.get('channel')!r} {event.get('provider')!r} id {event.get('id')!r}")
+            fields = event.get("fields")
+            if isinstance(fields, list):
+                for pair in fields:
+                    if isinstance(pair, list) and len(pair) == 2 and pair[0] in names:
+                        print(f"  {pair[0]} = {pair[1]!r}")
     if not found:
         print("no event with that record")
     return 0

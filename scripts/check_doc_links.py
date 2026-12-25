@@ -6,7 +6,7 @@ README and the reference documents themselves point into it by path
 (`reference/protocol.md`), by bare name (`protocol.md`), and by section
 (`protocol.md "Transport"`). Nothing else notices when a document is renamed
 or a heading reworded, so a citation can go on pointing at nothing. This
-checks, over every Git-visible file outside the transient folder:
+checks, over every Git-visible UTF-8 text file outside the transient folder:
 
   1. every path into reference/, docs/, src/, scripts/, reporters/ or sender/
      names a file or directory that exists (a path led by `../` is read from
@@ -21,6 +21,7 @@ The transient folder itself is not checked: it carries no truth guarantee.
 AGENTS.md and CLAUDE.md are checked for paths only, since they name the
 standing document layout, documents this project does not have, in the
 abstract.
+Files containing NUL bytes are treated as binary and skipped.
 brokkr.toml is skipped: its lint rules spell the paths they forbid.
 
 That nothing durable cites the transient folder is a textlint in
@@ -39,7 +40,6 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TRANSIENT = "notes"
-SUFFIXES = {".rs", ".md", ".toml", ".py", ".ps1", ".psm1"}
 SKIPPED = {"brokkr.toml"}
 PATHS_ONLY = {"AGENTS.md", "CLAUDE.md"}
 BARE_NAME_DIRS = ("src", "reference", "docs", "scripts")
@@ -71,7 +71,7 @@ def files():
     )
     for name in sorted(n for n in out.stdout.split("\0") if n):
         rel = pathlib.PurePosixPath(name)
-        if rel.suffix not in SUFFIXES or name in SKIPPED or rel.parts[0] == TRANSIENT:
+        if name in SKIPPED or rel.parts[0] == TRANSIENT:
             continue
         path = ROOT / name
         # A deletion not yet staged is still in the index.
@@ -101,6 +101,10 @@ def document(name):
     return None
 
 
+def normalize(heading):
+    return " ".join(heading.replace("`", "").split())
+
+
 @functools.cache
 def headings(doc):
     found = set()
@@ -111,7 +115,7 @@ def headings(doc):
             continue
         match = None if fenced else HEADING_RE.match(line)
         if match:
-            found.add(match.group(1).replace("`", ""))
+            found.add(normalize(match.group(1)))
     return found
 
 
@@ -121,10 +125,16 @@ def main():
     unknown_sections = []
     scanned = 0
     for rel, path in files():
+        data = path.read_bytes()
+        if b"\0" in data:
+            continue
+        try:
+            lines = data.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            continue
         scanned += 1
         relstr = rel.as_posix()
         paths_only = relstr in PATHS_ONLY
-        lines = path.read_text(encoding="utf-8").splitlines()
         for num, line in enumerate(lines, 1):
             for match in PATH_RE.finditer(line):
                 prefix = line[: match.start()]
@@ -156,7 +166,7 @@ def main():
                 unknown_docs.append(f"{relstr}:{num}: {name}")
                 continue
             for quoted in QUOTED_HEADING_RE.finditer(match.group(2)):
-                section = " ".join(quoted.group(0)[1:-1].replace("`", "").split())
+                section = normalize(quoted.group(0)[1:-1])
                 if section not in headings(doc):
                     unknown_sections.append(f'{relstr}:{num}: {doc} "{section}"')
 

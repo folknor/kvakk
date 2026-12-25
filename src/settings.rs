@@ -207,6 +207,17 @@ fn housekeeping<'a>(old: (&Side<'a>, Class), new: (&Side<'a>, Class)) -> Option<
     named.filter(|_| full)
 }
 
+/// At least two decimal groups and an optional decimal build suffix.
+fn dotted_version(version: &str) -> bool {
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let dotted = match version.split_once('-') {
+        Some((base, suffix)) if decimal(suffix) => base,
+        Some(_) => return false,
+        None => version,
+    };
+    dotted.contains('.') && dotted.split('.').all(decimal)
+}
+
 /// The platform version in an `InstallLocation`'s data: the name of the
 /// folder after a `Platform` folder, such as `4.18.1.2-0`, digits and dots
 /// with an optional dash suffix, at most 32 characters. Anything else is
@@ -215,12 +226,8 @@ fn platform_version(data: &str) -> Option<&str> {
     let mut parts = data.trim_end_matches('\\').rsplit('\\');
     let version = parts.next()?;
     let parent = parts.next()?;
-    let ok = parent.eq_ignore_ascii_case("Platform")
-        && version.len() <= 32
-        && version.starts_with(|c: char| c.is_ascii_digit())
-        && version
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+    let ok =
+        parent.eq_ignore_ascii_case("Platform") && version.len() <= 32 && dotted_version(version);
     ok.then_some(version)
 }
 
@@ -467,12 +474,22 @@ fn classified_side(s: &str) -> Option<(Side<'_>, Class)> {
     previous
 }
 
-/// Whether a 5007 side names an exclusion (an entry or a managed list).
-pub(crate) fn names_exclusion(s: &str) -> bool {
-    matches!(
-        classified_side(s),
-        Some((_, Class::ExclusionEntry | Class::ExclusionList(_)))
-    )
+/// How a 5007 side's data reads on the phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DataKind {
+    Entry,
+    List,
+    Setting,
+}
+
+pub(crate) fn display_side(s: &str) -> Option<(Side<'_>, DataKind)> {
+    let (side, class) = classified_side(s)?;
+    let kind = match class {
+        Class::ExclusionEntry => DataKind::Entry,
+        Class::ExclusionList(_) => DataKind::List,
+        Class::Control(_) | Class::Other => DataKind::Setting,
+    };
+    Some((side, kind))
 }
 
 /// The policy root, whose values a push names as policy.
@@ -919,9 +936,6 @@ fn defender_engine(path: &str) -> bool {
     let [drive, a, b, c, d, version, exe] = parts.as_slice() else {
         return false;
     };
-    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let (dotted, suffix) = version.split_once('-').unwrap_or((version, "0"));
-    let groups: Vec<&str> = dotted.split('.').collect();
     let drive_ok = drive.len() == 2
         && drive.as_bytes()[0].is_ascii_alphabetic()
         && drive.as_bytes()[1] == b':';
@@ -930,9 +944,7 @@ fn defender_engine(path: &str) -> bool {
             .iter()
             .zip(DEFENDER_ENGINE)
             .all(|(p, e)| p.eq_ignore_ascii_case(e))
-        && groups.len() >= 2
-        && groups.iter().all(|g| decimal(g))
-        && decimal(suffix)
+        && dotted_version(version)
         && exe.eq_ignore_ascii_case("MsMpEng.exe")
 }
 
@@ -1632,8 +1644,9 @@ mod tests {
             &format!("{entry} = 0x0"),
             "Default\\Exclusions\\Paths\\C:\\work = 0x0"
         ));
-        assert!(names_exclusion(
-            "Default\\Exclusions\\Paths\\C:\\work = 0x0"
+        assert!(matches!(
+            display_side("Default\\Exclusions\\Paths\\C:\\work = 0x0"),
+            Some((_, DataKind::Entry))
         ));
         // The policy root is another value.
         assert_eq!(
@@ -1790,7 +1803,24 @@ mod tests {
             ),
             Change::Bookkeeping(_)
         ));
-        assert!(matches!(judge("", &at("latest")), Change::Bookkeeping(_)));
+        for invalid in [
+            "latest", "4", "4.", ".18", "4..18", "4.18-", "4.18--", "4.18-1.2", "4.18-1-2",
+            "4.18-x",
+        ] {
+            assert!(
+                matches!(judge("", &at(invalid)), Change::Bookkeeping(_)),
+                "{invalid}"
+            );
+        }
+        let limit = format!("4.{}", "1".repeat(30));
+        assert_eq!(
+            judge("", &at(&limit)),
+            Change::PlatformUpdate(limit.clone())
+        );
+        assert!(matches!(
+            judge("", &at(&format!("{limit}0"))),
+            Change::Bookkeeping(_)
+        ));
         assert!(matches!(
             judge(&at("4.18.1.2-0"), ""),
             Change::Bookkeeping(_)
@@ -2161,6 +2191,10 @@ mod tests {
         let policy = r"HKLM\SOFTWARE\Microsoft\Windows Defender\Policy Manager\ExcludedPaths";
         let asr = r"HKLM\SOFTWARE\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\ASROnlyPerRuleExclusions\d4f940ab-401b-4efc-aadc-ad5f3c50688a";
         for (key, separator) in [(policy, '|'), (asr, '>')] {
+            assert_eq!(
+                judge("", &format!("{key} = 001")),
+                Change::Weakened(format!("{} = 001", key.to_ascii_lowercase()))
+            );
             let first = format!(r"{key} = C:\work");
             let both = format!(r"{key} = C:\work{separator}D:\new");
             let reordered = format!(r"{key} = D:\new{separator}C:\work");

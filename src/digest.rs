@@ -154,7 +154,7 @@ struct Window {
     known: BTreeMap<String, (u64, u64)>,
     /// Defender platform versions installed, at most [`UPDATES_MAX`].
     updates: BTreeSet<String>,
-    /// Brief collection gaps per channel (cut to [`KEPT`]): how many, and
+    /// Brief collection gaps per stored channel: how many, and
     /// the longest; at most [`GAPS_MAX`] channels.
     gaps: BTreeMap<String, (u64, Ticks)>,
     /// Brief gaps on channels beyond those.
@@ -199,7 +199,7 @@ impl Window {
     }
 
     /// One staff or known logon (or a reconnect) under its stored label.
-    /// The labels are the config's, bounded per host, so the maps are too.
+    /// Per-host limits apply to one config. Keep every label across reloads.
     fn logon(&mut self, kind: Kind, label: &str, reconnect: bool) {
         let rows = match kind {
             Kind::StaffLogon => &mut self.staff,
@@ -227,15 +227,14 @@ impl Window {
             let Some(channel) = r.key.what().unreadable_channel() else {
                 continue;
             };
-            let channel: String = channel.chars().take(KEPT).collect();
             let room = self.gaps.len() < GAPS_MAX;
-            match self.gaps.get_mut(&channel) {
+            match self.gaps.get_mut(channel) {
                 Some((n, longest)) => {
                     *n = n.saturating_add(1);
                     *longest = (*longest).max(r.after);
                 }
                 None if room => {
-                    self.gaps.insert(channel, (1, r.after));
+                    self.gaps.insert(channel.to_owned(), (1, r.after));
                 }
                 None => self.more_gaps = self.more_gaps.saturating_add(1),
             }
@@ -711,7 +710,7 @@ impl Recent {
                 .into_iter()
                 .flat_map(|w| &w.gaps)
                 .map(|(channel, &(count, longest))| GapRow {
-                    channel: channel.clone(),
+                    channel: channel.chars().take(KEPT).collect(),
                     count: n(count),
                     longest,
                 })
@@ -1168,21 +1167,113 @@ mod tests {
     }
 
     #[test]
+    fn brief_gaps_use_the_whole_channel_before_cutting_rows() {
+        use crate::time::TICKS_PER_MINUTE;
+        let prefix = "a".repeat(KEPT);
+        let gap = |channel: String, minutes| crate::record::Resolved {
+            key: Key::new(
+                Principal::Host("srv002".to_owned()),
+                What::unreadable(channel).expect("gap"),
+            ),
+            start: 0,
+            deadline: H,
+            after: minutes * TICKS_PER_MINUTE,
+        };
+        for order in [[("b", 1), ("c", 5)], [("c", 5), ("b", 1)]] {
+            let mut r = Recent::default();
+            let window = r
+                .hosts
+                .entry("srv002".to_owned())
+                .or_default()
+                .windows
+                .entry(AT)
+                .or_default();
+            for (suffix, minutes) in order {
+                window.brief_gaps(&[gap(format!("{prefix}{suffix}"), minutes)]);
+            }
+            for i in 0..7 {
+                window.brief_gaps(&[gap(format!("z{i}"), 2)]);
+            }
+            let report = r.host("srv002", AT + DAY, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
+            assert_eq!(report.gaps.len(), GAPS_MAX);
+            assert_eq!(report.more_gaps, 1);
+            for (row, minutes) in report.gaps.iter().zip([1, 5]) {
+                assert_eq!(row.channel, prefix);
+                assert_eq!((row.count, row.longest), (1, minutes * TICKS_PER_MINUTE));
+            }
+            assert_eq!(report.gaps.last().expect("last").channel, "z5");
+        }
+    }
+
+    fn logon(kind: Kind, n: u8, id: u64, account: &str) -> Verdict {
+        Verdict::New(crate::content::EventFacts {
+            identity: [n; 32],
+            kind,
+            threat: Some(account.to_owned()),
+            channel: "Security".to_owned(),
+            provider: "Microsoft-Windows-Security-Auditing".to_owned(),
+            id,
+        })
+    }
+
+    fn logons(seq: u64, verdicts: Vec<Verdict>) -> Frame {
+        Frame {
+            seq,
+            arrival: H,
+            record: Record::Post(crate::record::Post {
+                host: "srv002".to_owned(),
+                endpoint: crate::content::Endpoint::Events,
+                digest: [0; 32],
+                outcome: Outcome::Accepted {
+                    id: "e".to_owned(),
+                    reused: false,
+                    findings: Vec::new(),
+                    detail: Box::new(Detail::Events(verdicts)),
+                },
+                body: b"{}".to_vec(),
+                client: None,
+                enrolled: None,
+            }),
+            dedup: Dedup::default(),
+        }
+    }
+
+    #[test]
+    fn a_watched_host_keeps_every_logon_label_across_a_config_reload() {
+        let mut r = Recent::default();
+        for (seq, labels) in [(0, 0..100), (2, 100..101)] {
+            r.apply(&Frame {
+                seq,
+                arrival: H,
+                record: Record::Watch(servers(&["srv002"])),
+                dedup: Dedup::default(),
+            });
+            let mut events = Vec::new();
+            for i in labels {
+                events.push(logon(Kind::StaffLogon, i, 4624, &format!(r"R\user{i:03}")));
+                events.push(logon(
+                    Kind::KnownLogon,
+                    i + 101,
+                    4778,
+                    &format!(r"R\adm from 192.0.2.{i}"),
+                ));
+            }
+            r.apply(&logons(seq + 1, events));
+        }
+        let report = r.host("srv002", AT, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
+        assert_eq!(report.staff.len(), 101);
+        assert_eq!(report.known.len(), 101);
+        assert_eq!(report.staff[100].account, r"R\user100");
+        assert!(
+            report
+                .known
+                .iter()
+                .any(|row| row.account == r"R\adm from 192.0.2.100")
+        );
+    }
+
+    #[test]
     fn staff_logons_count_per_account_with_reconnects_apart() {
-        use crate::{
-            content::EventFacts,
-            record::{Dedup, Post},
-        };
-        let logon = |kind: Kind, n: u8, id: u64, account: &str| {
-            Verdict::New(EventFacts {
-                identity: [n; 32],
-                kind,
-                threat: Some(account.to_owned()),
-                channel: "Security".to_owned(),
-                provider: "Microsoft-Windows-Security-Auditing".to_owned(),
-                id,
-            })
-        };
         let staff = |n, id, account: &str| logon(Kind::StaffLogon, n, id, account);
         let mut r = Recent::default();
         r.apply(&Frame {
@@ -1191,31 +1282,16 @@ mod tests {
             record: Record::Watch(servers(&["srv002"])),
             dedup: Dedup::default(),
         });
-        r.apply(&Frame {
-            seq: 1,
-            arrival: H,
-            record: Record::Post(Post {
-                host: "srv002".to_owned(),
-                endpoint: crate::content::Endpoint::Events,
-                digest: [0; 32],
-                outcome: Outcome::Accepted {
-                    id: "e".to_owned(),
-                    reused: false,
-                    findings: Vec::new(),
-                    detail: Box::new(Detail::Events(vec![
-                        staff(1, 4624, "R\\userb"),
-                        staff(2, 4778, "R\\userb"),
-                        staff(3, 4778, "R\\userb"),
-                        staff(4, 4624, "R\\ops"),
-                        logon(Kind::KnownLogon, 5, 4778, "R\\adm from 192.0.2.5"),
-                    ])),
-                },
-                body: b"{}".to_vec(),
-                client: None,
-                enrolled: None,
-            }),
-            dedup: Dedup::default(),
-        });
+        r.apply(&logons(
+            1,
+            vec![
+                staff(1, 4624, "R\\userb"),
+                staff(2, 4778, "R\\userb"),
+                staff(3, 4778, "R\\userb"),
+                staff(4, 4624, "R\\ops"),
+                logon(Kind::KnownLogon, 5, 4778, "R\\adm from 192.0.2.5"),
+            ],
+        ));
         let report = r.host("srv002", AT, &look(), rooms(CLEARS_MAX, AUDITS_MAX));
         assert_eq!(
             report.events,

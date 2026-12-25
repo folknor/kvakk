@@ -131,7 +131,9 @@ A logon (`protocol.md`, "Logons") is
 the exception: each is a message of its own at priority 3 with `key`,
 never grouped, so every logon is a notification, except that R5 folds the
 repeats of one a program asked for into a summary, grouped like any
-other; each message counts against the retention's limit. Which alerts share a message is
+other. Within a record, all standalone logons come first, in record order,
+even if a grouped alert appeared earlier. Each message counts against the
+retention's limit. Which alerts share a message is
 fixed by those counts and the stored decisions alone, never by how long
 the text is, so a later kvakk that words an alert differently publishes it
 under the same id. Within one message, alerts whose lines are identical
@@ -171,7 +173,8 @@ stored pages without an error keep their original wording on replay.
 
 Each value an alert shows is cut to 200 characters, except where
 `protocol.md` says otherwise (a 5007's setting, a logon's values and a
-firewall rule's, at 80). In the values of alerts, summaries and digest
+firewall rule's, at 80). Linux events show the first 200 characters of
+the device, pool, vdev path and state. In alerts, summaries and digest
 lines, kvakk escapes each deceptive character, one that would let a value
 read as another: a control or line-separating character, any whitespace
 but the plain space, and what Unicode shows as nothing or uses to turn text
@@ -182,10 +185,10 @@ value shown in quotes and cut at 200 also has its quotes, backslashes and
 combining marks escaped. The cuts count a value's own characters, before escaping. Only
 the text is escaped: what is stored, matched and used as an R5 key is the
 value as sent. A note is not a value here, and is published as
-written. An alert, or a digest line, longer than 16 KiB
-of UTF-8 as rendered is cut at a character boundary to fit
-and ends in ` [alert cut at 16 KiB]`. The cut changes only the text: the
-alert stays in its message under the same id, and its R5 key was decided
+written. An alert or digest line longer than 16 KiB of UTF-8 as rendered
+is cut at a character boundary. The shortened text ends in ` [alert cut at 16 KiB]`.
+Any repetition count follows that marker and fits within the same 16 KiB.
+The alert stays in its message under the same id, and its R5 key was decided
 from the whole event. Eight alerts at that bound, JSON-escaped, still fit
 one poll's 1 MiB, so a poll always moves past every message.
 
@@ -485,8 +488,10 @@ wording; `--history` shows every stored digest in this form.
   account by its config entry, in byte order, with its logons and its
   session reconnects counted apart, and one with known logons (there too)
   a line for each account and address, and for each account, program and
-  caller, whole and counted the same way; a digest with any is stored in a
-  layout of its own. So is one with known programs blocked from opening
+  caller, whole and counted the same way. The digest keeps every stored
+  label across configuration changes in the window, even when they add up
+  to more than one configuration allows. A digest with any known logons
+  is stored in a layout of its own. So is one with known programs blocked from opening
   LSASS (`protocol.md`, "Attack surface reduction blocks"), which get a
   line for each program and user, whole, with how many times, at most 32
   per host, the first 32 that host's window met, in byte order of the
@@ -504,7 +509,8 @@ wording; `--history` shows every stored digest in this form.
   way, as a stop by a restart or as a stop. A host whose
   sender reported a channel unreadable and showed it read again within
   the collection-gap grace gets a "briefly unreadable" line naming each
-  such channel (cut to 200 characters) with how many times and the
+  such channel (counted by its full stored name, cut to 200 characters
+  for display) with how many times and the
   longest span until it was read again, by the sender's clock, at most 8
   channels with a count of the rest, in the digest whose window holds the
   heartbeat that showed the read; it does not break "all quiet". A gap

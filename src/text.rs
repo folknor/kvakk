@@ -151,8 +151,12 @@ pub(crate) fn plain(s: &str) -> String {
 /// program reads from its head, and two long names that differ only at the
 /// start must not look alike.
 pub(crate) fn named(s: &str) -> String {
-    let head: String = s.chars().take(PLAIN).map(unquoted).collect();
-    if s.chars().nth(PLAIN).is_some() {
+    unquoted_head(s, PLAIN)
+}
+
+fn unquoted_head(s: &str, limit: usize) -> String {
+    let head: String = s.chars().take(limit).map(unquoted).collect();
+    if s.chars().nth(limit).is_some() {
         format!("{head}...")
     } else {
         head
@@ -1168,7 +1172,7 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
 /// for any other kind, or for sides that do not read one way, which then
 /// show raw like an unreadable change.
 fn defender_change_text(kind: Kind, fields: Fields<'_>) -> Option<String> {
-    use settings::Side;
+    use settings::{DataKind, Side};
     let weakened = match kind {
         Kind::DefenderWeakened => true,
         Kind::DefenderChanged => false,
@@ -1176,23 +1180,33 @@ fn defender_change_text(kind: Kind, fields: Fields<'_>) -> Option<String> {
     };
     let old_raw = fields.one("Old Value").ok()?;
     let new_raw = fields.one("New Value").ok()?;
-    let old = settings::side(old_raw)?;
-    let new = settings::side(new_raw)?;
-    let value = |d: &str| match numbers::registry_number(d) {
-        Some(n) => n.to_string(),
-        None if d.is_empty() => "empty".to_owned(),
-        None => plain(d),
+    let (old, old_kind) = settings::display_side(old_raw)?;
+    let (new, new_kind) = settings::display_side(new_raw)?;
+    let value = |d: &str, kind| {
+        if d.is_empty() {
+            "empty".to_owned()
+        } else if kind == DataKind::Setting
+            && let Some(n) = numbers::registry_number(d)
+        {
+            n.to_string()
+        } else {
+            plain(d)
+        }
     };
     let setting = |k: &str| {
         let (scope, short) = settings::short_key(k);
         format!("{scope}{}", plain(short))
     };
     let was = |key: &str| match old {
-        Side::Pair(k, d) => match settings::form(k, key) {
-            settings::Form::Same | settings::Form::NewDefault => format!("was {}", value(d)),
-            settings::Form::OldDefault => format!("was {}, the default", value(d)),
-            settings::Form::Other => format!("was {} = {}", setting(k), value(d)),
-        },
+        Side::Pair(k, _) if old_kind == DataKind::Entry => format!("was {}", setting(k)),
+        Side::Pair(k, d) => {
+            let before = value(d, old_kind);
+            match settings::form(k, key) {
+                settings::Form::Same | settings::Form::NewDefault => format!("was {before}"),
+                settings::Form::OldDefault => format!("was {before}, the default"),
+                settings::Form::Other => format!("was {} = {before}", setting(k)),
+            }
+        }
         Side::Empty => "new".to_owned(),
     };
     let act = if weakened {
@@ -1210,40 +1224,47 @@ fn defender_change_text(kind: Kind, fields: Fields<'_>) -> Option<String> {
             } else {
                 "Defender setting removed"
             };
-            format!("{what}: {} (was {}){act}", setting(key), value(data))
-        }
-        Side::Pair(key, data) if settings::names_exclusion(new_raw) => {
-            // An entry flipping between its full and `Default\` forms
-            // alerts, but the event does not say it was added.
-            let flipped = matches!(old, Side::Pair(k, _) if matches!(
-                settings::form(k, key),
-                settings::Form::OldDefault | settings::Form::NewDefault
-            ));
-            let what = if weakened && !flipped {
-                "Defender exclusion added"
+            if old_kind == DataKind::Entry {
+                format!("{what}: {}{act}", setting(key))
             } else {
-                "Defender exclusion changed"
-            };
-            // An entry's data is a placeholder; a managed list's is the list.
-            let list = if numbers::registry_number(data).is_none() && !data.is_empty() {
-                format!(" = {}", plain(data))
-            } else {
-                String::new()
-            };
-            format!("{what}: {}{list}{act}", setting(key))
+                format!(
+                    "{what}: {} (was {}){act}",
+                    setting(key),
+                    value(data, old_kind)
+                )
+            }
         }
         Side::Pair(key, data) => {
-            let what = if weakened {
-                "Defender protection weakened"
-            } else {
-                "Defender setting changed"
+            let relation = match old {
+                Side::Pair(k, _) => Some(settings::form(k, key)),
+                Side::Empty => None,
             };
-            format!(
-                "{what}: {} = {} ({}){act}",
-                setting(key),
-                value(data),
-                was(key)
-            )
+            // A flip between the full and default forms does not prove an addition.
+            let flipped = matches!(
+                relation,
+                Some(settings::Form::OldDefault | settings::Form::NewDefault)
+            );
+            let what = match new_kind {
+                DataKind::Setting if weakened => "Defender protection weakened",
+                DataKind::Setting => "Defender setting changed",
+                _ if weakened && !flipped => "Defender exclusion added",
+                _ => "Defender exclusion changed",
+            };
+            if new_kind == DataKind::Entry {
+                // The key names the entry. Neither placeholder describes it.
+                if relation == Some(settings::Form::Other) {
+                    format!("{what}: {} ({}){act}", setting(key), was(key))
+                } else {
+                    format!("{what}: {}{act}", setting(key))
+                }
+            } else {
+                format!(
+                    "{what}: {} = {} ({}){act}",
+                    setting(key),
+                    value(data, new_kind),
+                    was(key)
+                )
+            }
         }
     })
 }
@@ -1384,7 +1405,7 @@ fn linux_details(text: &mut String, kind: Kind, source: &str, event: &Value) {
     };
     let mut part = |label: &str, name: &str| {
         if let Some(v) = field(name) {
-            text.push_str(&format!(", {label}{}", named(v)));
+            text.push_str(&format!(", {label}{}", unquoted_head(v, SHOWN)));
         }
     };
     match source {
@@ -2739,6 +2760,61 @@ mod tests {
         // A control character in a sender value stays on its line.
         let odd = change_text("", &format!("{scan} = a\nb"));
         assert!(odd.contains("a\\nb") && !odd.contains('\n'), "{odd}");
+    }
+
+    #[test]
+    fn exclusion_lists_keep_both_values_and_entries_omit_placeholders() {
+        let wd = r"HKLM\SOFTWARE\Microsoft\Windows Defender";
+        let list = r"Policy Manager\ExcludedExtensions";
+        let side = |data: &str| format!(r"{wd}\{list} = {data}");
+        let act = "; check who changed it";
+        assert_eq!(
+            change_text("", &side("001")),
+            format!("Defender exclusion added: {list} = 001 (new){act}")
+        );
+        assert_eq!(
+            change_text(&side("abc"), &side("abc|def")),
+            format!("Defender exclusion added: {list} = abc|def (was abc){act}")
+        );
+        assert_eq!(
+            change_text(&side("001|abc"), &side("001")),
+            format!("Defender exclusion changed: {list} = 001 (was 001|abc)")
+        );
+        assert_eq!(
+            change_text(&side("001"), ""),
+            format!("Defender setting removed: {list} (was 001)")
+        );
+        assert_eq!(
+            change_text(&side("001"), &side("")),
+            format!("Defender exclusion changed: {list} = empty (was 001)")
+        );
+        let tail = "x".repeat(PLAIN);
+        assert_eq!(
+            change_text(&side(&format!("a{tail}")), &side(&format!("b{tail}"))),
+            format!("Defender exclusion added: {list} = ...{tail} (was ...{tail}){act}")
+        );
+        let entry = r"Exclusions\Paths\C:\work";
+        let raw = format!(r"{wd}\{entry} = placeholder");
+        assert_eq!(
+            change_text("", &raw),
+            format!("Defender exclusion added: {entry}{act}")
+        );
+        assert_eq!(
+            change_text(&raw, ""),
+            format!("Defender setting removed: {entry}")
+        );
+    }
+
+    #[test]
+    fn linux_names_keep_two_hundred_characters_before_escaping() {
+        let prefix = "a".repeat(80);
+        for suffix in ["b", "c"] {
+            let device = format!("{prefix}{suffix}{}\n", "ø".repeat(118));
+            let event = serde_json::json!({"device": format!("{device}x")});
+            let mut line = String::new();
+            linux_details(&mut line, Kind::SmartWarning, crate::linux::SMARTD, &event);
+            assert_eq!(line, format!(", device {}...", visible(&device)));
+        }
     }
 
     #[test]

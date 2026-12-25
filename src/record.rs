@@ -587,12 +587,12 @@ pub(crate) struct HostDigest {
     /// Log-cleared events in the window beyond those listed.
     pub(crate) more_clears: u32,
     /// Staff logons and reconnects in the window, one row per configured
-    /// staff account, in byte order of the account. Bounded by the config's
-    /// per-host staff limit, so every account is listed.
+    /// staff account, in byte order of the account. A window can span
+    /// several configs and list more accounts than any one permits.
     pub(crate) staff: Vec<StaffRow>,
     /// Known logons, a listed program's among them, and reconnects in the
-    /// window (kvakk#51, kvakk#55), one row per stored label, bounded
-    /// likewise. A digest with any is stored under
+    /// window (kvakk#51, kvakk#55), one row per stored label across
+    /// all configs in the window. A digest with any is stored under
     /// [`RecordTag::DigestKnownLogons`].
     pub(crate) known: Vec<StaffRow>,
     /// Defender platform versions installed in the window (kvakk#8), each

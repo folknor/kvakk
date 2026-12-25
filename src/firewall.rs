@@ -37,7 +37,7 @@ const RESTORE: Ticks = 10 * TICKS_PER_MINUTE;
 /// How far an event's time may lie before that of a lower record: Windows
 /// stamps records written at once slightly out of order. Any more, and the
 /// record numbers may be from before and after a clear.
-const SLACK_SECONDS: i64 = 1;
+const SLACK: Ticks = ticks_from_seconds(1);
 
 /// How far after its arrival an event may be dated, as for a heartbeat.
 const AHEAD: Ticks = 2 * TICKS_PER_MINUTE;
@@ -262,12 +262,11 @@ impl Firewall {
     }
 
     /// Whether an event is later than all before it, by its record and,
-    /// within [`SLACK_SECONDS`], its time; the marks move on either way.
+    /// within [`SLACK`], its time; the marks move on either way.
     fn follows(&mut self, time: Option<Ticks>, record: Option<u64>, arrival: Ticks) -> bool {
-        let slack = ticks_from_seconds(SLACK_SECONDS);
         let in_time = time.is_some_and(|t| {
             self.time
-                .is_none_or(|latest| t >= latest.saturating_sub(slack))
+                .is_none_or(|latest| t >= latest.saturating_sub(SLACK))
         });
         let in_order = record.is_some_and(|r| self.record.is_none_or(|last| r > last));
         self.record = self.record.max(record);
@@ -287,8 +286,10 @@ impl Firewall {
             .ok()
             .filter(|r| !r.is_empty())
             .ok_or(())?;
+        // The next record may be earlier by SLACK. Keep the deletion
+        // that much longer. The add itself must still be within RESTORE.
         self.deleted
-            .retain(|d| time.saturating_sub(d.time) <= RESTORE);
+            .retain(|d| time.saturating_sub(d.time) <= RESTORE + SLACK);
         let before = self.rules.remove(id);
         let protected =
             settings::protected_rule(fields) || before.as_ref().is_some_and(|r| r.protected);
@@ -319,13 +320,15 @@ impl Firewall {
             (Some(new), None) if operation == FirewallOperation::Added => self
                 .deleted
                 .iter()
-                .position(|d| {
-                    d.time <= time
+                .enumerate()
+                .filter(|(_, d)| {
+                    (0..=RESTORE).contains(&time.saturating_sub(d.time))
                         && d.state == new
                         && Some(d.writer.as_str()) == writer
-                        // Its own ID may be used again, by nothing else.
-                        && (d.rule == id || !self.deleted.iter().any(|o| o.rule == id))
                 })
+                // Prefer the deletion this add will void anyway.
+                .min_by_key(|(_, d)| d.rule != id)
+                .map(|(at, _)| at)
                 .map(|at| {
                     self.deleted.remove(at);
                     Kind::FirewallRestored
@@ -341,7 +344,7 @@ impl Firewall {
             }
             _ => None,
         };
-        // Whatever else names a deleted rule says it was not gone.
+        // Reuse voids the old deletion even when another rule matched.
         self.deleted.retain(|d| d.rule != id);
         self.rules.insert(id.to_owned(), Rule { state, protected });
         Ok(kind)
@@ -399,10 +402,14 @@ mod tests {
 
     const OFF: [(&str, &str); 2] = [("Active", "0"), ("Flags", "4")];
 
-    /// An event as (channel, provider, id, record, seconds after noon, fields).
-    type Event = (&'static str, &'static str, u64, u64, i64, Pairs);
+    /// An event as (channel, provider, id, record, ticks after noon, fields).
+    type Event = (&'static str, &'static str, u64, u64, Ticks, Pairs);
 
     fn fw(id: u64, record: u64, at: i64, fields: Pairs) -> Event {
+        fw_ticks(id, record, at * SECOND, fields)
+    }
+
+    fn fw_ticks(id: u64, record: u64, at: Ticks, fields: Pairs) -> Event {
         (FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, record, at, fields)
     }
 
@@ -421,7 +428,7 @@ mod tests {
             }));
             list.push(serde_json::json!({
                 "record": record, "fields": fields,
-                "time": crate::time::rfc3339(NOON + at * SECOND),
+                "time": crate::time::rfc3339(NOON + at),
             }));
         }
         let body = serde_json::json!({ "events": list }).to_string();
@@ -469,6 +476,38 @@ mod tests {
             fw(ADD, 3, 61, rule("a", &[])),
         ];
         assert_eq!(each(same), vec![None, NARROWED, RESTORED]);
+    }
+
+    #[test]
+    fn a_put_back_can_reuse_another_deleted_rules_id() {
+        for (other, last) in [(&[("LocalPorts", "41201")][..], None), (&[], RESTORED)] {
+            let events = vec![
+                fw(ADD, 1, 0, rule("a", &[])),
+                fw(ADD, 2, 1, rule("b", other)),
+                fw(DELETE, 3, 2, gone("a")),
+                fw(DELETE, 4, 3, gone("b")),
+                fw(ADD, 5, 4, rule("b", &[])),
+                // Reuse voids B's deletion. If both matched, A is still available.
+                fw(ADD, 6, 5, rule("c", other)),
+            ];
+            assert_eq!(
+                each(events),
+                vec![None, None, NARROWED, NARROWED, RESTORED, last]
+            );
+        }
+    }
+
+    #[test]
+    fn a_clock_reversal_keeps_the_deletion_without_extending_the_window() {
+        for (at, expected) in [(600 * SECOND, RESTORED), (600 * SECOND + 1, None)] {
+            let events = vec![
+                fw(ADD, 1, -1, rule("a", &[])),
+                fw(DELETE, 2, 0, gone("a")),
+                fw_ticks(CHANGE, 3, 600 * SECOND + SECOND / 2, rule("z", &[])),
+                fw_ticks(ADD, 4, at, rule("a", &[])),
+            ];
+            assert_eq!(each(events), vec![None, NARROWED, None, expected]);
+        }
     }
 
     #[test]
@@ -578,7 +617,14 @@ mod tests {
                 fw(CHANGE, 2, 1, twice),
                 fw(CHANGE, 3, 2, rule("a", &[])),
                 // Forgotten, but for the mark.
-                (SENDER, SENDER, 5, 0, 3, vec![("channel", FIREWALL_CHANNEL)]),
+                (
+                    SENDER,
+                    SENDER,
+                    5,
+                    0,
+                    3 * SECOND,
+                    vec![("channel", FIREWALL_CHANNEL)],
+                ),
                 fw(CHANGE, 5, 4, rule("a", &[])),
                 fw(DELETE, 6, 5, gone("a")),
                 fw(ADD, 7, 6, rule("a", &[])),
@@ -597,7 +643,7 @@ mod tests {
         let guard = [("ServiceName", "WinDefend")];
         let clear = || {
             let fields = vec![("Channel", FIREWALL_CHANNEL)];
-            (SYSTEM, EVENTLOG_PROVIDER, 104, 9, 1, fields)
+            (SYSTEM, EVENTLOG_PROVIDER, 104, 9, SECOND, fields)
         };
         let after = || {
             vec![
@@ -639,16 +685,16 @@ mod tests {
         let other = vec![("channel", "Security")];
         let no_id = rule("", &[]);
         for (event, forgets) in [
-            ((SENDER, SENDER, 1, 0, 30, named.clone()), true),
-            ((SENDER, SENDER, 1, 0, 30, Vec::new()), true),
-            ((SENDER, SENDER, 5, 0, 30, named.clone()), true),
+            ((SENDER, SENDER, 1, 0, 30 * SECOND, named.clone()), true),
+            ((SENDER, SENDER, 1, 0, 30 * SECOND, Vec::new()), true),
+            ((SENDER, SENDER, 5, 0, 30 * SECOND, named.clone()), true),
             (
                 (
                     SYSTEM,
                     EVENTLOG_PROVIDER,
                     104,
                     9,
-                    30,
+                    30 * SECOND,
                     vec![("Channel", FIREWALL_CHANNEL)],
                 ),
                 true,
@@ -667,16 +713,16 @@ mod tests {
                 ),
                 true,
             ),
-            ((SENDER, SENDER, 1, 0, 30, other.clone()), false),
-            ((SENDER, SENDER, 5, 0, 30, other), false),
-            ((SENDER, SENDER, 2, 0, 30, named), false),
+            ((SENDER, SENDER, 1, 0, 30 * SECOND, other.clone()), false),
+            ((SENDER, SENDER, 5, 0, 30 * SECOND, other), false),
+            ((SENDER, SENDER, 2, 0, 30 * SECOND, named), false),
             (
                 (
                     SYSTEM,
                     EVENTLOG_PROVIDER,
                     104,
                     9,
-                    30,
+                    30 * SECOND,
                     vec![("Channel", "Application")],
                 ),
                 false,
@@ -721,7 +767,7 @@ mod tests {
                 SENDER,
                 5,
                 0,
-                60,
+                TICKS_PER_MINUTE,
                 vec![("channel", FIREWALL_CHANNEL)],
             ),
             fw(CHANGE, 115, 90, rule("a", &[])),
@@ -736,7 +782,7 @@ mod tests {
                 EVENTLOG_PROVIDER,
                 104,
                 7,
-                1,
+                SECOND,
                 vec![("Channel", FIREWALL_CHANNEL)],
             ),
             fw(ADD, 2, 2, rule("b", &[])),

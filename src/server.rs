@@ -135,9 +135,11 @@ const FLUSH_EVERY: Duration = Duration::from_secs(10);
 
 /// Logs the bound addresses, serves until `stop` turns true, then drains.
 /// Returns whether the general connection permits all came back within the
-/// drain. Live JSON streams and admitted claims return theirs early and
-/// may still be closing. An upgraded WebSocket handles the stop in its
-/// own task ([`crate::subscribe`]).
+/// drain. A refusal being recorded has a share of its connection's, so after
+/// a clean drain each one is with the writer or was reported lost, also
+/// where the client left. Live JSON streams and admitted claims return
+/// theirs early and may still be closing. An upgraded WebSocket handles the
+/// stop in its own task ([`crate::subscribe`]).
 pub(crate) async fn serve(
     listeners: [TcpListener; 2],
     hosts: usize,
@@ -296,7 +298,8 @@ async fn accept_and_drain(
     // listeners can close before the drain.
     drop((accept_a, accept_b));
     drop((a, b));
-    // This waits only for connections still in the general pool. Live
+    // This waits only for connections still in the general pool, and the
+    // refusals of connections that ended ([`Conn::general`]). Live
     // JSON streams and admitted claims have already returned their permits.
     let all = u32::try_from(CONNECTIONS).unwrap_or(u32::MAX);
     tokio::time::timeout(timing.drain, connections.acquire_many(all))
@@ -430,7 +433,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 ) {
     // Declared before the exchange, so dropped after it: what it holds is
     // free only once the connection's buffers are.
-    let link = Conn::new(Some(permit));
+    let link = Conn::new(permit);
     let handler_link = Arc::clone(&link);
     let handler_stop = stop.clone();
     let handler = move |req: Request| {
@@ -738,7 +741,7 @@ mod tests {
     }
 
     use crate::{
-        ingest::tests::{fixture, post},
+        ingest::tests::{fill, fixture, ntfy_token, post, refusal_is_lost, refused},
         ledger::{Answer, Command},
     };
 
@@ -1397,6 +1400,72 @@ mod tests {
         );
         drop(held);
         drop(client);
+    }
+
+    /// Has the ntfy token refused on a connection of `pool`, whose client
+    /// then leaves. Gives back once the connection has ended for that and no
+    /// deadline, with the refusal still on its way.
+    async fn refused_then_left(ingest: &Arc<Ingest>, pool: &Arc<Semaphore>) {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut client, stream) = tokio::io::duplex(1 << 16);
+        let (_stop, stopping) = watch::channel(false);
+        let serving = tokio::spawn(connection(
+            stream,
+            Arc::clone(pool).try_acquire_owned().expect("permit"),
+            Arc::clone(ingest),
+            stopping,
+            Arc::new(DropCounts::default()),
+            HEADER_READ,
+            Listener::Public,
+        ));
+        client
+            .write_all(&refused(&ntfy_token()))
+            .await
+            .expect("write request");
+        // Paused time moves only once every task waits.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!serving.is_finished(), "the refusal did not wait");
+        let left = tokio::time::Instant::now();
+        drop(client);
+        serving.await.expect("connection task");
+        assert_eq!(left.elapsed(), Duration::ZERO);
+    }
+
+    /// A refusal not queued yet when its client leaves keeps the
+    /// connection's place, which the drain waits for, until the store has it.
+    #[tokio::test(start_paused = true)]
+    async fn the_drain_waits_for_a_refusal_whose_client_left() {
+        let (ingest, mut rx, _stop) = fixture("server-refusal-waits", 1);
+        fill(&ingest);
+        let pool = Arc::new(Semaphore::new(1));
+        refused_then_left(&ingest, &pool).await;
+        assert_eq!(pool.available_permits(), 0);
+        assert!(matches!(held_post(&mut rx).await, Command::Tick));
+        let Command::Refusal { done, .. } = held_post(&mut rx).await else {
+            panic!("refusal expected");
+        };
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(pool.available_permits(), 0);
+        done.send(()).expect("the refusal is waited for");
+        drop(pool.acquire().await.expect("pool"));
+        assert!(!refusal_is_lost(&ingest));
+        assert!(rx.is_empty());
+    }
+
+    /// One the store does not take after its client left is in health by the
+    /// time the drain is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_lost_after_its_client_left_degrades_health() {
+        let (ingest, mut rx, _stop) = fixture("server-refusal-lost", 1);
+        let pool = Arc::new(Semaphore::new(1));
+        refused_then_left(&ingest, &pool).await;
+        let Command::Refusal { done, .. } = held_post(&mut rx).await else {
+            panic!("refusal expected");
+        };
+        assert_eq!(pool.available_permits(), 0);
+        drop(done);
+        drop(pool.acquire().await.expect("pool"));
+        assert!(refusal_is_lost(&ingest));
     }
 
     mod claims;

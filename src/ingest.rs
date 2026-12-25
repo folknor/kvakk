@@ -281,7 +281,7 @@ impl Ingest {
     /// stream ([`crate::subscribe`]) or a claims request.
     pub(crate) async fn handle(&self, req: Request, conn: &Conn, listener: Listener) -> Reply {
         let deadline = Instant::now() + REQUEST_BUDGET;
-        let Caller { who, via, names } = match self.caller(&req, listener, deadline).await {
+        let Caller { who, via, names } = match self.caller(&req, conn, listener, deadline).await {
             Ok(caller) => caller,
             Err(res) => return Ok(res),
         };
@@ -296,7 +296,9 @@ impl Ingest {
                     &self.streams,
                 ));
             }
-            return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
+            return Ok(self
+                .refuse_path(who, req.uri().path(), conn, deadline)
+                .await);
         }
         // A machine has paths of its own, and only a machine has them.
         if let Principal::Machine(_) = &who {
@@ -306,7 +308,9 @@ impl Ingest {
         let (host, endpoint) = match (who, endpoint) {
             (Principal::Host(h), Some(e)) => (h, e),
             (who, _) => {
-                return Ok(self.refuse_path(who, req.uri().path(), deadline).await);
+                return Ok(self
+                    .refuse_path(who, req.uri().path(), conn, deadline)
+                    .await);
             }
         };
         if declared(&req).is_some_and(|n| n > BODY_MAX as u64) {
@@ -336,7 +340,7 @@ impl Ingest {
             drop(body);
             drop(permit);
             drop(host_permit);
-            self.record(record, deadline).await;
+            self.record(record, conn, deadline).await;
             return Ok(status(StatusCode::FORBIDDEN));
         }
         // The authenticated host decides which staff list and host-scoped
@@ -399,7 +403,7 @@ impl Ingest {
                 return asked.await;
             }
         }
-        Ok(self.refuse_path(who, path, deadline).await)
+        Ok(self.refuse_path(who, path, conn, deadline).await)
     }
 
     /// `POST /v1/note` from a machine (`reference/protocol.md`, "Machines and
@@ -481,6 +485,7 @@ impl Ingest {
     async fn caller(
         &self,
         req: &Request,
+        conn: &Conn,
         listener: Listener,
         deadline: Instant,
     ) -> Result<Caller, Response> {
@@ -492,7 +497,7 @@ impl Ingest {
             }),
             Listener::Tailnet(peer) => {
                 let authorization = req.headers().contains_key(AUTHORIZATION);
-                self.peer(peer, authorization, deadline).await
+                self.peer(peer, authorization, conn, deadline).await
             }
         }?;
         if let Via::Provisional(id) = &caller.via
@@ -504,6 +509,7 @@ impl Ingest {
                     why: PeerRefusal::Path,
                     name: None,
                 },
+                conn,
                 deadline,
             )
             .await;
@@ -552,6 +558,7 @@ impl Ingest {
         &self,
         peer: std::net::SocketAddr,
         authorization: bool,
+        conn: &Conn,
         deadline: Instant,
     ) -> Result<Caller, Response> {
         // Only a server that bound a tailnet listener calls this, and it
@@ -611,7 +618,7 @@ impl Ingest {
                 }
             }
         };
-        self.record(Record::PeerRefused { peer, why, name }, deadline)
+        self.record(Record::PeerRefused { peer, why, name }, conn, deadline)
             .await;
         Err(status(StatusCode::FORBIDDEN))
     }
@@ -653,19 +660,44 @@ impl Ingest {
         }
     }
 
-    async fn refuse_path(&self, who: Principal, path: &str, deadline: Instant) -> Response {
-        self.record(Record::PathRefused(who, Some(path.to_owned())), deadline)
-            .await;
+    async fn refuse_path(
+        &self,
+        who: Principal,
+        path: &str,
+        conn: &Conn,
+        deadline: Instant,
+    ) -> Response {
+        self.record(
+            Record::PathRefused(who, Some(path.to_owned())),
+            conn,
+            deadline,
+        )
+        .await;
         status(StatusCode::FORBIDDEN)
     }
 
     /// Records a refusal; the 403 stands whatever becomes of it. In a task
     /// of its own: a client that leaves ends its request, and must neither
-    /// stop the refusal from being stored nor hide that it was not.
-    async fn record(&self, record: Record, deadline: Instant) {
+    /// stop the refusal from being stored nor hide that it was not. The task
+    /// has a share of the connection's general permit from before it is
+    /// spawned until the outcome is known and told. So shutdown drains it like
+    /// the request it came from, before it stops the writer, and refusals
+    /// under way are bounded by the connection pool even if no client stays.
+    async fn record(&self, record: Record, conn: &Conn, deadline: Instant) {
+        let general = conn.general();
+        if general.is_none() {
+            // Nothing that leaves the pool is refused afterwards.
+            crate::log::error!(
+                "ingress",
+                "a refusal came after its connection left the general pool; a shutdown may lose it"
+            );
+        }
         let writer = self.writer.clone();
         let store = Arc::clone(&self.store);
-        let recording = tokio::spawn(record_refusal(writer, store, record, deadline));
+        let recording = tokio::spawn(async move {
+            record_refusal(writer, store, record, deadline).await;
+            drop(general);
+        });
         // An error is the runtime ending, or a panic that was told.
         drop(recording.await);
     }
@@ -1019,7 +1051,7 @@ pub(crate) mod tests {
         drop(tokio::spawn(async move {
             let handler = move |req| {
                 let ingest = Arc::clone(&ingest);
-                async move { ingest.handle(req, &Conn::new(None), listener).await }
+                async move { ingest.handle(req, &Conn::alone(), listener).await }
             };
             let (_stop, stopping) = watch::channel(false);
             let headers = Duration::from_secs(30);
@@ -1061,7 +1093,7 @@ pub(crate) mod tests {
                     .try_acquire_many_owned(count)
                     .expect("fill pool");
                 async move {
-                    let conn = Conn::new(None);
+                    let conn = Conn::alone();
                     let request = receiver.handle(req, &conn, Listener::Public);
                     tokio::pin!(request);
                     tokio::select! {
@@ -1088,10 +1120,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn full_writer_queue_answers_503_at_admit() {
         let (ingest, rx, _stop) = fixture("ingest-full-queue", 1);
-        ingest
-            .writer
-            .try_send(Command::Tick)
-            .expect("fill the queue");
+        fill(&ingest);
         let start = Instant::now();
         let (response, at) = request(&ingest, post(0, None)).await.expect("task");
         assert_eq!(status_of(&response), "503");
@@ -1193,7 +1222,20 @@ pub(crate) mod tests {
         drop((held, tasks));
     }
 
-    fn refused(raw_token: &str) -> Vec<u8> {
+    /// Leaves no room in a writer queue one deep.
+    pub(crate) fn fill(ingest: &Ingest) {
+        ingest
+            .writer
+            .try_send(Command::Tick)
+            .expect("fill the queue");
+    }
+
+    pub(crate) fn refusal_is_lost(ingest: &Ingest) -> bool {
+        ingest.store.refusal_is_lost()
+    }
+
+    /// A request `raw_token` may not make: a path refusal for the ntfy token.
+    pub(crate) fn refused(raw_token: &str) -> Vec<u8> {
         format!(
             "POST /v1/events?probe=1 HTTP/1.1\r\nHost: kvakk\r\nAuthorization: Bearer {raw_token}\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1238,45 +1280,11 @@ pub(crate) mod tests {
         assert!(ingest.problems().contains(&health_problem::REFUSAL));
     }
 
-    /// So it is for a client that left while the store had it.
-    #[tokio::test(start_paused = true)]
-    async fn a_refusal_lost_after_its_client_left_degrades_health() {
-        let (ingest, mut rx, _stop) = fixture("ingest-refusal-left", 4);
-        let task = request(&ingest, refused(&ntfy_token()));
-        let Command::Refusal { done, .. } = next(&mut rx).await else {
-            panic!("refusal expected");
-        };
-        task.abort();
-        assert!(task.await.is_err());
-        drop(done);
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        assert!(ingest.store.refusal_is_lost());
-    }
-
-    /// And one whose client left before the queue had room is still queued.
-    #[tokio::test(start_paused = true)]
-    async fn a_refusal_is_recorded_after_its_client_left() {
-        let (ingest, mut rx, _stop) = fixture("ingest-refusal-waits", 1);
-        ingest
-            .writer
-            .try_send(Command::Tick)
-            .expect("fill the queue");
-        let task = request(&ingest, refused(&ntfy_token()));
-        tokio::time::sleep(ADMIT / 2).await;
-        task.abort();
-        assert!(task.await.is_err());
-        assert!(matches!(next(&mut rx).await, Command::Tick));
-        assert!(matches!(next(&mut rx).await, Command::Refusal { .. }));
-    }
-
     /// A refusal that never entered the queue is lost at the admission bound.
     #[tokio::test(start_paused = true)]
     async fn unqueued_refusal_degrades_health() {
         let (ingest, _rx, _stop) = fixture("ingest-refusal-unqueued", 1);
-        ingest
-            .writer
-            .try_send(Command::Tick)
-            .expect("fill the queue");
+        fill(&ingest);
         let start = Instant::now();
         let (response, at) = request(&ingest, refused(&ntfy_token()))
             .await

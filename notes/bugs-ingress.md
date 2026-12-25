@@ -11,41 +11,6 @@
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## INGRESS-002 - A clean shutdown can overtake a refusal after the client leaves
-
-Source scope: ingress.
-
-"The answers" steps 2 and 4 promise alerts. `Ingest::record` explicitly
-promises that a departing client cannot stop recording or hide a failure.
-Its spawned task survives cancellation, but the server loses track of it.
-
-1. A handler decides a refusal and spawns `record_refusal`. The new task
-   has yet to poll its queue send. Spawning does not synchronously poll it.
-2. The client leaves. The exchange uses `OnDisconnect::EndRequest`.
-   Dropping the handler detaches the task and the connection can return
-   its general permit.
-3. A concurrent restart drains both general pools successfully.
-   `main::stop_writer` can enqueue `Command::Stop` first. The writer returns
-   at Stop even if a refusal has since joined the queue behind it.
-
-There is then no stored refusal or page. Runtime teardown can also precede
-the detached task's diagnostic. This does not require a slow disk or an
-expired drain. A refusal already queued ahead of Stop is safe. The existing
-`a_refusal_is_recorded_after_its_client_left` keeps the consumer alive and
-does not race Stop.
-
-Give refusal work a drain guard acquired synchronously before spawn. After
-general connections drain, wait for that work to enqueue or report failure
-within the remaining drain budget before sending Stop. Include unfinished
-work in the unclean result. Test by parking the spawned task before its
-send, cancelling the handler, requesting shutdown and then releasing the
-task. Assert the writer sees the refusal before Stop on a clean drain.
-
-No broad rewrite is needed for these findings. The structural change with
-the most direct reliability benefit is to make the server account for
-refusal work until the writer owns it, independently of the lifetime of
-the HTTP response.
-
 ## INGRESS-004 - The digest can permanently miss a batch of 401s
 
 Source scope: ingress.

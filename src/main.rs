@@ -533,7 +533,7 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
     if !clean {
         log::warning!(
             "shutdown",
-            "stopped with connections still open after the drain deadline"
+            "stopped with connections or refusals still pending after the drain deadline"
         );
         std::process::exit(1)
     }
@@ -547,7 +547,8 @@ fn receive(root: &data::Root, config: &config::Config) -> Result<(), String> {
 /// Every exit after serving starts goes through here. The writer stop and
 /// runtime teardown share one [`server::STOP_WAIT`] window, subject to
 /// synchronous stderr writes (see [`log`]). A drain that came back clean says only
-/// that the HTTP connections finished: a request that met its answer
+/// that the HTTP connections finished, and with them every refusal ingress
+/// was having recorded ([`server::serve`]): a request that met its answer
 /// deadline can leave a post queued, and a live one after an unclean drain
 /// can still be queueing. So a stop is queued behind what is already
 /// accepted, and the store thread's `gone`, sent once the writer and its

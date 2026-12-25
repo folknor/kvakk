@@ -480,27 +480,25 @@ impl Command<'_, '_> {
             }
             return self.say(&text);
         }
+        let up = Moment::now();
         for row in &chosen {
-            text.push_str(&self.row(row, &rows, !picks.is_empty()));
+            text.push_str(&self.row(row, &rows, !picks.is_empty(), up.as_ref()));
         }
         if picks.is_empty() {
-            text.push_str(&footer(&rows, self.host.terminal));
+            text.push_str(&footer(&rows, self.host.terminal, up.as_ref()));
         }
         self.say(&text)
     }
 
     /// One open alert: a line of its own, and its text behind a bar.
-    fn row(&self, row: &Row, all: &[Row], whole: bool) -> String {
+    fn row(&self, row: &Row, all: &[Row], whole: bool, up: Option<&Moment>) -> String {
         // The whole name where the short one is not one alert's alone.
         let name = if whole { &*row.kvakk } else { call(row, all) };
-        let held = match &row.holder {
-            None => String::new(),
-            Some(h) if h.lapsed => format!("  (free, lapsed from {})", h.who),
-            Some(h) => {
-                let left = h.left(Moment::now().as_ref());
-                format!("  ({}, {} left)", h.who, show::left(left))
-            }
-        };
+        let held = row
+            .holder
+            .as_ref()
+            .map(|h| h.description(up))
+            .unwrap_or_default();
         let line = format!(
             "{name}  {}  {}{held}",
             stamp(row.time),
@@ -551,7 +549,7 @@ impl Command<'_, '_> {
         let claim = shelf.add(Kept::new(to, id, by.or_else(|| self.by()), alerts))?;
         let sending = shelf.sending(&claim.handle, Sending::Claim)?;
         // Now, so that whoever is cut off here knows which one was theirs.
-        (self.host.tell)(&format!(
+        let announcement = format!(
             "claiming {} as claim {}, {}",
             show::count(claim.alerts.len(), "alert"),
             claim.handle,
@@ -559,7 +557,8 @@ impl Command<'_, '_> {
                 || "by someone: --by NAME would say who".to_owned(),
                 |by| format!("by {by}")
             )
-        ));
+        );
+        (self.host.tell)(show::lines(&announcement, 2, self.host.width).trim_end());
         self.grant(&shelf, &claim.handle, &sending, json)
     }
 
@@ -821,7 +820,7 @@ impl Command<'_, '_> {
         let message = new.message.clone();
         let r = match shelf.say(new, claim) {
             Ok(r) => r,
-            Err(stop) => return Err(self.given_back(stop, &message)),
+            Err(stop) => return Err(self.given_back(stop, message.as_bytes())),
         };
         if r.state != Said::Waiting {
             return Err(Stop::new(
@@ -836,10 +835,11 @@ impl Command<'_, '_> {
     }
 
     /// `stop`, and the message that could not be kept, for whoever wrote it.
-    fn given_back(&self, stop: Stop, message: &str) -> Stop {
-        let words = show::quoted(message, 2, self.host.width, true);
+    fn given_back(&self, stop: Stop, message: &[u8]) -> Stop {
+        let words = show::recovery(message, self.host.width);
         stop.and(&format!(
-            "Your message could not be kept either. This was it:\n{words}"
+            "Your message could not be kept either. Here are the first {} bytes, escaped:\n{words}",
+            message.len()
         ))
     }
 
@@ -981,12 +981,15 @@ impl Command<'_, '_> {
         // Another may have settled it before the lock was free.
         let book = shelf.book()?;
         let (claim, r) = (book.claim(&handle)?, book.resolution(name)?);
-        match r.state {
-            Said::Waiting => self.settle(&shelf, claim, r, true, json),
-            Said::Stored if json => self.say(&format!(
+        if json && r.state != Said::Waiting {
+            self.say(&format!(
                 "{}\n",
                 json!({"claim": handle, "resolution": name, "status": null, "answer": null})
-            )),
+            ))?;
+        }
+        match r.state {
+            Said::Waiting => self.settle(&shelf, claim, r, true, json),
+            Said::Stored if json => Ok(()),
             Said::Stored => self.say(&format!(
                 "Nothing to send again: resolution {name} of claim {handle} was stored, as {}.\n",
                 r.verdict
@@ -1050,23 +1053,19 @@ impl Command<'_, '_> {
         let read = (&mut *self.host.input)
             .take(INPUT_MAX)
             .read_to_end(&mut bytes);
-        let text = String::from_utf8_lossy(&bytes).into_owned();
         if let Err(e) = read {
             let stop = Stop::new(USAGE, &format!("cannot read the message: {e}"));
-            return Err(self.given_back(stop, &text));
+            return Err(self.given_back(stop, &bytes));
         }
-        let why = match String::from_utf8(bytes) {
-            Ok(message) => match sayable(&message) {
-                Ok(()) => return Ok(message),
+        let why = match std::str::from_utf8(&bytes) {
+            Ok(message) => match sayable(message) {
+                Ok(()) => return Ok(message.to_owned()),
                 Err(why) => why,
             },
             Err(_) => "the message is not UTF-8".to_owned(),
         };
         let stop = Stop::new(USAGE, &format!("{why}. Nothing was sent"));
-        if text.trim().is_empty() {
-            return Err(stop);
-        }
-        Err(self.given_back(stop, &text))
+        Err(self.given_back(stop, &bytes))
     }
 
     /// Counts a request about a claim, sends it and notes what is answered.
@@ -1387,15 +1386,15 @@ impl Command<'_, '_> {
     fn claims(&mut self, all: bool, json: bool) -> Result<(), Stop> {
         let mut book = self.shelf()?.book()?;
         let kept = book.claims.len();
-        let waiting: Vec<String> = book
+        let listed: Vec<String> = book
             .resolutions
             .iter()
-            .filter(|r| r.state == Said::Waiting)
+            .filter(|r| r.state == Said::Waiting || (json && r.state == Said::Unused))
             .map(|r| r.claim.clone())
             .collect();
         if !all {
             book.claims.retain(|c| {
-                waiting.contains(&c.handle)
+                listed.contains(&c.handle)
                     || match c.state {
                         State::Asked => true,
                         State::Granted => !c.held().is_empty(),
@@ -1479,7 +1478,9 @@ impl Command<'_, '_> {
             // no more, as after a release of some.
             (_, Remains::Unknown) => format!("granted; for how long still: kvakk renew {h}"),
         };
-        let mut text = format!("Claim {h}, made {}, at {}: {how}\n", stamp(c.made), c.to);
+        let heading = format!("Claim {h}, made {}, at {}:", stamp(c.made), c.to);
+        let mut text = show::lines(&heading, 2, self.host.width);
+        text.push_str(&show::lines(&format!("  {how}"), 2, self.host.width));
         let shown = if held.is_empty() { c.names() } else { held };
         for k in &shown {
             text.push_str(&self.alert(c, k));
@@ -1711,11 +1712,11 @@ fn call<'a>(row: &'a Row, all: &[Row]) -> &'a str {
     }
 }
 
-fn footer(rows: &[Row], terminal: bool) -> String {
+fn footer(rows: &[Row], terminal: bool, up: Option<&Moment>) -> String {
     let Some(newest) = rows.last() else {
         return "No open alerts.\n".to_owned();
     };
-    let held = |r: &&Row| r.holder.as_ref().is_some_and(|h| !h.lapsed);
+    let held = |r: &&Row| r.holder.as_ref().is_some_and(|h| h.left(up).is_some());
     let mut text = format!("{} open", show::count(rows.len(), "alert"));
     match rows.iter().filter(held).count() {
         0 => {}
@@ -1791,6 +1792,40 @@ fn kept_json(c: &Kept, of: &mut dyn Iterator<Item = &Resolution>, up: Option<&Mo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsendable_input_comes_back_byte_for_byte() {
+        let returned = |mut input: &[u8]| {
+            let mut host = Host {
+                to: None,
+                user: None,
+                kept: Err(String::new()),
+                width: 20,
+                terminal: false,
+                typed: false,
+                pauses: &[],
+                input: &mut input,
+                out: &mut io::sink(),
+                tell: &mut |_| {},
+            };
+            let stop = Command {
+                host: &mut host,
+                name: "resolve",
+            }
+            .input()
+            .expect_err("unsendable");
+            assert_eq!(stop.code, USAGE);
+            stop.text
+                .lines()
+                .filter_map(|line| line.strip_prefix("  | "))
+                .collect::<String>()
+        };
+        assert_eq!(returned(b" \t\n\n"), r"\x20\t\n\n");
+        assert_eq!(returned(b"\\n\xff\x00\n\n"), r"\\n\xff\x00\n\n");
+        let max = usize::try_from(INPUT_MAX).expect("size");
+        let huge = vec![b'x'; max + 1];
+        assert_eq!(returned(&huge), "x".repeat(max));
+    }
 
     struct Fails(io::ErrorKind);
 

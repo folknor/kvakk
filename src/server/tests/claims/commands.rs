@@ -332,7 +332,7 @@ async fn a_session_from_the_list_to_the_verdict() {
     // And nobody has to write it again.
     assert!(
         bad.told
-            .contains("\n  | Removed the task.\n  | Password \\u{1b}[31mchanged\n")
+            .contains(r"Removed\x20the\x20task.\nPassword\x20\x1b[31mchanged\n")
     );
     let said = "Removed the task.\n\u{202e}Password changed\n";
     let rest = kim
@@ -984,6 +984,98 @@ async fn nothing_was_done_is_said_only_where_it_is_known() {
     office.live.finish().await;
 }
 
+/// A 429 in place of a lost answer cannot settle a resolution, even
+/// one with the very body a grant could have met.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_foreign_limit_leaves_the_original_resolution_to_retry() {
+    let office = Office::new("commands-limit", 2).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    office.way.meets(Fate::Taken(429, String::new()));
+    let ran = kim.types(&["claim", &all[0]]).await;
+    assert_eq!(ran.code, 75);
+    assert!(kim.types(&["claims"]).await.out.contains(&handle(&ran)));
+    for (n, alert) in all.iter().enumerate() {
+        let claim = kim.claims(&[alert]).await;
+        if n == 0 {
+            office.way.meets(Fate::Taken(429, String::new()));
+        } else {
+            office.way.meets(Fate::Unanswered);
+            let full = json!({"ok": false, "refused": "too many", "why": "live"});
+            office.way.meets(Fate::Taken(429, full.to_string()));
+        }
+        let ran = kim.types(&["resolve", &claim, "fixed", "original"]).await;
+        assert_eq!(ran.code, 75);
+        assert!(!ran.told.contains("Nothing was done"));
+        let name = kept(&ran);
+        assert_eq!(kim.types(&["retry", &name]).await.code, 0);
+    }
+    assert_eq!(office.verdicts(Form::Json).lines().count(), 2);
+    office.live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unused_words_are_listed_and_settled_retries_have_json() {
+    let office = Office::new("commands-unused", 1).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let claim = kim.claims(&[&all[0]]).await;
+    office.way.fails(Fate::Dropped);
+    let name = kept(&kim.types(&["resolve", &claim, "fixed", "saved"]).await);
+    assert_eq!(kim.types(&["retry", &name, "--forget"]).await.code, 0);
+    assert_eq!(kim.types(&["release", &claim]).await.code, 0);
+    let shown = kim.types(&["claims", "--json"]).await;
+    let listed: Value = serde_json::from_str(&shown.out).expect("one claim");
+    assert_eq!(listed["claim"], claim);
+    let words = &listed["resolutions"][0];
+    assert_eq!(words["resolution"], name);
+    assert_eq!(words["message"], "saved");
+    assert_eq!(words["state"], "unused");
+    let check = async || {
+        let ran = kim.types(&["retry", &name, "--json"]).await;
+        assert_eq!(ran.code, 1);
+        let line: Value = serde_json::from_str(&ran.out).expect("one retry");
+        assert_eq!(
+            line,
+            json!({"claim": claim, "resolution": name, "status": null, "answer": null})
+        );
+    };
+    check().await;
+    let new = kim.claims(&[&all[0]]).await;
+    assert_eq!(
+        kim.types(&["resolve", &new, "fixed", "--words", &name])
+            .await
+            .code,
+        0
+    );
+    assert!(kim.types(&["claims", "--json"]).await.out.is_empty());
+    check().await;
+    office.live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_label_and_the_origin_wrap_under_an_indent() {
+    let office = Office::new("commands-wrap", 1).await;
+    let kim = office.person("kim");
+    let all = office.live.open().await;
+    let by = "x".repeat(64);
+    let ran = kim.types(&["claim", "--by", &by, &all[0]]).await;
+    assert_eq!(ran.code, 0);
+    // Listing is local. Give the saved claim an origin long enough
+    // to wrap in the middle of the host name.
+    let path = kim.kept.join("claims.json");
+    let book = std::fs::read_to_string(&path).expect("read");
+    let origin = format!("http://{}.example:8443", "o".repeat(60));
+    std::fs::write(path, book.replace(&kim.to, &origin)).expect("write");
+    let shown = kim.types(&["claims"]).await;
+    for (text, expected) in [(&ran.told, &by), (&shown.out, &origin)] {
+        assert!(text.lines().all(|line| line.len() <= 80), "{text}");
+        assert!(text.lines().nth(1).expect("continuation").starts_with("  "));
+        assert!(text.replace("\n  ", "").contains(expected));
+    }
+    office.live.finish().await;
+}
+
 /// Someone who claims what they hold already is told by which claim, and no
 /// one else's is pointed at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1416,7 +1508,8 @@ async fn a_forged_list_makes_no_row() {
         let page = json!({"ok": true, "open": 1, "more": false, "kvakks": [
             {"kvakk": name, "state": "claimed", "machine": "ops", "by": "kim",
              "at": "2026-12-23T10:00:00.0000000Z", "lapses_in": lapses_in,
-             "message": {"title": title, "time": 1_800_000_000, "message": forged}}]});
+             "message": {"id": "9fQ2LmXw07Bd", "topic": "alerts", "event": "message",
+                "priority": 5, "tags": ["rotating_light"], "title": title, "time": 1_800_000_000, "message": forged}}]});
         let page = page.to_string();
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let to = format!("http://{}", listener.local_addr().expect("address"));
@@ -1496,9 +1589,9 @@ async fn nothing_is_sent_that_cannot_be_kept() {
     }
     // Words that came through the input are given back.
     let line = ["resolve", &claim, "fixed", "-"];
-    let ran = kim.types_with(&line, "Report of 10:01\n").await;
+    let ran = kim.types_with(&line, "Report of 10:01\n\n").await;
     assert_eq!(ran.code, 74);
-    assert!(ran.told.ends_with("This was it:\n  | Report of 10:01\n"));
+    assert!(ran.told.ends_with("  | Report\\x20of\\x2010:01\\n\\n\n"));
     let (_, page) = office.live.ask(1, "GET /v1/open", "").await;
     assert_eq!(page["open"], 2);
     assert_eq!(page["kvakks"][1]["state"], "free", "a claim was sent");

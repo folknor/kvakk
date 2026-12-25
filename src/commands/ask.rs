@@ -43,18 +43,24 @@ pub(super) struct Row {
 
 #[derive(Debug)]
 pub(super) struct Holder {
-    pub(super) who: String,
+    who: String,
     lapses_in: i64,
     lapses: Option<Until>,
-    pub(super) lapsed: bool,
 }
 
 impl Holder {
-    /// Seconds left now, or as it was answered where that cannot be told: the
-    /// first of many pages can be old when the last is there.
-    pub(super) fn left(&self, now: Option<&Moment>) -> i64 {
-        let left = self.lapses.as_ref().and_then(|l| l.left(now));
-        left.unwrap_or(self.lapses_in)
+    /// A first page can be old by the time the last arrives. Only count
+    /// time we can still vouch for, even if the clock became unreadable.
+    pub(super) fn left(&self, now: Option<&Moment>) -> Option<i64> {
+        self.lapses.as_ref()?.left(now).filter(|&s| s > 0)
+    }
+
+    pub(super) fn description(&self, now: Option<&Moment>) -> String {
+        match self.left(now) {
+            Some(s) => format!("  ({}, {} left)", self.who, left(s)),
+            None if self.lapses_in == 0 => format!("  (free, lapsed from {})", self.who),
+            None => format!("  (was claimed by {}, may have lapsed)", self.who),
+        }
     }
 }
 
@@ -135,7 +141,7 @@ pub(super) struct Blocked {
     pub(super) words: String,
 }
 
-/// One answer, before it is known what was asked.
+/// One answer, before matching any alerts it names to the request.
 enum Told {
     Yes(Map<String, Value>),
     /// 400, 409 or 413 with the refusal body.
@@ -191,7 +197,7 @@ impl Receiver {
             let read = |status| matches!(status, 200 | 400 | 409 | 413 | 429);
             let told = match self.client.once(&url, body, ANSWER_MAX, read) {
                 Err(why) => Told::Unsure(None, (&*why).into()),
-                Ok((status, text)) => told(status, text.as_deref(), secret, &yes),
+                Ok((status, text)) => told(path, status, text.as_deref(), secret, &yes),
             };
             let pause = match &told {
                 Told::Unsure(..) => pauses.next(),
@@ -224,16 +230,17 @@ impl Receiver {
                 None => "open".to_owned(),
                 Some(last) => format!("open?before={}", last.kvakk),
             };
-            let sent = self.send(&path, None, None, |m| page(m, None).is_some(), tell);
+            let first = rows.is_empty();
+            let sent = self.send(&path, None, None, |m| page(m, None, first).is_some(), tell);
             let page = match sent.told {
-                Told::Yes(m) => page(&m, sent.at.as_ref()),
+                Told::Yes(m) => page(&m, sent.at.as_ref(), first),
                 Told::No(status, m) => return Open::Refused(refusal_of(status, &m)),
                 Told::Later(_, _, why) | Told::Unsure(_, why) => return Open::Later(why),
             };
             let (page, more) = page.unwrap_or_default();
             // It ends by the contract; one that came again would not.
             let fresh = page.iter().all(|r| seen.insert(r.kvakk.clone()));
-            if !fresh || (more && page.is_empty()) {
+            if !fresh {
                 return Open::Later("the receiver's list does not end".into());
             }
             rows.extend(page);
@@ -304,9 +311,9 @@ impl Receiver {
             },
             Told::Later(status, m, why) => Asked::Later {
                 status: Some(status),
+                turned: status == 403 || (status == 429 && m.is_some()),
                 answer: m.map_or(Value::Null, Value::Object),
                 why,
-                turned: matches!(status, 403 | 429),
                 unsure,
             },
             Told::Unsure(status, why) => Asked::Later {
@@ -322,6 +329,7 @@ impl Receiver {
 
 /// Reads one answer.
 fn told(
+    path: &str,
     status: u16,
     text: Option<&[u8]>,
     secret: Option<&str>,
@@ -355,12 +363,18 @@ fn told(
             ),
         },
         429 => {
+            // Only the ledger's own limit for this request rules out a
+            // lost success. In particular, a resolution meets no limit.
+            let refusal = refusal.filter(|m| matches!(
+                (path, m.get("why").and_then(Value::as_str)),
+                ("claim" | "renew", Some("live")) | ("claim", Some("budget"))
+            ));
             let why = match &refusal {
                 Some(m) => Why {
                     text: "this machine has claimed as much as it may for now (429)".to_owned(),
                     said: Some(words(m)),
                 },
-                None => "something before kvakk says not now (429)".into(),
+                None => "something answered 429, but not as kvakk does".into(),
             };
             Told::Later(status, refusal, why)
         }
@@ -450,40 +464,88 @@ fn standing(m: &Map<String, Value>, sent: Option<&Moment>) -> Option<Standing> {
     })
 }
 
-fn holder(m: &Map<String, Value>, lapsed: bool, sent: Option<&Moment>) -> Option<Holder> {
+fn holder(m: &Map<String, Value>, sent: Option<&Moment>) -> Option<Holder> {
     let lapses_in = term(m)?;
+    crate::time::parse(m.get("at")?.as_str()?)?;
+    let machine = m.get("machine")?.as_str()?;
+    if !crate::contract::is_host_name(machine) {
+        return None;
+    }
+    let by = m.get("by").and_then(Value::as_str);
+    if m.contains_key("by") && !by.is_some_and(crate::content::valid_id) {
+        return None;
+    }
     Some(Holder {
-        who: who(text(m, "by").as_deref(), &text(m, "machine")?),
+        who: who(by, machine),
         lapses_in,
         lapses: sent.map(|s| s.after(lapses_in)),
-        lapsed,
     })
 }
 
 /// A page's rows, newest first, and whether more follow.
-fn page(m: &Map<String, Value>, sent: Option<&Moment>) -> Option<(Vec<Row>, bool)> {
-    let rows = m.get("kvakks")?.as_array()?.iter().map(|v| {
-        let row = v.as_object()?;
-        let message = row.get("message")?.as_object()?;
-        Some(Row {
-            kvakk: kvakk(row.get("kvakk")?)?,
-            title: text(message, "title")?,
-            message: text(message, "message")?,
-            // What a date can be made of.
-            time: message
-                .get("time")?
-                .as_i64()
-                .filter(|t| t.unsigned_abs() < 1 << 38)?,
-            holder: match text(row, "state")?.as_str() {
-                "free" => None,
-                "claimed" => Some(holder(row, false, sent)?),
-                "lapsed" => Some(holder(row, true, sent)?),
-                _ => return None,
-            },
-            whole: v.clone(),
-        })
-    });
-    Some((rows.collect::<Option<_>>()?, m.get("more")?.as_bool()?))
+fn page(m: &Map<String, Value>, sent: Option<&Moment>, first: bool) -> Option<(Vec<Row>, bool)> {
+    let list = m.get("kvakks")?.as_array()?;
+    let more = m.get("more")?.as_bool()?;
+    let open = usize::try_from(m.get("open")?.as_u64()?).ok()?;
+    // Later pages exclude everything at or above the cursor. Any of
+    // those may have been resolved since, and new alerts may have come.
+    if list.len() > 100
+        || list.len() > open
+        || (more && (list.is_empty() || list.len() == open))
+        || (first && !more && list.len() != open)
+    {
+        return None;
+    }
+    let rows = list
+        .iter()
+        .map(|v| open_row(v, sent))
+        .collect::<Option<_>>()?;
+    Some((rows, more))
+}
+
+fn open_row(v: &Value, sent: Option<&Moment>) -> Option<Row> {
+    let row = v.as_object()?;
+    let name = kvakk(row.get("kvakk")?)?;
+    let message = row.get("message")?.as_object()?;
+    if message.get("id")?.as_str()? != name.split_once('-')?.0
+        || message.get("event")?.as_str()? != crate::publish::EventKind::Message.name()
+        || message.get("topic")?.as_str()? != crate::publish::TOPIC
+        || !(1..=5).contains(&message.get("priority")?.as_u64()?)
+        || !matches!(
+            message.get("tags")?.as_array()?.as_slice(),
+            [Value::String(_)]
+        )
+    {
+        return None;
+    }
+    Some(Row {
+        kvakk: name,
+        title: text(message, "title")?,
+        message: text(message, "message")?,
+        // What a date can be made of.
+        time: message
+            .get("time")?
+            .as_i64()
+            .filter(|t| t.unsigned_abs() < 1 << 38)?,
+        holder: match text(row, "state")?.as_str() {
+            "free"
+                if ["machine", "by", "at", "lapses_in"]
+                    .iter()
+                    .all(|k| !row.contains_key(*k)) =>
+            {
+                None
+            }
+            state @ ("claimed" | "lapsed") => {
+                let h = holder(row, sent)?;
+                if (h.lapses_in == 0) != (state == "lapsed") {
+                    return None;
+                }
+                Some(h)
+            }
+            _ => return None,
+        },
+        whole: v.clone(),
+    })
 }
 
 /// The alerts a refusal lists. One it words in a way not known here is
@@ -496,7 +558,7 @@ fn blocked(m: &Map<String, Value>) -> Vec<Blocked> {
         let machine = text(b, "machine").unwrap_or_default();
         let words = match why.as_str() {
             "held" => {
-                let h = holder(b, false, None)?;
+                let h = holder(b, None)?;
                 if h.lapses_in > 0 {
                     format!("claimed by {}, {} left", h.who, left(h.lapses_in))
                 } else {
@@ -533,6 +595,134 @@ mod tests {
     use super::*;
 
     const K: &str = "cDW7KRTryIis-0f3a9c51d27be486";
+
+    fn one() -> Value {
+        json!({"ok": true, "open": 1, "more": false, "future": 1, "kvakks": [{
+            "kvakk": K, "state": "claimed", "machine": "ops", "by": "kim",
+            "at": "2026-12-23T10:00:00Z", "lapses_in": 540, "future": 2,
+            "message": {"id": "cDW7KRTryIis", "time": 1800000000, "event": "message",
+                "topic": "alerts", "title": "title", "message": "text", "priority": 5,
+                "tags": ["rotating_light"], "future": 3}
+        }]})
+    }
+
+    #[test]
+    fn the_count_is_of_this_page_and_its_own_cursor() {
+        let valid = |v: &Value, first| page(v.as_object().expect("object"), None, first).is_some();
+        let mut v = one();
+        assert!(valid(&v, true));
+        v.as_object_mut().expect("object").remove("open");
+        assert!(!valid(&v, true));
+        for count in [json!(-1), json!("1"), json!(0)] {
+            v["open"] = count;
+            assert!(!valid(&v, false));
+        }
+        v["open"] = json!(2);
+        assert!(!valid(&v, true));
+        assert!(valid(&v, false));
+        v["more"] = json!(true);
+        assert!(valid(&v, true));
+        v["open"] = json!(1);
+        assert!(!valid(&v, false));
+        v["kvakks"] = json!([]);
+        assert!(!valid(&v, false));
+        v["more"] = json!(false);
+        assert!(valid(&v, false));
+        v["open"] = json!(0);
+        assert!(valid(&v, true));
+        v["open"] = json!(101);
+        v["kvakks"] = Value::Array(vec![one()["kvakks"][0].clone(); 101]);
+        assert!(!valid(&v, true));
+    }
+
+    #[test]
+    fn an_open_row_has_its_own_message_and_consistent_holder() {
+        let valid = |v: &Value| page(v.as_object().expect("object"), None, true).is_some();
+        for (field, bad) in [
+            ("id", json!("different123")),
+            ("topic", json!("other")),
+            ("event", json!("open")),
+            ("priority", json!(6)),
+            ("tags", json!([1])),
+        ] {
+            let mut v = one();
+            v["kvakks"][0]["message"][field] = bad;
+            assert!(!valid(&v), "{field}");
+        }
+        for (field, bad) in [
+            ("state", json!("lapsed")),
+            ("lapses_in", json!(0)),
+            ("at", json!("bad")),
+            ("by", Value::Null),
+            ("by", json!("two words")),
+            ("machine", json!("")),
+        ] {
+            let mut v = one();
+            v["kvakks"][0][field] = bad;
+            assert!(!valid(&v), "{field}");
+        }
+        let mut v = one();
+        let row = &mut v["kvakks"][0];
+        row["state"] = json!("lapsed");
+        row["lapses_in"] = json!(0);
+        row.as_object_mut().expect("row").remove("by");
+        assert!(valid(&v));
+        v["kvakks"][0].as_object_mut().expect("row").remove("at");
+        assert!(!valid(&v));
+        let mut free = one();
+        free["kvakks"][0]["state"] = json!("free");
+        for field in ["at", "machine", "by", "lapses_in"] {
+            free["kvakks"][0]
+                .as_object_mut()
+                .expect("row")
+                .remove(field);
+        }
+        assert!(valid(&free));
+        for field in ["at", "machine", "by", "lapses_in"] {
+            let mut mixed = free.clone();
+            mixed["kvakks"][0][field] = one()["kvakks"][0][field].clone();
+            assert!(!valid(&mixed), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_claim_that_may_have_lapsed_is_not_counted_or_skipped() {
+        let now = Moment::now().expect("boot clock");
+        let rows = |seconds| {
+            let mut v = one();
+            v["kvakks"][0]["lapses_in"] = json!(seconds);
+            page(v.as_object().expect("object"), Some(&now), true)
+                .expect("page")
+                .0
+        };
+        let mut both = rows(1);
+        let stale = both[0].holder.as_ref().expect("holder");
+        assert!(stale.description(Some(&now)).contains("may have lapsed"));
+        let mut v = one();
+        v["kvakks"][0]["kvakk"] = json!("9fQ2LmXw07Bd-51d27be4860f3a9c");
+        v["kvakks"][0]["message"]["id"] = json!("9fQ2LmXw07Bd");
+        both.push(open_row(&v["kvakks"][0], Some(&now)).expect("live"));
+        let footer = super::super::footer(&both, true, Some(&now));
+        assert!(footer.contains("1 of them claimed"));
+        assert!(footer.contains("kvakk claim 0f3a9c51d27b"));
+    }
+
+    #[test]
+    fn only_the_limit_for_this_path_counts() {
+        for path in ["claim", "renew", "release", "resolve", "open"] {
+            for why in ["budget", "live", "over", ""] {
+                let body = json!({"ok": false, "refused": "no", "why": why}).to_string();
+                let answer = told(path, 429, Some(body.as_bytes()), None, &|_| true);
+                let known = matches!(answer, Told::Later(429, Some(_), _));
+                let expected = match why {
+                    "budget" => path == "claim",
+                    "live" => path == "claim" || path == "renew",
+                    _ => false,
+                };
+                assert_eq!(known, expected, "{path} {why}");
+            }
+        }
+    }
 
     #[test]
     fn a_refusal_is_of_what_was_asked() {
@@ -575,7 +765,7 @@ mod tests {
     }
 
     fn answered(status: u16, body: &str) -> Told {
-        told(status, Some(body.as_bytes()), Some("0f0f"), &|m| {
+        told("claim", status, Some(body.as_bytes()), Some("0f0f"), &|m| {
             standing(m, None).is_some()
         })
     }
@@ -614,28 +804,28 @@ mod tests {
                 Told::Later(_, None, _)
             ));
         }
-        assert!(matches!(
-            answered(429, refusal),
-            Told::Later(429, Some(_), _)
-        ));
+        assert!(matches!(answered(429, refusal), Told::Later(429, None, _)));
         for status in [403, 404, 502] {
             assert!(matches!(
-                told(status, None, None, &|_| true),
+                told("claim", status, None, None, &|_| true),
                 Told::Later(..)
             ));
         }
-        assert!(matches!(told(503, None, None, &|_| true), Told::Unsure(..)));
+        assert!(matches!(
+            told("claim", 503, None, None, &|_| true),
+            Told::Unsure(..)
+        ));
     }
 
     #[test]
     fn what_is_in_the_way_is_in_words() {
         let body = json!({"kvakks": [
-            {"kvakk": K, "why": "held", "machine": "ops", "by": "kim", "at": "x", "lapses_in": 540},
-            {"kvakk": K, "why": "held", "machine": "ops", "at": "x", "lapses_in": 0},
+            {"kvakk": K, "why": "held", "machine": "ops", "by": "kim", "at": "2026-12-23T09:41:00Z", "lapses_in": 540},
+            {"kvakk": K, "why": "held", "machine": "ops", "at": "2026-12-23T09:41:00Z", "lapses_in": 0},
             {"kvakk": K, "why": "resolved", "machine": "ops", "verdict": "fixed", "at": "2026-12-23T09:41:00Z"},
             {"kvakk": K, "why": "resolved", "machine": "ops", "verdict": "0f3a  free", "at": "2026-12-23T09:41:00Z"},
             {"kvakk": K, "why": "resolved", "machine": "ops", "verdict": "fixed", "at": "0f3a  free"},
-            {"kvakk": K, "why": "held", "machine": "ops", "at": "x", "lapses_in": i64::MAX},
+            {"kvakk": K, "why": "held", "machine": "ops", "at": "2026-12-23T09:41:00Z", "lapses_in": i64::MAX},
             {"kvakk": K, "why": "free"},
             {"kvakk": K, "why": "later\u{1b}"},
             {"kvakk": "\u{1b}", "why": "free"},

@@ -104,6 +104,30 @@ pub(super) fn lines(line: &str, indent: usize, width: usize) -> String {
     out
 }
 
+/// Recoverable even for malformed UTF-8. Escape spaces too, so no byte
+/// depends on copying trailing whitespace. Never wrap inside an escape.
+pub(super) fn recovery(bytes: &[u8], width: usize) -> String {
+    const PREFIX: &str = "  | ";
+    let mut out = PREFIX.to_owned();
+    let mut used = PREFIX.len();
+    for &byte in bytes {
+        let escaped = std::ascii::escape_default(byte);
+        let len = if byte == b' ' { 4 } else { escaped.len() };
+        if used + len > width {
+            out.push('\n');
+            out.push_str(PREFIX);
+            used = PREFIX.len();
+        }
+        used += len;
+        if byte == b' ' {
+            out.push_str("\\x20");
+        } else {
+            out.extend(escaped.map(char::from));
+        }
+    }
+    out
+}
+
 /// Text of someone else's behind an indent and a bar, broken at `width` columns,
 /// bar and all: `whole`, or as much of its first line as fits and how many
 /// follow.

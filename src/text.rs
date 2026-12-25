@@ -1566,22 +1566,21 @@ fn logon_text(event: &Value, kind: Kind, id: u64, fields: Fields<'_>) -> String 
     let account = if id == RECONNECT {
         "AccountName"
     } else {
-        if logins::by_program(fields) {
-            // Not "console": nothing says anyone is at the screen.
-            if kind == Kind::Logon {
-                text.push_str(" requested by a program");
+        let program = logins::by_program(fields);
+        if program && kind == Kind::Logon {
+            text.push_str(" requested by a program");
+        }
+        if let Ok(t) = fields.one("LogonType") {
+            let word = match t {
+                // Not "console": nothing says anyone is at the screen.
+                "2" if program => None,
+                logins::UNLOCK => Some("unlock or reconnect"),
+                _ => Some(logins::type_word(t).unwrap_or("other")),
+            };
+            if let Some(word) = word {
+                text.push_str(&format!(", {word}"));
             }
-            text.push_str(" (LogonType 2)");
-        } else if let Ok(t) = fields.one("LogonType") {
-            text.push_str(&format!(
-                ", {} (LogonType {})",
-                if t == logins::UNLOCK {
-                    "unlock or reconnect"
-                } else {
-                    logins::type_word(t).unwrap_or("other")
-                },
-                named(t)
-            ));
+            text.push_str(&format!(" (LogonType {})", named(t)));
         }
         "TargetUserName"
     };
@@ -2640,6 +2639,43 @@ mod tests {
         let (alert, _) = text(&program_with("LogonProcessName", "User32 "));
         assert!(
             alert.starts_with("interactive logon, console (LogonType 2), "),
+            "{alert}"
+        );
+        // Cached credentials (kvakk#66): the same, and it says so, folded or
+        // not, as with a source address or no caller.
+        let cached = |name: &str, value| {
+            let mut fields = program_with("LogonType", "11");
+            for f in &mut fields {
+                if f.0 == name {
+                    f.1 = value;
+                }
+            }
+            text(&fields)
+        };
+        let (alert, summary) = cached("", "");
+        assert_eq!(
+            alert,
+            "interactive logon requested by a program, cached (LogonType 11), \
+             TargetUserName Administrator, at 2026-12-10T20:14:03Z, TargetDomainName SRV, \
+             ProcessName C:\\Program Files\\Agent\\svc.exe, SubjectDomainName WORKGROUP, \
+             SubjectUserName SRV$, IpAddress -"
+        );
+        assert_eq!(summary, text(&PROGRAM).1);
+        for (name, value) in [("IpAddress", "192.0.2.5"), ("SubjectUserName", "-")] {
+            let (alert, summary) = cached(name, value);
+            assert!(
+                alert.starts_with(
+                    "interactive logon requested by a program, cached (LogonType 11), "
+                ) && alert.contains("ProcessName C:\\Program Files\\Agent\\svc.exe, "),
+                "{alert}"
+            );
+            assert_eq!(summary, "interactive logon", "not folded");
+        }
+        // A person's own.
+        let (alert, _) = cached("LogonProcessName", "User32 ");
+        assert!(
+            alert.starts_with("interactive logon, cached (LogonType 11), ")
+                && !alert.contains("ProcessName"),
             "{alert}"
         );
     }

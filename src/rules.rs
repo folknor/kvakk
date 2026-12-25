@@ -279,12 +279,13 @@ enum Kind: u8, inventory KINDS {
     /// A 4624 of type 7 by an account with no such entry on its host. Stored
     /// only; its reconnect's 4778 notifies.
     Unlock = 49,
-    /// A 4624 of type 2 a program asked for itself, by an account neither
-    /// excluded nor staff ([`crate::logins::by_program`], kvakk#54), its
+    /// A 4624 of type 2 or 11 a program asked for itself, by an account
+    /// neither excluded nor staff ([`crate::logins::by_program`]), its
     /// account, program and caller all readable and not listed together for
     /// the host ([`Kind::KnownLogon`]): a notice like
-    /// [`Kind::Logon`], but folded by R5 per those three, its threat. Such
-    /// logons stored before are [`Kind::Logon`].
+    /// [`Kind::Logon`], but folded by R5 per those three, its threat. Those
+    /// stored before kvakk#54, or for type 11 before kvakk#66, are
+    /// [`Kind::Logon`].
     ProgramLogon = 50,
     /// A block under the ASR rule that guards LSASS, of a program and user
     /// the config lists for that host ([`crate::asr`], kvakk#56): counted in

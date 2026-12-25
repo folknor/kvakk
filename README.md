@@ -217,8 +217,9 @@ token = "<64+ hex digits or 43+ base64url chars>"
 # source = "192.0.2.10"      # one address only that workstation holds
 
 # A program that logs an account on by itself on this host, such as a backup
-# service checking its password (type 2, logon process Advapi), is counted in
-# the digest if all three match; any other logon is judged as without this.
+# service checking its password (type 2, or 11 if cached; logon process
+# Advapi), is counted in the digest if all three match; any other logon is
+# judged as without this.
 # Read "Known program logons" in reference/protocol.md first. Repeat the
 # table for more.
 # [[host.known_program_logon]]

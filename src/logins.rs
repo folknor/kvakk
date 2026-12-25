@@ -23,8 +23,8 @@
 //! row label); replay and later readers never judge it again, so editing
 //! the config changes only what arrives afterwards.
 //!
-//! A type 2 a program asked for itself ([`by_program`], kvakk#54) notifies
-//! too, but R5 folds its repeats per account, program and caller, unless
+//! A type 2 or 11 a program asked for itself ([`by_program`], kvakk#54,
+//! kvakk#66) notifies too, but R5 folds its repeats per account, program and caller, unless
 //! the config lists those three for that host (kvakk#55): then it is a known
 //! logon, counted like the others.
 //!
@@ -671,11 +671,12 @@ fn unexpected(defect: Defect) -> (Kind, Option<String>) {
 
 /// Whether a 4624 is a program asking Windows for an interactive logon
 /// (kvakk#54), as a service checking a password does: `LogonUser` writes
-/// type 2 as a sign-in at the console does, but `Advapi` as the logon
-/// process, where Windows' own sign-in writes `User32`. Windows pads the
-/// name with spaces.
+/// type 2 as a sign-in at the console does, or 11 where Windows accepts
+/// credentials it has cached, as with no domain controller in reach
+/// (kvakk#66), but `Advapi` as the logon process, where Windows' own
+/// sign-in writes `User32`. Windows pads the name with spaces.
 pub(crate) fn by_program(fields: Fields<'_>) -> bool {
-    fields.one("LogonType") == Ok("2")
+    matches!(fields.one("LogonType"), Ok("2" | "11"))
         && fields
             .one("LogonProcessName")
             .is_ok_and(|p| p.trim().eq_ignore_ascii_case("Advapi"))
@@ -706,8 +707,9 @@ pub(crate) fn readable(v: &str, barred: &[char]) -> bool {
         && !v.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
-/// The R5 threat of a program logon:`DOMAIN\account|program|DOMAIN\caller`,
-/// as the event writes them. `None` where any part is missing, repeated,
+/// The R5 threat of a program logon: `DOMAIN\account|program|DOMAIN\caller`,
+/// as the event writes them. It leaves out the logon type, so a cached
+/// logon repeats one of type 2. `None` where any part is missing, repeated,
 /// blank or `-`, holds a separator or a control character, or the whole
 /// would not be stored as it is: such a logon notifies on its own. So does
 /// one with a source address, which a local call does not have, or not one
@@ -813,6 +815,18 @@ pub(crate) mod tests {
         ] {
             assert_eq!(judge(&l, &program_with(name, value)), known, "{name}");
         }
+        // Cached credentials accepted: the same logon (kvakk#66). A
+        // person's own cached sign-in is not.
+        let mut cached = program_with("LogonType", "11");
+        assert_eq!(judge(&l, &cached), known);
+        for process in ["User32 ", "seclogo"] {
+            for f in &mut cached {
+                if f.0 == "LogonProcessName" {
+                    f.1 = process;
+                }
+            }
+            assert_eq!(judge(&l, &cached), (Kind::Logon, None), "{process}");
+        }
         // Another program, account or caller alerts as it did.
         for (name, value) in [
             ("ProcessName", "C:\\Program Files\\Agent\\other.exe"),
@@ -830,7 +844,6 @@ pub(crate) mod tests {
         for (name, value) in [
             ("LogonProcessName", "User32 "),
             ("LogonProcessName", "seclogo"),
-            ("LogonType", "11"),
             ("LogonType", "10"),
             ("IpAddress", "192.0.2.5"),
             ("ProcessName", "-"),
@@ -1173,10 +1186,14 @@ pub(crate) mod tests {
     fn a_program_asking_for_a_logon_folds_only_when_fully_named() {
         let l = Logins::default();
         let threat = "SRV\\Administrator|C:\\Program Files\\Agent\\svc.exe|WORKGROUP\\SRV$";
-        assert_eq!(
-            judge(&l, &PROGRAM),
-            (Kind::ProgramLogon, Some(threat.to_owned()))
-        );
+        // Type 2 and 11 share the threat, and so one R5 window.
+        for t in ["2", "11"] {
+            assert_eq!(
+                judge(&l, &program_with("LogonType", t)),
+                (Kind::ProgramLogon, Some(threat.to_owned())),
+                "{t}"
+            );
+        }
         assert_eq!(
             program_parts(threat),
             Some([
@@ -1190,7 +1207,6 @@ pub(crate) mod tests {
             ("LogonProcessName", "User32 "),
             ("LogonProcessName", "seclogo"),
             ("LogonType", "10"),
-            ("LogonType", "11"),
             ("IpAddress", "127.0.0.1"),
             ("IpAddress", ""),
             ("ProcessName", "-"),

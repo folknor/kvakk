@@ -52,10 +52,11 @@ All notable changes to kvakk are recorded here. The format follows
 - A SQL Server stop by a restart of its host is counted in the digest and no
   longer warns, once the service runs again after the boot (kvakk#62). Until
   then it is held, at most 15 minutes, and warns if the service does not come
-  back. Any other stop warns at once as before. It needs kvakk-sender 3.14.0
+  back. Any other stop warns at once as before, and so does one more than 64
+  held on a host. It needs kvakk-sender 3.14.0
   or 4.10.0 and `"Application": [17147]` among the `channels` of the sender's
-  config, beside System 7036. New kinds 54 to 57; an older kvakk cannot read
-  a store holding them.
+  config, beside System 7036. New kinds 54 to 57 and payload format 12; an
+  older kvakk cannot read a store holding them.
 - kvakk-sender 3.14.0 (PowerShell) and 4.10.0 (compiled) state the host's
   last boot in every events post, name the service of a SQL Server stop, and
   report SQL Server running as the new sender event 6 (kvakk#61, kvakk#62).
@@ -97,6 +98,12 @@ All notable changes to kvakk are recorded here. The format follows
   first: an older one calls the priority 4 problem unrecognized. Its state
   file becomes version 6, which an older watcher refuses; versions 4 and 5
   are read. No sender change.
+- kvakk reads the ntfy app's answers to its pings also while a message is
+  being written to its WebSocket. It did not, and could end a slow stream as
+  unanswered although the answer was in. A due ping goes out before the next
+  message, where messages could hold it back again and again and so be
+  reported as undelivered. And a message that waits behind such a ping no
+  longer counts as a missed handoff in health.
 - The watcher's HTTPS client and its mail use straumr-tls, which is pure
   Rust, instead of rustls with graviola and OpenSSL (kvakk#39). Building
   kvakk no longer needs OpenSSL, and the watcher's host no particular CPU
@@ -163,6 +170,12 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- The receiver and watcher refuse to lock a data directory that failed to
+  resolve at startup, even if its symlink starts working before the lock.
+- Clock readings just before the Unix epoch round down to the containing
+  100 ns tick. Registry hex values with a sign are rejected as numbers.
+- Invalid UTF-8 in command arguments now exits 2 without a panic.
+
 - After a disk write or sync that failed, a restarted kvakk could count an
   alert as stored that the disk never got, and lose it once the host
   restarted (kvakk#59). Every start now writes the store's last record once
@@ -172,6 +185,15 @@ All notable changes to kvakk are recorded here. The format follows
   record that an older kvakk counted so, and stored others after, is not
   repaired. The store's format and message ids are as before. No sender
   change.
+- A watcher whose disk took its old state but not the larger one with a new
+  incident restarted every 30 seconds without ever mailing, while its
+  heartbeats kept it looking alive. A watcher that cannot write its state
+  now goes on from memory, mails included, and mails the owner about the
+  disk, at most once a day while it runs. It starts so too, where it refused to. Restarted
+  before it can write again, it may forget mail it owed or repeat mail.
+- The watcher refuses a state file of the current version that lacks a member
+  or has a waiting priority other than 4 or 5, where it took a missing one
+  for none and could repeat a mail or forget a failed login check.
 - One event with a character XML 1.0 does not allow no longer stops the
   Windows sender from reading its channel (kvakk#64); anyone who could start
   a process could cause it. kvakk-sender 3.12.0 (PowerShell) and 4.8.0
@@ -207,6 +229,21 @@ All notable changes to kvakk are recorded here. The format follows
   full and overwrites its oldest records all the time. Before, everything read
   could be discarded on every run, with the gap reported anew each time and
   the channel not read at all. No receiver change.
+- A record number missing in the middle of a Windows log no longer stops the
+  Windows sender from reading that channel, without a word and with heartbeats
+  that look healthy. kvakk-sender 3.16.0 (PowerShell) and 4.12.0 (compiled)
+  report the channel unreadable (`kvakk-sender` 2), look for the record again in
+  a later run, and then report its number (`kvakk-sender` 5, critical) and read on.
+  Numbers that run backwards are reported as an unreadable channel too, and so
+  is a pass that neither gets on nor finds the channel read to its end, unless it
+  reported a gap. `state.json` may get a new member, `looks`, which an
+  older sender ignores and drops. No receiver change.
+- The same versions no longer take a query that Windows broke off, because the
+  log was cleared or wrapped under it, for an empty log or a gap. The compiled
+  sender could then report the channel read, drop its anchor and later send
+  the whole log as new. The query is made again, and if that does not help and
+  the log did not wrap or get cleared, the channel is reported unreadable. No
+  receiver change.
 - A subscription or poll whose reader takes nothing ends after 120 seconds
   without progress, where its connection could stay for as long as the
   reader did.

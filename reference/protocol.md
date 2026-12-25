@@ -93,8 +93,12 @@ no token there ("The tailnet listener").
 
 ## Times
 
-Times are RFC 3339 in UTC with a `Z` suffix and zero to nine fractional
-digits. kvakk truncates them to 100 ns (Windows' resolution) and compares
+Times use this subset of RFC 3339 in UTC: `YYYY-MM-DDTHH:MM:SSZ`, with
+an optional point and one to nine fractional digits just before the `Z`.
+Use ASCII digits, a valid Gregorian date (year 0000 to 9999), uppercase
+`T` and `Z`, hours 00 to 23, minutes and seconds 00 to 59. Leap seconds
+and numeric offsets are refused.
+kvakk truncates times to 100 ns (Windows' resolution) and compares
 instants, so `...03.6568712Z`, `...03.656871200Z` and `...03.65687120Z`
 are the same time. A Windows event's time is copied from its XML as it
 stands.
@@ -387,13 +391,15 @@ this is accepted, as the original already alerted.
 The 200 says how much of the post was new:
 
 ```json
-{"ok": true, "id": "6f1d2c3a-...", "new": 3, "known": 1}
+{"ok": true, "id": "6f1d2c3a-1b7e-4c1d-9a54-0c2f3e9d8a11", "new": 1, "known": 0}
 ```
 
 ### What the sender owes
 
-The sender's delivery is at least once: every selected event reaches kvakk,
-and kvakk's duplicate rule absorbs a repeat.
+The sender's delivery is at least once: every selected event it reads reaches
+kvakk, and kvakk's duplicate rule absorbs a repeat. What it cannot read it
+reports ("Collection gaps"), but for the limits this section and the next name
+as accepted.
 
 - **Cursor.** Per channel, the sender keeps an anchor: the `record` and
   `time` of the last record it processed, including records it filtered out
@@ -412,13 +418,14 @@ and kvakk's duplicate rule absorbs a repeat.
   reads every record of the channel, unfiltered, and chooses afterwards
   which to send, so the record numbers it sees have no gaps of its own
   making. Before reading, the sender checks that the record with the
-  anchor's number is still in the channel with the anchor's time. While
-  reading, it checks that the records it gets continue one by one from the
-  anchor. After reading, it checks the anchor again the same way. Windows
+  anchor's number is still in the channel with the anchor's time. After
+  reading, it checks the anchor again the same way. Windows
   offers no read of a channel as one consistent view, so the check after
   the read is what catches a clear between the first check and the read:
   the record with the anchor's number is then gone, or is a different
-  record with a different time. If all three hold, the read stands. If either fails, the channel was cleared, wrapped
+  record with a different time. If both hold, the log is the one it was, and
+  what was read stands, but for missing numbers (below). If either fails, the
+  channel was cleared, wrapped
   past the anchor, or renumbered before or during the read, and events
   after the anchor may have gone unread: the sender reports a gap (below)
   unless the oldest record now in the channel is exactly the anchor's
@@ -426,20 +433,56 @@ and kvakk's duplicate rule absorbs a repeat.
   empty channel with an anchor is a gap.
   A gap report is queued durably before the anchor is replaced or cleared,
   so a crash cannot turn a detected gap into a quiet start.
+- **Missing numbers.** With the anchor in place before and after the read, a
+  number that is skipped is missing from the log itself (kvakk-sender 3.16.0,
+  PowerShell, and 4.12.0, compiled). Having seen the later record, the sender
+  asks for the missing one by itself, and takes it if it is given. Else what
+  precedes it is kept, and at the missing number the read is a failed one: id 2,
+  naming it, and the anchor stays before it. A record that only shows late is
+  thus still read, if the next look gives it. The sender saves which numbers
+  were missing in that read of up to 2,000 records, and when, as `looks` in `state.json`. A read a minute later
+  or more, by the sender's clock, which is as a rule the next periodic run's,
+  passes those of them that are still missing: each unbroken run of numbers is
+  reported once, as one id 5 ("Collection gaps"), and the anchor goes on to the
+  records after it. A run of numbers that has grown is looked at twice again. So
+  missing numbers hold their channel up until such a later read and do not stop
+  it. A record that shows after that is not read; the id 5 has told of its
+  number. Of a run of numbers only the first is asked for by itself. A look is
+  dropped when the anchor is set, and when continuity fails, since it was at the
+  log as it was. A clock set back to before it starts it over, and so does an
+  older sender, which drops it.
+- **Numbers running backwards.** If a record has a lower number than the one
+  before it, or nothing follows the anchor's record though it is not the newest,
+  the numbers cannot tell what is new: a failed read, id 2, on every run, and the
+  anchor stays.
+- **Stale results.** Windows can end a query because the channel was cleared or
+  wrapped under it. If that comes before the first record, it says nothing of what
+  the log holds, so it is never taken for an empty log, a gap or one bad
+  record. The sender makes the query again, up to three times in all (the
+  PowerShell sender up to three times by each of the two readers it has for a
+  single record). If it is stale every time, the read is a failed one, id 2,
+  unless the log is then seen to have been cleared or wrapped, which goes by the
+  rules for that. Stale after some records, the read ends there, and those are
+  judged like any others.
+- **No silent pass.** A turn of a channel ends with records kept, or the
+  channel verified to hold nothing new, or an id 1, or an id 2. Only after records
+  were kept, or an id 1 was reported, in the same run does the sender leave a log
+  that changes under it to the next run without a word.
 - **Reading again.** After that the sender reads the channel from its oldest
   record, inclusive, and the oldest may be overwritten at any moment on a log
   that wraps all the time (kvakk-sender 3.15.0, PowerShell, and 4.11.0,
   compiled). So the newest record is sampled before the oldest. The oldest must
-  be the first one read, and the newest must still be there after the read,
-  with its time: the log was then not cleared meanwhile, and what was read
+  be the first one read, also where it gave no time, and the newest must still
+  be there after the read, with its time: the log was then not cleared meanwhile, and what was read
   stands, though its first records may be gone by then. Where the time of the
   newest cannot be read, the record that reading began at must still be there
   instead. If the log wraps past the record to begin at, reading begins at the
   oldest one left, unless that is above the newest sampled. Records lost that
   way belong to the gap reported, whose `oldest` is as first noticed; if none
   was, because the oldest record did follow the anchor, it is reported then.
-  When nothing can be kept the anchor stays, and the next run reports the gap
-  again and tries again.
+  When nothing can be kept the anchor stays, and the next run tries again, and
+  reports the gap again if it still finds one. If no gap was reported either,
+  that is a failed read.
 - **Turns.** A channel with more to read than a run gets through must not keep
   the others from being read (the same versions). A run reads the channels in
   turns of one slice of 2,000 records, or one first read. Each gets a first
@@ -478,24 +521,31 @@ and kvakk's duplicate rule absorbs a repeat.
     for a late start, and keep what setting a host up logs to those minutes.
   - **Finding that record.** Times need not follow the record numbers, since
     a clock may be set, so the sender goes through the records and does not
-    search them: the newest 2,000, and the 2,000 before those for as long as
-    the ones just gone through hold a recent one. A record whose time cannot
-    be read goes with the one after it. If the run budget ends this early,
+    search them: those with the newest 2,000 numbers, and with the 2,000 before
+    those for as long as the ones just gone through hold a recent one. A record whose time cannot
+    be read goes with the one after it, and so does a missing number, which is
+    then looked at twice as above. If the run budget ends this early,
     reading begins at the earliest recent record found by then, or at the
     first of the 2,000 it was still going through.
   - **The read.** The newest record is sampled first and must still be there,
     with its time, after the first slice is read, or nothing of that is
-    kept and the next run begins again. If the log wraps past the record to
+    kept, which is a failed read, and the next run begins again. If the log wraps past the record to
     begin at, reading begins at the oldest one left. Where the newest's time
     cannot be read, the rule under "Reading again" holds.
+
+What escapes the check for numbers running backwards: a lower one written after
+the anchor's record and followed by higher ones before the next read, and one
+that is the newest and gives no number itself, when the anchor's time is
+unknown or the same as its.
 
 What escapes the continuity check: a channel cleared and refilled between
 the checks so that the new record with the anchor's number has the
 anchor's time to the 100 ns. That is accepted. So is the case of an anchor
 with no time, below.
 
-What a first read leaves, accepted: a recent record behind 2,000 in a row
-that are not, by their own times, or behind the point where the run budget
+What a first read leaves, accepted: a recent record behind 2,000 numbers in a
+row that have none, whether their records are older, by their own times, or
+missing, or behind the point where the run budget
 ended the going through; one older than its start only because the clock was
 set forward since; and the records before a start saved by a newer sender and
 dropped by an older one that took over before the channel was first read, as
@@ -524,11 +574,13 @@ channel's `read` time moves, and file activity counting goes on.
   first makes sure that the channel answers otherwise: past that record,
   or at its oldest or newest. Then it asks for that one record again. If it
   still fails, the numbers in the log's own metadata say whether the channel
-  holds it. If it does, the record is unreadable; if not, it is gone, and the
-  continuity check decides. If the channel gives nothing else either, or its
-  metadata cannot be read, the channel failed: id 2, and the anchor stays.
-  The same goes for a record that is gone though the log has not wrapped past
-  it.
+  holds it. That is the oldest number and a count, so where numbers are missing
+  the newest record's own number counts too. If the channel holds it, the record
+  is taken to be unreadable, also where it might be missing. If not, it is gone: the log wrapped past it, which the
+  continuity check decides, or it is missing, if there are records after it
+  ("Missing numbers"). If the channel gives nothing else either, or its
+  metadata cannot be read, or nothing can be read after a record that is
+  missing, the channel failed: id 2, and the anchor stays.
 - **As the anchor.** The time of a record that cannot be fetched is not
   known, so its anchor has none, and the continuity check then goes by the
   number alone. An anchor saved with a time, whose record can no longer be
@@ -545,6 +597,14 @@ What this leaves, accepted:
 - A channel in which nothing answers, neither any record nor the read past
   them, is a failed channel, though it hold a single bad record.
 - A log cleared and refilled past an anchor that has no time is not noticed.
+- A record that cannot be fetched straight after missing numbers, or as the last
+  one of a log that has some, fails the channel until the log goes on past it;
+  the first of these until the log has wrapped past it.
+- A record that gives no number, not even in its XML, is taken to follow the one
+  before it. After a missing number, and as the last one, it is then not found
+  again as the anchor: id 1 and a new read, until the log goes on.
+- With no anchor, a channel cleared between the two looks at the same missing
+  numbers has them passed after one look at the new log.
 - With no anchor, a newest record that gives no number is numbered from the
   log's metadata, read a moment later, so the newest is then the first one
   whose number could be established.
@@ -554,7 +614,8 @@ What this leaves, accepted:
 - A crash between queueing a record's report and moving the anchor reports
   that record twice if its time is not known, the moment noticed then being
   another, or if the other sender carries on, whose `error` is worded
-  differently.
+  differently. A crash at that point does the same to a report of missing
+  numbers.
 
 ### Collection gaps
 
@@ -567,7 +628,7 @@ time of the record it is about, where that is known:
 |---|---|---|
 | 1 | The continuity check failed, or could not be made because the anchor's record can no longer be read | `channel`, `anchor record`, `anchor time`, `oldest`, `newest` (empty when the channel is empty) |
 | 2 | The sender could not read a channel | `channel`, `error` |
-| 5 | The sender could not read one record, and has moved past it ("Records that cannot be read") | `channel`, `record` (its number), `event` (its event ID, empty when that cannot be known), `error` (at most 300 characters) |
+| 5 | The sender could not read one record, and has moved past it ("Records that cannot be read"), or a run of numbers missing from the log ("What the sender owes", under **Missing numbers**) | `channel`, `record` (its number, or the first missing one), `event` (its event ID, empty when that cannot be known), `error` (at most 300 characters; for missing numbers which ones, and where the log goes on) |
 
 Id 3 is a file activity report and id 4 a 7036 the sender could not read
 (both in "Sysmon and services"), not gaps. A kvakk older than id 5 alerts on
@@ -623,7 +684,9 @@ counted, and a later id 2 is held afresh under the grace. Both times are the sen
 own; a sender clock stepped back can delay or bring forward that ending,
 the same tradeoff as current state's. A `read` that is not an object of
 channel names to times is judged as absent and raises no alert of its
-own: such a heartbeat ends nothing, which only keeps an episode open.
+own. Every value must be a time, even under an empty name, which kvakk
+then skips. A malformed map settles neither a hold nor an episode and
+does not affect freshness.
 An id 2 with no `channel`, and an id 1, have no episode: an id 1 means
 records may be lost, which no later read undoes. A channel the sender
 stops reading keeps its episode open and is never called readable. An
@@ -1081,8 +1144,17 @@ at <time>, not reported running again within 15 minutes`. It pages at once
 when a post shows that it cannot be resolved: the service starts without such
 a boot, under another name or too late, stops once more, or a second boot,
 more than 30 seconds from the first one stated, comes with no start stored before it. That page
+ends in `and nothing shows that it came back with the host`. It is stored in
+the post's own record, so either both are stored or neither is, and comes
+before the post's own alerts: it
 opens the warning's dedup window, in which a second stop then counts. Under a
-window already open nothing is held: the stop counts there.
+window already open nothing is held: the stop counts there. At most 64 stops
+of a host wait at once, the first held; the rest page at once, with the same
+words. SQL Server supports 50 instances on a machine.
+
+Only a stop that is held waits. One that paged, that warned under an open
+window, that a client's post brought, or whose host was taken off the watch
+stands in no later stop's way: the next restart is judged by its own evidence.
 
 Every stop, whatever became of it, and every start uses up the 17147s of its
 service up to then, also one stored later. Two services of one display name
@@ -1353,6 +1425,10 @@ runs alike, with its fields as for any event:
   anchor**) and is then read like any other.
 
 Sysmon registry events are not part of this.
+
+A registry number is unsigned and fits in 64 bits. It has one or more
+ASCII decimal digits or a `0x` or `0X` prefix followed by one or more
+ASCII hex digits. Leading zeroes are allowed in either spelling.
 
 A 5007 judged a weakening or another change is shown as one line, the
 raw sides staying in the store: what happened (`Defender protection
@@ -1664,8 +1740,13 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
     enabled or not included, to one deleted at most 10 minutes before by the
     events' own times, both by the same `ModifyingApplication`, present once
     and not empty, and by `ModifyingUser` exactly `S-1-5-18`. Its `RuleId`
-    may be new, but not one known to be in use. One delete explains one add,
-    and any other event naming the deleted rule voids it. This says that
+    may be new or freed by another delete, but not one known to be in use.
+    One delete explains one add. If several deletes match, the one with
+    the add's ID comes first, otherwise the first match in record order.
+    Any other event naming the deleted rule voids its delete. The one
+    second allowed for records out of time order keeps a delete available
+    that much longer without extending the 10 minutes between the delete
+    and the add. This says that
     the reported rule is the same, not that nobody meant to close it: a rule
     that one SYSTEM job deletes, the same program run as SYSTEM can put back
     unseen within those minutes. A rule deleted by a user is never matched.
@@ -1971,7 +2052,7 @@ mail rules below.
 
 ```json
 {
-  "id": "b3e4...",
+  "id": "b3e4baf7-9d70-4514-8261-6282b32c5514",
   "host": "server-01",
   "sender": "kvakk-sender 1.0.0",
   "sent": "2026-12-10T20:15:00Z",
@@ -2188,7 +2269,7 @@ kvakk exposes no status path to the outside (R1). The watcher
 (R9) learns the receiver's health from the heartbeat it already posts:
 
 ```json
-{"ok": true, "id": "b3e4...", "health": "ok", "problems": [], "mail_open": []}
+{"ok": true, "id": "b3e4baf7-9d70-4514-8261-6282b32c5514", "health": "ok", "problems": [], "mail_open": []}
 ```
 
 `mail_open` lists the posting host's mail alerts (`check-failed`,
@@ -2274,6 +2355,22 @@ watcher that stops between the relay accepting a mail and recording it sends
 it again on its next start: a duplicate with the same `Message-ID`,
 which mail clients may fold.
 
+A watcher that cannot write its state to disk goes on as before from
+memory: it probes, posts heartbeats, judges and mails. A heartbeat
+therefore vouches that the watcher runs and can post, not that its state is
+on disk. It tries the write again at every change and 30 seconds after the
+last try failed. When a write begun 30 seconds or more after the first
+failure fails too, with none that worked between, it mails the owner about
+the disk, retrying until the relay accepts that mail. While it runs, it makes
+another no sooner than a day after that. That mail is
+not among those owed and is kept in memory only; when it and an owed mail
+are both due, they take turns. Until a
+write works again, what this section says is recorded or survives a restart
+does not hold for what came after the last write that worked: a watcher
+restarted then may forget an incident, mail it owed and mail failures not
+yet reported, and may send a mail again, under a new `Message-ID` if it
+decided it anew.
+
 Every send and every login check uses a fresh SMTP connection, so its
 success proves the login as it stands. The watcher checks the login
 (connect, TLS, authenticate, NOOP, no mail) at start and then daily while
@@ -2326,8 +2423,8 @@ A Linux reporter's hooks post here: ZFS events through a ZED hook and
 SMART failures through a `smartd -M exec` hook. One or more events, at
 most 500, in an `events` array, with the envelope above; the post is
 judged like `POST events` (a malformed entry is a content alert and the
-rest is used) and answered the same way, `{"ok": true, "id": "...",
-"new": 3, "known": 1}`. Hooks are clients under "The answers" (queue,
+rest is used) and answered the same way, echoing the post's `id` and
+giving `new` and `known` counts. Hooks are clients under "The answers" (queue,
 split, `rejected`). Each event has `source` (string) and `time` (when
 the hook ran, or the source's own time where it gives one), plus its
 source's fields. An optional string field that is empty reads as
@@ -2400,11 +2497,20 @@ Linux reporter owes, beyond "The answers" and "Resending":
   answer leaves it unacknowledged (a refusal of kvakk's goes to
   `rejected`), then sends the queue. A heartbeat lost to a crash while in
   flight is not resent; the next one replaces it. `queue` and `rejected`
-  count posts in each, this heartbeat not counted.
+  count posts in each, this heartbeat not counted. The reference reporter
+  holds `periodic.lock` in the state directory for the run. A second run
+  exits successfully without waiting or sending. Hooks still use only
+  `send.lock` for delivery. Under `spool.lock`, the periodic run removes
+  only stale temporary files matching the reporter's write names.
 - **Storage readings** are left out rather than guessed: a filesystem not
   mounted at its mount point now is left out of `filesystems` (its
   directory would report the filesystem beneath), and `pools` is left out
-  when `zpool` could not be asked. Either ends nothing at kvakk.
+  when `zpool` could not be asked. Either ends nothing at kvakk. The
+  reference reporter reads fill through an open directory descriptor.
+  It uses Linux mount IDs from `/proc/self/fdinfo` to distinguish a mount
+  from its parent (including a same-device bind mount), accepts the root
+  directory itself, and omits a reading if it cannot verify that the path
+  still names the same directory on the same mount after measurement.
 - **Transport.** The token route uses HTTPS, with plain HTTP allowed
   to a numeric loopback address. For the tailnet route, set
   `tailnet = true` in the reporter's TOML and use the listener's plain
@@ -2777,6 +2883,8 @@ count against it for less than their time in the window.
 `kvakk note --to http://HOST:PORT [--title TITLE] [--priority 1-5]
 [--] MESSAGE` posts a note from the machine it runs on to the tailnet
 listener at that origin; MESSAGE `-` reads it from stdin, as written.
+Arguments including the resend file path must be valid UTF-8. An invalid
+argument exits 2 before sending.
 Without `--to` the origin is what the environment variable `KVAKK_TO`
 holds. A resend (below) has to be given `--to`: a saved body does not say
 where it was going, and the variable can have changed.
@@ -3097,7 +3205,8 @@ to it between looking and that.
 
 ### The claim commands
 
-Run on a pinned machine. They are made for a terminal and do for a script too:
+Run on a pinned machine. Arguments must be valid UTF-8. An invalid encoding
+exits 2 before the command runs. They are made for a terminal and do for a script too:
 nobody types a claim id or a count of renewals. They need no path but those
 above. `kvakk --help` lists them, and each takes `--help`, alone: beside
 anything else, but after `--`, that is a wrong command line, so that a message of
@@ -3165,7 +3274,8 @@ of all the claim holds.
   sends one again. It can also be resolved and released at once, and that
   works if it was granted. Running `kvakk claim` again makes another
   claim; if one made here may be what stands in its way, by the alert, by
-  `by` and by the time it had, the command names it, the last made of several.
+  `by` and by the time it had, the command names it, the last made of several,
+  and says where to see them all.
 - A resolution: `kvakk retry RESOLUTION` sends the very same one again, words and
   all, which proves it stored, stores it, or is refused. Until it is answered no other
   resolution is sent for the claim, as which of them was
@@ -3182,6 +3292,15 @@ by then. One not granted when kvakk was last
 asked is listed only with `--all`. To a renewal, a 429 is said only of a claim
 that is there and has lapsed.
 
+Not granted by then is not never granted: a claim that got no answer can
+still be on its way, and nothing a machine can ask rules that out. So a
+`no-claim` leaves it unanswered, and listed, if a command was sending the claim as
+the question went out, or has sent it since. Else, and after a refusal that
+came when an earlier sending had got no answer, it is kept as one kvakk did not
+know when it last answered, apart from one refused outright: `kvakk renew` asks again,
+`kvakk retry` sends it as one that may have been stored, and it is
+among those named as standing in another claim's way.
+
 A release says that the claim holds the kvakks no longer. It cannot say
 whether they were resolved before that by a resolution whose answer was
 lost, and points to the retry if one of that very claim waits for those
@@ -3190,7 +3309,9 @@ it let go of.
 **Nobody writes a message twice.** Whatever can be refused without it is
 refused before stdin is read. The words of a resolution that was refused or
 given up stay under its name, and the advice after a refusal says how to use them,
-with `--words`. Using them copies them: they can be used again, for
+with `--words`. Where the refusal could not be noted, the resolution still counts
+as waiting, which keeps any other from being sent: then the advice says to give it up
+first, with `--forget`. Using words copies them: they can be used again, for
 another claim too, and what became of the first resolution stays as it was. If alerts
 it is of were released or resolved while a message was written,
 nothing is sent and the words are kept. Only a message from stdin that cannot be
@@ -3210,15 +3331,33 @@ claim is sent `claims.json` holds what it takes to use it: the claim id, the rec
 the names, with the titles of those on the open list, and `by`. Before a resolution is sent it holds
 its words. Neither is sent if that cannot be kept. The rest is what
 answers told: which kvakks the claim holds, until when, how many renewals. It
-decides nothing but what is shown and what `--all` leaves out, so answers can
-be taken in as they come: the most renewals tell until when, and the answer to
-what was sent last, by a count kept there, which are held. How long a claim has
+decides nothing but what is shown and what `--all` leaves out.
+
+Commands can run at once, and nothing shows in which order kvakk decided what
+they asked. So an answer undoes something kept there, as that a kvakk was released or
+that the claim's day is over, only if its request was sent after that was noted, by
+a count kept there. Otherwise the two are taken together as a ledger
+goes: what is resolved, released or lost stays so, the most renewals tell until
+when, and a day that is over is over. On one ledger that is right in whatever order the
+answers come. A ledger or a store restored between two requests under way at
+once can leave something kept that is so no more, until a later answer tells of
+the same. All that one answer tells is noted at once or not at all: with a
+resolution that it was stored, that its words are used, and that its
+kvakks are resolved. A command shows a claim as it is known once its answer is noted.
+If an answer cannot be noted, the command says
+so and exits as the answer has it, and says how to have a resolution noted.
+
+How long a claim has
 left goes by this machine's time since boot, which no step of its clock moves;
 and an answer's seconds count from before its request was sent, less the one it
-may have been rounded up by. Once the machine has booted again, or resumed from a
-snapshot, that is not known until an answer tells. If an
-answer cannot be noted, the command says
-so and exits as the answer has it. A damaged file is never written over: the
+may have been rounded up by. Once the machine has booted again, that is not known
+until an answer tells. Nor is it while the time since boot is less than when that
+request was sent, as after a virtual machine is resumed from a snapshot. A resume that
+this does not show, as one from a snapshot made after the request, or one looked at only once
+that much time has passed again, can make a claim seem to have more time than it has:
+after one, run `kvakk renew`.
+
+A damaged file is never written over: the
 command names it, and moved away it costs the use of the claims in it, which
 lapse, and is worth keeping for the words in it. A claim nothing was noted of for
 a week is dropped as another is made, and so are the words of a resolution settled
@@ -3253,7 +3392,9 @@ spelled as JSON escapes,
   retry with nothing to send again prints one, with nulls;
 - of `open` a line for each kvakk, as `GET open` gives it;
 - of `claims` a line for each: `claim`, `to`, `by`, `made`, `state`
-  (`unanswered`, `granted` or `refused`), `lapses_in` in seconds or `null`,
+  (`unanswered`, `granted`, `refused`, or `absent` for one kvakk did not know
+  when it last answered, though a sending of it may have got none), `lapses_in` in
+  seconds, 0 also once its day is over, or `null` if that is not known,
   `kvakks` (each with `kvakk`, `title` and whether it is `held` as last heard),
   and `resolutions`, each with `resolution`, `state` (`unanswered`, `stored`,
   `unused` for one not stored as far as is known or no longer waited for, or

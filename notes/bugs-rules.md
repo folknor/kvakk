@@ -11,79 +11,6 @@
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## RULES-001 - A SQL stop can still count as waiting after it paged or was never held
-
-Source scope: timeline, store, settings.
-
-R12 and "A stop by a restart of the host" in reference/protocol.md give a
-stop 15 minutes to recover. A second stop while it waits ends the wait.
-Once the warning and its R5 window are over, a new restart with all the
-required evidence should count.
-
-1. Store a 17147 and a matching stop, with no subsequent boot stated yet.
-   Let the hold page and the resulting empty R5 window expire.
-2. Suppose the first start was never reported. On the next restart receive
-   a new 17147, stop and running report, in that order, all in one post.
-   Use the same service and display name. Put the 17147 one second before
-   the stop, boot ten seconds after it and the start another minute later.
-   This is the first post stating a boot after the old stop.
-3. The new stop warns immediately. Its matching start has nothing to
-   resolve. The digest counts a warning instead of a restart.
-
-In src/dedup.rs, Windows::stage_pages consumes the hold. In src/ledger.rs,
-Index::fold returns on GapPages without updating SqlServers. In
-src/sqlstop.rs, booted records the first boot on the stale Open, then
-transition puts that Open in before. Even with explained true, the new
-stop cannot open because before is nonempty. The old key in Judged::ended
-finds no page in Windows::pages_of. Replay restores the same disagreement.
-
-There are other ways to create this state. A Watch can discard a hold
-while Index::fold_watch keeps the SQL entry. SqlServers::take can also
-keep an Open for a stop that Index::hold_sql_stops converted to a warning
-under an existing window, or that a client counted. The SQL fold reconstructs
-a wait from the events without consulting the final decision.
-
-Keep the service's chronology and spent 17147s, but carry an unresolved
-stop across frames only for an actual committed hold. Consume that state
-on every page, resolution and watch removal. Test the sequence above both
-live and with a restart after the page. Include a second case where the
-first stop was counted on a client before promotion.
-
-The store report's account of the same:
-
-"Sysmon and services" gives an explained stop 15 minutes to recover. A warning window and a pending wait have different effects on subsequent stops.
-
-When a hold times out, `Index::fold` applies the page to the windows and digest and returns without touching `self.sql`. `SqlServers::take` only advances on events posts. Its `Service::open` survives indefinitely if there is no further transition or loss report. It can also be created for a stop that `hold_sql_stops` downgraded to an ordinary warning under an existing window, since the fold reconstructs transitions from channel, provider and ID.
-
-For a visible difference, let an explained stop time out. After its warning window expires, send a new shutdown, stop and running report with a valid intervening boot in one post. Give the first stop no stated post-stop boot and omit any intervening service report. The old open entry survives `booted`. In `transition`, it makes `before.is_empty()` false, so the new stop warns immediately even though all its own restart evidence is present. The old warning has already been delivered. The same state is rebuilt on restart.
-
-Keep the service's transition time and spent shutdowns, but reconcile pending waits with the actual holds after each commit. If an unobserved start is intended to disqualify the next restart even after paging, specify that separately and test it. Today the protocol describes this exception while a stop waits.
-
-The settings report's account of the same:
-
-"Sysmon and services" limits the wait to 15 minutes and says a second
-service sharing the display name conflicts while the first waits.
-
-SqlServers::transition creates Service.open on the strength of a 17147 and
-stop. Index::hold_sql_stops can then decline the hold because a warning
-window is open. Index::fold_events runs take again, which reads the event
-triple regardless of the final kind. It recreates the open stop anyway.
-Likewise Index::fold applies a deadline page to Windows and returns for
-GapPages without retiring Service.open. Replay reproduces both outcomes.
-
-For a clean example, let service A's hold page by timeout and let its R5
-window expire. No start was reported. A different service B with the same
-display name now reports its own 17147, stop and valid recovery in one post.
-Use no boot on A's stop post, so B's boot is the first one seen after A.
-The scan of other services finds A in `before`. B warns even though it
-qualifies for kind 55 and no wait or window remains. With no new transition
-or second stated boot the stale state has no time limit.
-
-Keep transition times and spent shutdown evidence independently. Carry a
-wait across frames only for a stored kind 54 with a corresponding pending
-hold. Retire it on every removal of that hold, including watch removal.
-Exercise the same sequences live and after reopening the store.
-
 ## RULES-002 - A change that is no sensor flag can open a sensor hold by itself
 
 Source scope: timeline, store, settings.
@@ -248,30 +175,6 @@ rules. Use the same precedence for package evidence rebuilt from old
 bodies. Preserve the original kinds on disk. Test both the add and delete
 with overlapping families and check the next decision after replay.
 
-## RULES-008 - A firewall rule put back under another freed ID warns
-
-Source scope: settings.
-
-The put-back rule permits an ID that is not known to be in use, within
-ten minutes by event time. Firewall::rule imposes two further constraints.
-
-Delete A and B with different properties, then add A's exact properties
-under B's now free ID. Use the same SYSTEM writer throughout. The inner
-search rejects A because B has an outstanding deletion, even though B
-is absent from the live rules map. B's deletion cannot match the new
-state. The final retain discards B's deletion anyway. Match against
-unused IDs using the live map and invalidate B's deletion on reuse.
-
-## RULES-009 - A matching put-back at the ten-minute edge warns after a half-second reversal
-
-Source scope: settings.
-
-A delete at second 0, unrelated rule at 600.5 and matching add at 600
-have increasing record numbers. The half-second reversal is explicitly
-allowed. The unrelated event already pruned the deletion. Retain through
-RESTORE plus the allowed one-second slack and check the exact interval
-separately at match time. Include a control at 600 plus one tick.
-
 ## RULES-010 - platform_version accepts a folder with no version
 
 Source scope: settings.
@@ -411,18 +314,6 @@ former, diagnose repeated folded accounts at load and check existing
 configs before rollout. If multiple addresses are intended, document the
 set and test two distinct sources for the same account.
 
-## RULES-016 - The hex reader for registry numbers accepts a plus sign
-
-Source scope: classify.
-
-`src/numbers.rs` describes registry data as unsigned decimal or hex
-digits after the prefix. The decimal branch checks every byte, while
-the hex branch passes a nonempty suffix directly to
-`u64::from_str_radix`, which accepts a leading plus. Thus `0x+10`
-becomes 16, including in the 5007 value renderer in `src/text.rs`.
-Use the same ASCII hex digit check as the linked-token and ZED GUID
-readers. Cover both prefix cases, signs, leading zeros and overflow.
-
 ## RULES-017 - The bounds claimed for staff and known rows hold for one config only
 
 Source scope: classify.
@@ -436,15 +327,6 @@ collector emits them all. This is correct for historical accounting.
 Correct the bound comments and test the window across a reload. Keep
 every stored label. The separate rendered line limit in
 `reference/delivery.md` still applies.
-
-## RULES-018 - The introduction of sysmon.rs predates known processes
-
-Source scope: classify.
-
-The introductory comments in `src/sysmon.rs` also predate known
-processes. They call every non-stop event critical, while
-`rules::classify_fields` and the protocol agree that a matching Sysmon 1
-is counted. The implementation agrees with the detailed contract here.
 
 ## RULES-019 - Linux device names are cut at 80 characters, not the documented 200
 

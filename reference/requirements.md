@@ -244,7 +244,10 @@ Behaviour:
   character XML does not allow is replaced by a visible one and the event
   judged and sent like any other. A record that cannot be read at all is
   reported once, by channel, record and event ID, and passed
-  (`protocol.md`, "Records that cannot be read").
+  (`protocol.md`, "Records that cannot be read"). Nor does a record missing
+  from its log: it is looked for again by a later run, then reported and passed.
+  A record that shows only after that is not sent
+  (`protocol.md`, "What the sender owes", under **Missing numbers**).
 
 ## The receiver (this project)
 
@@ -363,6 +366,8 @@ Requirements, not design; how it's built is this project's business.
    the owner, and mails again when the receiver is back. It also mails when
    an alert of priority 4 or 5 waits for the phone and no stream has taken
    it within minutes, saying that one waits and not what it is (kvakk#65).
+   A disk that does not take the watcher's state stops none of this, and
+   is mailed about too.
    The watcher has
    no path to the phone, so it serves no ntfy and receives no posts.
 10. **Hardening**: the receiver host is internet-facing: the receiver

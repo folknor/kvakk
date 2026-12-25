@@ -35,8 +35,9 @@ replaying more than it needs costs bandwidth, not a second notification.
 There are eight subscription slots shared by JSON and WebSocket streams.
 When all are occupied, a new stream replaces the oldest. Polls take no
 slot, and WebSockets take one after the upgrade. Each stream reads the
-shared log at its own position, through a capacity-one handoff to the
-connection. Replacement drops a WebSocket or ends a JSON feed, whose
+shared log at its own position. A WebSocket takes its next line when the
+last is written. A JSON stream takes them through a capacity-one handoff
+to the connection. Replacement drops a WebSocket or ends a JSON feed, whose
 body can still have buffered data to send.
 
 A live JSON stream keeps its HTTP connection open, so live JSON streams
@@ -47,12 +48,17 @@ bodies are still closing. Past the cap a new live JSON request is answered
 app retries. Polls and WebSockets do not count against it.
 
 WebSocket streams send a ping every 30 seconds and end when the oldest one
-unanswered has waited 2 minutes for a pong, to it or to a later one. An
-in-progress write can delay sending a ping and has its own timeout. A late
+unanswered has waited 2 minutes for a pong, to it or to a later one. The
+wait begins when the ping is written. kvakk reads what the app sends during
+a write too, so a pong in time counts however slow the write is. One write in
+progress can delay a ping, never two: a due ping goes before the next
+line. A missed
 pong ends the stream and gives its slot back without touching health by
 itself: a phone that lost its network is routine, and a message it did not
 confirm keeps waiting ("Health"). A phone gone without a word so keeps its
-slot for up to about two and a half minutes after its last pong, and the
+slot for up to about two and a half minutes after its last pong, and longer
+by the write in progress when the next ping is due and by that ping's own,
+each with a deadline of 60 seconds. The
 time without a subscriber counts from there. A JSON stream cannot be
 probed that way, since Caddy and TCP can
 keep taking writes after the phone is gone, so kvakk ends every JSON
@@ -70,8 +76,8 @@ per WebSocket pong covering new publications. End reasons
 include replacement, connection close, shutdown, JSON lifetime, missed
 pong and delivery timeouts. Lag records the skipped message count and
 where the stream resumes. The publication log's stderr copy also reports
-how many messages it skipped if it fell behind. WebSocket receive, send
-and flush errors are logged with their underlying transport error. A
+how many messages it skipped if it fell behind. WebSocket receive and send
+errors are logged with their underlying transport error. A
 connection that fails before its 101 is out is only counted, with the other
 HTTP failures.
 
@@ -94,8 +100,13 @@ stream for an hour or more while it runs, with unrestricted battery use too
 - It takes no notice of a WebSocket Close: it neither answers nor
   reconnects, and stays "connected" until a ping of its own fails, which
   takes minutes of the phone being awake, and then the alarm above. A
-  dropped connection it notices at once. kvakk therefore never sends a
-  Close. Caddy does, to every WebSocket, whenever it loads its config again.
+  dropped connection it notices at once. So on shutdown,
+  replacement, a missed pong or a missed write deadline kvakk drops the
+  connection without a Close. Its WebSocket library does try to answer a
+  Close it gets, and to send one to a peer that breaks the protocol or
+  leaves a frame unfinished for a minute; the connection is dropped after
+  either.
+  Caddy sends one to every WebSocket whenever it loads its config again.
 - It counts a broken connection as no error and shows nothing. Its own
   "connection lost" notification comes only with other errors.
 
@@ -131,7 +142,10 @@ message merge, never across messages or posts, and merging changes no
 message's alerts or id. The messages a stored record makes, their order,
 their ids and which alerts each holds are therefore fixed for good: claims
 (`protocol.md`, "Claims") name them long after. A change of that grouping
-applies to records stored after it and leaves earlier ones theirs.
+applies to records stored after it and leaves earlier ones theirs. A post
+that ends held SQL Server stops (`protocol.md`, "Sysmon and services") makes
+their warnings in its own record, ahead of its other alerts; in older stores
+such a warning is a record, and so a message, of its own.
 
 A message's title is the host's name and its worst severity
 (`server-01: critical`), or for a logon `server-01: logon`. Each alert is one
@@ -196,12 +210,13 @@ messages, kvakk detects and reports the collision again.
 
 ## Replay
 
-The store writes and reads one payload format, named by the version byte
-`record.rs` writes first in every payload. Every stored tag namespace
+A payload's format is named by the version byte `record.rs` writes first in
+it. kvakk writes format 11, or 12 for a post that ended held SQL Server
+stops, which adds them, and also reads format 10. Every stored tag namespace
 reserves code 0. On startup a complete frame with any other format byte makes kvakk refuse to start and report the
 frame's file offset. Replay uses the dedup decisions stored in each frame.
 Each frame must have one mark per distinct R5 key determined by its
-record. The subject, stored verdicts and findings, and their code
+record and the held stops it ended. The subject, stored verdicts and findings, and their code
 semantics determine those keys. Replay retains the stored window deadlines and classification.
 A keyed alert appears only when its frame opened that key's window, and
 only the first occurrence of the key in the frame appears.
@@ -594,9 +609,12 @@ start after a restart, so a deploy gives the phone that long to
 reconnect), when a priority 5 message published since kvakk started
 has not been handed to any stream for over 2 minutes, or a priority 4 one
 for over 5 minutes, when a stream
-missed a 60-second handoff or WebSocket write deadline or fell behind the
-retained log in the last 15 minutes, or when two messages retained
-together got the same id.
+missed a 60-second handoff (JSON) or write (WebSocket) deadline or fell
+behind the retained log in the last 15 minutes, or when two messages retained
+together got the same id. The write deadline is that of one message or ping.
+If a write times out and a pong is also overdue, the earlier deadline
+decides why the stream ends, a tie going to the pong; a missed pong adds no
+failure.
 
 The checks of priority 5 and 4 do not wait for the 15 minutes without a
 subscriber: an alert or a note waiting for the phone shows at the watcher's

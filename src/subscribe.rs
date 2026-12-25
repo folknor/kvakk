@@ -14,15 +14,18 @@
 //! ids it already has. A known id replays from a margin before it
 //! ([`crate::publish`]).
 //!
-//! Each subscriber reads the shared log at its own position through a
-//! handoff queue of [`HANDOFF`] lines. A WebSocket whose pong is late gives
+//! Each subscriber reads the shared log at its own position ([`Feed`]): a
+//! WebSocket directly, a JSON stream through a handoff queue of [`HANDOFF`]
+//! lines. A WebSocket whose pong is late gives
 //! back its slot, a JSON stream ends after [`LIFETIME`], and the app
-//! reconnects either way. A missed [`WRITE`] or handoff deadline and lag
-//! behind the log show in kvakk's health. On shutdown the JSON feed
-//! ends and the server drops connections still carrying a live JSON body
-//! ([`crate::server`]).
+//! reconnects either way. A JSON handoff or a WebSocket write that misses
+//! [`WRITE`] and lag behind the log show in kvakk's health. On shutdown the
+//! JSON feed ends and the server drops connections still carrying a live
+//! JSON body ([`crate::server`]).
 //!
-//! kvakk never sends a WebSocket Close and ends no WebSocket it can keep.
+//! kvakk ends no WebSocket it can keep, and drops one it must end without a
+//! Close. straumr-ws does try to answer a Close it gets, and to send one to a
+//! peer that breaks the protocol or leaves a frame unfinished.
 //! The app does not answer a Close and does not notice it: it stays
 //! "connected", without a stream, until a ping of its own fails, minutes of
 //! waking time later. It does notice a dropped connection, but sets the alarm
@@ -32,6 +35,9 @@
 
 use std::{
     collections::VecDeque,
+    convert::Infallible,
+    ops::Range,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -46,11 +52,13 @@ use http::{
 };
 use serde_json::json;
 use straumr_ws::{
-    AcceptPolicy, Connection, Message, ServerHandshake, frame::ControlPayload, tokio::WebSocket,
+    AcceptPolicy, Connection, Error, Message, ServerHandshake, WsError,
+    frame::ControlPayload,
+    tokio::{SendHalf, WebSocket},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::time::{self, Instant};
+use tokio::time::{self, Instant, error::Elapsed};
 
 use crate::{
     exchange::{Body, Lines, Request, Response, full},
@@ -70,12 +78,12 @@ const PROBE: Duration = Duration::from_secs(30);
 /// turns a short radio gap into a reconnect the phone may hold back for long
 /// (above).
 const PONG: Duration = Duration::from_secs(2 * crate::time::SECONDS_PER_MINUTE.unsigned_abs());
-/// How long one line may take to be taken off the handoff queue, and one
-/// WebSocket send or flush to finish.
+/// How long a JSON stream's line may wait for room in the handoff queue, and
+/// one WebSocket message or ping may take to be sent.
 pub(crate) const WRITE: Duration = Duration::from_secs(60);
 /// How long a JSON stream lasts before kvakk ends it.
 const LIFETIME: Duration = Duration::from_secs(10 * crate::time::SECONDS_PER_MINUTE.unsigned_abs());
-/// The capacity of the queue between a subscription's feed and its
+/// The capacity of the queue between a JSON stream's feed and its
 /// connection. It bounds only the queue: the feed can hold the next line
 /// while this is full, and the connection can hold one it has taken.
 const HANDOFF: usize = 1;
@@ -93,17 +101,6 @@ impl Line {
     pub(crate) const fn event(bytes: Bytes) -> Self {
         Self { bytes, at: None }
     }
-}
-
-/// What shows that a stream handed a publication on ([`Outbox::handed`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Receipt {
-    /// Its line went to the connection: all a JSON stream can show.
-    Handoff,
-    /// A pong to a ping sent after its line, which [`relay`] waits for. The
-    /// app reads frames in order and passes each message on before it reads
-    /// the next, so it has read the line.
-    Pong,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,14 +169,8 @@ pub(crate) fn handle(
             let (tx, rx) = mpsc::channel(HANDOFF);
             let start = outbox.start(&since);
             let id = outbox.next_subscription_id();
-            let lines = feed(
-                Arc::clone(outbox),
-                id,
-                start,
-                Receipt::Handoff,
-                tx,
-                stop.clone(),
-            );
+            let feed = Feed::new(Arc::clone(outbox), id, start);
+            let lines = hand_off(feed, tx, stop.clone());
             // A JSON stream cannot be probed through Caddy, which may keep
             // taking writes after the phone is gone. Ending it after
             // LIFETIME bounds how long a vanished phone holds a slot and
@@ -187,7 +178,6 @@ pub(crate) fn handle(
             tokio::spawn(run_stream(slot, "JSON", id, start, async move {
                 match time::timeout(LIFETIME, lines).await {
                     Ok(Err(reason)) => reason,
-                    Ok(Ok(())) => "feed ended",
                     Err(_) => "lifetime ended",
                 }
             }));
@@ -274,38 +264,17 @@ impl Socket {
             connection,
         } = self;
         let ws = WebSocket::from_upgraded(stream, &read, connection);
-        let (tx, rx) = mpsc::channel(HANDOFF);
         let slot = outbox.enter();
-        let lines = feed(
-            Arc::clone(&outbox),
-            id,
-            start,
-            Receipt::Pong,
-            tx,
-            stop.clone(),
-        );
-        let socket = relay(ws, &outbox, id, start, rx, stop);
-        run_stream(slot, "WebSocket", id, start, async move {
-            tokio::pin!(socket, lines);
-            tokio::select! {
-                reason = &mut socket => reason,
-                result = &mut lines => {
-                    if let Err(reason) = result {
-                        crate::log::info!("publish", "WebSocket stream {id} feed ended: {reason}");
-                    }
-                    // The relay can still have a line to send.
-                    socket.await
-                }
-            }
-        })
-        .await;
+        let feed = Feed::new(outbox, id, start);
+        run_stream(slot, "WebSocket", id, start, relay(ws, feed, stop)).await;
     }
 }
 
-fn handed(outbox: &Outbox, route: &str, id: u64, start: u64, next: u64) {
-    if next > start {
-        outbox.handed(start..next);
-        let last = next - 1;
+/// A stream handed on the publications of `range` ([`Outbox::handed`]).
+fn handed(outbox: &Outbox, route: &str, id: u64, range: Range<u64>) {
+    if !range.is_empty() {
+        let last = range.end - 1;
+        outbox.handed(range);
         crate::log::info!(
             "publish",
             "{route} stream {id} handed on through position {last}"
@@ -326,130 +295,295 @@ async fn run_stream(
     crate::log::info!("publish", "{route} stream {id} ended: {reason}");
 }
 
-/// Copies lines to the WebSocket and reads what the app sends (pings are
-/// answered as they are read). Ends on stop, even mid-write, on a
-/// close or error from the app, on a missed write or pong deadline, or
-/// when the feed ends. A matching pong tests the WebSocket path through
-/// the proxy even when the proxy still accepts buffered writes, and shows
-/// that the app has read every line written before its ping: only then are
-/// they handed on, from `start`, where this stream began.
+/// Copies lines to the WebSocket and reads what the app sends, also while a
+/// write is on its way: a slow write must not hide a pong that has come, nor
+/// a Close. Ends on stop, even mid-write, on a close or error from the app,
+/// or on a missed write or pong deadline.
+///
+/// The select only waits, and takes whatever is ready in random order, so
+/// that neither an app that keeps sending nor a log that keeps growing can
+/// hold up the other. What has an order is decided after it: first what the
+/// clock says of the deadlines, then what came, then what is written next,
+/// and there a due ping goes before a line.
 async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     ws: WebSocket<S>,
-    outbox: &Outbox,
-    id: u64,
-    mut start: u64,
-    mut rx: mpsc::Receiver<Line>,
+    mut feed: Feed,
     mut stop: watch::Receiver<bool>,
 ) -> &'static str {
-    let (mut stream, mut sink) = ws.split();
-    let mut probe_at = Instant::now() + PROBE;
-    // The position after the last publication written.
-    let mut written = start;
-    let mut pings: VecDeque<Ping> = VecDeque::new();
+    let id = feed.id;
+    let (mut stream, sink) = ws.split();
+    // None during a write, and for good once the connection is closing.
+    let mut sink = Some(sink);
+    let mut writing = None;
+    // Taken from the feed; waits only for a ping that goes before it.
+    let mut line: Option<Line> = None;
+    let mut probes = Probes::new(feed.pos);
     loop {
-        let pong_by = pings.front().map(|ping| ping.sent + PONG);
-        let mut at = None;
-        let write = tokio::select! {
-            line = rx.recv() => match line {
-                Some(line) => {
-                    at = line.at;
-                    let text = String::from_utf8_lossy(line.bytes.trim_ascii_end()).into_owned();
-                    Some(Message::text(text))
-                }
-                None => return "feed ended",
+        let mut written = None;
+        let mut received = None;
+        tokio::select! {
+            () = shutdown::stopped(&mut stop) => return "shutdown",
+            done = finished(&mut writing) => written = Some(done),
+            message = stream.recv() => received = Some(message),
+            next = feed.next(), if sink.is_some() => match next {
+                Ok(next) => line = Some(next),
+                Err(reason) => return reason,
             },
-            msg = stream.recv() => match msg {
-                Some(Ok(Message::Close(_))) | None => return "connection closed",
-                Some(Err(e)) => {
-                    let why = crate::log::causes(&e);
-                    crate::log::warning!("publish", "WebSocket stream {id} receive failed: {why}");
-                    return "receive failed";
-                }
-                Some(Ok(Message::Pong(pong))) => {
-                    if pong_by.is_some_and(|by| Instant::now() >= by) {
-                        return "missed pong";
-                    }
-                    // Also one to a later ping answers those before it.
-                    if let Some(n) = pings.iter().position(|ping| ping.payload == pong)
-                        && let Some(ping) = pings.drain(..=n).next_back()
-                    {
-                        handed(outbox, "WebSocket", id, start, ping.written);
-                        start = ping.written;
-                    }
-                    continue;
-                }
-                Some(Ok(_)) => None,
-            },
-            () = time::sleep_until(pong_by.map_or(probe_at, |by| by.min(probe_at))) => {
-                let nonce = outbox.next_subscription_id();
+            () = until(probes.wake(sink.is_some())) => {}
+        }
+        let now = Instant::now();
+        // Whatever else was ready: a write past its deadline is judged first,
+        // so that the end of the connection does not hide it.
+        if written.is_none() && writing.as_ref().is_some_and(|w| w.by <= now) {
+            written = Some(finished(&mut writing).await);
+        }
+        if let Some(done) = written {
+            match settle(done, now, &mut probes, &mut feed) {
+                Ok(half) => sink = half,
+                Err(reason) => return reason,
+            }
+        }
+        // Whatever was ready: an overdue stream takes no pong and starts no write.
+        // A missed pong is a phone that went away, routine on a mobile
+        // network: the stream ends and gives its slot back, and only a lasting
+        // absence, or a message left waiting, shows in health.
+        if probes.pong_by().is_some_and(|by| by <= now) {
+            return "missed pong";
+        }
+        match received.map(|message| pong(id, message)) {
+            Some(Ok(Some(pong))) => {
+                handed(&feed.outbox, "WebSocket", id, probes.answered(&pong));
+            }
+            Some(Err(reason)) => return reason,
+            Some(Ok(None)) | None => {}
+        }
+        if let Some(half) = sink.take() {
+            let (what, message) = if probes.due(now) {
+                let nonce = feed.outbox.next_subscription_id();
                 let Ok(ping) = ControlPayload::new(&nonce.to_be_bytes()) else {
                     return "ping could not be made";
                 };
-                Some(Message::Ping(ping))
-            }
-            () = shutdown::stopped(&mut stop) => return "shutdown",
-        };
-        // Whatever was ready: an overdue stream writes nothing more. A missed
-        // pong is a phone that went away, routine on a mobile network: the
-        // stream ends and gives its slot back, and only a lasting absence, or
-        // a message left waiting, shows in health.
-        if pong_by.is_some_and(|by| Instant::now() >= by) {
-            return "missed pong";
-        }
-        let sending_ping = match &write {
-            Some(Message::Ping(payload)) => Some(payload.clone()),
-            _ => None,
-        };
-        let operation = if write.is_some() { "send" } else { "flush" };
-        let write_deadline = Instant::now() + WRITE;
-        let deadline = pong_by.map_or(write_deadline, |by| by.min(write_deadline));
-        let done = async {
-            match write {
-                Some(message) => sink.send(message).await,
-                None => sink.flush().await,
-            }
-        };
-        tokio::select! {
-            r = time::timeout_at(deadline, done) => match r {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    let why = crate::log::causes(&e);
-                    crate::log::warning!("publish", "WebSocket stream {id} {operation} failed: {why}");
-                    return "transport write failed";
-                }
-                Err(_) => {
-                    // Cut short by the pong deadline: the phone went away,
-                    // as above. Only a full write deadline shows in health.
-                    if deadline == write_deadline {
-                        outbox.failing();
-                        return "write timed out";
-                    }
-                    return "missed pong";
-                }
-            },
-            () = shutdown::stopped(&mut stop) => return "shutdown",
-        }
-        if let Some(at) = at {
-            written = at + 1;
-        }
-        if let Some(payload) = sending_ping {
-            let sent = Instant::now();
-            probe_at = sent + PROBE;
-            pings.push_back(Ping {
-                payload,
-                sent,
-                written,
+                probes.begin(ping.clone());
+                (Frame::Ping, Message::Ping(ping))
+            } else if let Some(line) = line.take() {
+                let text = String::from_utf8_lossy(line.bytes.trim_ascii_end()).into_owned();
+                (Frame::Line(line.at), Message::text(text))
+            } else {
+                sink = Some(half);
+                continue;
+            };
+            let by = now + WRITE;
+            writing = Some(Writing {
+                by,
+                done: Box::pin(write(half, what, message, by)),
             });
         }
     }
 }
 
+/// The pong in what the app sent, if it is one, or why the stream ended.
+/// straumr-ws answers a ping, and tries to answer a Close before it gives it.
+fn pong(
+    id: u64,
+    message: Option<Result<Message, Error>>,
+) -> Result<Option<ControlPayload>, &'static str> {
+    match message {
+        Some(Ok(Message::Close(_))) | None => Err("connection closed"),
+        Some(Err(e)) => {
+            let why = crate::log::causes(&e);
+            crate::log::warning!("publish", "WebSocket stream {id} receive failed: {why}");
+            Err("receive failed")
+        }
+        Some(Ok(Message::Pong(pong))) => Ok(Some(pong)),
+        Some(Ok(_)) => Ok(None),
+    }
+}
+
+/// What [`relay`] writes.
+#[derive(Clone, Copy)]
+enum Frame {
+    /// With the publication's position, as in [`Line`].
+    Line(Option<u64>),
+    Ping,
+}
+
+/// A write on its way. It holds the sending half, and is kept until it is done
+/// or the stream ends: a message dropped halfway may be sent all the same, so
+/// it cannot be put off for something else.
+struct Writing<F> {
+    by: Instant,
+    done: Pin<Box<F>>,
+}
+
+/// How a write ended.
+struct Written<S> {
+    sink: SendHalf<S>,
+    what: Frame,
+    by: Instant,
+    result: Result<Result<(), Error>, Elapsed>,
+}
+
+async fn write<S: AsyncRead + AsyncWrite + Unpin>(
+    mut sink: SendHalf<S>,
+    what: Frame,
+    message: Message,
+    by: Instant,
+) -> Written<S> {
+    let result = time::timeout_at(by, sink.send(message)).await;
+    Written {
+        sink,
+        what,
+        by,
+        result,
+    }
+}
+
+/// Waits for the write on its way, for ever if there is none.
+async fn finished<F: Future>(writing: &mut Option<Writing<F>>) -> F::Output {
+    let Some(w) = writing else {
+        return std::future::pending().await;
+    };
+    let done = w.done.as_mut().await;
+    *writing = None;
+    done
+}
+
+/// Waits until `at`, for ever if there is none.
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Takes in how a write ended: the sending half for the next one, none if the
+/// connection is closing, or why the stream ends.
+fn settle<S>(
+    written: Written<S>,
+    now: Instant,
+    probes: &mut Probes,
+    feed: &mut Feed,
+) -> Result<Option<SendHalf<S>>, &'static str> {
+    match written.result {
+        Ok(Ok(())) => {
+            probes.wrote(written.what);
+            if matches!(written.what, Frame::Line(_)) {
+                feed.handed_off();
+            }
+            Ok(Some(written.sink))
+        }
+        // The app's Close or its breach of the protocol is in, and the
+        // receiving half tells which within straumr-ws's close timeout. No
+        // pong is to be had any more, so none is waited for.
+        Ok(Err(Error::Closed | Error::Protocol(WsError::CloseTimeout))) if now < written.by => {
+            probes.pings.clear();
+            Ok(None)
+        }
+        // Late, also if a Close ended it before anyone looked.
+        Err(_) | Ok(Err(Error::Closed | Error::Protocol(WsError::CloseTimeout))) => {
+            // The deadline that came first is the reason, however late both
+            // are seen. Only that of the write shows in health.
+            if probes.pong_by().is_some_and(|by| by <= written.by) {
+                return Err("missed pong");
+            }
+            feed.outbox.failing();
+            Err("write timed out")
+        }
+        Ok(Err(e)) => {
+            let id = feed.id;
+            let why = crate::log::causes(&e);
+            crate::log::warning!("publish", "WebSocket stream {id} send failed: {why}");
+            Err("transport write failed")
+        }
+    }
+}
+
+/// The pings of a WebSocket and what their pongs show. A matching pong tests
+/// the path through the proxy even when the proxy still accepts buffered
+/// writes, and shows that the app has read every line written before its
+/// ping: it reads frames in order and passes each message on before it reads
+/// the next. Only then are they handed on.
+struct Probes {
+    /// The position after the last publication handed on.
+    start: u64,
+    /// The position after the last publication written.
+    written: u64,
+    /// Those no pong has answered yet, the oldest first.
+    pings: VecDeque<Ping>,
+    /// When the next is due.
+    next: Instant,
+}
+
 /// A ping no pong has answered yet.
 struct Ping {
     payload: ControlPayload,
-    sent: Instant,
+    /// When its write was done; none during it. The app can answer before
+    /// kvakk sees the write done, so it is here from the start.
+    sent: Option<Instant>,
     /// The position after the last publication written before it.
     written: u64,
+}
+
+impl Probes {
+    fn new(start: u64) -> Self {
+        Self {
+            start,
+            written: start,
+            pings: VecDeque::new(),
+            next: Instant::now() + PROBE,
+        }
+    }
+
+    /// When the oldest ping has waited too long.
+    fn pong_by(&self) -> Option<Instant> {
+        Some(self.pings.front()?.sent? + PONG)
+    }
+
+    /// When there is something to do. A ping cannot be sent during a write
+    /// (`idle` is false), so then none is due.
+    fn wake(&self, idle: bool) -> Option<Instant> {
+        let next = idle.then_some(self.next);
+        self.pong_by().into_iter().chain(next).min()
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.next <= now
+    }
+
+    /// The write of a ping begins.
+    fn begin(&mut self, payload: ControlPayload) {
+        self.pings.push_back(Ping {
+            payload,
+            sent: None,
+            written: self.written,
+        });
+    }
+
+    fn wrote(&mut self, what: Frame) {
+        match what {
+            Frame::Line(at) => self.written = at.map_or(self.written, |at| at + 1),
+            Frame::Ping => {
+                let now = Instant::now();
+                self.next = now + PROBE;
+                // Gone if it is answered already.
+                if let Some(ping) = self.pings.back_mut() {
+                    ping.sent.get_or_insert(now);
+                }
+            }
+        }
+    }
+
+    /// The publications a pong shows read. One to a later ping answers those
+    /// before it as well.
+    fn answered(&mut self, pong: &ControlPayload) -> Range<u64> {
+        let from = self.start;
+        if let Some(n) = self.pings.iter().position(|ping| ping.payload == *pong)
+            && let Some(ping) = self.pings.drain(..=n).next_back()
+        {
+            self.start = ping.written;
+        }
+        from..self.start
+    }
 }
 
 /// An `open` or `keepalive` event; its id only has to differ from others.
@@ -469,65 +603,94 @@ fn event(outbox: &Outbox, kind: EventKind) -> Bytes {
     Bytes::from(s)
 }
 
-/// Feeds one subscription from `start`: the open event, the log, then
+/// One subscription's lines: the open event, the log from a position on, then
 /// whatever is pushed, with keepalives while idle.
-async fn feed(
+struct Feed {
     outbox: Arc<Outbox>,
     id: u64,
-    start: u64,
-    receipt: Receipt,
+    /// The position of the next publication.
+    pos: u64,
+    changes: watch::Receiver<u64>,
+    opened: bool,
+    keepalive_at: Instant,
+}
+
+impl Feed {
+    fn new(outbox: Arc<Outbox>, id: u64, start: u64) -> Self {
+        Self {
+            changes: outbox.changes(),
+            outbox,
+            id,
+            pos: start,
+            opened: false,
+            keepalive_at: Instant::now() + KEEPALIVE,
+        }
+    }
+
+    /// The last line went to the connection, so a keepalive is due only
+    /// [`KEEPALIVE`] from now.
+    fn handed_off(&mut self) {
+        self.keepalive_at = Instant::now() + KEEPALIVE;
+    }
+
+    /// The next line. Dropped while it waits it has lost none, since the next
+    /// call reads the log again before it waits.
+    async fn next(&mut self) -> Result<Line, &'static str> {
+        if !self.opened {
+            self.opened = true;
+            return Ok(Line::event(event(&self.outbox, EventKind::Open)));
+        }
+        loop {
+            // Before reading, so a push between a read and the wait wakes it.
+            self.changes.borrow_and_update();
+            let (batch, next, skipped) = self.outbox.read(self.pos, 1);
+            if skipped != 0 {
+                self.outbox.failing();
+                let (id, pos) = (self.id, self.pos);
+                let resumed = pos + skipped;
+                crate::log::warning!(
+                    "publish",
+                    "stream {id} fell behind at position {pos}, skipped {skipped}, resumed at {resumed}"
+                );
+            }
+            self.pos = next;
+            if let Some(entry) = batch.into_iter().next() {
+                return Ok(Line {
+                    bytes: entry.line,
+                    at: Some(next - 1),
+                });
+            }
+            tokio::select! {
+                changed = self.changes.changed() => changed.map_err(|_| "publication log closed")?,
+                () = time::sleep_until(self.keepalive_at) => {
+                    return Ok(Line::event(event(&self.outbox, EventKind::Keepalive)));
+                }
+            }
+        }
+    }
+}
+
+/// Drives a JSON stream's feed through its handoff queue until it ends. A
+/// publication counts as handed on once its line went to the connection: that
+/// is all a JSON stream can show.
+async fn hand_off(
+    mut feed: Feed,
     tx: mpsc::Sender<Line>,
     mut stop: watch::Receiver<bool>,
-) -> Result<(), &'static str> {
-    // Taken before reading, so a push between a read and the wait wakes it.
-    let mut changes = outbox.changes();
-    let open = Line::event(event(&outbox, EventKind::Open));
-    send(&outbox, &tx, &mut stop, open).await?;
-    let mut pos = start;
-    let keepalive = time::sleep(KEEPALIVE);
-    tokio::pin!(keepalive);
+) -> Result<Infallible, &'static str> {
     loop {
-        changes.borrow_and_update();
-        let (batch, next, skipped) = outbox.read(pos, 1);
-        if skipped != 0 {
-            outbox.failing();
-            let resumed = pos + skipped;
-            crate::log::warning!(
-                "publish",
-                "stream {id} fell behind at position {pos}, skipped {skipped}, resumed at {resumed}"
-            );
-            pos = resumed;
+        let line = tokio::select! {
+            () = shutdown::stopped(&mut stop) => return Err("shutdown"),
+            // A proxy may hide a downstream disconnect while it buffers writes.
+            () = tx.closed() => return Err("connection closed"),
+            line = feed.next() => line?,
+        };
+        let at = line.at;
+        send(&feed.outbox, &tx, &mut stop, line).await?;
+        feed.handed_off();
+        if let Some(at) = at {
+            handed(&feed.outbox, "JSON", feed.id, at..at + 1);
         }
-        if batch.is_empty() {
-            let idle = tokio::select! {
-                () = shutdown::stopped(&mut stop) => return Err("shutdown"),
-                // A proxy may hide a downstream disconnect while it buffers writes.
-                () = tx.closed() => return Err("connection closed"),
-                r = changes.changed() => {
-                    r.map_err(|_| "publication log closed")?;
-                    false
-                }
-                () = &mut keepalive => true,
-            };
-            if idle {
-                let line = Line::event(event(&outbox, EventKind::Keepalive));
-                send(&outbox, &tx, &mut stop, line).await?;
-                keepalive.as_mut().reset(Instant::now() + KEEPALIVE);
-            }
-            continue;
-        }
-        for (at, e) in (next - batch.len() as u64..).zip(batch) {
-            let line = Line {
-                bytes: e.line,
-                at: Some(at),
-            };
-            send(&outbox, &tx, &mut stop, line).await?;
-            if receipt == Receipt::Handoff {
-                handed(&outbox, "JSON", id, at, at + 1);
-            }
-        }
-        pos = next;
-        keepalive.as_mut().reset(Instant::now() + KEEPALIVE);
     }
 }
 
@@ -575,6 +738,10 @@ fn json_response(body: String) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use futures_util::FutureExt as _;
+
     use super::*;
 
     #[test]
@@ -607,24 +774,22 @@ mod tests {
         String::from_utf8(line.expect("line").bytes.to_vec()).expect("utf8")
     }
 
-    /// A feed from the start of the log, its connection end, and its task.
+    fn whole_log(outbox: &Arc<Outbox>) -> Feed {
+        let id = outbox.next_subscription_id();
+        Feed::new(Arc::clone(outbox), id, outbox.start(&Since::All))
+    }
+
+    /// A JSON feed of the whole log, its connection end, and its task.
     fn start_feed(
         outbox: &Arc<Outbox>,
     ) -> (
         mpsc::Receiver<Line>,
         watch::Sender<bool>,
-        tokio::task::JoinHandle<Result<(), &'static str>>,
+        tokio::task::JoinHandle<Result<Infallible, &'static str>>,
     ) {
         let (stop_tx, stop) = watch::channel(false);
         let (tx, rx) = mpsc::channel(HANDOFF);
-        let task = tokio::spawn(feed(
-            Arc::clone(outbox),
-            outbox.next_subscription_id(),
-            outbox.start(&Since::All),
-            Receipt::Handoff,
-            tx,
-            stop,
-        ));
+        let task = tokio::spawn(hand_off(whole_log(outbox), tx, stop));
         (rx, stop_tx, task)
     }
 
@@ -667,14 +832,8 @@ mod tests {
         outbox.push(vec![msg("old")]);
         let (stop_tx, stop) = watch::channel(false);
         let (tx, mut rx) = mpsc::channel(HANDOFF);
-        let task = tokio::spawn(outbox.enter().until_replaced(feed(
-            Arc::clone(&outbox),
-            outbox.next_subscription_id(),
-            outbox.start(&Since::All),
-            Receipt::Handoff,
-            tx,
-            stop,
-        )));
+        let feed = hand_off(whole_log(&outbox), tx, stop);
+        let task = tokio::spawn(outbox.enter().until_replaced(feed));
         assert!(text(rx.recv().await).contains("\"event\":\"open\""));
         assert!(text(rx.recv().await).contains("\"id\":\"old\""));
         outbox.push(vec![msg("new")]);
@@ -830,35 +989,427 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_overdue_stream_writes_nothing_more_whatever_is_ready() {
-        use tokio::io::AsyncWriteExt as _;
         // Which of the ready ones is looked at first is random.
         for _ in 0..32 {
-            let outbox = Outbox::default();
-            let (_stop, stop) = watch::channel(false);
-            let (tx, rx) = mpsc::channel(HANDOFF);
-            let (mut client, server) = tokio::io::duplex(1 << 16);
-            let ws = WebSocket::from_upgraded(server, &[], AcceptPolicy::new().connection());
-            let mut relay = Box::pin(relay(ws, &outbox, 0, 0, rx, stop));
+            let mut phone = Phone::new(1 << 16);
+            let mut relay = phone.relay();
             // To the last moment before the first ping is overdue.
             let first = PROBE + PONG;
             let early = first - Duration::from_secs(1);
             assert!(time::timeout(early, &mut relay).await.is_err());
-            let nonce = loop {
-                if let (0x89, nonce) = frame(&mut client).await.expect("a frame") {
-                    break nonce;
-                }
-            };
+            let nonce = phone.ping().await;
             // The relay does not run while a line and a late pong come in.
             time::advance(Duration::from_secs(2)).await;
-            let line = Line {
-                bytes: Bytes::from_static(b"late"),
-                at: Some(0),
-            };
-            assert!(tx.try_send(line).is_ok());
-            client.write_all(&pong(&nonce)).await.expect("pong");
+            phone.outbox.push(vec![msg("late")]);
+            phone.send(&pong(&nonce)).await;
             assert_eq!(relay.await, "missed pong");
-            while let Some((first, _)) = frame(&mut client).await {
-                assert_eq!(first, 0x89, "only the pings from before");
+            while let Some((_, payload)) = frame(&mut phone.down).await {
+                assert!(!String::from_utf8_lossy(&payload).contains("late"));
+            }
+            assert!(!phone.failed());
+        }
+    }
+
+    /// Whether flushes are held back, and who waits for one.
+    #[derive(Clone, Default)]
+    struct Flushes(Arc<std::sync::Mutex<(bool, Option<Waker>)>>);
+
+    impl Flushes {
+        fn hold(&self, held: bool) {
+            let mut state = self.0.lock().expect("flushes");
+            state.0 = held;
+            if let (false, Some(waker)) = (held, state.1.take()) {
+                waker.wake();
+            }
+        }
+    }
+
+    /// The way down, whose bytes can be out while its flush is not done.
+    struct Down(tokio::io::DuplexStream, Flushes);
+
+    impl AsyncWrite for Down {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, bytes)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let mut state = self.1.0.lock().expect("flushes");
+            if state.0 {
+                state.1 = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    /// The app's end of a relay whose two directions fill up apart from each
+    /// other.
+    struct Phone {
+        outbox: Arc<Outbox>,
+        up: tokio::io::DuplexStream,
+        down: tokio::io::DuplexStream,
+        flushes: Flushes,
+        server: Option<tokio::io::Join<tokio::io::DuplexStream, Down>>,
+        stop: watch::Sender<bool>,
+        began: Instant,
+    }
+
+    impl Phone {
+        /// `room` is how much goes down before the app reads it.
+        fn new(room: usize) -> Self {
+            let (up, read) = tokio::io::duplex(1 << 16);
+            let (down, write) = tokio::io::duplex(room);
+            let flushes = Flushes::default();
+            let write = Down(write, flushes.clone());
+            Self {
+                flushes,
+                outbox: Arc::new(Outbox::default()),
+                up,
+                down,
+                server: Some(tokio::io::join(read, write)),
+                stop: watch::Sender::new(false),
+                began: Instant::now(),
+            }
+        }
+
+        /// Of the whole log.
+        fn relay(&mut self) -> Pin<Box<impl Future<Output = &'static str> + Send + use<>>> {
+            let server = self.server.take().expect("one relay");
+            let connection = AcceptPolicy::new().connection();
+            let ws = WebSocket::from_upgraded(server, &[], connection);
+            let feed = whole_log(&self.outbox);
+            Box::pin(relay(ws, feed, self.stop.subscribe()))
+        }
+
+        async fn at(&self, seconds: u64) {
+            time::sleep_until(self.began + Duration::from_secs(seconds)).await;
+        }
+
+        async fn send(&mut self, frame: &[u8]) {
+            use tokio::io::AsyncWriteExt as _;
+            self.up.write_all(frame).await.expect("send");
+        }
+
+        /// Reads up to the next ping.
+        async fn ping(&mut self) -> Vec<u8> {
+            loop {
+                if let (0x89, nonce) = frame(&mut self.down).await.expect("a frame") {
+                    return nonce;
+                }
+            }
+        }
+
+        /// Reads up to the message `id`.
+        async fn message(&mut self, id: &str) {
+            let id = format!("\"id\":\"{id}\"");
+            loop {
+                let (first, payload) = frame(&mut self.down).await.expect("a frame");
+                if first == 0x81 && String::from_utf8_lossy(&payload).contains(&id) {
+                    return;
+                }
+            }
+        }
+
+        fn failed(&self) -> bool {
+            let problems = self.outbox.problems();
+            problems.contains(&crate::publish::FAILED_PROBLEM)
+        }
+
+        fn unsent(&self) -> bool {
+            let problems = self.outbox.problems();
+            problems.contains(&crate::publish::UNSENT_PROBLEM)
+        }
+    }
+
+    /// A masked Close without a code, under a mask of zeros.
+    const CLOSE: &[u8] = &[0x88, 0x80, 0, 0, 0, 0];
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pong_that_comes_during_a_slow_write_counts() {
+        for answered in [true, false] {
+            let mut phone = Phone::new(16);
+            phone.outbox.push(vec![msg("a")]);
+            let task = tokio::spawn(phone.relay());
+            let first = phone.ping().await;
+            assert_eq!(phone.began.elapsed(), PROBE);
+            for _ in 0..2 {
+                phone.ping().await;
+            }
+            let fourth = phone.ping().await;
+            assert_eq!(phone.began.elapsed(), 4 * PROBE);
+            // The app takes nothing for a while, so this one is stuck.
+            phone.at(130).await;
+            phone.outbox.push(vec![msg("b")]);
+            phone.at(135).await;
+            assert!(phone.unsent());
+            if !answered {
+                assert_eq!(task.await.expect("relay"), "missed pong");
+                assert_eq!(phone.began.elapsed(), PROBE + PONG);
+                assert!(!phone.failed());
+                continue;
+            }
+            phone.send(&pong(&first)).await;
+            // Past the deadline of the first ping.
+            phone.at(151).await;
+            assert!(!phone.unsent());
+            phone.message("b").await;
+            // This ping was due during the write, and is the first after it.
+            let last = phone.ping().await;
+            assert_eq!(phone.began.elapsed().as_secs(), 151);
+            phone.send(&pong(&fourth)).await;
+            // "b" was written after the ping that is answered now.
+            phone.at(251).await;
+            assert!(phone.unsent());
+            phone.send(&pong(&last)).await;
+            phone.at(252).await;
+            assert!(phone.outbox.problems().is_empty());
+            assert!(!task.is_finished());
+        }
+    }
+
+    /// Every write takes 45 seconds, the pings' too, and there is always a
+    /// next line.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_ping_goes_before_the_next_line_and_slow_writes_are_no_failure() {
+        let mut phone = Phone::new(8);
+        let lines = ["0", "1", "2", "3", "4", "5"];
+        phone.outbox.push(lines.map(msg).into());
+        let task = tokio::spawn(phone.relay());
+        for (n, expected) in ["open"].iter().chain(&lines).enumerate() {
+            let n = n as u64;
+            phone.at(90 * n + 45).await;
+            let (first, payload) = frame(&mut phone.down).await.expect("a frame");
+            let text = String::from_utf8_lossy(&payload);
+            assert_eq!(first, 0x81);
+            assert!(text.contains(&format!("\"{expected}\"")), "{text}");
+            phone.at(90 * n + 90).await;
+            let (first, nonce) = frame(&mut phone.down).await.expect("a frame");
+            assert_eq!(first, 0x89, "after line {n}");
+            phone.send(&pong(&nonce)).await;
+        }
+        phone.at(631).await;
+        assert!(phone.outbox.problems().is_empty());
+        assert!(!task.is_finished());
+    }
+
+    /// A line and a due ping seen at once: the ping goes first, and so does
+    /// not stand for the line, also when the line was taken from the log.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_waits_for_a_ping_is_not_shown_read_by_it() {
+        let small: crate::publish::RawOutbox = toml::from_str("cap = 1000").expect("outbox");
+        let small = small.validate().expect("valid");
+        let mut taken_first = false;
+        for evict in [false, true] {
+            for _ in 0..32 {
+                let mut phone = Phone::new(8);
+                phone.outbox = Arc::new(Outbox::new(small));
+                let mut relay = phone.relay();
+                let (first, _) = tokio::select! {
+                    reason = &mut relay => panic!("{reason}"),
+                    open = frame(&mut phone.down) => open.expect("open"),
+                };
+                assert_eq!(first, 0x81);
+                let early = phone.began + PROBE - Duration::from_secs(1);
+                assert!(time::timeout_at(early, &mut relay).await.is_err());
+                time::advance(Duration::from_secs(2)).await;
+                phone.outbox.push(vec![msg("a")]);
+                assert!((&mut relay).now_or_never().is_none());
+                if evict {
+                    // The ping is stuck. Only a line taken before it is still
+                    // written once the log has lost it.
+                    let quiet = (0..1000).map(|n| msg(&format!("q{n}")));
+                    phone.outbox.push(quiet.collect());
+                }
+                let task = tokio::spawn(relay);
+                let (first, nonce) = frame(&mut phone.down).await.expect("ping");
+                assert_eq!(first, 0x89);
+                let (_, line) = frame(&mut phone.down).await.expect("line");
+                let is_a = String::from_utf8_lossy(&line).contains("\"id\":\"a\"");
+                if evict {
+                    taken_first |= is_a;
+                    continue;
+                }
+                assert!(is_a);
+                phone.send(&pong(&nonce)).await;
+                // The app reads on, and answers no more.
+                let mut rest = Vec::new();
+                let reading = tokio::io::AsyncReadExt::read_to_end(&mut phone.down, &mut rest);
+                let end = phone.began + Duration::from_secs(152);
+                assert!(time::timeout_at(end, reading).await.is_err());
+                assert!(phone.unsent());
+                assert!(!task.is_finished());
+            }
+        }
+        assert!(taken_first);
+    }
+
+    /// An app that never stops sending: there is always one more pong to read,
+    /// until the turn's budget is spent as on a socket.
+    struct Endless;
+
+    impl AsyncRead for Endless {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let budget = std::task::ready!(tokio::task::coop::poll_proceed(cx));
+            buf.put_slice(&pong(b"nonsense"));
+            budget.made_progress();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// It holds up neither a line nor a ping. No time passes by itself here,
+    /// so the turns are counted.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_that_keeps_sending_holds_up_nothing() {
+        use tokio::io::AsyncReadExt as _;
+        let outbox = Arc::new(Outbox::default());
+        let (_stop, stop) = watch::channel(false);
+        let (mut down, write) = tokio::io::duplex(1 << 16);
+        let server = tokio::io::join(Endless, write);
+        let ws = WebSocket::from_upgraded(server, &[], AcceptPolicy::new().connection());
+        let mut relay = Box::pin(relay(ws, whole_log(&outbox), stop));
+        let mut got = Vec::new();
+        let mut turns = async |wanted: Option<&[u8]>| {
+            for _ in 0..200 {
+                assert!((&mut relay).now_or_never().is_none());
+                tokio::task::yield_now().await;
+                drop(down.read_buf(&mut got).now_or_never());
+                if wanted.is_some_and(|w| got.windows(w.len()).any(|got| got == w)) {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(!turns(None).await);
+        outbox.push(vec![msg("a")]);
+        assert!(turns(Some(b"\"id\":\"a\"")).await);
+        time::advance(PROBE).await;
+        assert!(turns(Some(&[0x89, 8])).await);
+    }
+
+    /// The app can have the ping, and its pong be in, before the ping's write
+    /// is done on kvakk's side.
+    #[tokio::test(start_paused = true)]
+    async fn a_pong_before_the_end_of_its_pings_write_counts() {
+        let mut phone = Phone::new(1 << 16);
+        phone.outbox.push(vec![msg("a")]);
+        let task = tokio::spawn(phone.relay());
+        phone.message("a").await;
+        phone.at(29).await;
+        phone.flushes.hold(true);
+        let nonce = phone.ping().await;
+        assert_eq!(phone.began.elapsed(), PROBE);
+        phone.send(&pong(&nonce)).await;
+        phone.at(35).await;
+        phone.flushes.hold(false);
+        // The next is due from the end of that write, and waits its own time.
+        phone.ping().await;
+        assert_eq!(phone.began.elapsed().as_secs(), 65);
+        while frame(&mut phone.down).await.is_some() {}
+        assert_eq!(phone.began.elapsed(), Duration::from_secs(65) + PONG);
+        assert_eq!(task.await.expect("relay"), "missed pong");
+        assert!(phone.outbox.problems().is_empty());
+    }
+
+    /// The app's Close ends the stream during a write too. One that comes
+    /// before the write's message was even queued makes that write end at
+    /// once; it is no failure of the write.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_during_a_write_ends_the_stream() {
+        for (queued, close, reason, end) in [
+            (true, 5, "connection closed", 10),
+            (false, 5, "connection closed", 10),
+            (false, 59, "connection closed", 64),
+            // Stuck for all of its time, whatever came meanwhile.
+            (true, 59, "write timed out", 60),
+        ] {
+            let mut phone = Phone::new(8);
+            let mut long = msg("a");
+            if !queued {
+                long.message = "m".repeat(1 << 17);
+            }
+            let task = tokio::spawn(phone.relay());
+            let (first, _) = frame(&mut phone.down).await.expect("open");
+            assert_eq!(first, 0x81);
+            if !queued {
+                // The answer to this does not fit the way down, and a long
+                // message waits for all that is queued before it.
+                phone.send(b"\x89\x8a\0\0\0\0ten bytes.").await;
+                time::sleep(Duration::from_millis(1)).await;
+            }
+            phone.outbox.push(vec![long]);
+            phone.at(close).await;
+            phone.send(CLOSE).await;
+            let case = format!("{queued} {close}");
+            assert_eq!(task.await.expect("relay"), reason, "{case}");
+            assert_eq!(phone.began.elapsed().as_secs(), end, "{case}");
+            assert_eq!(phone.failed(), reason == "write timed out", "{case}");
+        }
+    }
+
+    /// The relay does not run while the deadlines of a ping and of a write
+    /// pass: the reason is the one that passed first.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_that_passed_first_is_the_reason() {
+        enum Then {
+            Stuck,
+            Closed,
+            Taken,
+        }
+        // The first ping, unanswered, is overdue at 150.
+        for (from, then, reason) in [
+            (80, Then::Stuck, "write timed out"),
+            (80, Then::Closed, "write timed out"),
+            (80, Then::Taken, "missed pong"),
+            // The ping due at 90 is stuck until 150 as well.
+            (90, Then::Stuck, "missed pong"),
+        ] {
+            for _ in 0..32 {
+                use tokio::io::AsyncReadExt as _;
+                // The line below fits in two halves; the ping gets stuck in 8.
+                let room = if from == 80 { 512 } else { 8 };
+                let mut phone = Phone::new(room);
+                let began = phone.began;
+                let at = |seconds| began + Duration::from_secs(seconds);
+                let mut relay = phone.relay();
+                let mut read = Vec::new();
+                tokio::select! {
+                    () = time::sleep_until(at(from - 1)) => {}
+                    reason = &mut relay => panic!("{reason}"),
+                    _ = phone.down.read_to_end(&mut read) => panic!("ended"),
+                }
+                if from == 80 {
+                    assert!(time::timeout_at(at(80), &mut relay).await.is_err());
+                    let mut long = msg("a");
+                    long.message = "m".repeat(700);
+                    phone.outbox.push(vec![long]);
+                }
+                assert!(time::timeout_at(at(132), &mut relay).await.is_err());
+                if matches!(then, Then::Closed) {
+                    phone.send(CLOSE).await;
+                }
+                assert!(time::timeout_at(at(134), &mut relay).await.is_err());
+                time::advance(Duration::from_secs(17)).await;
+                if matches!(then, Then::Taken) {
+                    // Room for the rest: the write is done once looked at.
+                    phone.down.read_exact(&mut [0; 512]).await.expect("half");
+                }
+                assert_eq!(relay.await, reason, "from {from}");
+                assert_eq!(phone.failed(), reason == "write timed out");
             }
         }
     }
@@ -883,7 +1434,10 @@ mod tests {
         );
         states(&d, &format!("for at most {lifetime} minutes"));
         assert_eq!(HANDOFF, 1, "the document names a capacity-one handoff");
-        states(&d, "through a capacity-one handoff");
+        states(
+            &d,
+            "A JSON stream takes them through a capacity-one handoff",
+        );
         let slots = word(SUBSCRIBERS);
         states(
             &d,
@@ -905,9 +1459,13 @@ mod tests {
         states(
             &d,
             &format!(
-                "missed a {}-second handoff or WebSocket write deadline",
+                "missed a {}-second handoff (JSON) or write (WebSocket) deadline",
                 seconds(WRITE)
             ),
+        );
+        states(
+            &d,
+            &format!("each with a deadline of {} seconds", seconds(WRITE)),
         );
     }
 

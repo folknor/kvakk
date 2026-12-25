@@ -2722,6 +2722,7 @@ mod tests {
         );
         let fw = |i| k(FIREWALL_CHANNEL, FIREWALL_PROVIDER, i);
         assert_eq!(fw(2099), Kind::FirewallChanged);
+        assert_eq!(fw(2082), Kind::FirewallChanged);
         assert_eq!(fw(2002), Kind::Unrecognised);
         assert_eq!(
             Kind::FirewallChanged.disposition(),

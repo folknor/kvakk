@@ -2483,6 +2483,37 @@ mod tests {
     }
 
     #[test]
+    fn a_firewall_profile_change_names_the_setting() {
+        let event = serde_json::json!({
+            "fields": [
+                ["Profiles", "2"],
+                ["SettingType", "1"],
+                ["SettingValueSize", "4"],
+                ["SettingValue", "00000000"],
+                ["SettingValueString", "No"],
+                ["Origin", "1"],
+                ["ModifyingUser", "S-1-5-18"],
+                ["ModifyingApplication", "C:\\Windows\\System32\\netsh.exe"],
+                ["ErrorCode", "0"]
+            ]
+        });
+        for id in [2003, 2082] {
+            let facts = EventFacts {
+                identity: [0; 32],
+                kind: Kind::FirewallChanged,
+                threat: None,
+                channel: FIREWALL_CHANNEL.to_owned(),
+                provider: FIREWALL_PROVIDER.to_owned(),
+                id,
+            };
+            assert_eq!(
+                event_text(&facts, Some(&event)),
+                r"firewall profile setting changed, Profiles 2, SettingType 1, SettingValue 00000000, SettingValueString No, ModifyingUser S-1-5-18, ModifyingApplication C:\Windows\System32\netsh.exe"
+            );
+        }
+    }
+
+    #[test]
     fn a_firewall_rule_change_is_one_short_line() {
         let facts = EventFacts {
             identity: [0; 32],

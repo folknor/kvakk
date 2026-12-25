@@ -764,6 +764,7 @@ mod tests {
                 false,
             ),
             (fw(2003, 2, 30, Vec::new()), false),
+            (fw(2082, 2, 30, Vec::new()), false),
             // Records written at once may be stamped out of order.
             (fw(CHANGE, 2, -1, rule("z", &[])), false),
         ] {

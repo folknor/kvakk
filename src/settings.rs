@@ -1461,9 +1461,13 @@ pub(crate) enum FirewallOperation {
 }
 
 impl FirewallOperation {
+    /// Windows gave each operation new numbers over time. A later one reports
+    /// the fields of the first, and 2082, like the later rule numbers, an
+    /// `ErrorCode` too, which kvakk neither judges nor shows. 2101 is not
+    /// among them: it is about the firewall of Hyper-V's virtual machines.
     pub(crate) const fn from_id(id: u64) -> Option<Self> {
         match id {
-            2003 => Some(Self::Profile),
+            2003 | 2082 => Some(Self::Profile),
             2004 | 2071 | 2097 => Some(Self::Added),
             2005 | 2073 | 2099 => Some(Self::Changed),
             2006 | 2052 => Some(Self::Deleted),
@@ -2308,7 +2312,15 @@ mod tests {
             FirewallOperation::from_id(2097),
             Some(FirewallOperation::Added)
         );
-        assert_eq!(FirewallOperation::from_id(2007), None);
+        for id in [2003, 2082] {
+            assert_eq!(
+                FirewallOperation::from_id(id),
+                Some(FirewallOperation::Profile)
+            );
+        }
+        for id in [2007, 2101] {
+            assert_eq!(FirewallOperation::from_id(id), None);
+        }
     }
 
     #[test]

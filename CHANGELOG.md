@@ -32,6 +32,32 @@ All notable changes to kvakk are recorded here. The format follows
   tag 29; an older kvakk cannot read a store holding either. It refuses the
   config table too: to go back to one while the store holds neither,
   remove the table first. No sender change.
+- Two firewall changes are counted in the digest instead of warning, judged
+  by what kvakk stored of the host's rules: an inbound allow rule that is
+  only disabled or deleted (kvakk#63), and a rule that a program running as
+  SYSTEM deletes and puts back unchanged within 10 minutes, as installers do
+  and services when they start (kvakk#53). A rule kvakk has not seen reported
+  yet warns as before. New kinds 52 and 53; an older kvakk cannot read a
+  store holding them. No sender change.
+- `after_boot_minutes` in a `[[host.known_lsass_access]]`: the entry then
+  counts only blocks in the first 1 to 15 minutes after the host booted, for
+  a Windows service that opens LSASS at every boot from `svchost.exe`
+  (kvakk#61). Give an entry for `svchost.exe` this key, since without it an
+  attempt at any time is hidden. It needs kvakk-sender 3.14.0 or 4.10.0; with
+  an older sender such a block warns. A kvakk without it refuses the key. No
+  new stored code.
+- A SQL Server stop by a restart of its host is counted in the digest and no
+  longer warns, once the service runs again after the boot (kvakk#62). Until
+  then it is held, at most 15 minutes, and warns if the service does not come
+  back. Any other stop warns at once as before. It needs kvakk-sender 3.14.0
+  or 4.10.0 and `"Application": [17147]` among the `channels` of the sender's
+  config, beside System 7036. New kinds 54 to 57; an older kvakk cannot read
+  a store holding them.
+- kvakk-sender 3.14.0 (PowerShell) and 4.10.0 (compiled) state the host's
+  last boot in every events post, name the service of a SQL Server stop, and
+  report SQL Server running as the new sender event 6 (kvakk#61, kvakk#62).
+  Upgrade the receiver first: an older one alerts at critical on that event
+  and on Application 17147. The event trigger is unchanged.
 - `claims = true` in a `[[machine]]`: kvakk keeps a ledger of open alerts
   that whoever uses such a machine can list, claim and resolve, so no two
   take on the same one (kvakk#57). The requests are `GET open`,
@@ -53,6 +79,21 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- An alert the phone does not get is noticed better (kvakk#65). A message of
+  priority 4 no ntfy stream has taken for over 5 minutes now makes health
+  degraded, as one of priority 5 does after 2, so the watcher mails that it
+  waits. The watcher mails this also while an incident is open, such as the
+  phone's absence, and again only for a higher priority until no message
+  waits. On a WebSocket a message counts as
+  taken only when the app answers a ping sent after it, where it was enough
+  that kvakk had passed it on, also to a phone already gone. A stream from a
+  known id starts at the oldest message still waited on if that is before
+  its margin. A WebSocket whose pongs stop is ended after 2 minutes instead
+  of 30 seconds, since the ntfy app can take an hour to reconnect; "When the
+  app stays away" in `reference/delivery.md` says why. Upgrade the watcher
+  first: an older one calls the priority 4 problem unrecognized. Its state
+  file becomes version 6, which an older watcher refuses; versions 4 and 5
+  are read. No sender change.
 - The watcher's HTTPS client and its mail use straumr-tls, which is pure
   Rust, instead of rustls with graviola and OpenSSL (kvakk#39). Building
   kvakk no longer needs OpenSSL, and the watcher's host no particular CPU
@@ -87,6 +128,8 @@ All notable changes to kvakk are recorded here. The format follows
   no change. An older kvakk refuses `[[machine]]`: name it `[[agent]]` again
   before going back to one. Notes, what is stored and message ids are as
   before.
+- The warning for a firewall rule added or changed says how the rule was
+  left: enabled or disabled, inbound or outbound, allow or block (kvakk#63).
 - An attack surface reduction block (Defender 1121) names its rule, where
   Microsoft's list has it, instead of giving a GUID, and one under the rule
   that guards LSASS says which program tried to open it, as which user,
@@ -138,6 +181,16 @@ All notable changes to kvakk are recorded here. The format follows
   and receiver may be upgraded in either order: an older kvakk calls the
   report an unrecognised event, also critical. No new stored code. See
   "Records that cannot be read" in `reference/protocol.md`.
+- The Windows sender no longer misses events of a channel it has no anchor
+  for when a later record follows them before it reads (kvakk#50).
+  kvakk-sender 3.13.0 (PowerShell) and 4.9.0 (compiled) read a channel they
+  found empty, also after a clear, from its oldest record, and one they
+  never read from 10 minutes before they first set out to, however long the
+  first read takes to succeed; before, both began at the newest record. A
+  new install can therefore alert on what was logged in those 10 minutes,
+  the logon of whoever installs it included. Channels with an anchor are
+  read as before, and `state.json` may get a new member, `starts`, which an
+  older sender ignores and drops. No receiver change.
 - A subscription or poll whose reader takes nothing ends after 120 seconds
   without progress, where its connection could stay for as long as the
   reader did.

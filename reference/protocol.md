@@ -295,6 +295,14 @@ One or more Windows events, in the order the sender read them, at most 500.
 | `message` | string, optional | The rendered message, if Windows could render it |
 | `fields` | array of `[name, value]` string pairs | Every `EventData` `Data` element, or for `UserData` every leaf element, in the XML's order: `name` the `Name` attribute (`Data`) or the element name (`UserData`), `""` for a `Data` without one; `value` the element's text. Repeated names stay repeated. Taken from the XML, not from the rendered message |
 
+The post itself may also carry `boot`, a time: when the host last booted, as
+the sender works it out from its clock and the uptime as it builds the post
+(kvakk-sender 3.14.0, PowerShell, and 4.10.0, compiled). The two halves of a
+split post keep their parent's. "Attack surface reduction blocks" and
+"Sysmon and services" say what kvakk reads in it. One missing or malformed is
+no breach: kvakk then does not know the boot. As the clock is part of it,
+setting the clock between a boot and the post moves it.
+
 Windows writes characters into an event that XML 1.0 does not allow, as they
 were in a command line or a file name. The senders replace each before they
 parse, judge and send the event, so in `fields` and `message` a control
@@ -415,19 +423,56 @@ and kvakk's duplicate rule absorbs a repeat.
   after the anchor may have gone unread: the sender reports a gap (below)
   unless the oldest record now in the channel is exactly the anchor's
   record plus one (the log wrapped and nothing unread was lost). It then
-  reads the channel again from its oldest record, inclusive, under the
-  same check against no anchor. An empty channel with an anchor is a gap.
+  reads the channel again from its oldest record, inclusive: that record
+  must be the first one read, and must still be there after the read. An
+  empty channel with an anchor is a gap.
   A gap report is queued durably before the anchor is replaced or cleared,
   so a crash cannot turn a detected gap into a quiet start.
-- **No anchor.** A channel with no anchor (a new install, or a channel
-  newly configured) is read from its newest record onward. That is not a
-  gap: the sender cannot know whether anything went unread before it
-  started, and does not claim to.
+- **No anchor.** A channel with no anchor is read from where the sender's
+  duty for it began, which can be before the record that is the newest by
+  then, so that a newer one does not hide the one that started the run
+  (kvakk#50; kvakk-sender 3.13.0, PowerShell, and 4.9.0, compiled). That is
+  not a gap: the sender does not claim what came before.
+  - **Recorded empty.** A channel found empty, at its first read or after a
+    clear, has a `read` time and no anchor. All it holds later is new, so it
+    is read from its oldest record, inclusive.
+  - **Never read** (a new install, or a channel newly configured). Before it
+    reads any channel, the sender saves for each such one a start, 10
+    minutes before that moment, and keeps it until the channel has an
+    anchor. So a first read that fails, waits for the next run or finds the
+    log changing loses nothing by it. Reading begins at the first record
+    whose own time is at or after that start, or in the last 10 minutes (to
+    the millisecond); if there is none, at the newest record, whatever its
+    time. Ten minutes cover the 5 between periodic runs and as much again
+    for a late start, and keep what setting a host up logs to those minutes.
+  - **Finding that record.** Times need not follow the record numbers, since
+    a clock may be set, so the sender goes through the records and does not
+    search them: the newest 2,000, and the 2,000 before those for as long as
+    the ones just gone through hold a recent one. A record whose time cannot
+    be read goes with the one after it. If the run budget ends this early,
+    reading begins at the earliest recent record found by then, or at the
+    first of the 2,000 it was still going through.
+  - **The read.** The newest record is sampled first and must still be there,
+    with its time, after the first slice is read, or nothing of that is
+    kept and the next run begins again. If the log wraps past the record to
+    begin at, reading begins at the oldest one left.
 
 What escapes the continuity check: a channel cleared and refilled between
 the checks so that the new record with the anchor's number has the
 anchor's time to the 100 ns. That is accepted. So is the case of an anchor
 with no time, below.
+
+What a first read leaves, accepted: a recent record behind 2,000 in a row
+that are not, by their own times, or behind the point where the run budget
+ended the going through; one older than its start only because the clock was
+set forward since; and the records before a start saved by a newer sender and
+dropped by an older one that took over before the channel was first read, as
+its start is then 10 minutes before the newer one's return. Each attempt
+samples the newest record afresh. A start that could not be saved counts from
+the next run that needs one. A channel whose first read has failed for
+long, or whose records are all recent, is gone through that much further
+back, twice. A channel cleared more than once between two reads is read from
+its oldest record all the same; the log-cleared events tell of the clears.
 
 ### Records that cannot be read
 
@@ -467,8 +512,11 @@ What this leaves, accepted:
   them, is a failed channel, though it hold a single bad record.
 - A log cleared and refilled past an anchor that has no time is not noticed.
 - With no anchor, a newest record that gives no number is numbered from the
-  log's metadata, read a moment later, so reading starts at the first newest
-  number that could be established.
+  log's metadata, read a moment later, so the newest is then the first one
+  whose number could be established.
+- With no anchor, a read that times out among the recent records is a failed
+  read (id 2) on every run until it answers, though the newest record alone
+  would read.
 - A crash between queueing a record's report and moving the anchor reports
   that record twice if its time is not known, the moment noticed then being
   another, or if the other sender carries on, whose `error` is worded
@@ -863,9 +911,27 @@ Defender reports, not by its file or signature, so an entry also accepts a
 replaced executable at that path and code injected into that program.
 Therefore never list a program that runs what others give it, such as
 `powershell.exe`, `rundll32.exe` or `svchost.exe`, nor one in a folder
-ordinary users can write to. Only the digest's count still shows a change,
+ordinary users can write to, but for `svchost.exe` as the next paragraph
+says. Only the digest's count still shows a change,
 and the digest is never pushed to the phone: `kvakk --history` on the
 receiver prints it (`delivery.md`, "The daily digest").
+
+**Known only after a boot (kvakk#61).** On some hosts a Windows service in
+`C:\Windows\System32\svchost.exe` tries to open LSASS once at every boot, and
+no field says which service it is. An entry may therefore carry
+`after_boot_minutes`, 1 to 15: it then matches only a block whose post
+states `boot` and whose `time` is from that boot to so many minutes after
+it, and not after the post's `sent`. At any other time, or without `boot`,
+the block has the decision it has without the entry. One access has one
+entry, with or without the key. Such a block is kind 51 like any known
+access, and its count never touches a dedup window.
+
+What this accepts: an attempt from inside any service run as that user in
+those minutes is counted too, and so are several. The boot stated is the
+last one when the block was read, so a block read only after another boot
+warns; of two reports of one block the first stored decides. An entry for
+`svchost.exe` without the key would hide such attempts at any time: give it
+the key.
 
 No other rule has such a list, since its blocks do not say which path did
 it.
@@ -900,11 +966,26 @@ The sender sends:
   compared ASCII case-insensitively; state 1 is `SERVICE_STOPPED`. The
   companion services (`MSSQLFDLauncher`, `MSSQLLaunchpad$<name>`,
   `SQLAgent$<name>`) are not SQL Server and are not sent. A 7036 whose
-  `Binary` decodes to anything else is not sent. Only the code units
+  `Binary` decodes to anything else is not sent, but for a start (below).
+  Only the code units
   before the first NUL are decoded, strictly: an unpaired surrogate there
   counts as cannot be decoded. `Binary` is not a `Data` element and is not
-  in `fields`. A System 7036 on the wire therefore always means a SQL
-  Server stop.
+  in `fields`; the service's name in it, as written, is sent as one more
+  field after the event's own, `service` (kvakk-sender 3.14.0, PowerShell,
+  and 4.10.0, compiled). A System 7036 on the wire therefore always means a
+  SQL Server stop.
+- **SQL Server running again** (kvakk#62, the same versions). A 7036 as above
+  but for state 4, `SERVICE_RUNNING`, is not sent as a 7036 either. The
+  sender reports it about itself: `channel` and `provider` `kvakk-sender`,
+  `id` 6, `record` 0, `level` 1, `time` the source 7036's own time, and
+  `fields` `record` (the source's record number), `service`, then the
+  source's first `param1` and first `param2` where it has them.
+- **Application 17147** ("SQL Server is terminating because of a system
+  shutdown") from SQL Server itself: provider `MSSQLSERVER` or
+  `MSSQL$<name>`, the service's own name. The `Application` channel is read
+  for it alone, and before every other channel of a run, so that a 17147 is
+  queued ahead of the stop that follows it, unless both are written between
+  the two reads.
 - **A 7036 the sender cannot read.** One whose `Binary` is missing or
   cannot be decoded is not sent as a 7036: the sender cannot tell whether
   it was a SQL Server stop, so it reports that about itself, so a changed
@@ -926,14 +1007,16 @@ occurrence of each named field:
 | Sysmon 1, a known process configured for its host (below) | counted, not alerted | none (no R5 key) | nothing |
 | Sysmon 1, other | critical | `Image`'s final component, lowercased, prefixed `w3wp.exe > ` when `ParentImage`'s is `w3wp.exe`; none without an `Image`; `defect: Image invalid` for a nonempty `Image` ending in a separator | `Image`, `OriginalFileName`, `ParentImage`, `CommandLine` as the word `redacted` when present (a command line can carry credentials), `User` |
 | Sysmon 11 | critical | the lowercased extension of `TargetFilename`'s final component (`.sorry`), or the whole name if it has no dot; none without a `TargetFilename`; `defect: TargetFilename invalid` for a nonempty one ending in a separator | `Image`, `TargetFilename`, `User` |
-| System 7036 | warning | `param1` (the service's display name, which names a named instance); none if missing or empty | `param1`, `param2` |
+| System 7036, a restart of the host explains it (below) | held up to 15 minutes, then a warning unless the service is back; counted if it is | as for other | nothing until the hold ends; then one warning line for it |
+| System 7036, other | warning | `param1` (the service's display name, which names a named instance); none if missing or empty | `param1`, `param2` |
+| Application 17147, `kvakk-sender` 6 | stored only | none (no R5 key) | nothing |
 | `kvakk-sender` 4 | critical | none: one bucket per host | `record`, `reason`, `param1`, `param2` |
 | `kvakk-sender` 3 | critical | see below | `Image`, `User`, `first`, `record`, `target` |
 
 A 7036 is shown as "SQL Server stopped", with the display name and the
 state as Windows rendered it in `param2`, which kvakk shows but does not
 interpret. No maintenance window suppresses it; R5 folds a restart's
-repeats per display name. A `kvakk-sender` 4 is critical like a collection
+repeats per display name. Only a restart of the host can (next). A `kvakk-sender` 4 is critical like a collection
 gap: a SQL Server stop may have gone unrecognised. Being its own event,
 it never shares an R5 bucket with a stop, so an unreadable record cannot
 spend a stop's warning; and having no threat, every one on a host shares
@@ -941,6 +1024,50 @@ one bucket, so a payload change that makes every service change
 unreadable pages once and counts the rest. R5 bounds the notifications,
 not the posts: each such record is still sent, stored and counted in the
 digest.
+
+**A stop by a restart of the host** (kvakk#62). An ordinary reboot stops SQL
+Server and starts it again, which needs nobody. A stop outside a shutdown
+does, and so does a SQL Server that does not come back after the boot. So on
+a server kvakk counts a stop when all of this is stored:
+
+- its instance's own word for it: an Application 17147 whose provider is the
+  stop's `service`, ASCII case-insensitively, at most 2 minutes before it;
+- the same service running again (`kvakk-sender` 6), under the same `param1`,
+  at most 15 minutes after the stop, in a post whose `boot` is after the stop and not after that start.
+
+All times are the events' own. With all of it in the stop's post, or before,
+the stop is counted at once (kind 55). With the start still to come it is
+stored as held (kind 54), and nothing is said. The start resolves the hold,
+the digest then counting the stop in the window of the post that brought it.
+15 minutes after the stop arrived the hold pages, as the warning the stop
+would have been: `SQL Server stopped, "<param1>", by a shutdown of the host
+at <time>, not reported running again within 15 minutes`. It pages at once
+when a post shows that it cannot be resolved: the service starts without such
+a boot, under another name or too late, stops once more, or a second boot,
+more than 30 seconds from the first one stated, comes with no start stored before it. That page
+opens the warning's dedup window, in which a second stop then counts. Under a
+window already open nothing is held: the stop counts there.
+
+Every stop, whatever became of it, and every start uses up the 17147s of its
+service up to then, also one stored later. Two services of one display name
+share a warning, so while one waits a stop of the other is not explained and
+ends the wait. A stop without exactly one `service` and one `param1` that is
+not empty, as an older sender's, is an ordinary one. It, a `kvakk-sender` 4, a `kvakk-sender`
+1 or 5 or a System 104 about `System` or `Application` or about no channel it
+names, an event of the post kvakk could not read, and one of these stops,
+starts and 17147s dated over 2 minutes after its arrival all mean that a stop or a start may be missing:
+holds of the host page, nothing in that post is explained, and no 17147 up to
+then explains anything later. A stop or a start dated before the last of its
+service explains nothing and ends a hold.
+
+What this accepts: a service that started once counts as back, and a later
+stop is judged by itself; a boot between that no post stated is not seen; a
+start that arrives after the 15 minutes finds the hold paged; and a 17147
+written between a run's read of `Application` and of `System` arrives after
+its stop, which then warns. A clock set back can place a 17147 before a stop
+that it followed. A host that does not read `Application`, or whose sender is
+older, warns on every stop as before. On a client a stop is counted as any
+warning is.
 
 **Known processes.** A site may have a routine job that a selected
 predicate catches every day, such as an application's IIS pool running
@@ -1186,8 +1313,8 @@ runs alike, with its fields as for any event:
   been seen writing 2097, 2099 and 2006 for an add, a change and a delete,
   and Server 2019 2004, 2005 and 2006, one number per operation; other
   builds can write the others. This channel is new to the
-  sender: it starts with no anchor (see "No anchor") and is then read like
-  any other.
+  sender: it starts with no anchor (see "What the sender owes", under **No
+  anchor**) and is then read like any other.
 
 Sysmon registry events are not part of this.
 
@@ -1247,7 +1374,9 @@ kvakk decides:
 | Firewall rule events, Office's Integrator writing a rule for an Office program (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a system service adding a rule for an app package's program (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, IPBan's other rules, a property hash already stored for that rule (below) | stored only | none (no R5 key) | nothing |
-| Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | one line (below): `RuleName` (or `rule <RuleId>` where the name is missing, empty or repeated), `program <ApplicationPath>`, `ports <LocalPorts>`, `remote <RemoteAddresses>`, `by <ModifyingApplication>`, `as <ModifyingUser>` |
+| Firewall rule events, an inbound allow rule only disabled or deleted (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing |
+| Firewall rule events, a rule put back as it was (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing |
+| Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | one line (below): `RuleName` (or `rule <RuleId>` where the name is missing, empty or repeated), how the rule was left (below), `program <ApplicationPath>`, `ports <LocalPorts>`, `remote <RemoteAddresses>`, `by <ModifyingApplication>`, `as <ModifyingUser>` |
 
 A rule event's line shows each of those fields that is present once and
 non-empty, a repeated one as `<name> repeated`, each value as Windows
@@ -1258,9 +1387,20 @@ still a new threat, and the store keeps them all. In an R5 summary a rule
 threat of that form shows as `rule <RuleId>`, without its hash, so two
 windows of one rule with different properties read alike; a profile
 threat, a `defect:` threat and one replaced by its SHA-256 show as they
-are. For example: `firewall rule added, Example (TCP-In), program
-C:\Program Files\x\x.exe, ports 443, by C:\Windows\System32\netsh.exe, as
-S-1-5-18`.
+are. For example: `firewall rule added, Example (TCP-In), enabled, inbound,
+allow, program C:\Program Files\x\x.exe, ports 443, by
+C:\Windows\System32\netsh.exe, as S-1-5-18`.
+
+After the name, the line of an add or a change says how the event left the
+rule (kvakk#63): `enabled` or `disabled` (`Active` 1 or 0), for a change
+`left enabled` or `left disabled`; `inbound` or `outbound` (`Direction` 1 or
+2); and `allow`, `block` or `allow with block override` (`Action` 3, 2 or 1).
+Another value shows as it is after the field's name (an empty one as
+`empty`), a repeated field as
+`<name> repeated`, a missing `Active` as `enabled or not is not said`, and
+another missing field not at all. The event does not hold what the rule was
+before, so the line does not claim it: `left disabled` can also be a rule
+that was disabled already. A delete reports none of these fields.
 
 **Counted, not alerted** (each of these is routine and would page many
 times a day): such an event is stored and deduplicated
@@ -1469,6 +1609,53 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   add is later in the same post, warns; and evidence stored after a
   delete does not reach back to it: a change that arrives later warns on
   its own. Warnings stored before keep their decision.
+- **An inbound allow rule only disabled or deleted, and a rule put back as
+  it was** (kvakk#53, kvakk#63): installers, and services as they start,
+  delete their rules and add them again, some through `netsh.exe`, which
+  names no product; and a rule that only closes needs nobody. Neither shows
+  in one event, so per host kvakk remembers what each rule was last reported
+  to be, from the stored body of every new rule event, whatever its kind.
+  Judged last, only of an event that would otherwise be an ordinary rule
+  event and warn:
+
+  - *Closed*, kind 52: the rule was last reported inbound with `Action`
+    exactly `3`, and is deleted; or it was enabled too and a change leaves it
+    disabled, every other reported property as it was. Whoever does it. An
+    outbound allow rule warns: where outbound traffic is restricted,
+    closing one can cut off a protection. So does a block rule deleted,
+    disabled, or turned into a disabled allow rule.
+  - *Put back*, kind 53: an add of a rule equal in every reported property,
+    enabled or not included, to one deleted at most 10 minutes before by the
+    events' own times, both by the same `ModifyingApplication`, present once
+    and not empty, and by `ModifyingUser` exactly `S-1-5-18`. Its `RuleId`
+    may be new, but not one known to be in use. One delete explains one add,
+    and any other event naming the deleted rule voids it. This says that
+    the reported rule is the same, not that nobody meant to close it: a rule
+    that one SYSTEM job deletes, the same program run as SYSTEM can put back
+    unseen within those minutes. A rule deleted by a user is never matched.
+
+  A state is known only if the event repeats no field, gives `Direction` and
+  `Action`, and gives `Active` as 0 or 1 in step with the lowest bit of
+  `Flags`. Equal means every
+  property but `RuleId`, `ModifyingUser`, `ModifyingApplication`,
+  `RuleStatus`, `ErrorCode` and `SchemaVersion`; unlike in the threat,
+  `Origin` counts. A rule that ever carried a `ServiceName` of `WinDefend` or
+  a `RuleName` starting with `IPBan_` gets neither until it has been
+  deleted, by an event of a post that lost nothing: those are judged by their own rules above.
+
+  A rule kvakk holds no such report of still warns when it is closed, and
+  when it comes back. kvakk
+  forgets what it knows of all the host's rules, and counts nothing of the
+  same post this way, when its history may have a hole: a `kvakk-sender` 1
+  or 5 or a System 104 about this channel or about none it names, an event
+  of the post kvakk could not read, an event of this channel it does not
+  know, a rule event without exactly one `RuleId`, a record number not above
+  the last or an event time more than a second before the latest (the
+  numbers begin again after a clear), or a time over 2 minutes after its
+  arrival. Warnings go on until the rules are reported again. Everything is
+  decided by what is stored when the post is: a post that arrives out of its
+  order can so make kvakk forget, but not take back a count. Warnings stored
+  before keep their decision, but their events are evidence.
 - **A 4719 only adding auditing** (kvakk#20): what an attacker does to
   audit policy is turn it off, so a change that only adds auditing makes
   the host more visible, and paging it would teach the owner to dismiss
@@ -1986,7 +2173,7 @@ failed ("kvakk cannot identify tailnet peers"; both under "The tailnet
 listener"), or
 it is not getting alerts to its subscribers (no subscription held for over
 15 minutes, a priority 5 message published since kvakk started that no
-stream has taken for over 2 minutes,
+stream has taken for over 2 minutes, or a priority 4 one for over 5,
 a stream that stalled or fell behind, or two messages retained
 together with the same id; see `delivery.md`). A queued refusal the store has not
 confirmed by the request's deadline is only logged: the store may still
@@ -2014,7 +2201,16 @@ the receiver shorter than that mails nothing. The opening mail dates the
 first unhealthy observation in the incident, including any failed probe
 that preceded a degraded answer. It queues one more when the
 incident closes, after two consecutive probes get kvakk's answer with
-`health` `ok`. A failed or degraded probe resets that confirmation, and
+`health` `ok`. In between it queues one more when an answer names a message
+of priority 4 or 5 that no stream has taken in time, since the phone's
+absence has usually opened the incident by then: one for each priority higher
+than it has mailed about, until two consecutive answers of kvakk's name no
+such message, after which the next one mails again. A failed heartbeat
+between those two starts their count again, and so does a watcher restart,
+which repeats no mail (but for one after an update from a watcher that did not
+yet mail this). An incident such a message opens has one mail for
+both. These mails name the priority and what to do, never the message. A
+failed or degraded probe resets the confirmation of a close, and
 a watcher restart requires two fresh healthy answers. The two minutes of
 unanswered heartbeats are counted in memory, so a watcher restart starts
 them afresh, and repeated restarts can keep deferring the opening mail of

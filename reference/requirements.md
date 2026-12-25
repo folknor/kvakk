@@ -235,6 +235,10 @@ Behaviour:
 - Reads events with record-ID cursors (per channel), so a missed trigger
   is caught by the next heartbeat run. Delivery is at least once; kvakk
   absorbs a repeat (`protocol.md`, "POST events", under **Duplicate events**).
+- The first read of a channel goes back to 10 minutes before the sender
+  first set out to read it, and a log it found empty is read whole after, so
+  a later record does not hide the one that started a run (kvakk#50;
+  `protocol.md`, "What the sender owes", under **No anchor**).
 - No single event stops a channel, whatever is in it (kvakk#64), since
   anyone who can start a process can put any character into one. A
   character XML does not allow is replaced by a visible one and the event
@@ -265,7 +269,8 @@ Requirements, not design; how it's built is this project's business.
    counted in the digest and never alerted: staff and known logons (point 11),
    known processes (point 12), known programs an ASR rule blocked from
    opening LSASS (kvakk#56: the config lists each per host by program and
-   user, and any other block is judged as without the entry, `protocol.md`, "Attack surface
+   user, and can limit an entry to the first minutes after a boot, kvakk#61;
+   any other block is judged as without the entry, `protocol.md`, "Attack surface
    reduction blocks") and point 13's routine families. Some are
    stored only, neither alerted nor counted: excluded logons and most unlocks (point 11)
    and IPBan rule rewrites already seen (point 13). One critical alert
@@ -274,10 +279,12 @@ Requirements, not design; how it's built is this project's business.
    collection-gap grace (10 minutes by default, 0 pages at once); one read
    again in time is listed in the digest as briefly unreadable, and one
    still unreadable at the end of the grace pages at critical
-   (`protocol.md`, "Collection gaps"). One warning is held back too:
+   (`protocol.md`, "Collection gaps"). Two warnings are held back too:
    Defender's network sensor flag on a server with no platform update to
    explain it yet waits 7 minutes for one (point 13), and warns only if
-   none follows.
+   none follows. So is a SQL Server stop that a shutdown of the host
+   explains: it waits up to 15 minutes for the service to run again after the
+   boot (point 12).
 3. **State rules** on each heartbeat: alert if real-time protection or
    behaviour monitoring is off, Tamper Protection is off on a host whose
    config requires it, signatures are older than the configured age (3
@@ -353,7 +360,10 @@ Requirements, not design; how it's built is this project's business.
    host, so the receiver's dead-man (point 4) covers the watcher, and the
    answer to each heartbeat carries the receiver's health. When the
    receiver fails to answer or reports itself unhealthy, the watcher mails
-   the owner, and mails again when the receiver is back. The watcher has
+   the owner, and mails again when the receiver is back. It also mails when
+   an alert of priority 4 or 5 waits for the phone and no stream has taken
+   it within minutes, saying that one waits and not what it is (kvakk#65).
+   The watcher has
    no path to the phone, so it serves no ntfy and receives no posts.
 10. **Hardening**: the receiver host is internet-facing: the receiver
     runs as its own user (deploy does this), holds no credentials to any
@@ -406,7 +416,10 @@ Requirements, not design; how it's built is this project's business.
     steadily for weeks is no burst; Edge installing its own update and
     Firefox writing its profile are left out of the count, an MSI install
     is not, `protocol.md` "File activity reports"); at warning on SQL Server stopping, default or named
-    instance, with no maintenance window; at critical when the sender
+    instance, with no maintenance window, except one by a restart of the
+    host: where SQL Server itself says that a shutdown ends it and the same
+    service runs again within 15 minutes, after the boot, the digest counts
+    it (kvakk#62). One that does not come back warns; at critical when the sender
     cannot tell whether a service change was SQL Server stopping. The
     sender selects these from Sysmon and the System log and counts the
     file activity (`protocol.md`, "Sysmon and services" and "File activity
@@ -455,6 +468,11 @@ Requirements, not design; how it's built is this project's business.
     the other rules), and deleting a rule whose ID kvakk stored only such
     adds for (`protocol.md`, a system service deleting a rule only a
     package add made),
+    an inbound allow rule only being disabled or deleted, by whatever
+    program (kvakk#63), and a rule added again by the program that deleted it
+    as SYSTEM within the 10 minutes before, every reported property as it
+    was (kvakk#53), both judged by what kvakk stored of the host's rules and
+    warning wherever that history is in doubt,
     Defender writing its own
     housekeeping values (its configuration hash, toast flag, diagnostics,
     feature controls, cloud-pushed configuration, install and data

@@ -342,7 +342,8 @@ pub(crate) struct Index {
     ipban: HashMap<String, HashSet<String>>,
     /// Per host, each firewall `RuleId` a stored new rule event named
     /// (kvakk#27), true while every add or change of it stored was a
-    /// package add ([`crate::settings::package_rule`]), false once any other
+    /// package add ([`crate::settings::package_rule`]) of no family judged by
+    /// its own rule alone ([`rules::FirewallFamily`]), false once any other
     /// add or change named it, which stays false. Read from the stored
     /// bodies, whatever kind each event was stored as, so an add stored
     /// before package adds were counted is evidence too. Order-free: the
@@ -1258,8 +1259,9 @@ impl Index {
     /// with a lower event log `record` (the same channel, so the add came
     /// first), and no add or change in this post names that ID otherwise.
     /// A delete carries no program path, so the rule ID is the only link to
-    /// the package. Evidence that arrives after the delete cannot reach
-    /// back: a later retarget warns on its own.
+    /// the package. One of a [`rules::FirewallFamily`] warns for good.
+    /// Evidence that arrives after the delete cannot reach back: a later
+    /// retarget warns on its own.
     fn package_deletes(&self, host: &str, mut verdicts: Vec<Verdict>, body: &[u8]) -> Vec<Verdict> {
         let evidence = rule_evidence(&verdicts, body);
         if !evidence.iter().any(|e| e.evidence == RuleEvidence::Delete) {
@@ -1300,7 +1302,9 @@ impl Index {
 
 /// Each new firewall rule event's evidence about which rule IDs a package
 /// owns (kvakk#27), read from the post's body. The body is parsed only
-/// when the post holds a new firewall rule event.
+/// when the post holds a new firewall rule event. In the order the rules
+/// judge in: an add of a family judged by its own rule alone is no package's,
+/// and a delete of one no evidence, since nothing may count it.
 fn rule_evidence(verdicts: &[Verdict], body: &[u8]) -> Vec<Evidence> {
     let at: Vec<(usize, FirewallOperation)> = verdicts
         .iter()
@@ -1320,7 +1324,13 @@ fn rule_evidence(verdicts: &[Verdict], body: &[u8]) -> Vec<Evidence> {
         .filter_map(|(i, operation)| {
             let event = events.get(i)?;
             let pairs: Vec<(&str, &str)> = crate::rules::event_fields(event).collect();
-            let (rule, evidence) = settings::package_evidence(operation, Fields(&pairs))?;
+            let fields = Fields(&pairs);
+            let (rule, evidence) = settings::package_evidence(operation, fields)?;
+            let evidence = match evidence {
+                e if rules::FirewallFamily::of(operation, fields).is_none() => e,
+                RuleEvidence::Package | RuleEvidence::Taint => RuleEvidence::Taint,
+                RuleEvidence::Delete => return None,
+            };
             let record = event.get("record").and_then(serde_json::Value::as_u64)?;
             Some(Evidence {
                 at: i,
@@ -3714,6 +3724,99 @@ mod tests {
         assert_eq!(gone.disposition(), rules::Disposition::Count);
     }
 
+    /// An event of a family judged by its own rule alone warns whatever the
+    /// package history says, and makes no rule the package's, after a
+    /// restart too.
+    #[test]
+    fn package_history_never_quiets_a_family_with_its_own_rule() {
+        use crate::contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER};
+        const TEAMS: &str = "C:\\Program Files\\WindowsApps\\MSTeams_25290.205.3863.3390_x64__8wekyb3d8bbwe\\ms-teams.exe";
+        const PLAIN: (&str, &str) = ("RuleName", "Microsoft Teams");
+        const THREATS: (&str, &str) = ("RuleName", "IPBan_EmergingThreats_0");
+        const DEFENDER: (&str, &str) = ("ServiceName", "windefend");
+        let event = |record: u32, rule: &str, add: bool, named: (&str, &str)| {
+            let mut fields = vec![
+                ("RuleId", rule),
+                named,
+                ("ModifyingUser", "S-1-5-18"),
+                ("ModifyingApplication", "C:\\Windows\\System32\\svchost.exe"),
+            ];
+            if add {
+                fields.push(("ApplicationPath", TEAMS));
+            }
+            serde_json::json!({
+                "channel": FIREWALL_CHANNEL, "provider": FIREWALL_PROVIDER,
+                "id": if add { 2097 } else { 2052 }, "record": record,
+                "time": "2026-12-14T11:59:50Z", "level": 4, "fields": fields,
+            })
+        };
+        let post = |id: &str, events: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "id": id, "host": "qa", "sent": "2026-12-14T11:59:55Z", "sender": "s",
+                "events": events,
+            })
+            .to_string()
+        };
+        let (mut w, d) = writer("ledger-package-family");
+        let adds = vec![
+            event(1, "{T}", true, PLAIN),
+            event(2, "{E}", true, THREATS),
+            event(3, "{D}", true, DEFENDER),
+        ];
+        send(&mut w, Endpoint::Events, &post("a", adds));
+        // Each in a post of its own, after a restart.
+        for (i, (rule, named)) in [
+            ("{E}", PLAIN),
+            ("{D}", PLAIN),
+            ("{T}", THREATS),
+            // Neither took the rule from the package.
+            ("{T}", PLAIN),
+            // IPBan's other names have no such rule: an ordinary event.
+            ("{T}", ("RuleName", "IPBan_Block_0")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            drop(w);
+            w = reopen(&d);
+            let i = u32::try_from(i).expect("an index");
+            let gone = event(4 + i, rule, false, named);
+            send(
+                &mut w,
+                Endpoint::Events,
+                &post(&format!("b{i}"), vec![gone]),
+            );
+        }
+        // And within one post, wherever the add is.
+        let one = vec![
+            event(20, "{F}", true, THREATS),
+            event(21, "{F}", false, PLAIN),
+            event(22, "{G}", true, PLAIN),
+            event(23, "{G}", false, THREATS),
+        ];
+        send(&mut w, Endpoint::Events, &post("c", one));
+        drop(w);
+        let kinds: Vec<Vec<Kind>> = frames(&d)
+            .iter()
+            .map(new_kinds)
+            .filter(|k| !k.is_empty())
+            .collect();
+        let (fw, pkg) = (Kind::FirewallChanged, Kind::PackageRule);
+        let gone = Kind::PackageRuleDeleted;
+        assert_eq!(
+            kinds,
+            vec![
+                vec![pkg, fw, fw],
+                vec![fw],
+                vec![fw],
+                vec![fw],
+                vec![gone],
+                vec![gone],
+                vec![fw, fw, pkg, fw],
+            ]
+        );
+    }
+
     /// A program putting its rule back (kvakk#53) and a rule disabled
     /// (kvakk#63), with what is known of the rules rebuilt by replay.
     #[test]
@@ -4489,6 +4592,57 @@ mod tests {
             new_kinds(&frames(&d)[2]),
             vec![Kind::SqlServerShutdown, Kind::SqlServerStopped]
         );
+    }
+
+    /// A post kvakk could not read whole pages what is held, and what a later
+    /// post brings from before it explains nothing, after a restart too.
+    #[test]
+    fn a_stop_from_before_an_unreadable_post_is_not_explained_by_it() {
+        let unread = |id: &str, events: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "host": "qa", "sent": "2026-12-14T11:55:00Z", "sender": "s",
+                "events": events,
+            })
+            .to_string()
+        };
+        for (name, events) in [
+            ("ledger-sql-malformed", serde_json::json!([1])),
+            ("ledger-sql-unlisted", serde_json::json!("x")),
+        ] {
+            for (held, again) in [(false, false), (false, true), (true, false), (true, true)] {
+                let d = dir(&format!("{name}-{held}-{again}"));
+                let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+                let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+                if held {
+                    let down = [(17147, 9, "A", "A"), (7036, 10, "A", "A")];
+                    send(&mut w, Endpoint::Events, &sql_events("a", None, &down));
+                }
+                send(&mut w, Endpoint::Events, &unread("l", events.clone()));
+                let ended = frames(&d).last().expect("a frame").dedup.ended.len();
+                assert_eq!(ended, usize::from(held), "{name}");
+                if again {
+                    drop(w);
+                    w = timed(&d, crate::timing::DEFAULT, &clock);
+                }
+                // From before the post was built, then from after.
+                for (id, at, instance, kind) in [
+                    ("b", 290, "B", Kind::SqlServerStopped),
+                    ("c", 301, "C", Kind::SqlServerStopHeld),
+                ] {
+                    let down = [
+                        (17147, at, instance, instance),
+                        (7036, at + 1, instance, instance),
+                    ];
+                    send(&mut w, Endpoint::Events, &sql_events(id, None, &down));
+                    assert_eq!(
+                        new_kinds(frames(&d).last().expect("a frame")),
+                        vec![Kind::SqlServerShutdown, kind],
+                        "{name} {id}"
+                    );
+                }
+                assert!(!w.health.is_poisoned());
+            }
+        }
     }
 
     /// The page of a hold a post ends is stored with that post or not at

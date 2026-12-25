@@ -51,6 +51,7 @@ src/
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
   claims.rs, claims/                                 # who has which alert: a journal, thread and HTTP paths of its own, and kvakk --verdicts
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
+  rules/loss.rs                                      # where a host's history has a hole, for sqlstop.rs and firewall.rs
   unlocks.rs                                         # which session reconnects a known logon quiets
   asr.rs                                             # attack surface reduction blocks and known LSASS accesses
   site.rs                                            # per-host logon, known process, LSASS and IPBan rules

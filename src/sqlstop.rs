@@ -18,13 +18,13 @@
 //! only after a second boot that is told from the first; a record the sender lost; a time that goes backwards
 //! (`reference/protocol.md`, "Sysmon and services").
 
-use std::collections::HashMap;
+use std::{cell::LazyCell, collections::HashMap};
 
 use crate::{
     content::EventFacts,
     contract::channels::{APPLICATION, EVENTLOG_PROVIDER, SCM_PROVIDER, SENDER, SYSTEM},
     record::Verdict,
-    rules::{Fields, Kind},
+    rules::{Fields, Kind, loss},
     time::{TICKS_PER_MINUTE, Ticks},
 };
 
@@ -40,9 +40,6 @@ const RECOVERS: Ticks = 15 * TICKS_PER_MINUTE;
 /// Two boots closer than this would pass for one, but no sender run fits
 /// between them; a clock set by more costs a page.
 const SAME_BOOT: Ticks = TICKS_PER_MINUTE / 2;
-
-/// How far after its arrival an event may be dated, as for a heartbeat.
-const AHEAD: Ticks = 2 * TICKS_PER_MINUTE;
 
 /// Application: "SQL Server is terminating because of a system shutdown."
 pub(crate) const SHUTDOWN_ID: u64 = 17147;
@@ -148,7 +145,8 @@ pub(crate) struct SqlServers {
     services: HashMap<String, Service>,
     /// The latest time of any of these events.
     time: Option<Ticks>,
-    /// Where the history last had a hole: nothing up to here explains.
+    /// Where the history last had a hole: nothing up to here explains,
+    /// however late it arrives.
     floor: Option<Ticks>,
 }
 
@@ -162,14 +160,7 @@ enum Step {
 }
 
 fn step(f: &EventFacts, fields: Fields<'_>) -> Option<Step> {
-    // Of the logs read here, or of one the event does not say.
-    let ours = |field: &str| {
-        fields.one(field).map_or(true, |c| {
-            [SYSTEM, APPLICATION]
-                .iter()
-                .any(|l| c.eq_ignore_ascii_case(l))
-        })
-    };
+    let ours = |field: &str| loss::may_be(fields, field, &[SYSTEM, APPLICATION]);
     match (f.channel.as_str(), f.provider.as_str(), f.id) {
         (APPLICATION, provider, SHUTDOWN_ID) if is_service(provider) => Some(Step::Shutdown),
         (SYSTEM, SCM_PROVIDER, 7036) => Some(Step::Stop),
@@ -206,17 +197,28 @@ struct Read {
     transitions: Vec<Transition>,
     /// The latest time of any of its events here.
     latest: Option<Ticks>,
-    lost: bool,
+    /// When the latest stop or start that may be missing was, if one may be.
+    hole: Option<Ticks>,
+}
+
+impl Read {
+    fn lose(&mut self, at: Ticks) {
+        self.hole = self.hole.max(Some(at));
+    }
 }
 
 fn read(verdicts: &[Verdict], body: &[u8], arrival: Ticks) -> Read {
     let doc = crate::json::parse_object(body).unwrap_or_default();
     let mut out = Read {
         boot: boot(&doc),
-        // An event that could not be judged may have been any.
-        lost: verdicts.iter().any(|v| matches!(v, Verdict::Malformed)),
         ..Read::default()
     };
+    let undated = LazyCell::new(|| loss::bound(&doc, arrival));
+    // An event that could not be judged may have been any.
+    let malformed = verdicts.iter().any(|v| matches!(v, Verdict::Malformed));
+    if malformed || loss::unlisted(&doc) {
+        out.lose(*undated);
+    }
     let events = doc
         .get("events")
         .and_then(serde_json::Value::as_array)
@@ -230,18 +232,17 @@ fn read(verdicts: &[Verdict], body: &[u8], arrival: Ticks) -> Read {
         let Some(step) = step(f, fields) else {
             continue;
         };
-        let time =
-            crate::dedup::event_time(events, at).filter(|&t| t <= arrival.saturating_add(AHEAD));
+        let time = loss::usable(crate::dedup::event_time(events, at), arrival);
         out.latest = out.latest.max(time);
         let stop = match step {
             Step::Lost => {
-                out.lost = true;
+                out.lose(time.unwrap_or_else(|| *undated));
                 continue;
             }
             Step::Shutdown => {
                 match time {
                     Some(t) => out.shutdowns.push((f.provider.to_ascii_lowercase(), t)),
-                    None => out.lost = true,
+                    None => out.lose(*undated),
                 }
                 continue;
             }
@@ -260,7 +261,7 @@ fn read(verdicts: &[Verdict], body: &[u8], arrival: Ticks) -> Read {
                 });
             }
             // It may be of any service.
-            _ => out.lost = true,
+            _ => out.lose(time.unwrap_or_else(|| *undated)),
         }
     }
     out
@@ -283,15 +284,17 @@ impl SqlServers {
             Verdict::Malformed => true,
             Verdict::Known => false,
         };
-        // A post without any may still state a boot.
-        if open.is_empty() && !verdicts.iter().any(relevant) {
+        // A post without any may still state a boot, and one without a
+        // verdict may hold no list to give one: read whether a stop is held
+        // or not, so that the index sees what the decision saw.
+        if open.is_empty() && !verdicts.is_empty() && !verdicts.iter().any(relevant) {
             return Judged::default();
         }
         let post = read(verdicts, body, arrival);
         let mut out = Judged::default();
         self.time = self.time.max(post.latest);
-        if post.lost {
-            self.floor = self.floor.max(self.time);
+        if post.hole.is_some() {
+            self.floor = self.floor.max(self.time).max(post.hole);
             self.services.clear();
             out.ended.extend(open.into_iter().map(|o| o.threat));
             return out;
@@ -386,7 +389,7 @@ fn booted(open: &mut Vec<Open>, boot: Ticks, out: &mut Judged) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::TICKS_PER_HOUR;
+    use crate::{contract::channels::SECURITY, time::TICKS_PER_HOUR};
 
     const M: Ticks = TICKS_PER_MINUTE;
     /// The stop's time (kvakk#62): 17147 a second before, boot 13 seconds
@@ -430,6 +433,12 @@ mod tests {
     fn lost(id: u64, channel: &'static str) -> Event {
         let fields = vec![("channel", channel.to_owned())];
         (SENDER, SENDER.to_owned(), id, STOP + 5 * S, fields)
+    }
+
+    fn cleared(channel: &'static str) -> Event {
+        let fields = vec![("Channel", channel.to_owned())];
+        let provider = EVENTLOG_PROVIDER.to_owned();
+        (SYSTEM, provider, 104, STOP + 5 * S, fields)
     }
 
     /// A post of `events`: its verdicts and its body.
@@ -528,7 +537,15 @@ mod tests {
             judge(vec![
                 (None, vec![shutdown(EXPRESS, STOP - S)]),
                 (Some(BOOT), vec![stop(STOP)]),
-                (Some(BOOT + S), vec![lost(2, "Security")]),
+                (
+                    Some(BOOT + S),
+                    vec![
+                        lost(2, SECURITY),
+                        lost(1, SECURITY),
+                        lost(5, SECURITY),
+                        cleared(SECURITY),
+                    ],
+                ),
                 (Some(BOOT), vec![runs(RUN)]),
             ]),
             vec![
@@ -603,6 +620,11 @@ mod tests {
             (Some(BOOT), vec![lost(1, SYSTEM), runs(RUN)]),
             (Some(BOOT), vec![lost(5, APPLICATION)]),
             (Some(BOOT), vec![lost(4, "")]),
+            // About no log it names.
+            (Some(BOOT), vec![lost(1, "")]),
+            (Some(BOOT), vec![lost(5, "")]),
+            (Some(BOOT), vec![cleared("")]),
+            (Some(BOOT), vec![cleared(SYSTEM)]),
             (Some(BOOT), vec![runs(STOP - S)]),
         ] {
             let judged = judge(vec![down(), (boot, events)]);
@@ -699,5 +721,71 @@ mod tests {
         ];
         let judged = judge(vec![(Some(BOOT), events)]);
         assert_eq!(judged[0].kinds, vec![(1, Kind::SqlServerRestarted)]);
+    }
+
+    /// Evidence from before the hole, or of its very time, may arrive after
+    /// it, whether or not a stop was held then.
+    #[test]
+    fn a_hole_without_a_time_reaches_to_when_its_post_was_built() {
+        let sent = crate::time::rfc3339(STOP);
+        let ahead = |events| {
+            let (verdicts, mut body) = post(None, events);
+            body["sent"] = sent.clone().into();
+            (verdicts, body)
+        };
+        let late = STOP + TICKS_PER_HOUR;
+        let mut undated = lost(1, SYSTEM);
+        undated.3 = late;
+        for ((verdicts, body), cutoff) in [
+            (
+                (
+                    vec![Verdict::Malformed],
+                    serde_json::json!({"sent": sent, "events": [{}]}),
+                ),
+                STOP,
+            ),
+            ((vec![], serde_json::json!({"sent": sent})), STOP),
+            // Dated by a clock that was ahead: as late as a time may be.
+            (ahead(vec![undated]), STOP + 3 * M),
+            (ahead(vec![stop(late)]), STOP + 3 * M),
+            (ahead(vec![shutdown(EXPRESS, late)]), STOP + 3 * M),
+        ] {
+            let body = body.to_string();
+            let mut sql = SqlServers::default();
+            let mut open = sql.clone();
+            let judged = sql.take(vec![], &verdicts, body.as_bytes(), STOP + M);
+            assert_eq!(judged, Judged::default(), "{body}");
+            let wait = vec![Open::held(NAME.to_owned(), STOP - M, Wait::of(None))];
+            assert_eq!(
+                open.take(wait, &verdicts, body.as_bytes(), STOP + M),
+                ended()
+            );
+            for (down, expected) in [
+                (cutoff - S, Judged::default()),
+                (cutoff, Judged::default()),
+                (cutoff + 1, held(1)),
+            ] {
+                let events = vec![shutdown(EXPRESS, down), stop(down + S)];
+                let (verdicts, after) = post(None, events);
+                let after = after.to_string();
+                for sql in [&sql, &open] {
+                    let judged = sql.clone().take(vec![], &verdicts, after.as_bytes(), late);
+                    assert_eq!(judged, expected, "{body}");
+                }
+            }
+        }
+    }
+
+    /// An empty post holds nothing that could be missing.
+    #[test]
+    fn a_post_with_an_empty_list_is_no_hole() {
+        let mut sql = SqlServers::default();
+        let (verdicts, before) = post(None, vec![shutdown(EXPRESS, STOP - S)]);
+        let _ = sql.take(vec![], &verdicts, before.to_string().as_bytes(), STOP);
+        let empty = serde_json::json!({"sent": crate::time::rfc3339(STOP), "events": []});
+        let _ = sql.take(vec![], &[], empty.to_string().as_bytes(), STOP);
+        let (verdicts, after) = post(None, vec![stop(STOP)]);
+        let judged = sql.take(vec![], &verdicts, after.to_string().as_bytes(), STOP);
+        assert_eq!(judged, held(0));
     }
 }

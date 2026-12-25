@@ -17,6 +17,8 @@
 //! Neither holds any prose: the owner-facing words are [`crate::text`]'s,
 //! so the commit path, which needs only the keys, never renders.
 
+pub(crate) mod loss;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -536,6 +538,32 @@ pub(crate) fn bounded_threat(threat: String) -> String {
     }
 }
 
+/// The families of firewall rules whose events their own rule alone judges:
+/// it counts one or the event warns, whatever a later rule or the rule's
+/// history says ([`crate::ledger`]'s package rules). An ordinary
+/// [`Kind::FirewallChanged`] looks the same once stored, so the history asks
+/// here, of the stored body too. The memory of what a rule was guards more
+/// than these ([`settings::protected_rule`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirewallFamily {
+    /// Defender's own, by [`settings::names_windefend`].
+    WinDefend,
+    /// IPBan's downloaded blocklist, by [`settings::names_emerging_threats`].
+    EmergingThreats,
+}
+
+impl FirewallFamily {
+    pub(crate) fn of(operation: FirewallOperation, fields: Fields<'_>) -> Option<Self> {
+        if settings::names_windefend(operation, fields) {
+            Some(Self::WinDefend)
+        } else if settings::names_emerging_threats(fields) {
+            Some(Self::EmergingThreats)
+        } else {
+            None
+        }
+    }
+}
+
 fn classify_fields(
     channel: &str,
     provider: &str,
@@ -561,16 +589,15 @@ fn classify_fields(
         && let Some(operation) = FirewallOperation::from_id(id)
     {
         let ipban = rules.ipban();
+        let family = FirewallFamily::of(operation, fields);
         let kind = if settings::defender_firewall_rule(operation, fields) {
             Kind::DefenderFirewallRule
-        } else if settings::names_windefend(operation, fields) {
+        } else if family == Some(FirewallFamily::EmergingThreats)
+            && ipban.is_some_and(|a| settings::ipban_emerging_threats_rule(operation, fields, a))
+        {
+            Kind::IpBanBlockRule
+        } else if family.is_some() {
             Kind::FirewallChanged
-        } else if settings::names_emerging_threats(fields) {
-            if ipban.is_some_and(|a| settings::ipban_emerging_threats_rule(operation, fields, a)) {
-                Kind::IpBanBlockRule
-            } else {
-                Kind::FirewallChanged
-            }
         } else if ipban.is_some_and(|a| settings::ipban_block_rule(operation, fields, a)) {
             Kind::IpBanBlockRule
         } else if settings::windows_service_rule(operation, fields) {

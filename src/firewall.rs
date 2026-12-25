@@ -13,11 +13,12 @@
 //! puts that in doubt, a record the sender lost, an event out of order or
 //! one that cannot be read, forgets every state of the host and grants
 //! nothing in its own post, so the events after it warn until the rules are
-//! reported again. It judges by what is stored: a correction that arrives
+//! reported again, by events dated after the hole ([`crate::rules::loss`]).
+//! It judges by what is stored: a correction that arrives
 //! after a verdict cannot change it (`reference/protocol.md`, "Security
 //! settings").
 
-use std::collections::HashMap;
+use std::{cell::LazyCell, collections::HashMap};
 
 use sha2::{Digest, Sha256};
 
@@ -25,7 +26,7 @@ use crate::{
     content::EventFacts,
     contract::channels::{EVENTLOG_PROVIDER, FIREWALL_CHANNEL, FIREWALL_PROVIDER, SENDER, SYSTEM},
     record::Verdict,
-    rules::{Fields, Kind},
+    rules::{Fields, Kind, loss},
     settings::{self, FirewallOperation},
     time::{TICKS_PER_MINUTE, Ticks, ticks_from_seconds},
 };
@@ -38,9 +39,6 @@ const RESTORE: Ticks = 10 * TICKS_PER_MINUTE;
 /// stamps records written at once slightly out of order. Any more, and the
 /// record numbers may be from before and after a clear.
 const SLACK: Ticks = ticks_from_seconds(1);
-
-/// How far after its arrival an event may be dated, as for a heartbeat.
-const AHEAD: Ticks = 2 * TICKS_PER_MINUTE;
 
 /// The `Flags` bit that follows `Active`.
 const FLAG_ACTIVE: u64 = 1;
@@ -83,6 +81,9 @@ pub(crate) struct Firewall {
     deleted: Vec<Deletion>,
     /// The latest event time taken in.
     time: Option<Ticks>,
+    /// Where the history last had a hole: nothing up to here says what a
+    /// rule is, however late it arrives.
+    floor: Option<Ticks>,
     /// The highest record taken in since the channel was last known to have
     /// been cleared or to have a gap.
     record: Option<u64>,
@@ -101,12 +102,7 @@ enum Step {
 /// profile setting is no rule, and a channel that could not be read for a
 /// while (`kvakk-sender` 2) is read on from where it was.
 fn step(f: &EventFacts, fields: Fields<'_>) -> Option<Step> {
-    // Of this channel, or of one the event does not say.
-    let names = |field: &str| {
-        fields
-            .one(field)
-            .map_or(true, |c| c.eq_ignore_ascii_case(FIREWALL_CHANNEL))
-    };
+    let names = |field: &str| loss::may_be(fields, field, &[FIREWALL_CHANNEL]);
     match (f.channel.as_str(), f.provider.as_str(), f.id) {
         (FIREWALL_CHANNEL, provider, id) => match FirewallOperation::from_id(id) {
             Some(FirewallOperation::Profile) if provider == FIREWALL_PROVIDER => None,
@@ -180,28 +176,42 @@ impl Firewall {
             matches!(v, Verdict::New(f)
                 if matches!(f.channel.as_str(), FIREWALL_CHANNEL | SENDER | SYSTEM))
         };
-        if !malformed && !verdicts.iter().any(relevant) {
+        // A post without a verdict may hold no list to give one.
+        if !malformed && !verdicts.is_empty() && !verdicts.iter().any(relevant) {
             return Vec::new();
         }
-        let events = crate::rules::event_list(body);
+        let doc = crate::json::parse_object(body).unwrap_or_default();
+        let events = doc
+            .get("events")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
         let mut routine = Vec::new();
-        let mut lost = malformed;
+        // When the latest event that may be missing was, if one may be.
+        let mut hole: Option<Ticks> = None;
+        let undated = LazyCell::new(|| loss::bound(&doc, arrival));
+        let mut lose = |time: Option<Ticks>| {
+            let at = time.unwrap_or_else(|| *undated);
+            hole = hole.max(Some(at));
+        };
+        if malformed || loss::unlisted(&doc) {
+            lose(None);
+        }
         let mut marked: Vec<String> = Vec::new();
         for (i, v) in verdicts.iter().enumerate().filter(|(_, v)| relevant(v)) {
             let (Verdict::New(f), Some(event)) = (v, events.get(i)) else {
                 continue;
             };
             let pairs: Vec<_> = crate::rules::event_fields(event).collect();
-            let time = crate::dedup::event_time(&events, i);
+            let time = loss::usable(crate::dedup::event_time(events, i), arrival);
             let fields = Fields(&pairs);
             match step(f, fields) {
                 None => {}
                 Some(Step::Lost { restarted }) => {
-                    lost = true;
+                    lose(time);
                     if restarted {
                         self.record = None;
                     }
-                    self.passed(time, arrival);
+                    self.time = self.time.max(time);
                 }
                 Some(Step::Rule(operation)) => {
                     // Seen protected by any of the post's events, whatever its
@@ -214,18 +224,19 @@ impl Firewall {
                             .map(str::to_owned),
                     );
                     let record = event.get("record").and_then(serde_json::Value::as_u64);
-                    let (true, Some(time)) = (self.follows(time, record, arrival), time) else {
-                        lost = true;
+                    let (true, Some(time)) = (self.follows(time, record), time) else {
+                        lose(time);
                         continue;
                     };
                     match self.rule(operation, fields, time) {
                         Ok(kind) => routine.extend(kind.map(|k| (i, k))),
-                        Err(()) => lost = true,
+                        Err(()) => lose(Some(time)),
                     }
                 }
             }
         }
-        if lost {
+        if hole.is_some() {
+            self.floor = self.floor.max(self.time).max(hole);
             // The hole may lie before an event judged above, wherever in the
             // post it was found.
             self.forget(marked);
@@ -251,26 +262,20 @@ impl Firewall {
         }));
     }
 
-    /// Moves the latest time to `time`, never back and never past what
-    /// `arrival` allows. False for a time that is missing or too far ahead.
-    fn passed(&mut self, time: Option<Ticks>, arrival: Ticks) -> bool {
-        let Some(t) = time.filter(|&t| t <= arrival.saturating_add(AHEAD)) else {
-            return false;
-        };
-        self.time = Some(self.time.map_or(t, |latest| latest.max(t)));
-        true
-    }
-
     /// Whether an event is later than all before it, by its record and,
-    /// within [`SLACK`], its time; the marks move on either way.
-    fn follows(&mut self, time: Option<Ticks>, record: Option<u64>, arrival: Ticks) -> bool {
+    /// within [`SLACK`], its time, which must be later than the last hole
+    /// without any; the marks move on either way.
+    fn follows(&mut self, time: Option<Ticks>, record: Option<u64>) -> bool {
         let in_time = time.is_some_and(|t| {
-            self.time
-                .is_none_or(|latest| t >= latest.saturating_sub(SLACK))
+            Some(t) > self.floor
+                && self
+                    .time
+                    .is_none_or(|latest| t >= latest.saturating_sub(SLACK))
         });
         let in_order = record.is_some_and(|r| self.record.is_none_or(|last| r > last));
         self.record = self.record.max(record);
-        self.passed(time, arrival) && in_time && in_order
+        self.time = self.time.max(time);
+        in_time && in_order
     }
 
     /// Takes in one rule event in its place; an error if it does not say
@@ -688,6 +693,37 @@ mod tests {
             ((SENDER, SENDER, 1, 0, 30 * SECOND, named.clone()), true),
             ((SENDER, SENDER, 1, 0, 30 * SECOND, Vec::new()), true),
             ((SENDER, SENDER, 5, 0, 30 * SECOND, named.clone()), true),
+            // About no channel it names: an empty or a repeated one.
+            (
+                (SENDER, SENDER, 1, 0, 30 * SECOND, vec![("channel", "")]),
+                true,
+            ),
+            (
+                (SENDER, SENDER, 5, 0, 30 * SECOND, vec![("channel", "")]),
+                true,
+            ),
+            (
+                (
+                    SENDER,
+                    SENDER,
+                    5,
+                    0,
+                    30 * SECOND,
+                    [other.clone(), other.clone()].concat(),
+                ),
+                true,
+            ),
+            (
+                (
+                    SYSTEM,
+                    EVENTLOG_PROVIDER,
+                    104,
+                    9,
+                    30 * SECOND,
+                    vec![("Channel", "")],
+                ),
+                true,
+            ),
             (
                 (
                     SYSTEM,
@@ -795,5 +831,38 @@ mod tests {
         post(&mut memory, vec![fw(ADD, 1, 0, rule("a", &[]))]);
         memory.take(&[Verdict::Malformed], b"{}", NOON);
         assert_eq!(post(&mut memory, vec![fw(DELETE, 2, 1, gone("a"))]), vec![]);
+    }
+
+    /// A rule reported before the hole, or at its very time, may arrive
+    /// after it, its change to something else being what is missing.
+    #[test]
+    fn a_report_from_before_a_hole_says_nothing_of_a_rule() {
+        let sent = crate::time::rfc3339(NOON);
+        let unread = serde_json::json!({"sent": sent, "events": [{}]});
+        let unlisted = serde_json::json!({"sent": sent});
+        for (verdicts, body) in [(vec![Verdict::Malformed], unread), (vec![], unlisted)] {
+            for (at, expected) in [
+                (-30 * SECOND, None),
+                // Within what records written at once may be out of order.
+                (-SECOND / 2, None),
+                (0, None),
+                (1, NARROWED),
+            ] {
+                let mut memory = Firewall::default();
+                memory.take(&verdicts, body.to_string().as_bytes(), NOON + SECOND);
+                let add = fw_ticks(ADD, 3, at, rule("a", &[]));
+                assert_eq!(post(&mut memory, vec![add]), vec![]);
+                let judged = post(&mut memory, vec![fw(DELETE, 5, 2, gone("a"))]);
+                assert_eq!(judged.first().map(|r| r.1), expected, "{at}");
+            }
+        }
+        // So with a hole that has a time of its own.
+        let hole = vec![("channel", FIREWALL_CHANNEL)];
+        let events = vec![
+            (SENDER, SENDER, 1, 0, SECOND, hole),
+            fw_ticks(ADD, 3, SECOND / 2, rule("a", &[])),
+            fw(DELETE, 5, 2, gone("a")),
+        ];
+        assert_eq!(each(events), vec![None; 3]);
     }
 }

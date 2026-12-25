@@ -7,15 +7,29 @@
 //! (temporary file, fsync, rename, fsync of the directory), so a crash
 //! leaves either the old state or the new. It is not a store: nothing is
 //! kept once it is no longer owed. An unreadable file, unsupported format
-//! version or unknown field refuses the start. The current format has
-//! a numeric `version` and requires explicit nulls for absent values.
-//! A write that fails stops the watcher, and every start writes the state before it
-//! reports ready or probes, so a state that stays unwritable keeps the
-//! watcher down and the receiver's dead-man reports it silent. A write
-//! that fails once and then works delays what it was saving: the restarted
-//! watcher still holds the incident as last written, sees the receiver
-//! afresh and decides again, unless the receiver recovered meanwhile, in
-//! which case an opening never written is never mailed.
+//! version or unknown field refuses the start. The format has a numeric
+//! `version` and requires explicit nulls for absent values. An older
+//! version's file is brought up to the current format first, given only
+//! what that version did not have ([`upgrade`]), so a member missing from a
+//! file that should have it is refused, never guessed.
+//!
+//! A write that fails neither stops the watcher nor holds anything back. It
+//! goes on from memory, tries the write again at every change and 30 seconds
+//! after the last try, and mails the owner when a retry fails too
+//! ([`super::Watch::persist`]). Stopping was worse: where the disk took the
+//! old state but not the larger one with an incident and its mail, every
+//! restart posted a fresh heartbeat, decided again, failed again and never
+//! mailed. Nor may it stop its heartbeats and leave it to the receiver's
+//! dead-man, whose alert goes to the phone, and the phone being gone may be
+//! the very thing to mail about. So what a decision needs to reach the owner
+//! is SMTP, not this file, and a heartbeat vouches that the watcher probes
+//! and can post, not that its state is on disk.
+//!
+//! What it costs: until a write works again, a restart goes back to the file
+//! as last written. An incident opened since, mail not yet sent and mail
+//! failures not yet reported are forgotten, though a receiver still unwell
+//! opens an incident anew, and mail already sent may be repeated. A write that blocks rather than fails holds
+//! up everything, heartbeats included, for as long as it does.
 //!
 //! An unconfirmed failure lives in the judge's monotonic confirmation
 //! window ([`super::judge`]). Keeping it in memory lets each run judge
@@ -33,6 +47,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::tuning::Tuning;
 use crate::{
@@ -43,11 +58,11 @@ use crate::{
 
 const VERSION: u64 = 6;
 
-/// The version before [`Incident::waiting`], still read like the next.
+/// The version before [`Incident::waiting`], still read ([`upgrade`]) and
+/// written back as [`VERSION`] by the save every start makes.
 const VERSION_NO_WAITING: u64 = 5;
 
-/// The version before `check_streak`, still read; written back as
-/// [`VERSION`] by the save every start makes.
+/// The version before `check_streak`, still read like the next.
 const VERSION_NO_STREAK: u64 = 4;
 
 /// Login checks that must fail in a row before a failed check is held and
@@ -59,7 +74,7 @@ const TRUNCATED: &str = "...";
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct State {
-    #[serde(deserialize_with = "read_version")]
+    /// Always [`VERSION`]: [`upgrade`] has seen to it.
     version: u64,
     /// The incident mailed as open and not yet closed.
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -77,8 +92,7 @@ pub(crate) struct State {
     send_failures: Tally,
     /// Login checks failed in a row, up to [`CHECK_CONFIRM`]: below it a
     /// failed check is not yet a failure ([`State::record_outcome`]).
-    /// Absent from version 4 files, which load as no streak.
-    #[serde(default)]
+    /// Version 4 files have none and load as no streak.
     check_streak: u64,
     /// The head stays in the durable queue during SMTP. After a restart
     /// any unfinished attempt is eligible to retry.
@@ -165,15 +179,59 @@ pub(crate) enum Fault {
     Send,
 }
 
-fn read_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
-    let version = u64::deserialize(d)?;
+/// Brings a file's object from any version still read to the current format,
+/// adding what its version did not have. [`State`] itself has no defaults, so
+/// a current file that lacks a member is refused: a lost streak or waiting
+/// priority would forget a failed check or repeat a mail, and the save at
+/// start would then write the guess over the evidence.
+fn upgrade(state: &mut Map<String, Value>) -> Result<(), String> {
+    let version = state
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or("no numeric version")?;
     if ![VERSION, VERSION_NO_WAITING, VERSION_NO_STREAK].contains(&version) {
-        return Err(serde::de::Error::custom(format!(
-            "unsupported watcher state version {version}, expected {VERSION}"
-        )));
+        return Err(format!("unsupported version {version}, expected {VERSION}"));
     }
-    // Loaded is current: the next save writes this version.
-    Ok(VERSION)
+    if version <= VERSION_NO_STREAK {
+        add(state, "check_streak", Value::from(0))?;
+    }
+    if version <= VERSION_NO_WAITING {
+        match state.get_mut("incident") {
+            // An alert waiting then is mailed about, perhaps once more.
+            Some(Value::Object(incident)) => add(incident, "waiting", Value::Null)?,
+            // A missing one is refused by the decoding.
+            Some(Value::Null) | None => {}
+            Some(_) => return Err("the incident is not an object".to_owned()),
+        }
+    }
+    state.insert("version".to_owned(), Value::from(VERSION));
+    Ok(())
+}
+
+/// Adds a member the file's version does not have; one there is unknown.
+fn add(object: &mut Map<String, Value>, name: &str, value: Value) -> Result<(), String> {
+    match object.insert(name.to_owned(), value) {
+        None => Ok(()),
+        Some(_) => Err(format!("{name} is not in a file of this version")),
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<State, String> {
+    let mut state = crate::json::parse_object(bytes)?;
+    upgrade(&mut state)?;
+    serde_json::from_value(Value::Object(state)).map_err(|e| e.to_string())
+}
+
+/// An [`Incident::waiting`]: null or a priority the watcher mails about. One
+/// above those would suppress every real one.
+fn read_waiting<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let waiting = Option::<u8>::deserialize(d)?;
+    match waiting {
+        None | Some(4 | 5) => Ok(waiting),
+        Some(p) => Err(serde::de::Error::custom(format!(
+            "waiting priority {p} is not 4 or 5"
+        ))),
+    }
 }
 
 /// A period without a healthy answer from the receiver.
@@ -190,9 +248,8 @@ pub(crate) struct Incident {
     pub(crate) more: bool,
     /// The highest priority of which an overdue message was mailed about,
     /// queued with that mail; none again once no message is overdue
-    /// ([`super::judge`]). Absent from older files, which load as none: an
-    /// alert waiting then is mailed about, perhaps once more.
-    #[serde(default)]
+    /// ([`super::judge`]). Older files have no such member ([`upgrade`]).
+    #[serde(deserialize_with = "read_waiting")]
     pub(crate) waiting: Option<u8>,
 }
 
@@ -269,7 +326,7 @@ impl State {
 
     fn load_from(path: &Path) -> Result<Self, String> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
+            Ok(bytes) => decode(&bytes)
                 .map_err(|e| format!("{}: unreadable watcher state: {e}", path.display())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("{}: cannot read: {e}", path.display())),
@@ -432,6 +489,12 @@ impl State {
         changed
     }
 
+    /// Bytes the state takes on disk, for the coordinator's tests.
+    #[cfg(test)]
+    pub(super) fn size(&self) -> usize {
+        serde_json::to_vec(self).expect("state").len()
+    }
+
     /// Mails owed, including one being sent.
     pub(crate) fn owed(&self) -> usize {
         self.outbox.len()
@@ -456,24 +519,18 @@ impl State {
         !self.head_in_flight && !self.outbox.is_empty()
     }
 
-    /// Start at most one attempt, freezing its drop report durably first.
-    /// Drops that occur after this snapshot stay owed for a later mail.
-    /// As with any failed state write, an error stops the watcher.
-    pub(crate) fn prepare_head(&mut self, root: &Root) -> Result<Option<Mail>, String> {
+    /// Start at most one attempt, freezing its drop report. True if it was
+    /// frozen now, on the first attempt: the caller writes the state before
+    /// it sends. Drops that occur after this stay owed for a later mail.
+    pub(super) fn prepare_head(&mut self) -> Option<(Mail, bool)> {
         if self.head_in_flight {
-            return Ok(None);
+            return None;
         }
-        let Some(head) = self.outbox.front_mut() else {
-            return Ok(None);
-        };
+        let head = self.outbox.front_mut()?;
         let first_attempt = head.reported_drops.is_none();
         head.reported_drops.get_or_insert(self.dropped);
-        let mail = head.clone();
-        if first_attempt {
-            self.save(root)?;
-        }
         self.head_in_flight = true;
-        Ok(Some(mail))
+        Some((head.clone(), first_attempt))
     }
 
     /// Apply only the result for the active head. A successful send retires
@@ -521,14 +578,13 @@ mod tests {
 
     #[test]
     fn the_cap_drops_the_oldest_but_never_the_mail_in_flight() {
-        let root = root("watcher-cap");
         let mut s = State::default();
         for i in 0..tuning::DEFAULT.mail_outbox_cap {
             s.push(mail(&i.to_string()), tuning::DEFAULT);
         }
         s.outbox[0].reported_drops = Some(0);
-        assert!(s.prepare_head(&root).expect("prepare").is_some());
-        assert!(s.prepare_head(&root).expect("already active").is_none());
+        assert!(s.prepare_head().is_some());
+        assert!(s.prepare_head().is_none());
         s.push(mail("new"), tuning::DEFAULT);
         assert_eq!(s.outbox.len(), tuning::DEFAULT.mail_outbox_cap);
         assert_eq!(s.outbox[0].id, "0");
@@ -542,7 +598,6 @@ mod tests {
 
     #[test]
     fn a_result_applies_only_to_its_own_mail() {
-        let root = root("watcher-result");
         let mut s = State::default();
         let mut a = mail("a");
         a.reported_drops = Some(2);
@@ -552,17 +607,15 @@ mod tests {
         }
         s.dropped = 2;
         assert!(s.finish_mail("a", true).is_err());
-        assert!(s.prepare_head(&root).expect("prepare").is_some());
+        assert!(s.prepare_head().is_some());
         s.push(mail("new"), tuning::DEFAULT);
         assert!(s.finish_mail("new", true).is_err());
         assert_eq!(s.outbox.len(), tuning::DEFAULT.mail_outbox_cap);
         assert_eq!(s.dropped, 3);
         s.finish_mail("a", false).expect("failed attempt");
-        let retry = s
-            .prepare_head(&root)
-            .expect("prepare retry")
-            .expect("retry mail");
+        let (retry, first) = s.prepare_head().expect("retry mail");
         assert_eq!(retry.reported_drops, Some(2));
+        assert!(!first);
         s.finish_mail("a", true).expect("successful retry");
         assert_eq!(s.outbox.front().map(|m| m.id.as_str()), Some("2"));
         assert_eq!(s.dropped, 1);
@@ -709,10 +762,10 @@ mod tests {
         let mut a = mail("a");
         a.reported_drops = Some(0);
         s.push(a, tuning::DEFAULT);
-        let prepared = s.prepare_head(&root).expect("prepare").expect("mail");
+        let prepared = s.prepare_head().expect("mail");
         s.save_to(&temp, &file).expect("save");
         let mut loaded = State::load_from(&file).expect("load");
-        assert_eq!(loaded.prepare_head(&root), Ok(Some(prepared)));
+        assert_eq!(loaded.prepare_head(), Some(prepared));
         assert_eq!(loaded, s);
         std::fs::write(&file, b"{").expect("write");
         assert!(State::load_from(&file).is_err());
@@ -750,40 +803,60 @@ mod tests {
 
     #[test]
     fn state_requires_its_version_and_rejects_unknown_fields() {
+        let decode = |s: &str| super::decode(s.as_bytes());
         let state = concat!(
             r#"{"version":4,"incident":null,"outbox":[],"dropped":0,"fault":null,"#,
             r#""check_failures":{"failed":0,"acked":0},"send_failures":{"failed":0,"acked":0}}"#
         );
-        assert_eq!(
-            serde_json::from_str::<State>(state).ok(),
-            Some(State::default())
-        );
+        assert_eq!(decode(state), Ok(State::default()));
         let failing = state.replace(r#""fault":null"#, r#""fault":"send""#);
+        assert_eq!(decode(&failing).map(|s| s.fault()), Ok(Some(Fault::Send)));
+        let five = state.replace(r#""version":4"#, r#""version":5,"check_streak":1"#);
+        let current = five.replace(r#""version":5"#, r#""version":6"#);
+        let streak = || State {
+            check_streak: 1,
+            ..State::default()
+        };
+        assert_eq!(decode(&five), Ok(streak()));
+        assert_eq!(decode(&current), Ok(streak()));
+        let open = |state: &str, waiting: &str| {
+            let open = format!(r#"{{"url":"u","first":0,"seen":[],"more":false{waiting}}}"#);
+            state.replace(r#""incident":null"#, &format!(r#""incident":{open}"#))
+        };
+        let opened = |waiting| Incident {
+            waiting,
+            ..Incident::new("u".to_owned(), 0)
+        };
         assert_eq!(
-            serde_json::from_str::<State>(&failing)
-                .ok()
-                .map(|s| s.fault()),
-            Some(Some(Fault::Send))
+            decode(&open(state, "")).map(|s| s.incident),
+            Ok(Some(opened(None)))
         );
-        let current = state.replace(r#""version":4"#, r#""version":5,"check_streak":1"#);
-        assert_eq!(
-            serde_json::from_str::<State>(&current).ok(),
-            Some(State {
-                check_streak: 1,
-                ..State::default()
-            })
-        );
-        let open = r#"{"url":"u","first":0,"seen":[],"more":false}"#;
-        let before = current.replace(r#""incident":null"#, &format!(r#""incident":{open}"#));
-        assert_eq!(
-            serde_json::from_str::<State>(&before).ok(),
-            Some(State {
-                incident: Some(Incident::new("u".to_owned(), 0)),
-                check_streak: 1,
-                ..State::default()
-            })
-        );
+        for (state, waiting) in [
+            (open(&five, ""), None),
+            (open(&current, r#","waiting":null"#), None),
+            (open(&current, r#","waiting":4"#), Some(4)),
+            (open(&current, r#","waiting":5"#), Some(5)),
+        ] {
+            let expected = State {
+                incident: Some(opened(waiting)),
+                ..streak()
+            };
+            assert_eq!(decode(&state), Ok(expected), "{state}");
+        }
         for invalid in [
+            // What a version should have is never guessed, and what it does
+            // not have is unknown.
+            state.replace(r#""version":4"#, r#""version":6"#),
+            state.replace(r#""version":4"#, r#""version":5"#),
+            state.replace(r#""version":4"#, r#""version":4,"check_streak":0"#),
+            open(&current, ""),
+            open(&five, r#","waiting":null"#),
+            open(state, r#","waiting":null"#),
+            open(&current, r#","waiting":3"#),
+            open(&current, r#","waiting":6"#),
+            open(&current, r#","waiting":4,"waiting":5"#),
+            five.replace(r#""incident":null"#, r#""incident":["u",0,[],false,null]"#),
+            current.replace(r#""version":6"#, r#""version":"6""#),
             state.replace(r#""version":4"#, r#""version":7"#),
             state.replace(r#""version":4,"#, ""),
             state.replace(r#""version":4"#, r#""version":3"#),
@@ -807,7 +880,7 @@ mod tests {
             ),
             state.replace("[]", r#"[{"id":"a","created":0,"subject":"s","body":"b"}]"#),
         ] {
-            assert!(serde_json::from_str::<State>(&invalid).is_err(), "{invalid}");
+            assert!(decode(&invalid).is_err(), "{invalid}");
         }
     }
 }

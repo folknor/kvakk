@@ -147,7 +147,8 @@ receiver: missing heartbeats, which alert.
   and in between when an alert the phone should have by then has not been
   taken (`reference/protocol.md` says how often), over SMTP with
   implicit TLS and a login. Gmail with an app password is one example.
-  Mail owed and the open incident survive a restart. Mail
+  Mail owed and the open incident survive a restart, unless the disk does
+  not take them: the watcher then goes on from memory and mails that. Mail
   failures are reported in the watcher's heartbeats, so the receiver alerts
   on them through the phone.
 

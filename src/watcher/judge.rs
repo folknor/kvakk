@@ -309,6 +309,27 @@ pub(crate) fn proof(wall: Ticks, who: &Who) -> Draft {
     }
 }
 
+/// The mail when the watcher's state cannot be written, since `since`. It can
+/// be read long after, so it dates the failure and claims nothing of now.
+pub(crate) fn unsaved(since: Ticks, wall: Ticks, who: &Who) -> Draft {
+    Draft {
+        subject: "kvakk watcher: it cannot write its state to disk".to_owned(),
+        body: format!(
+            "The watcher on {} could not write its state at {}, and still could not at {}. \
+             Check that host's disk: it may be full or failing.\n\n\
+             The watcher goes on watching the receiver at {} and mailing you, from memory. If \
+             it is restarted before it can write again, it forgets what it has seen since then: \
+             mail it still owes you may never come, and mail you already have may come again.\n\n\
+             Its journal says when writing works again. While it does not, a mail like this \
+             comes at most once a day, and anew after a restart.\n",
+            who.host,
+            time::show(since),
+            time::show(wall),
+            who.url,
+        ),
+    }
+}
+
 /// The closing mail for an incident about a receiver the config no longer
 /// names: the new one's answers say nothing about the old one.
 pub(crate) fn retarget(i: &Incident, wall: Ticks, who: &Who) -> Draft {

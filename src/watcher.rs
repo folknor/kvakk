@@ -35,7 +35,9 @@
 //! alert left open with nothing owed (a send that recovered just before a
 //! restart, which kvakk's answer reveals in `mail_open`, or a send fault
 //! held with an empty outbox) is ended by a proving mail to the owner, on
-//! its own backoff ([`state::State::wants_proof`]). A mistyped recipient that the server accepts
+//! its own backoff ([`state::State::wants_proof`]). A state that cannot be
+//! written to disk stops none of this: the watcher goes on from memory and
+//! mails the owner about the disk ([`state`]). A mistyped recipient that the server accepts
 //! and bounces is beyond what the watcher can see.
 //!
 //! The watcher's clock must be within the contract's two minutes of
@@ -209,51 +211,25 @@ pub(crate) fn run(root: data::Root, config: &config::Watcher) -> Result<(), Stri
             tuning,
         );
     }
-    // Written before ready: a state that cannot be saved fails the start,
-    // rather than letting every restart probe, see a failure, die saving
-    // it, and still keep the watcher current at the receiver.
-    state.save(&root)?;
     if let Some((at, old_url, new_url)) = retargeted {
         crate::log::warning!("watcher", "retargeted at {at} from {old_url} to {new_url}");
     }
     log_queue_drop(dropped_owed);
+    let owed = state.owed();
+    let incident = if state.incident.is_some() {
+        "open"
+    } else {
+        "none"
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the runtime: {e}"))?;
     let result = runtime.block_on(async {
         let stop = shutdown::watch_signals().map_err(|e| format!("cannot watch signals: {e}"))?;
+        let mut w = Watch::start(root, state, who, tuning);
         ready(notify.as_deref())?;
-        crate::log::info!(
-            "watcher",
-            "started: {} mails owed, incident {}",
-            state.owed(),
-            if state.incident.is_some() {
-                "open"
-            } else {
-                "none"
-            }
-        );
-        let mut w = Watch {
-            root,
-            judge: judge::Judge::new(tuning),
-            state,
-            who,
-            tuning,
-            next_probe: Instant::now(),
-            // Retry persisted mail immediately on startup. An install restart
-            // can shorten one outstanding wait, after which failures back off
-            // from 30 seconds again. The retry timer need not be durable:
-            // the queue and the exact mail to resend already are.
-            next_mail: Instant::now(),
-            retry: tuning.mail_retry_min,
-            // A login check at start finds a bad app password before an
-            // incident needs it; owed mail goes first and, sent, proves it.
-            next_check: Instant::now(),
-            check_retry: tuning.mail_retry_min,
-            next_proof: Instant::now(),
-            proof_retry: tuning.mail_retry_min,
-        };
+        crate::log::info!("watcher", "started: {owed} mails owed, incident {incident}");
         w.coordinate(&prober, &mailer, stop).await
     });
     // A probe or a send may still be on its thread; neither must keep the
@@ -277,7 +253,7 @@ fn queue_mail(
     (owed >= tuning.mail_outbox_cap).then_some(owed)
 }
 
-/// Logs an outbox overflow after the state containing the drop has been saved.
+/// Logs an outbox overflow.
 fn log_queue_drop(owed: Option<usize>) {
     if let Some(owed) = owed {
         crate::log::warning!(
@@ -304,20 +280,190 @@ struct Watch {
     /// failed proof nor a failed check defers the other or owed mail.
     next_proof: Instant,
     proof_retry: Duration,
+    /// Set while the state in memory is not on disk.
+    unsaved: Option<Unsaved>,
+    /// The mail about that, until SMTP accepts it.
+    warning: Option<Warning>,
+    /// When SMTP last accepted one.
+    warned_at: Option<Instant>,
+    /// An owed mail went before a due [`Watch::warning`], which goes next, so
+    /// a queue that never empties cannot hold it back.
+    warning_next: bool,
+    /// The largest state the disk takes, for tests.
+    #[cfg(test)]
+    room: Option<usize>,
+}
+
+/// State writes that have failed since the last that worked.
+struct Unsaved {
+    /// When the first failed.
+    since: time::Ticks,
+    /// A write begun from here on that fails too is worth a mail. Fixed at
+    /// the first failure, so frequent changes cannot put it off.
+    confirm: Instant,
+    /// When to try again if nothing changes before.
+    retry: Instant,
+}
+
+/// The mail about a state that cannot be written. Never in the outbox: there
+/// it would make the state larger and could itself keep the disk from taking
+/// it, or push out a mail about the receiver.
+struct Warning {
+    mail: state::Mail,
+    next: Instant,
+    retry: Duration,
 }
 
 /// What the one mail worker is doing.
 enum Job {
-    Send {
-        id: String,
-        subject: String,
-    },
+    Send(state::Mail),
+    /// [`Watch::warning`].
+    Warn(state::Mail),
     Check,
     /// A proving send, outside the outbox: a failed one is not owed.
-    Prove,
+    Prove(state::Mail),
 }
 
 impl Watch {
+    /// A watcher with everything due now.
+    fn new(root: data::Root, state: state::State, who: judge::Who, tuning: tuning::Tuning) -> Self {
+        let now = Instant::now();
+        Self {
+            root,
+            judge: judge::Judge::new(tuning),
+            state,
+            who,
+            tuning,
+            next_probe: now,
+            // Retry persisted mail immediately on startup. An install restart
+            // can shorten one outstanding wait, after which failures back off
+            // from 30 seconds again. The retry timer need not be durable:
+            // the queue and the exact mail to resend already are.
+            next_mail: now,
+            retry: tuning.mail_retry_min,
+            // A login check at start finds a bad app password before an
+            // incident needs it; owed mail goes first and, sent, proves it.
+            next_check: now,
+            check_retry: tuning.mail_retry_min,
+            next_proof: now,
+            proof_retry: tuning.mail_retry_min,
+            unsaved: None,
+            warning: None,
+            warned_at: None,
+            warning_next: false,
+            #[cfg(test)]
+            room: None,
+        }
+    }
+
+    /// [`Watch::new`], with the state written at once, as an older version's
+    /// file and a retargeting need. As later, a failure holds up nothing.
+    fn start(
+        root: data::Root,
+        state: state::State,
+        who: judge::Who,
+        tuning: tuning::Tuning,
+    ) -> Self {
+        let mut w = Self::new(root, state, who, tuning);
+        w.persist();
+        w
+    }
+
+    /// Writes the state, or goes on from memory if it cannot: a decision
+    /// reaches the owner by SMTP, and the module docs of [`state`] say why a
+    /// failed write may neither stop the watcher nor its heartbeats. While
+    /// writes fail, [`Watch::coordinate`] tries again when due.
+    fn persist(&mut self) {
+        let began = Instant::now();
+        let Err(e) = self.write() else {
+            if let Some(u) = self.unsaved.take() {
+                crate::log::info!(
+                    "watcher",
+                    "state written again; it could not be since {}",
+                    time::show(u.since)
+                );
+            }
+            return;
+        };
+        // Counted from the end of the write, which may have taken long.
+        let now = Instant::now();
+        let retry = now + self.tuning.save_retry;
+        let unsaved = self.unsaved.get_or_insert_with(|| Unsaved {
+            since: time::now(),
+            confirm: retry,
+            retry,
+        });
+        unsaved.retry = retry;
+        let (since, confirmed) = (unsaved.since, began >= unsaved.confirm);
+        crate::log::error!(
+            "watcher",
+            "{e}; going on from memory, trying again in {} s",
+            self.tuning.save_retry.as_secs()
+        );
+        let interval = self.tuning.unsaved_mail_interval;
+        let rested = self.warned_at.is_none_or(|t| now >= t + interval);
+        if !confirmed || self.warning.is_some() || !rested {
+            return;
+        }
+        match self.aside(|wall, who| judge::unsaved(since, wall, who)) {
+            Ok(mail) => {
+                self.warning = Some(Warning {
+                    mail,
+                    next: now,
+                    retry: self.tuning.mail_retry_min,
+                });
+            }
+            // The next failed write tries again.
+            Err(e) => crate::log::error!("watcher", "cannot make the mail about it: {e}"),
+        }
+    }
+
+    fn write(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if self.room.is_some_and(|room| self.state.size() > room) {
+            return Err("no room".to_owned());
+        }
+        self.state.save(&self.root)
+    }
+
+    /// A mail outside the outbox. Drops stay owed for one in it to report.
+    fn aside(
+        &self,
+        draft: impl FnOnce(time::Ticks, &judge::Who) -> judge::Draft,
+    ) -> Result<state::Mail, String> {
+        let wall = time::now();
+        Ok(state::Mail {
+            reported_drops: Some(0),
+            ..mail::mail(draft(wall, &self.who), wall, &entropy::hex()?)
+        })
+    }
+
+    /// What the idle mail worker should start now, if anything.
+    fn next_job(&mut self, now: Instant) -> Result<Option<Job>, String> {
+        let warning = self.warning.as_ref().filter(|w| now >= w.next);
+        let owed_due = now >= self.next_mail && self.state.can_start_mail();
+        if let Some(w) = warning
+            && (self.warning_next || !owed_due)
+        {
+            self.warning_next = false;
+            return Ok(Some(Job::Warn(w.mail.clone())));
+        }
+        self.warning_next = warning.is_some();
+        if owed_due && let Some((m, first_attempt)) = self.state.prepare_head() {
+            if first_attempt {
+                self.persist();
+            }
+            return Ok(Some(Job::Send(m)));
+        }
+        if self.state.wants_proof() && now >= self.next_proof {
+            return Ok(Some(Job::Prove(self.aside(judge::proof)?)));
+        }
+        if self.state.owed() == 0 && now >= self.next_check {
+            return Ok(Some(Job::Check));
+        }
+        Ok(None)
+    }
+
     async fn coordinate(
         &mut self,
         prober: &Arc<impl Probe>,
@@ -329,6 +475,13 @@ impl Watch {
         loop {
             if *stop.borrow() {
                 return Ok(());
+            }
+            if self
+                .unsaved
+                .as_ref()
+                .is_some_and(|u| Instant::now() >= u.retry)
+            {
+                self.persist();
             }
             let now = Instant::now();
             if probing.is_none() && now >= self.next_probe {
@@ -345,35 +498,17 @@ impl Watch {
                 }));
             }
             if sending.is_none()
-                && now >= self.next_mail
-                && let Some(m) = self.state.prepare_head(&self.root)?
+                && let Some(job) = self.next_job(now)?
             {
-                let job = Job::Send {
-                    id: m.id.clone(),
-                    subject: m.subject.clone(),
+                let mailer = Arc::clone(mailer);
+                let task = match &job {
+                    Job::Send(m) | Job::Warn(m) | Job::Prove(m) => {
+                        let m = m.clone();
+                        tokio::task::spawn_blocking(move || mailer.send(&m))
+                    }
+                    Job::Check => tokio::task::spawn_blocking(move || mailer.check()),
                 };
-                let mailer = Arc::clone(mailer);
-                sending = Some((job, tokio::task::spawn_blocking(move || mailer.send(&m))));
-            }
-            if sending.is_none() && self.state.wants_proof() && now >= self.next_proof {
-                let wall = time::now();
-                // Drops stay owed for a mail of the outbox to report.
-                let m = state::Mail {
-                    reported_drops: Some(0),
-                    ..mail::mail(judge::proof(wall, &self.who), wall, &entropy::hex()?)
-                };
-                let mailer = Arc::clone(mailer);
-                sending = Some((
-                    Job::Prove,
-                    tokio::task::spawn_blocking(move || mailer.send(&m)),
-                ));
-            }
-            if sending.is_none() && self.state.owed() == 0 && now >= self.next_check {
-                let mailer = Arc::clone(mailer);
-                sending = Some((
-                    Job::Check,
-                    tokio::task::spawn_blocking(move || mailer.check()),
-                ));
+                sending = Some((job, task));
             }
             let wake = self.wake(now, probing.is_none(), sending.is_none());
             let active_probe = probing.as_mut();
@@ -404,9 +539,10 @@ impl Watch {
                     let result = result.unwrap_or_else(|e| Err(format!("SMTP task failed: {e}")));
                     if let Some((job, _)) = sending.take() {
                         match job {
-                            Job::Send { id, subject } => self.mailed(&id, &subject, result)?,
-                            Job::Check => self.checked(result)?,
-                            Job::Prove => self.proved(result)?,
+                            Job::Send(m) => self.mailed(&m.id, &m.subject, result)?,
+                            Job::Warn(_) => self.warned(result),
+                            Job::Check => self.checked(result),
+                            Job::Prove(_) => self.proved(result),
                         }
                     }
                 }
@@ -435,6 +571,12 @@ impl Watch {
         }
         if mail_idle && self.state.wants_proof() {
             wake = wake.min(self.next_proof);
+        }
+        if mail_idle && let Some(w) = &self.warning {
+            wake = wake.min(w.next);
+        }
+        if let Some(u) = &self.unsaved {
+            wake = wake.min(u.retry);
         }
         wake
     }
@@ -503,9 +645,9 @@ impl Watch {
             &self.who,
         );
         match outcome {
-            judge::Outcome::Nothing if acknowledged => self.state.save(&self.root)?,
+            judge::Outcome::Nothing if acknowledged => self.persist(),
             judge::Outcome::Nothing => {}
-            judge::Outcome::Changed => self.state.save(&self.root)?,
+            judge::Outcome::Changed => self.persist(),
             judge::Outcome::Mail(draft) => {
                 // The incident as observe left it.
                 if self.state.incident.is_some() {
@@ -528,7 +670,7 @@ impl Watch {
                 }
                 let m = mail::mail(draft, wall, &entropy::hex()?);
                 let dropped_owed = queue_mail(&mut self.state, m, self.tuning);
-                self.state.save(&self.root)?;
+                self.persist();
                 log_queue_drop(dropped_owed);
             }
         }
@@ -549,7 +691,7 @@ impl Watch {
         let now = Instant::now();
         match result {
             Ok(()) => {
-                self.state.save(&self.root)?;
+                self.persist();
                 self.retry = self.tuning.mail_retry_min;
                 self.next_mail = now;
                 // A send logs in on a fresh connection, as a check would.
@@ -566,7 +708,7 @@ impl Watch {
             }
             Err(e) => {
                 if fault_changed {
-                    self.state.save(&self.root)?;
+                    self.persist();
                 }
                 crate::log::warning!(
                     "watcher",
@@ -585,20 +727,12 @@ impl Watch {
     /// state, so success clears a held send fault and lets `mail` say `ok`,
     /// and failure is held and counted. Nothing was owed, so nothing is
     /// retired or kept; a failure backs off on the proof's own schedule.
-    fn proved(&mut self, result: Result<(), String>) -> Result<(), String> {
-        let fault_changed = self
-            .state
-            .record_outcome(state::Fault::Send, result.is_ok());
-        if fault_changed {
-            self.state.save(&self.root)?;
-        }
-        let now = Instant::now();
+    fn proved(&mut self, result: Result<(), String>) {
+        let now = self.sent_aside(result.is_ok());
         match result {
             Ok(()) => {
                 self.proof_retry = self.tuning.mail_retry_min;
                 self.next_proof = now;
-                self.check_retry = self.tuning.mail_retry_min;
-                self.next_check = now + self.tuning.mail_check_interval;
                 crate::log::info!("watcher", "proving mail accepted by SMTP");
             }
             Err(e) => {
@@ -611,18 +745,57 @@ impl Watch {
                 self.proof_retry = (self.proof_retry * 2).min(self.tuning.mail_retry_max);
             }
         }
-        Ok(())
+    }
+
+    /// The result of sending [`Watch::warning`]: kept and retried, the same
+    /// mail, until accepted, also when writing works again before that. The
+    /// time to the next is counted from acceptance.
+    fn warned(&mut self, result: Result<(), String>) {
+        let now = self.sent_aside(result.is_ok());
+        match result {
+            Ok(()) => {
+                self.warning = None;
+                self.warned_at = Some(now);
+                crate::log::info!("watcher", "mail about the unwritten state accepted by SMTP");
+            }
+            Err(e) => {
+                if let Some(w) = &mut self.warning {
+                    crate::log::warning!(
+                        "watcher",
+                        "mail about the unwritten state failed, trying again in {} s: {e}",
+                        w.retry.as_secs(),
+                    );
+                    w.next = now + w.retry;
+                    w.retry = (w.retry * 2).min(self.tuning.mail_retry_max);
+                }
+            }
+        }
+    }
+
+    /// Records a send of a mail outside the outbox, which counts as any
+    /// other, and returns the time after.
+    fn sent_aside(&mut self, ok: bool) -> Instant {
+        if self.state.record_outcome(state::Fault::Send, ok) {
+            self.persist();
+        }
+        let now = Instant::now();
+        if ok {
+            // It logged in on a fresh connection, as a check would.
+            self.check_retry = self.tuning.mail_retry_min;
+            self.next_check = now + self.tuning.mail_check_interval;
+        }
+        now
     }
 
     /// A login check's result: schedules the next, on the mail backoff
     /// while it fails. Its own schedule, so a failed check never defers a
     /// mail that becomes owed meanwhile.
-    fn checked(&mut self, result: Result<(), String>) -> Result<(), String> {
+    fn checked(&mut self, result: Result<(), String>) {
         let fault_changed = self
             .state
             .record_outcome(state::Fault::Check, result.is_ok());
         if fault_changed {
-            self.state.save(&self.root)?;
+            self.persist();
         }
         let now = Instant::now();
         match result {
@@ -641,7 +814,6 @@ impl Watch {
                 self.check_retry = (self.check_retry * 2).min(self.tuning.mail_retry_max);
             }
         }
-        Ok(())
     }
 }
 
@@ -788,9 +960,14 @@ mod tests {
             checks: Mutex<VecDeque<Result<(), String>>>,
             /// When each send ran, and its subject.
             sent: Mutex<Vec<(u64, String)>>,
+            /// The same mails whole.
+            mails: Mutex<Vec<state::Mail>>,
             checked: Mutex<Vec<u64>>,
             send_gate: Gate,
             check_gate: Gate,
+            /// The disk does not take every state, so the mail sent may not
+            /// be on it.
+            volatile: bool,
         }
 
         impl MailTransport for FakeMail {
@@ -798,11 +975,12 @@ mod tests {
                 // What is on disk when SMTP is asked: the same mail, with
                 // its drop report already frozen.
                 // A proving mail is outside the outbox.
-                if !mail.subject.contains("mail to you works") {
+                if !self.volatile && !mail.subject.contains("mail to you works") {
                     assert_eq!(saved(&self.root).head(), Some(mail));
                 }
                 assert!(mail.reported_drops.is_some());
                 held(&self.sent).push((self.clock.at(), mail.subject.clone()));
+                held(&self.mails).push(mail.clone());
                 pass(&self.send_gate);
                 held(&self.sends).pop_front().unwrap_or(Ok(()))
             }
@@ -857,24 +1035,12 @@ mod tests {
             let root = data::Root::at(&dir).expect("root");
             let now = Instant::now();
             let tuning = tuning::DEFAULT;
+            let who = judge::Who {
+                host: "watch-01".to_owned(),
+                url: "https://receiver.test/v1/".to_owned(),
+            };
             Rig {
-                watch: Watch {
-                    root: root.clone(),
-                    judge: judge::Judge::new(tuning),
-                    state: state::State::default(),
-                    who: judge::Who {
-                        host: "watch-01".to_owned(),
-                        url: "https://receiver.test/v1/".to_owned(),
-                    },
-                    tuning,
-                    next_probe: now,
-                    next_mail: now,
-                    retry: tuning.mail_retry_min,
-                    next_check: now,
-                    check_retry: tuning.mail_retry_min,
-                    next_proof: now,
-                    proof_retry: tuning.mail_retry_min,
-                },
+                watch: Watch::new(root.clone(), state::State::default(), who, tuning),
                 probe: Arc::new(FakeProbe {
                     clock: Clock(now),
                     script: Mutex::new(probes.into()),
@@ -888,14 +1054,32 @@ mod tests {
                     sends: Mutex::new(sends.into()),
                     checks: Mutex::new(checks.into()),
                     sent: Mutex::new(Vec::new()),
+                    mails: Mutex::new(Vec::new()),
                     checked: Mutex::new(Vec::new()),
                     send_gate: Mutex::new(None),
                     check_gate: Mutex::new(None),
+                    volatile: false,
                 }),
             }
         }
 
+        /// The disk still takes the state as it is now, and nothing larger.
+        fn no_growth(r: &mut Rig) {
+            r.watch.persist();
+            assert!(r.watch.unsaved.is_none());
+            r.watch.room = Some(r.watch.state.size());
+            Arc::get_mut(&mut r.mail).expect("one owner").volatile = true;
+        }
+
+        const OPENED: &str = "kvakk watcher: the receiver reports itself degraded";
+        const WAITS: &str = "kvakk watcher: a priority 5 message may not have reached the phone";
+        const UNSAVED: &str = "kvakk watcher: it cannot write its state to disk";
+
         impl Rig {
+            fn subjects(&self) -> Vec<(u64, String)> {
+                held(&self.mail.sent).clone()
+            }
+
             /// Runs the coordinator for `seconds` of paused time.
             async fn run(&mut self, seconds: u64) {
                 let (_stop, rx) = tokio::sync::watch::channel(false);
@@ -1108,6 +1292,153 @@ mod tests {
                 mails,
                 [Some(contract::Mail::SendFailed), Some(contract::Mail::Ok)]
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_disk_without_room_for_an_incident_keeps_no_mail_from_the_owner() {
+            let waiting = || probe::ProbeResult::Degraded {
+                what: "absent".to_owned(),
+                mail: "absent".to_owned(),
+                send_open: false,
+                waiting: Some(5),
+            };
+            // Healthy when the first write fails, for the changed streak of
+            // a login check; then the phone goes, and an alert waits.
+            let healthy = || probe::ProbeResult::Healthy { send_open: false };
+            let mut script = vec![healthy(), healthy(), degraded()];
+            script.extend((0..200).map(|_| waiting()));
+            let mut r = rig("watch-no-room", script, vec![], vec![err(), err(), err()]);
+            no_growth(&mut r);
+            // Not even a streak, which takes no more room than none.
+            r.watch.room = Some(0);
+            r.run(301).await;
+            let at = |t, s: &str| (t, s.to_owned());
+            assert_eq!(
+                r.subjects(),
+                [at(30, UNSAVED), at(240, OPENED), at(270, WAITS)]
+            );
+            // Heartbeats went on as ever.
+            let times: Vec<u64> = r.probes().iter().map(|(t, _)| *t).collect();
+            assert_eq!(times, [0, 120, 240, 270, 300]);
+            assert_eq!(saved(&r.watch.root), state::State::default());
+            // Room again: the next due write puts all of it on disk.
+            r.watch.room = None;
+            r.run(61).await;
+            assert!(r.watch.unsaved.is_none());
+            let kept = saved(&r.watch.root).incident.expect("incident");
+            assert_eq!(kept.waiting, Some(5));
+            assert_eq!(r.subjects().len(), 3);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn restarts_on_a_disk_without_room_each_mail_the_opening() {
+            let mut r = rig("watch-no-room-restarts", vec![], vec![], vec![]);
+            no_growth(&mut r);
+            let room = r.watch.room;
+            for run in 1..4 {
+                held(&r.probe.script).extend([degraded(), degraded()]);
+                let state = saved(&r.watch.root);
+                assert!(state.incident.is_none());
+                let who = judge::Who {
+                    host: r.watch.who.host.clone(),
+                    url: r.watch.who.url.clone(),
+                };
+                let root = r.watch.root.clone();
+                r.watch = Watch::new(root, state, who, tuning::DEFAULT);
+                r.watch.room = room;
+                // The write at start fits; the one with the incident does not.
+                r.watch.persist();
+                assert!(r.watch.unsaved.is_none());
+                r.run(20).await;
+                assert!(r.watch.unsaved.is_some());
+                // One more opening, accepted.
+                assert_eq!(r.subjects().len(), run);
+                assert!(r.subjects().iter().all(|(_, s)| s == OPENED));
+                assert_eq!(r.watch.state.owed(), 0);
+                assert!(r.watch.state.incident.is_some());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_full_disk_from_the_start_is_mailed_about_until_accepted_and_daily() {
+            let mut r = rig("watch-full", vec![], vec![err(), err()], vec![]);
+            // A real ENOSPC on every write.
+            let temp = r.watch.root.file(data::DataFile::WatcherTemp);
+            std::os::unix::fs::symlink("/dev/full", &temp).expect("symlink");
+            Arc::get_mut(&mut r.mail).expect("one owner").volatile = true;
+            let who = judge::Who {
+                host: "watch-01".to_owned(),
+                url: "https://receiver.test/v1/".to_owned(),
+            };
+            let root = r.watch.root.clone();
+            r.watch = Watch::start(root, state::State::default(), who, tuning::DEFAULT);
+            assert!(r.watch.unsaved.is_some());
+            // One failure alone is not worth a mail.
+            assert!(r.watch.warning.is_none());
+            let day = r.watch.tuning.unsaved_mail_interval.as_secs();
+            r.run(day + 240).await;
+            // Made at 30 and accepted at its second try; then another a day
+            // after that.
+            let warnings: Vec<u64> = r
+                .subjects()
+                .iter()
+                .filter(|(_, s)| s == UNSAVED)
+                .map(|(t, _)| *t)
+                .collect();
+            assert_eq!(warnings.len(), 3, "{warnings:?}");
+            assert_eq!(warnings[..2], [30, 60]);
+            let next = day + 60;
+            assert!((next..next + 60).contains(&warnings[2]), "{warnings:?}");
+            // A retry is the same mail.
+            let mails = held(&r.mail.mails).clone();
+            let mut made = mails.iter().filter(|m| m.subject == UNSAVED);
+            let (first, second, third) = (made.next(), made.next(), made.next());
+            assert_eq!(first, second);
+            assert_ne!(second, third);
+            // The receiver, and so the phone, heard of the failed sends.
+            assert!(held(&r.probe.failed).contains(&vec![contract::Mail::SendFailed]));
+            std::fs::remove_file(&temp).expect("remove");
+            r.run(31).await;
+            assert!(r.watch.unsaved.is_none());
+            assert_eq!(saved(&r.watch.root).report(), {
+                let mut report = r.watch.state.report();
+                report.mail = None;
+                report
+            });
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_warning_due_takes_every_other_turn_and_one_is_made_at_a_time() {
+            let mut r = rig("watch-warning-turn", vec![], vec![], vec![]);
+            for n in ["a", "b", "c"] {
+                let draft = judge::Draft {
+                    subject: n.to_owned(),
+                    body: String::new(),
+                };
+                let m = mail::mail(draft, 0, n);
+                assert_eq!(queue_mail(&mut r.watch.state, m, r.watch.tuning), None);
+            }
+            r.watch.room = Some(0);
+            r.watch.persist();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            r.watch.persist();
+            let first = r.watch.warning.as_ref().expect("warning").mail.clone();
+            r.watch.persist();
+            assert_eq!(r.watch.warning.as_ref().map(|w| &w.mail), Some(&first));
+            Arc::get_mut(&mut r.mail).expect("one owner").volatile = true;
+            r.run(1).await;
+            let subjects: Vec<String> = r.subjects().into_iter().map(|(_, s)| s).collect();
+            assert_eq!(subjects, ["a", UNSAVED, "b", "c"]);
+            // The next is made only a day after that one was accepted.
+            let accepted = r.watch.warned_at.expect("accepted");
+            let day = r.watch.tuning.unsaved_mail_interval;
+            let early = accepted + day - Duration::from_secs(1);
+            tokio::time::advance(early - Instant::now()).await;
+            r.watch.persist();
+            assert!(r.watch.warning.is_none());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            r.watch.persist();
+            assert!(r.watch.warning.is_some());
         }
 
         #[tokio::test(start_paused = true)]

@@ -13,6 +13,11 @@ pub(super) struct Tuning {
     /// Spacing of SMTP login checks while no mail is owed and none failed.
     pub(super) mail_check_interval: Duration,
     pub(super) shutdown_wait: Duration,
+    /// How long after a failed state write the next try is due.
+    pub(super) save_retry: Duration,
+    /// Least time from one accepted mail about failing state writes to the
+    /// making of the next.
+    pub(super) unsaved_mail_interval: Duration,
     /// Elapsed failures required for an outage without a degraded answer.
     pub(super) probe_confirm: Duration,
     /// Probe start spacing while the receiver is healthy.
@@ -34,6 +39,8 @@ pub(super) const DEFAULT: Tuning = Tuning {
     mail_retry_max: Duration::from_secs(30 * crate::time::SECONDS_PER_MINUTE.unsigned_abs()),
     mail_check_interval: Duration::from_secs(crate::time::SECONDS_PER_DAY.unsigned_abs()),
     shutdown_wait: Duration::from_secs(2),
+    save_retry: Duration::from_secs(30),
+    unsaved_mail_interval: Duration::from_secs(crate::time::SECONDS_PER_DAY.unsigned_abs()),
     probe_confirm: Duration::from_secs(120),
     probe_healthy: Duration::from_secs(120),
     probe_watchful: Duration::from_secs(30),

@@ -202,7 +202,11 @@ pub(crate) fn prepare(
         read: Vec::new(),
     };
     match endpoint {
-        Endpoint::Events => events(body, &mut accepted, |e| facts(e, rules)),
+        Endpoint::Events => {
+            // Up to `sent`: a later event would be from a clock that is ahead.
+            let boot = crate::sqlstop::boot(body);
+            events(body, &mut accepted, |e| facts(e, rules, boot, sent));
+        }
         Endpoint::Linux => events(body, &mut accepted, crate::linux::facts),
         Endpoint::Heartbeat => {
             accepted.sample = Some(heartbeat(body, &mut accepted.findings));
@@ -261,7 +265,12 @@ fn events(
     }
 }
 
-fn facts(entry: &Value, rules: &HostRules) -> Result<EventFacts, Problem> {
+fn facts(
+    entry: &Value,
+    rules: &HostRules,
+    boot: Option<Ticks>,
+    sent: Ticks,
+) -> Result<EventFacts, Problem> {
     let e = entry.as_object().ok_or(Problem::EventNotObject)?;
     let text = |name, p| e.get(name).and_then(Value::as_str).ok_or(p);
     let int = |name, p| e.get(name).and_then(Value::as_u64).ok_or(p);
@@ -289,7 +298,12 @@ fn facts(entry: &Value, rules: &HostRules) -> Result<EventFacts, Problem> {
         put(&mut h, name);
         put(&mut h, value);
     }
-    let (kind, threat) = crate::rules::classify(channel, provider, id, &fields, rules);
+    let (mut kind, threat) = crate::rules::classify(channel, provider, id, &fields, rules);
+    if let Some(since) = boot.and_then(|b| time.checked_sub(b))
+        && time <= sent
+    {
+        kind = crate::rules::after_boot(kind, threat.as_deref(), since, rules);
+    }
     Ok(EventFacts {
         identity: h.finalize().into(),
         kind,
@@ -504,6 +518,49 @@ mod tests {
         assert_ne!(a.events[0], a.events[1]);
         assert_ne!(a.events[0], a.events[2]);
         assert_eq!(a.events[0], a.events[3]);
+    }
+
+    /// Every boot of one server gives one such block (kvakk#61).
+    #[test]
+    fn a_block_after_the_stated_boot_is_known_where_the_config_says_so() {
+        let user = "NT AUTHORITY\\SYSTEM";
+        let svchost = "C:\\Windows\\System32\\svchost.exe";
+        let known = crate::asr::known(&[(svchost.to_owned(), user.to_owned(), Some(5))]);
+        let rules = HostRules::default().with_lsass(known.expect("valid"));
+        let kind = |boot: Option<&str>, time: &str| {
+            let mut body = serde_json::json!({
+                "id": "a", "host": "qa", "sender": "s", "sent": "2026-12-25T15:00:00Z",
+                "events": [{
+                    "channel": crate::contract::channels::DEFENDER_CHANNEL,
+                    "provider": crate::contract::channels::DEFENDER_PROVIDER,
+                    "id": 1121, "record": 1, "level": 3, "time": time,
+                    "fields": [
+                        ["ID", "9E6C4E1F-7D60-472F-BA1A-A39EF669E4B2"],
+                        ["Path", svchost], ["Process Name", crate::asr::LSASS], ["User", user],
+                    ],
+                }],
+            });
+            if let Some(b) = boot {
+                body["boot"] = b.into();
+            }
+            let Prepared::Accepted(a) =
+                prepare(Endpoint::Events, body.as_object().expect("object"), &rules)
+            else {
+                panic!("accepted expected");
+            };
+            a.events[0].as_ref().expect("conforms").kind
+        };
+        let boot = Some("2026-12-25T14:32:09Z");
+        assert_eq!(kind(boot, "2026-12-25T14:32:59Z"), Kind::KnownLsassAccess);
+        for (boot, time) in [
+            (None, "2026-12-25T14:32:59Z"),
+            (Some("soon"), "2026-12-25T14:32:59Z"),
+            (boot, "2026-12-25T14:32:08Z"),
+            (boot, "2026-12-25T14:37:10Z"),
+            (Some("2026-12-25T15:00:30Z"), "2026-12-25T15:00:40Z"),
+        ] {
+            assert_eq!(kind(boot, time), Kind::AsrBlock, "{boot:?} {time}");
+        }
     }
 
     #[test]

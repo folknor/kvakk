@@ -133,10 +133,11 @@ struct HostRecent {
     last_fresh: Option<Ticks>,
     // Keyed by window start, which is itself a scheduled slot.
     windows: BTreeMap<Ticks, Window>,
-    /// Network sensor flag sets held and not yet resolved or paged, by
-    /// their key's bytes: a resolution counts them all beside the update
-    /// it found, a page drops them. At most one entry per pending hold.
-    held_flags: BTreeMap<Vec<u8>, u64>,
+    /// Network sensor flag sets and SQL Server stops held and not yet
+    /// resolved or paged, by their key's bytes: a resolution counts them all
+    /// (the flags beside the update it found), a page drops them. At most
+    /// one entry per pending hold.
+    held: BTreeMap<Vec<u8>, u64>,
 }
 
 #[derive(Default)]
@@ -395,11 +396,10 @@ impl Recent {
                         continue;
                     };
                     if let Some(h) = self.hosts.get_mut(host) {
-                        let kind = if p.key.what().is_update_flag() {
-                            h.held_flags.remove(key_bytes(&p.key));
-                            Kind::DefenderChanged
-                        } else {
-                            Kind::CollectionGap
+                        h.held.remove(key_bytes(&p.key));
+                        let kind = match p.key.what() {
+                            What::Event { kind, .. } => kind.kind(),
+                            _ => Kind::CollectionGap,
                         };
                         h.windows.entry(start).or_default().count(kind);
                         h.prune(at, self.at);
@@ -438,13 +438,16 @@ impl Recent {
             let window = h.windows.entry(slot).or_default();
             window.brief_gaps(&frame.dedup.resolved);
             // Flag holds an update resolved: each flag they held counts
-            // beside that update, as one in the update's own post would.
+            // beside that update, as one in the update's own post would. So
+            // does a SQL Server stop once the service runs again.
             for r in &frame.dedup.resolved {
-                if let Some(n) = h.held_flags.remove(key_bytes(&r.key)) {
-                    let count = window
-                        .counts
-                        .entry(Kind::DefenderUpdateFlag.code())
-                        .or_default();
+                if let Some(n) = h.held.remove(key_bytes(&r.key)) {
+                    let kind = if r.key.what().is_sql_stop() {
+                        Kind::SqlServerRestarted
+                    } else {
+                        Kind::DefenderUpdateFlag
+                    };
+                    let count = window.counts.entry(kind.code()).or_default();
                     *count = count.saturating_add(n);
                 }
             }
@@ -464,9 +467,9 @@ impl Recent {
                 let mut listed = None;
                 for (i, v) in verdicts.iter().enumerate() {
                     let Verdict::New(e) = v else { continue };
-                    if let Some(what) = What::held_flag(e) {
+                    if let Some(what) = What::held_warning(e) {
                         let key = Key::new(Principal::Host(p.host.clone()), what);
-                        let n = h.held_flags.entry(key_bytes(&key).to_vec()).or_default();
+                        let n = h.held.entry(key_bytes(&key).to_vec()).or_default();
                         *n = n.saturating_add(1);
                     }
                     if e.kind.disposition() == Disposition::Store {

@@ -1,6 +1,6 @@
 [package]
 name = "kvakk-sender"
-version = "4.9.0"
+version = "4.10.0"
 edition = "2024"
 description = "The compiled Windows sender of kvakk: security events and heartbeats from a Windows server"
 license = "MIT"
@@ -37,6 +37,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_EventLog",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 

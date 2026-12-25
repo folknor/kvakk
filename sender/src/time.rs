@@ -14,6 +14,12 @@ pub(crate) const fn minutes(n: i64) -> i64 {
     n * 60 * TICKS_PER_SECOND
 }
 
+/// Ticks in `n` milliseconds.
+#[cfg(any(windows, test))]
+pub(crate) const fn milliseconds(n: i64) -> Option<i64> {
+    n.checked_mul(TICKS_PER_SECOND / 1000)
+}
+
 /// The wall clock in ticks since the Unix epoch. A clock before 1970 reads
 /// as the epoch itself.
 pub(crate) fn now() -> i64 {
@@ -235,6 +241,8 @@ mod tests {
             Some("2025-01-01T06:00:00.1234567Z")
         );
         assert_eq!(format_utc(0), "1970-01-01T00:00:00.0000000Z");
+        assert_eq!(milliseconds(1500), Some(TICKS_PER_SECOND * 3 / 2));
+        assert_eq!(milliseconds(i64::MAX), None);
         assert_eq!(format_log(0), "1970-01-01 00:00:00Z");
         let leap = parse_exact("2024-02-29T23:59:59.9999999Z");
         assert_eq!(

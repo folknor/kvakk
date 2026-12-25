@@ -303,6 +303,9 @@ fn page_text(p: &Page, arrival: Ticks) -> String {
     if p.key.what().is_update_flag() {
         return flag_page_text(p, arrival);
     }
+    if p.key.what().is_sql_stop() {
+        return sql_page_text(p, arrival);
+    }
     let channel = p
         .key
         .what()
@@ -324,6 +327,30 @@ fn page_text(p: &Page, arrival: Ticks) -> String {
         "collection gap: a channel could not be read{channel}, {when}, first reported {}, {}{error}",
         time::show(p.since),
         counted(u64::from(p.count), "report", "reports")
+    )
+}
+
+/// A SQL Server stop a shutdown explained whose service was not seen running
+/// again: which, when it stopped, by the host's clock, and why it is told
+/// now.
+fn sql_page_text(p: &Page, arrival: Ticks) -> String {
+    let name = match p.key.what() {
+        crate::record::What::Event {
+            threat: Some(t), ..
+        } => shown(t),
+        _ => String::new(),
+    };
+    let why = if arrival > p.deadline {
+        format!(
+            "not reported running again within {}",
+            duration_text(p.deadline.abs_diff(p.start))
+        )
+    } else {
+        "and what followed does not show that it came back with the host".to_owned()
+    };
+    format!(
+        "SQL Server stopped, {name}, by a shutdown of the host at {}, {why}",
+        time::show(p.since)
     )
 }
 
@@ -681,6 +708,10 @@ const fn label(kind: Kind) -> &'static str {
         Kind::PackageRuleDeleted => "app package firewall rules deleted by a system service",
         Kind::FirewallNarrowed => "inbound allow rules disabled or deleted",
         Kind::FirewallRestored => "firewall rules deleted and put back unchanged",
+        Kind::SqlServerStopHeld => "SQL Server stops held for the host's boot",
+        Kind::SqlServerRestarted => "SQL Server stops by a restart of the host",
+        Kind::SqlServerShutdown => "SQL Server notes of a shutdown of Windows",
+        Kind::SqlServerRunning => "SQL Server starts",
         Kind::DefenderStrengthened => "Defender settings strengthened",
         Kind::OfficeRule => "Office firewall rules written by its Integrator",
         Kind::StaffLogon => "staff logons and reconnects",
@@ -740,6 +771,10 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::PackageRuleDeleted => "app package firewall rule deleted by a system service",
         Kind::FirewallNarrowed => "inbound allow rule disabled or deleted",
         Kind::FirewallRestored => "firewall rule deleted and put back unchanged",
+        Kind::SqlServerStopHeld => "SQL Server stop held for the host's boot",
+        Kind::SqlServerRestarted => "SQL Server stop by a restart of the host",
+        Kind::SqlServerShutdown => "SQL Server note of a shutdown of Windows",
+        Kind::SqlServerRunning => "SQL Server start",
         Kind::DefenderStrengthened => "Defender setting strengthened",
         Kind::OfficeRule => "Office firewall rule written by its Integrator",
         Kind::StaffLogon => "staff logon or reconnect",
@@ -855,6 +890,10 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::PackageRuleDeleted
         | Kind::FirewallNarrowed
         | Kind::FirewallRestored
+        | Kind::SqlServerStopHeld
+        | Kind::SqlServerRestarted
+        | Kind::SqlServerShutdown
+        | Kind::SqlServerRunning
         | Kind::OfficeRule
         | Kind::DefenderStrengthened
         | Kind::DefenderFirewallRule
@@ -1461,6 +1500,10 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::KnownLsassAccess
         | Kind::FirewallNarrowed
         | Kind::FirewallRestored
+        | Kind::SqlServerStopHeld
+        | Kind::SqlServerRestarted
+        | Kind::SqlServerShutdown
+        | Kind::SqlServerRunning
         | Kind::ZfsFault
         | Kind::ZfsRoutine
         | Kind::SmartFailing

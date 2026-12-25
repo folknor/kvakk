@@ -43,6 +43,7 @@ pub(crate) mod channels {
     pub(crate) const SENDER: &str = "kvakk-sender";
     pub(crate) const SECURITY: &str = "Security";
     pub(crate) const SYSTEM: &str = "System";
+    pub(crate) const APPLICATION: &str = "Application";
     pub(crate) const AUDITING_PROVIDER: &str = "Microsoft-Windows-Security-Auditing";
     pub(crate) const SYSMON_CHANNEL: &str = "Microsoft-Windows-Sysmon/Operational";
     pub(crate) const SYSMON_PROVIDER: &str = "Microsoft-Windows-Sysmon";

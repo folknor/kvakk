@@ -27,6 +27,7 @@
 //! (config.json `file_activity`, [`config`]), so a service writing steadily
 //! is not a burst.
 
+mod boot;
 mod capture;
 mod child;
 mod config;

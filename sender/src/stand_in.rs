@@ -11,7 +11,8 @@
 //!   log between calls: `{"channels": {"<name>": {"records": [{"xml":
 //!   "...", "message": "..."}], "error": "<on every query>"}}, "defender":
 //!   {"status": {...}, "threats": [{...}], "error": "...", "sleep":
-//!   seconds}, "holds": [{"kind": "...", "nth": n}]}`. A record's number and
+//!   seconds}, "holds": [{"kind": "...", "nth": n}], "boot": "<time>"}`;
+//!   without a `boot` none is known. A record's number and
 //!   event ID are found in its XML, or given beside it as `"record"` and
 //!   `"id"` where the XML has none to find; `"xml16"`, the XML as hex of
 //!   UTF-16LE, stands in for `"xml"` where that cannot be JSON. A record can
@@ -95,6 +96,11 @@ fn step(kind: &str, info: Map<String, Value>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The host's last boot, if the scenario has one.
+pub(crate) fn boot() -> Option<i64> {
+    time::parse_rfc3339(scenario().ok()?["boot"].as_str()?)
 }
 
 pub(crate) struct Event {

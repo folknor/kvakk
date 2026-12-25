@@ -26,7 +26,7 @@ use crate::{
     content::{Endpoint, EventFacts, Problem},
     contract,
     contract::channels::{
-        AUDITING_PROVIDER, DEFENDER_CHANNEL, DEFENDER_PROVIDER, EVENTLOG_PROVIDER,
+        APPLICATION, AUDITING_PROVIDER, DEFENDER_CHANNEL, DEFENDER_PROVIDER, EVENTLOG_PROVIDER,
         FIREWALL_CHANNEL, FIREWALL_PROVIDER, SCM_PROVIDER, SECURITY, SENDER, SYSMON_CHANNEL,
         SYSMON_PROVIDER, SYSTEM,
     },
@@ -38,6 +38,7 @@ use crate::{
     },
     settings::{self, Change, FirewallOperation},
     site::HostRules,
+    sqlstop,
     storage::{Filesystem, Level, ONLINE, Pool, Storage},
     sysmon,
     time::{TICKS_PER_HOUR, Ticks},
@@ -109,7 +110,8 @@ enum Kind: u8, inventory KINDS {
     /// only when its `Binary` names SQL Server (the default instance or a
     /// named one) stopping, so on the wire it means that. A 7036 the
     /// sender cannot read comes as [`Kind::SqlStopCheckFailed`] instead.
-    /// Warning.
+    /// Warning. One a restart of the host explains is another kind
+    /// ([`crate::sqlstop`]).
     SqlServerStopped = 13,
     /// Defender 5007 ([`crate::settings`]) adding an exclusion, or moving or
     /// removing a protective setting the contract's table knows into a weak
@@ -285,7 +287,8 @@ enum Kind: u8, inventory KINDS {
     /// A block under the ASR rule that guards LSASS, of a program and user
     /// the config lists for that host ([`crate::asr`], kvakk#56): counted in
     /// the digest, never alerted, with the threat its [`Kind::AsrBlock`]
-    /// would have. Any other block, and those stored before, stay that.
+    /// would have. An entry may cover only the minutes after a boot
+    /// (kvakk#61). Any other block, and those stored before, stay that.
     KnownLsassAccess = 51,
     /// A firewall rule last reported as an inbound allow being deleted, or
     /// disabled with nothing else changed, by whatever program (kvakk#63):
@@ -298,6 +301,21 @@ enum Kind: u8, inventory KINDS {
     /// as it was (kvakk#53): what an installer or a service that rebuilds
     /// its rules leaves. Counted, never alerted.
     FirewallRestored = 53,
+    /// A SQL Server stop that the host's shutdown explains, held on a server
+    /// until the service runs again after the boot ([`crate::sqlstop`],
+    /// kvakk#62): stored only. The hold ([`crate::dedup`]) decides what the
+    /// owner hears: the warning, or nothing and a digest count as the next
+    /// kind. Decided by the ledger, as the next is.
+    SqlServerStopHeld = 54,
+    /// Such a stop with the service's return in the same post: counted,
+    /// never alerted.
+    SqlServerRestarted = 55,
+    /// Application 17147: SQL Server says that a shutdown of Windows ends
+    /// it. Stored only, as evidence.
+    SqlServerShutdown = 56,
+    /// `kvakk-sender` 6: SQL Server reached the running state. Stored only,
+    /// as evidence. Its threat is the service's display name, as a stop's.
+    SqlServerRunning = 57,
 }
 }
 
@@ -345,6 +363,9 @@ impl Kind {
             | Self::Unlock
             | Self::IpBanRewrite
             | Self::CollectionGapHeld
+            | Self::SqlServerStopHeld
+            | Self::SqlServerShutdown
+            | Self::SqlServerRunning
             | Self::DefenderUpdateFlagHeld => Disposition::Store,
             Self::IpBanBlockRule
             | Self::DefenderFirewallRule
@@ -363,6 +384,7 @@ impl Kind {
             | Self::PackageRuleDeleted
             | Self::FirewallNarrowed
             | Self::FirewallRestored
+            | Self::SqlServerRestarted
             | Self::OfficeRule
             | Self::DefenderStrengthened
             | Self::ZfsRoutine
@@ -459,7 +481,8 @@ fn named_values<'a>(
 
 /// Recognises an event (R2, the contract's "Log-cleared events" and
 /// "Logons") and decides its R5 threat, from the event itself and `rules`,
-/// what the config says of the host that sent it ([`crate::site`]).
+/// what the config says of the host that sent it ([`crate::site`]). An
+/// LSASS access known only after a boot is [`after_boot`]'s.
 pub(crate) fn classify(
     channel: &str,
     provider: &str,
@@ -477,6 +500,23 @@ pub(crate) fn classify(
         return (kind, threat);
     }
     (kind, threat.map(bounded_threat))
+}
+
+/// What [`classify`] made of an event, now that it is known how long after
+/// the host's boot it was: a block the config knows only then is
+/// [`Kind::KnownLsassAccess`] (kvakk#61).
+pub(crate) fn after_boot(
+    kind: Kind,
+    threat: Option<&str>,
+    since_boot: Ticks,
+    rules: &HostRules,
+) -> Kind {
+    if kind == Kind::AsrBlock
+        && threat.is_some_and(|t| rules.knows_lsass_access(t, Some(since_boot)))
+    {
+        return Kind::KnownLsassAccess;
+    }
+    kind
 }
 
 const THREAT_MAX_BYTES: usize = 1024;
@@ -568,7 +608,7 @@ fn classify_fields(
     if kind == Kind::AsrBlock
         && threat
             .as_deref()
-            .is_some_and(|t| rules.knows_lsass_access(t))
+            .is_some_and(|t| rules.knows_lsass_access(t, None))
     {
         return (Kind::KnownLsassAccess, threat);
     }
@@ -630,6 +670,11 @@ pub(crate) fn fixed_event(channel: &str, provider: &str, id: u64) -> Option<(Kin
             Kind::CollectionGap,
             "collection gap: an event could not be read",
         ),
+        (SENDER, SENDER, sqlstop::RUNNING_ID) => (Kind::SqlServerRunning, "SQL Server running"),
+        (APPLICATION, service, sqlstop::SHUTDOWN_ID) if sqlstop::is_service(service) => (
+            Kind::SqlServerShutdown,
+            "SQL Server ended by a shutdown of Windows",
+        ),
         (SYSMON_CHANNEL, SYSMON_PROVIDER, 1) => (Kind::ProcessStart, "suspicious process started"),
         (SYSMON_CHANNEL, SYSMON_PROVIDER, 11) => (Kind::FileDrop, "ransomware file created"),
         (SYSTEM, SCM_PROVIDER, 7036) => (Kind::SqlServerStopped, "SQL Server stopped"),
@@ -668,7 +713,8 @@ fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
         Kind::ProcessStart => return sysmon::process_threat(fields),
         Kind::FileDrop => return sysmon::file_threat(fields),
         Kind::FileBurst => return Some(sysmon::burst_threat(fields)),
-        Kind::SqlServerStopped => return sysmon::service_threat(fields),
+        Kind::SqlServerStopped | Kind::SqlServerRunning => return sysmon::service_threat(fields),
+        Kind::SqlServerShutdown => return None,
         // One bucket per host: a failing stop check pages once, whatever
         // service or record it was reading.
         Kind::SqlStopCheckFailed => return None,
@@ -2616,7 +2662,12 @@ mod tests {
         );
         assert_eq!(k(SENDER, SENDER, 4), Kind::SqlStopCheckFailed);
         assert_eq!(k(SENDER, SENDER, 5), Kind::CollectionGap);
-        assert_eq!(k(SENDER, SENDER, 6), Kind::Unrecognised);
+        assert_eq!(k(SENDER, SENDER, 6), Kind::SqlServerRunning);
+        assert_eq!(k(SENDER, SENDER, 7), Kind::Unrecognised);
+        assert_eq!(k(APPLICATION, "mssql$a", 17147), Kind::SqlServerShutdown);
+        for other in ["MSSQL$", "SQLAgent$a", SCM_PROVIDER] {
+            assert_eq!(k(APPLICATION, other, 17147), Kind::Unrecognised);
+        }
         assert_eq!(
             Kind::SqlStopCheckFailed.disposition(),
             alert(Severity::Critical)

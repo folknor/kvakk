@@ -90,6 +90,15 @@
 //! window as an unheld warning would. A post that resolves a key's hold
 //! and carries a new set of it opens a new hold for that set.
 //!
+//! And they carry a SQL Server stop that a shutdown of the host explains
+//! (kvakk#62, [`crate::sqlstop`]), stored as
+//! [`crate::rules::Kind::SqlServerStopHeld`] and held on its warning's key
+//! for [`SQL_HOLD`], unless a window already holds there. The report that the
+//! service runs again after the boot resolves it, and replay checks the
+//! stored offset against that report's time. What rules that out, a second
+//! stop for instance, ends it before its deadline: the writer commits its
+//! page first, so the post that brought it finds the page's window open.
+//!
 //! Episodes, like windows, are keyed by host name and outlive a host's
 //! removal from the config: a name enrolled again is the same name to the
 //! owner, and its first current heartbeat that shows the condition gone
@@ -294,6 +303,12 @@ pub(crate) struct Pending {
 /// opening as its stored deadline, so a later value never re-judges one.
 pub(crate) const FLAG_HOLD: Ticks = 7 * crate::time::TICKS_PER_MINUTE;
 
+/// How long a SQL Server stop that a shutdown explains is held for the
+/// service to run again (kvakk#62): a boot with the service's start took two
+/// and a half minutes, and the report of it waits for a sender run. Fixed at
+/// each hold's opening, as [`FLAG_HOLD`].
+pub(crate) const SQL_HOLD: Ticks = 15 * crate::time::TICKS_PER_MINUTE;
+
 /// How close, by the sender's event times, a network sensor flag set must
 /// be to a platform update on its host to be Defender's own: a platform
 /// update's 5007s span about 20 seconds. Judged at commit only; replay
@@ -330,9 +345,30 @@ pub(crate) fn event_time(events: &[serde_json::Value], i: usize) -> Option<Ticks
 }
 
 /// Whether `key` may stand under a hold: a `kvakk-sender` 2 naming a
-/// channel, or a network sensor flag set's warning.
+/// channel, or the warning of a network sensor flag set or of a SQL Server
+/// stop.
 fn holdable(key: &Key) -> bool {
-    key.what().unreadable_channel().is_some() || key.what().is_update_flag()
+    key.what().unreadable_channel().is_some() || key.what().is_held_warning()
+}
+
+/// The sender `time` of each new report in a stored post that SQL Server
+/// runs, with the service's stored threat.
+fn running_times(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)> {
+    let at: Vec<(usize, &String)> = verdicts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| match v {
+            Verdict::New(f) if f.kind == Kind::SqlServerRunning => Some((i, f.threat.as_ref()?)),
+            _ => None,
+        })
+        .collect();
+    if at.is_empty() {
+        return Vec::new();
+    }
+    let events = crate::rules::event_list(body);
+    at.into_iter()
+        .filter_map(|(i, name)| Some((name.clone(), event_time(&events, i)?)))
+        .collect()
 }
 
 impl Pending {
@@ -668,7 +704,12 @@ impl Windows {
             Some(Detail::Events(verdicts)) => update_times(verdicts, &post.body),
             _ => Vec::new(),
         };
-        if !heartbeat && updates.is_empty() {
+        // A held stop's: the service running again.
+        let running = match post.outcome.detail() {
+            Some(Detail::Events(verdicts)) => running_times(verdicts, &post.body),
+            _ => Vec::new(),
+        };
+        if !heartbeat && updates.is_empty() && running.is_empty() {
             return Err(ReplayError::for_frame(
                 frame,
                 None,
@@ -683,6 +724,17 @@ impl Windows {
             // side of it.
             let evidence = if r.key.what().unreadable_channel().is_some() {
                 heartbeat && r.after >= 0
+            } else if let What::Event {
+                threat: Some(name), ..
+            } = r.key.what()
+                && r.key.what().is_sql_stop()
+            {
+                r.after >= 0
+                    && delta.hold(self, bytes).is_some_and(|(_, p)| {
+                        p.since
+                            .checked_add(r.after)
+                            .is_some_and(|t| running.iter().any(|(n, at)| n == name && *at == t))
+                    })
             } else {
                 r.key.what().is_update_flag()
                     && delta.hold(self, bytes).is_some_and(|(_, p)| {
@@ -726,7 +778,8 @@ impl Windows {
                         .error
                         .as_ref()
                         .is_none_or(|error| p.error.as_ref() == Some(error))
-                    && !p.holds(frame.arrival)
+                    // A held stop pages as soon as its recovery is ruled out.
+                    && (page.key.what().is_sql_stop() || !p.holds(frame.arrival))
             });
             if !valid {
                 return Err(ReplayError::for_frame(
@@ -785,13 +838,18 @@ fn held_keys(frame: &Frame) -> Result<Vec<(usize, Key)>, ReplayError> {
                             let what = What::unreadable(channel.to_owned())?;
                             Some((i, Key::new(Principal::Host(p.host.clone()), what)))
                         }
-                        Verdict::New(f) if f.kind == Kind::DefenderUpdateFlagHeld => {
-                            // Held only on a server, and only as a flag's
-                            // warning key; anything else is no hold of ours.
+                        Verdict::New(f)
+                            if matches!(
+                                f.kind,
+                                Kind::DefenderUpdateFlagHeld | Kind::SqlServerStopHeld
+                            ) =>
+                        {
+                            // Held only on a server, and only as its warning's
+                            // key; anything else is no hold of ours.
                             if p.class() != crate::rules::Class::Server {
                                 bad = true;
                             }
-                            let Some(what) = What::held_flag(f) else {
+                            let Some(what) = What::held_warning(f) else {
                                 bad = true;
                                 return None;
                             };
@@ -808,7 +866,7 @@ fn held_keys(frame: &Frame) -> Result<Vec<(usize, Key)>, ReplayError> {
             return Err(ReplayError::for_frame(
                 frame,
                 None,
-                "held network sensor flag on a client or under another key",
+                "held warning on a client or under another key",
             ));
         }
         Ok(reports)
@@ -827,19 +885,19 @@ impl Windows {
         // A held flag's sender `time`, which it must have: the hold and
         // its resolution are judged by it.
         let flagged = match &frame.record {
-            Record::Post(post) if reports.iter().any(|(_, k)| k.what().is_update_flag()) => {
+            Record::Post(post) if reports.iter().any(|(_, k)| k.what().is_held_warning()) => {
                 crate::rules::event_list(&post.body)
             }
             _ => Vec::new(),
         };
         let mut times = BTreeMap::new();
         for (i, key) in reports {
-            if key.what().is_update_flag() {
+            if key.what().is_held_warning() {
                 let Some(t) = event_time(&flagged, *i) else {
                     return Err(ReplayError::for_frame(
                         frame,
                         None,
-                        "held network sensor flag without its time",
+                        "held warning without its time",
                     ));
                 };
                 times.insert(*i, t);
@@ -853,8 +911,8 @@ impl Windows {
         for (i, h) in frame.dedup.holds.iter().enumerate() {
             let bytes = key_bytes(&h.key);
             let event = reported.get(bytes);
-            // A flag hold starts at its first flag's own time.
-            let since = !h.key.what().is_update_flag()
+            // A held warning's starts at its first event's own time.
+            let since = !h.key.what().is_held_warning()
                 || event.and_then(|e| times.get(e)) == Some(&h.since);
             let valid = holdable(&h.key)
                 && since
@@ -905,7 +963,7 @@ impl Windows {
                 return Err(ReplayError::for_frame(
                     frame,
                     None,
-                    "held network sensor flag joining a hold past its deadline",
+                    "held warning joining a hold past its deadline",
                 ));
             }
             p.count = p.count.saturating_add(1);
@@ -1190,7 +1248,7 @@ impl Windows {
                 key: key.clone(),
                 start: p.start,
                 deadline: p.deadline,
-                after: if key.what().is_update_flag() {
+                after: if key.what().is_held_warning() {
                     after
                 } else {
                     after.max(0)
@@ -1207,6 +1265,8 @@ impl Windows {
             }
             let grace = if key.what().is_update_flag() {
                 FLAG_HOLD
+            } else if key.what().is_sql_stop() {
+                SQL_HOLD
             } else {
                 self.grace
             };
@@ -1221,10 +1281,19 @@ impl Windows {
     /// The pending holds whose grace has ended at `at`, earliest deadline
     /// first, at most one batch.
     pub(crate) fn pages_due(&self, at: Ticks) -> Vec<Page> {
+        self.pages(|_, p| !p.holds(at))
+    }
+
+    /// The pending holds under `keys`, which can no longer be resolved.
+    pub(crate) fn pages_of(&self, keys: &[Key]) -> Vec<Page> {
+        self.pages(|key, _| keys.contains(key))
+    }
+
+    fn pages(&self, wanted: impl Fn(&Key, &Pending) -> bool) -> Vec<Page> {
         let mut due: Vec<(&Vec<u8>, &Key, &Pending)> = self
             .holds
             .iter()
-            .filter(|(_, (_, p))| !p.holds(at))
+            .filter(|(_, (k, p))| wanted(k, p))
             .map(|(b, (k, p))| (b, k, p))
             .collect();
         due.sort_by_key(|(b, _, p)| (p.deadline, *b));

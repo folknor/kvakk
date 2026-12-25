@@ -177,11 +177,13 @@ struct RawKnownProgramLogon {
 struct RawKnownLsassAccess {
     program: String,
     user: String,
+    /// Only in the first minutes after a boot (kvakk#61).
+    after_boot_minutes: Option<u64>,
 }
 
-impl From<RawKnownLsassAccess> for (String, String) {
+impl From<RawKnownLsassAccess> for (String, String, Option<u64>) {
     fn from(k: RawKnownLsassAccess) -> Self {
-        (k.program, k.user)
+        (k.program, k.user, k.after_boot_minutes)
     }
 }
 
@@ -723,7 +725,7 @@ fn host_site(
                 .map_err(|e| format!("known_process {}: {e}", j + 1))
         })
         .collect::<Result<_, _>>()?;
-    let lsass: Vec<(String, String)> = lsass.into_iter().map(Into::into).collect();
+    let lsass: Vec<_> = lsass.into_iter().map(Into::into).collect();
     Ok(HostSite {
         processes,
         ipban,
@@ -1341,6 +1343,8 @@ mod tests {
             assert!(with(&entry.replace(line, "")).is_err(), "{line}");
         }
         assert!(with(&format!("{entry}rule = \"x\"\n")).is_err());
+        assert!(with(&format!("{entry}after_boot_minutes = 5\n")).is_ok());
+        assert!(with(&format!("{entry}after_boot_minutes = 0\n")).is_err());
         let e = with(&entry.replace("C:\\Program Files", "sekrit")).expect_err("program");
         assert_eq!(
             e,

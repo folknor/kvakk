@@ -68,7 +68,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.13.0"
+PS_VERSION = "3.14.0"
 EXE = "--exe" in sys.argv[1:]
 
 
@@ -596,9 +596,60 @@ class Capture(Base):
         self.run_sender("events")
         got = self.rx.events()
         self.assertEqual([(e["id"], e["record"]) for e in got], [(7036, 2), (4, 0), (4, 0)])
+        self.assertEqual(got[0]["fields"], [["param1", "SQL Server"], ["param2", "stopped"],
+                                            ["service", "MSSQL$INST"]])
         self.assertEqual(got[1]["fields"], [["record", "4"], ["reason", "undecodable"],
                                             ["param1", "SQL Server"], ["param2", "stopped"]])
         self.assertEqual(got[2]["fields"], [["record", "5"], ["reason", "missing"], ["param1", "x"]])
+
+    def test_a_sql_server_restart_goes_out_with_its_reason_first(self):
+        # kvakk#62: Application is read before System, whatever the config's
+        # order, so the 17147 is ahead of the stop it explains.
+        self.channels = {"System": [104, 7036], "Application": [17147]}
+        self.config()
+        name = [("param1", "SQL Server (X)")]
+        self.records("System", [event("System", 1, 104)])
+        self.records("Application", [event("Application", 1, 1000)])
+        self.run_sender("events")
+        self.records("System", [
+            event("System", 1, 104),
+            event("System", 2, 7036, name + [("param2", "stopped")], binary=utf16hex("MSSQL$X/1")),
+            event("System", 3, 7036, name + [("param2", "start pending")], binary=utf16hex("MSSQL$X/2")),
+            event("System", 4, 7036, name + [("param2", "running")], binary=utf16hex("MSSQL$X/4")),
+            event("System", 5, 7036, [("param1", "Agent")], binary=utf16hex("SQLAgent$X/4")),
+            event("System", 6, 7036, name, provider="Other", binary=utf16hex("MSSQL$X/4"))])
+        self.records("Application", [
+            event("Application", 1, 1000),
+            event("Application", 2, 17147, provider="MSSQL$X"),
+            event("Application", 3, 17147, provider="Other")])
+        self.rx.requests.clear()
+        self.run_sender("events")
+        got = self.rx.events()
+        self.assertEqual([(e["channel"], e["provider"], e["id"]) for e in got],
+                         [("Application", "MSSQL$X", 17147), ("System", "Service Control Manager", 7036),
+                          ("kvakk-sender", "kvakk-sender", 6)])
+        self.assertEqual((got[2]["time"], got[2]["fields"]),
+                         (rtime(4), [["record", "4"], ["service", "MSSQL$X"],
+                                     ["param1", "SQL Server (X)"], ["param2", "running"]]))
+
+    def test_events_posts_state_the_boot_and_a_split_keeps_it(self):
+        self.records("Security", [event("Security", r, 1102) for r in (1, 2)])
+        self.run_sender("events")
+        self.assertNotIn("boot", self.rx.bodies("events")[0], "none is known")
+        self.scenario["boot"] = "2025-01-01T00:00:01.5Z"
+        self.records("Security", [event("Security", r, 1102) for r in (1, 2, 3, 4)])
+        self.rx.requests.clear()
+        # Too large as a whole; the halves are built after another boot.
+        self.rx.answer = lambda e, b: refused(413) if len(b["events"]) > 1 else (503, b"")
+        self.run_sender("events")
+        self.scenario["boot"] = "2025-01-01T09:00:00Z"
+        self.save()
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.run_sender("events")
+        self.assertEqual([(b["boot"], len(b["events"])) for b in self.rx.bodies("events")][-2:],
+                         [("2025-01-01T00:00:01.5000000Z", 1)] * 2)
+        self.run_sender("periodic")
+        self.assertNotIn("boot", self.rx.bodies("heartbeat")[-1])
 
     def test_cleared_log_is_gap_1_and_reads_the_new_log(self):
         self.records("Security", [event("Security", 50, 1102)])

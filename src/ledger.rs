@@ -351,6 +351,8 @@ pub(crate) struct Index {
     package_rules: HashMap<String, HashMap<String, bool>>,
     /// Per host, what its firewall rules were last reported to be.
     firewall: HashMap<String, crate::firewall::Firewall>,
+    /// Per host, which SQL Server stops its restarts explain.
+    sql: HashMap<String, crate::sqlstop::SqlServers>,
     /// Per host, each stored new platform update
     /// ([`Kind::DefenderPlatformUpdate`]) as (its frame's arrival, its
     /// sender `time` from the stored body), oldest first, kept for
@@ -438,6 +440,9 @@ enum Decision {
 struct Gaps {
     held: Vec<(Key, Ticks)>,
     reads: Vec<(Key, Ticks)>,
+    /// Pending holds of SQL Server stops the post shows cannot be resolved:
+    /// they page before it is committed.
+    ended: Vec<Key>,
 }
 
 #[cfg(test)]
@@ -463,6 +468,7 @@ impl Index {
             ipban: HashMap::new(),
             package_rules: HashMap::new(),
             firewall: HashMap::new(),
+            sql: HashMap::new(),
             updates: HashMap::new(),
             unreadable: HashMap::new(),
             current: HashMap::new(),
@@ -703,6 +709,10 @@ impl Index {
             .entry(p.host.clone())
             .or_default()
             .take(verdicts, &p.body, arrival);
+        self.sql
+            .entry(p.host.clone())
+            .or_default()
+            .take(verdicts, &p.body, arrival);
         self.fold_updates(&p.host, arrival, verdicts, &p.body);
         for (channel, at) in unreadable_reports(verdicts, &p.body) {
             let latest = self
@@ -750,8 +760,8 @@ impl Index {
 
     /// Drops everything kept under host `key` outside the roster, which
     /// dropped its liveness itself: retries, event identities, IPBan
-    /// threats, package rule evidence, firewall rules, platform update
-    /// evidence, failure times, current state,
+    /// threats, package rule evidence, firewall rules, SQL Server stops,
+    /// platform update evidence, failure times, current state,
     /// quiet episodes, digest history and every R5 window, episode and
     /// hold. Run after the roster folded the watch, so it must not touch
     /// the liveness the new watch just started.
@@ -764,6 +774,7 @@ impl Index {
         self.ipban.remove(key);
         self.package_rules.remove(key);
         self.firewall.remove(key);
+        self.sql.remove(key);
         self.updates.remove(key);
         self.unreadable.retain(|(host, _), _| host != key);
         self.current.remove(key);
@@ -896,6 +907,14 @@ impl Index {
                 if let Detail::Events(verdicts) = &detail {
                     gaps.held = held_reports(&host, verdicts, &body);
                     gaps.reads = self.flag_resolutions(&host, verdicts, &body);
+                    let sql = self.sql_stops(&host, verdicts, &body, arrival);
+                    let key = |name| Some(Key::new(principal(), What::sql_stop(name)?));
+                    gaps.reads.extend(
+                        sql.recovered
+                            .into_iter()
+                            .filter_map(|(name, at)| Some((key(name)?, at))),
+                    );
+                    gaps.ended.extend(sql.ended.into_iter().filter_map(key));
                 }
                 let client = (class == Some(Class::Client))
                     .then(|| self.quiet(&host, &detail, a.sample.as_ref(), arrival));
@@ -1106,7 +1125,7 @@ impl Index {
                         _ if server && f.kind == Kind::DefenderChanged => {
                             let mut held = f.clone();
                             held.kind = Kind::DefenderUpdateFlagHeld;
-                            if What::held_flag(&held).is_some_and(|what| {
+                            if What::held_warning(&held).is_some_and(|what| {
                                 let key = Key::new(Principal::Host(host.to_owned()), what);
                                 self.windows.flag_holding(&key, arrival)
                             }) {
@@ -1149,6 +1168,9 @@ impl Index {
                 f.kind = kind;
             }
         }
+        if server {
+            self.hold_sql_stops(host, &mut verdicts, body, arrival);
+        }
         // Speculated on a copy, as the linked tokens below.
         let mut unlocks = self.unlocks.get(host).cloned().unwrap_or_default();
         for (i, counted) in unlocks.take(&verdicts, body) {
@@ -1178,6 +1200,54 @@ impl Index {
             }
         }
         Detail::Events(verdicts)
+    }
+
+    /// What a post tells of the host's SQL Server stops, on a copy: only the
+    /// committed frame moves the index.
+    fn sql_stops(
+        &self,
+        host: &str,
+        verdicts: &[Verdict],
+        body: &[u8],
+        arrival: Ticks,
+    ) -> crate::sqlstop::Judged {
+        let mut sql = self.sql.get(host).cloned().unwrap_or_default();
+        sql.take(verdicts, body, arrival)
+    }
+
+    /// Counts the stops whose service is back in the same post, and holds
+    /// those that wait for it (kvakk#62): none whose warning's key has a
+    /// window open, or another stop in this post that warns, or a hold this
+    /// post ends, since a key either warns or waits.
+    fn hold_sql_stops(&self, host: &str, verdicts: &mut [Verdict], body: &[u8], arrival: Ticks) {
+        let judged = self.sql_stops(host, verdicts, body, arrival);
+        for &(i, kind) in &judged.kinds {
+            if let Some(Verdict::New(f)) = verdicts.get_mut(i) {
+                f.kind = kind;
+            }
+        }
+        let warns: HashSet<String> = verdicts
+            .iter()
+            .filter_map(|v| match v {
+                Verdict::New(f) if f.kind == Kind::SqlServerStopped => f.threat.clone(),
+                _ => None,
+            })
+            .chain(judged.ended)
+            .collect();
+        for v in verdicts {
+            let Verdict::New(f) = v else { continue };
+            if f.kind != Kind::SqlServerStopHeld {
+                continue;
+            }
+            let free = f.threat.as_ref().is_some_and(|t| !warns.contains(t))
+                && What::held_warning(f).is_some_and(|what| {
+                    let key = Key::new(Principal::Host(host.to_owned()), what);
+                    self.windows.flag_holding(&key, arrival)
+                });
+            if !free {
+                f.kind = Kind::SqlServerStopped;
+            }
+        }
     }
 
     /// Counts the deletes of a package's own rules (kvakk#27): a new delete
@@ -1414,8 +1484,8 @@ fn unreadable_reports(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)>
         .collect()
 }
 
-/// Each new held report ([`Kind::CollectionGapHeld`]) or held network
-/// sensor flag set ([`Kind::DefenderUpdateFlagHeld`]) as its key and its
+/// Each new held report ([`Kind::CollectionGapHeld`]) or held warning (a
+/// network sensor flag set or a SQL Server stop) as its key and its
 /// sender `time`, in record order. Content checked the `time` at commit;
 /// a report's that would not read again counts from the epoch, and a flag
 /// is held only with a readable one.
@@ -1427,7 +1497,7 @@ fn held_reports(host: &str, verdicts: &[Verdict], body: &[u8]) -> Vec<(Key, Tick
             Verdict::New(f) if f.kind == Kind::CollectionGapHeld => {
                 Some((i, What::unreadable(unreadable_report(f)?.to_owned())?))
             }
-            Verdict::New(f) => Some((i, What::held_flag(f)?)),
+            Verdict::New(f) => Some((i, What::held_warning(f)?)),
             _ => None,
         })
         .collect();
@@ -2409,6 +2479,15 @@ impl Writer {
                     closing.extend(self.unclassed_open(&e.node));
                 }
                 let answer = answer(&post);
+                // Held stops the post shows cannot recover page first, so
+                // that one it brings under the same key joins their window.
+                let pages = self.index.windows.pages_of(&gaps.ended);
+                if !pages.is_empty() {
+                    match self.commit(Record::GapPages(pages), arrival, &[]) {
+                        Ok(frame) => self.publish(&frame),
+                        Err(_) => return Answer::Unavailable,
+                    }
+                }
                 match self.commit_with(Record::Post(*post), arrival, &closing, &gaps) {
                     Ok(frame) => {
                         self.publish(&frame);
@@ -4243,6 +4322,138 @@ mod tests {
         let mut w = timed(&d, timing, &clock);
         assert!(w.settle().is_some());
         assert_eq!(frames(&d).len(), f.len(), "replay pages nothing again");
+    }
+
+    /// A SQL Server the host's restart stops (kvakk#62), in posts that state
+    /// a boot 13 seconds after the stop: 17147, the stop or the start, each
+    /// so many seconds after 11:50.
+    fn sql_post(id: &str, events: &[(u64, u32)]) -> String {
+        use crate::contract::channels::{APPLICATION, SCM_PROVIDER, SENDER, SYSTEM};
+        let at = |seconds: u32| {
+            let start = crate::time::parse("2026-12-14T11:50:00Z").expect("time");
+            crate::time::rfc3339(start + crate::time::ticks_from_seconds(i64::from(seconds)))
+        };
+        let events: Vec<_> = events
+            .iter()
+            .map(|&(number, seconds)| {
+                let (channel, provider) = match number {
+                    17147 => (APPLICATION, "MSSQL$X"),
+                    7036 => (SYSTEM, SCM_PROVIDER),
+                    _ => (SENDER, SENDER),
+                };
+                serde_json::json!({
+                    "channel": channel, "provider": provider, "id": number,
+                    "record": seconds, "time": at(seconds), "level": 4,
+                    "fields": [["param1", "SQL Server (X)"], ["service", "MSSQL$X"]],
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "id": id, "host": "qa", "sent": "2026-12-14T11:59:55Z", "sender": "s",
+            "boot": at(23), "events": events,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_stop_by_a_restart_is_held_and_counted_when_the_service_is_back() {
+        let d = dir("ledger-sql-back");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        let down = sql_post("a", &[(17147, 9), (7036, 10)]);
+        send(&mut w, Endpoint::Events, &down);
+        drop(w);
+        // Across a restart of kvakk.
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        send(&mut w, Endpoint::Events, &sql_post("b", &[(6, 155)]));
+        clock.store(noon() + 2 * crate::dedup::SQL_HOLD, Ordering::Relaxed);
+        w.settle();
+        // Stopped again with no shutdown: a warning at once.
+        send(&mut w, Endpoint::Events, &sql_post("c", &[(7036, 400)]));
+        // And all of a restart in one post, under that warning's window.
+        let all = sql_post("d", &[(17147, 409), (7036, 410), (6, 430)]);
+        send(
+            &mut w,
+            Endpoint::Events,
+            &all.replace("11:50:23", "11:57:00"),
+        );
+        let f = frames(&d);
+        assert_eq!(
+            f.iter().map(new_kinds).collect::<Vec<_>>(),
+            vec![
+                vec![Kind::SqlServerShutdown, Kind::SqlServerStopHeld],
+                vec![Kind::SqlServerRunning],
+                vec![Kind::SqlServerStopped],
+                vec![
+                    Kind::SqlServerShutdown,
+                    Kind::SqlServerRestarted,
+                    Kind::SqlServerRunning
+                ],
+            ]
+        );
+        assert_eq!(f[1].dedup.resolved.len(), 1);
+        let shown: Vec<usize> = f.iter().map(|f| crate::text::alerts(f).len()).collect();
+        assert_eq!(shown, vec![0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn a_held_stop_whose_service_does_not_come_back_warns() {
+        let line = |f: &Frame| -> Vec<String> {
+            crate::text::alerts(f)
+                .iter()
+                .map(crate::text::Alert::line)
+                .collect()
+        };
+        let start = |name: &str| {
+            let d = dir(name);
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            let down = sql_post("a", &[(17147, 9), (7036, 10)]);
+            send(&mut w, Endpoint::Events, &down);
+            (d, clock, w)
+        };
+        // Nothing more is heard: at the deadline.
+        let (d, clock, mut w) = start("ledger-sql-gone");
+        clock.store(noon() + crate::dedup::SQL_HOLD + 1, Ordering::Relaxed);
+        w.settle();
+        let f = frames(&d);
+        assert_eq!(f.len(), 2);
+        assert_eq!(
+            line(&f[1]),
+            [
+                "warning: SQL Server stopped, \"SQL Server (X)\", by a shutdown of the host at \
+              2026-12-14 11:50 UTC, not reported running again within 15 minutes"
+            ]
+        );
+        // It stops once more: at once, and the new stop counts in the window.
+        let (d, clock, mut w) = start("ledger-sql-again");
+        send(&mut w, Endpoint::Events, &sql_post("b", &[(7036, 200)]));
+        drop(w);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        assert!(w.settle().is_some());
+        let f = frames(&d);
+        assert_eq!(f.len(), 3);
+        assert!(matches!(&f[1].record, Record::GapPages(p) if p.len() == 1));
+        assert!(line(&f[1])[0].ends_with("does not show that it came back with the host"));
+        assert_eq!(new_kinds(&f[2]), vec![Kind::SqlServerStopped]);
+        assert_eq!((line(&f[2]).len(), f[2].dedup.marks[0].counted), (0, 1));
+        // Back under another display name, which is not the hold's key.
+        let (d, _, mut w) = start("ledger-sql-renamed");
+        let renamed = sql_post("b", &[(6, 155)]).replace("(X)", "(Y)");
+        send(&mut w, Endpoint::Events, &renamed);
+        assert!(!w.health.is_poisoned());
+        let f = frames(&d);
+        assert!(matches!(&f[1].record, Record::GapPages(_)));
+        assert_eq!(new_kinds(&f[2]), vec![Kind::SqlServerRunning]);
+        // Held where a warning of the same stop has a window: never.
+        let (d, _, mut w) = start("ledger-sql-window");
+        send(&mut w, Endpoint::Events, &sql_post("b", &[(7036, 200)]));
+        let explained = sql_post("c", &[(17147, 299), (7036, 300)]);
+        send(&mut w, Endpoint::Events, &explained);
+        assert_eq!(
+            new_kinds(&frames(&d)[3]),
+            vec![Kind::SqlServerShutdown, Kind::SqlServerStopped]
+        );
     }
 
     #[test]

@@ -58,11 +58,20 @@ impl Envelope {
 
 /// An events post for `host` from events already serialised: the
 /// envelope's JSON with `"events":[...]` spliced in, so each event is
-/// serialised once. Returns the post's id and its bytes.
-pub(crate) fn event_post<S: AsRef<str>>(host: &str, events: &[S]) -> Result<(String, Vec<u8>)> {
+/// serialised once. `boot` is the host's last boot when the events were read
+/// ([`crate::boot`]). Returns the post's id and its bytes.
+pub(crate) fn event_post<S: AsRef<str>>(
+    host: &str,
+    boot: Option<&str>,
+    events: &[S],
+) -> Result<(String, Vec<u8>)> {
     let env = Envelope::new(host)?;
     let mut text = serde_json::to_string(&env)?;
     text.pop();
+    if let Some(boot) = boot {
+        text.push_str(",\"boot\":");
+        text.push_str(&serde_json::to_string(boot)?);
+    }
     text.push_str(",\"events\":[");
     for (i, e) in events.iter().enumerate() {
         if i > 0 {
@@ -122,7 +131,7 @@ pub(crate) fn queue_events(
         }
         let b = j.len() + 1;
         if b + ENVELOPE_OVERHEAD > POST_MAX {
-            let (id, bytes) = event_post(host, &[j])?;
+            let (id, bytes) = event_post(host, crate::boot::time().as_deref(), &[j])?;
             files::write_durable(&root.rejected().join(queue_name(0, "events", &id)), &bytes)?;
             let ch = e.channel.as_deref().unwrap_or_default();
             log!(
@@ -145,7 +154,7 @@ pub(crate) fn queue_events(
 }
 
 fn flush(root: &Root, host: &str, batch: &mut Vec<String>) -> Result<PathBuf> {
-    let (id, bytes) = event_post(host, batch)?;
+    let (id, bytes) = event_post(host, crate::boot::time().as_deref(), batch)?;
     batch.clear();
     enqueue(root, "events", &id, &bytes)
 }
@@ -194,10 +203,12 @@ mod tests {
 
     #[test]
     fn event_post_splices_events_into_the_envelope() {
-        let (id, bytes) = event_post("h", &["{\"a\":1}", "{\"b\":2}"]).unwrap_or_default();
+        let events = ["{\"a\":1}", "{\"b\":2}"];
+        let (id, bytes) = event_post("h", Some("t"), &events).unwrap_or_default();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         assert_eq!(v["id"], id.as_str());
         assert_eq!(v["host"], "h");
+        assert_eq!(v["boot"], "t");
         assert_eq!(v["events"], serde_json::json!([{"a": 1}, {"b": 2}]));
     }
 }

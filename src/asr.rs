@@ -13,6 +13,7 @@ use crate::{
     logins::{PART, drive_path, readable, stored_whole},
     rules::Fields,
     settings,
+    time::{TICKS_PER_MINUTE, Ticks},
 };
 
 /// "Block credential stealing from the Windows local security authority
@@ -28,6 +29,31 @@ pub(crate) const FIELDS: [&str; 3] = ["Path", "Process Name", "User"];
 /// The most known LSASS accesses one host may list, and how many a digest
 /// lists per host: each is a digest row, and the rest are counted.
 pub(crate) const KNOWN_MAX: usize = 32;
+
+/// The longest span after a boot an entry may be limited to, in minutes: the
+/// services that start with the host, not what runs on it afterwards.
+const AFTER_BOOT_MAX: u64 = 15;
+
+/// One known LSASS access of a host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Known {
+    /// The threat its blocks have.
+    threat: String,
+    /// Only blocks this soon after the host's boot are known (kvakk#61);
+    /// `None` for any.
+    after_boot: Option<Ticks>,
+}
+
+impl Known {
+    /// Whether it lists a block with this threat, `since_boot` after the
+    /// boot its post states, if that is known.
+    pub(crate) fn covers(&self, threat: &str, since_boot: Option<Ticks>) -> bool {
+        self.threat == threat
+            && self
+                .after_boot
+                .is_none_or(|span| since_boot.is_some_and(|t| (0..=span).contains(&t)))
+    }
+}
 
 /// How many a digest lists across every host, whose number nothing bounds;
 /// a row holds a threat of at most a kibibyte.
@@ -175,15 +201,15 @@ fn opened(fields: Fields<'_>) -> Option<String> {
     access(program, user?)
 }
 
-/// One host's known LSASS accesses, `(program, user)` as the config lists
-/// them, as the threats their blocks have. An error names the entry by its
-/// place, never its value.
-pub(crate) fn known(entries: &[(String, String)]) -> Result<Vec<String>, String> {
+/// One host's known LSASS accesses, `(program, user, after_boot_minutes)` as
+/// the config lists them. An error names the entry by its place, never its
+/// value.
+pub(crate) fn known(entries: &[(String, String, Option<u64>)]) -> Result<Vec<Known>, String> {
     if entries.len() > KNOWN_MAX {
         return Err(format!("more than {KNOWN_MAX} known_lsass_access entries"));
     }
-    let mut out: Vec<String> = Vec::with_capacity(entries.len());
-    for (i, (program, user)) in entries.iter().enumerate() {
+    let mut out: Vec<Known> = Vec::with_capacity(entries.len());
+    for (i, (program, user, minutes)) in entries.iter().enumerate() {
         let at = |why: &str| format!("known_lsass_access {}: {why}", i + 1);
         if !drive_path(program) {
             return Err(at(
@@ -192,10 +218,24 @@ pub(crate) fn known(entries: &[(String, String)]) -> Result<Vec<String>, String>
         }
         let threat =
             access(program, user).ok_or_else(|| at("program and user can never match a block"))?;
-        if out.contains(&threat) {
+        if out.iter().any(|k| k.threat == threat) {
             return Err(at("configured twice"));
         }
-        out.push(threat);
+        let after_boot = match minutes {
+            None => None,
+            Some(n) => Some(
+                Ticks::try_from(*n)
+                    .ok()
+                    .filter(|_| (1..=AFTER_BOOT_MAX).contains(n))
+                    .map(|n| n * TICKS_PER_MINUTE)
+                    .ok_or_else(|| {
+                        at(&format!(
+                            "after_boot_minutes must be from 1 to {AFTER_BOOT_MAX}"
+                        ))
+                    })?,
+            ),
+        };
+        out.push(Known { threat, after_boot });
     }
     Ok(out)
 }
@@ -227,10 +267,10 @@ pub(crate) mod tests {
             .collect()
     }
 
-    pub(crate) fn listing(entries: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    pub(crate) fn listing(entries: &[(&str, &str)]) -> Result<Vec<Known>, String> {
         let owned: Vec<_> = entries
             .iter()
-            .map(|&(p, u)| (p.to_owned(), u.to_owned()))
+            .map(|&(p, u)| (p.to_owned(), u.to_owned(), None))
             .collect();
         known(&owned)
     }
@@ -294,6 +334,34 @@ pub(crate) mod tests {
         }
         // Only a 1121 is a block.
         assert_eq!(judge(1116, &BLOCK, &rules).0, Kind::DefenderThreat);
+    }
+
+    #[test]
+    fn an_entry_can_cover_only_the_minutes_after_a_boot() {
+        let entry = |minutes| known(&[(PROGRAM.to_owned(), USER.to_owned(), minutes)]);
+        let threat = threat(Fields(&BLOCK));
+        let five = &entry(Some(5)).expect("valid")[0];
+        let any = &entry(None).expect("valid")[0];
+        for (since, covered) in [
+            (Some(0), true),
+            (Some(5 * TICKS_PER_MINUTE), true),
+            (Some(5 * TICKS_PER_MINUTE + 1), false),
+            (Some(-1), false),
+            (None, false),
+        ] {
+            assert_eq!(five.covers(&threat, since), covered, "{since:?}");
+            assert!(any.covers(&threat, since));
+            assert!(!five.covers("other", since));
+        }
+        for bad in [0, 16, u64::MAX] {
+            assert_eq!(
+                entry(Some(bad)).expect_err("out of range"),
+                "known_lsass_access 1: after_boot_minutes must be from 1 to 15"
+            );
+        }
+        // One entry per access, limited or not.
+        let both = [None, Some(5)].map(|m| (PROGRAM.to_owned(), USER.to_owned(), m));
+        assert!(known(&both).is_err());
     }
 
     #[test]

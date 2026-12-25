@@ -482,7 +482,9 @@ wording; `--history` shows every stored digest in this form.
   any routine kind (`protocol.md`, "Security settings"). Flags held for an
   update that came are counted in the window of the post that brought
   it; a hold that ended with none counts as one warning, a Defender
-  setting change, in the window of its page. A host whose
+  setting change, in the window of its page. A SQL Server stop held for a
+  restart of its host (`protocol.md`, "Sysmon and services") counts the same
+  way, as a stop by a restart or as a stop. A host whose
   sender reported a channel unreadable and showed it read again within
   the collection-gap grace gets a "briefly unreadable" line naming each
   such channel (cut to 200 characters) with how many times and the

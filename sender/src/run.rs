@@ -218,13 +218,13 @@ impl Run {
     }
 
     /// Splits a post kvakk refused as too large into two new posts with new
-    /// ids, under the parent's host, not today's: the events stay with the
-    /// name they were queued under.
+    /// ids, under the parent's host and boot, not today's: the events stay
+    /// with the name and the boot they were queued under.
     fn split(&self, post: &QueuedPost) -> Result<()> {
         let (a, b) = post.events.split_at(post.events.len() / 2);
         for half in [a, b] {
             let raw: Vec<&str> = half.iter().map(|e| e.get()).collect();
-            let (id, bytes) = posts::event_post(&post.host, &raw)?;
+            let (id, bytes) = posts::event_post(&post.host, post.boot.as_deref(), &raw)?;
             posts::enqueue(&self.root, "events", &id, &bytes)?;
         }
         Ok(())
@@ -305,6 +305,8 @@ impl Run {
 struct QueuedPost {
     #[serde(default)]
     host: String,
+    #[serde(default)]
+    boot: Option<String>,
     events: Vec<Box<RawValue>>,
 }
 

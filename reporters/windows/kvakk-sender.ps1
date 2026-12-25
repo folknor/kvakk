@@ -110,7 +110,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.13.0'
+$ReporterVersion = '3.14.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -239,6 +239,22 @@ function New-Envelope([string]$HostName = $script:HostName) {
     [ordered]@{ id = [guid]::NewGuid().ToString(); host = $HostName; sent = (Get-UtcString (Get-Date)); sender = $Version }
 }
 
+# When the host last booted, which every events post states (contract "POST
+# events", boot): the clock now less the uptime, so it moves with a clock that
+# is set. Off Windows only the tests' stub module has the command; $null there
+# when no boot is given.
+function Get-BootTime {
+    if ($IsWindows) { return Get-UtcString ([datetime]::UtcNow.AddMilliseconds(-[Environment]::TickCount64)) }
+    Get-StubBootTime
+}
+
+# An events post's envelope.
+function New-EventEnvelope([string]$HostName, $boot) {
+    $env = New-Envelope $HostName
+    if ($boot) { $env.boot = [string]$boot }
+    $env
+}
+
 # kvakk's answers are exactly one JSON object with unique member names; anything
 # else (an array, duplicates, a proxy's page) is not kvakk's and moves nothing.
 # Every object at any depth: member names unique, compared ordinally.
@@ -358,10 +374,10 @@ function Send-QueuedFile([IO.FileInfo]$f) {
     try {
         $bytes = [byte[]]::new($fs.Length)
         $read = 0; while ($read -lt $bytes.Length) { $read += $fs.Read($bytes, $read, $bytes.Length - $read) }
-        $events = $null; $count = 0; $parentHost = $null
+        $events = $null; $count = 0; $parentHost = $null; $parentBoot = $null
         if ($kind -eq 'events') {
             $post = Read-JsonText $Utf8.GetString($bytes)
-            $events = @($post['events']); $count = $events.Count; $parentHost = [string]$post['host']
+            $events = @($post['events']); $count = $events.Count; $parentHost = [string]$post['host']; $parentBoot = $post['boot']
         }
         $result = Send-Body $kind $id $bytes $count
         switch ($result) {
@@ -369,11 +385,11 @@ function Send-QueuedFile([IO.FileInfo]$f) {
             'rejected' { Move-Durable $f.FullName (Join-Path $RejectDir $f.Name) }
             'split' {
                 # Each half is a new post with a new id under the parent's
-                # host, not today's: the events stay with the name they were
-                # queued under.
+                # host and boot, not today's: the events stay with the name
+                # and the boot they were queued under.
                 $half = [int][math]::Floor($count / 2)
                 foreach ($part in @(, $events[0..($half - 1)]) + @(, $events[$half..($count - 1)])) {
-                    $env = New-Envelope $parentHost; $env.events = @($part)
+                    $env = New-EventEnvelope $parentHost $parentBoot; $env.events = @($part)
                     $null = Add-ToQueue 'events' $env.id (ConvertTo-Byte $env)
                 }
                 [IO.File]::Delete($f.FullName)                 # after both halves are durable
@@ -546,18 +562,31 @@ function Read-7036Binary([Xml.XmlDocument]$doc) {
     catch { @{ Text = $null; Reason = 'undecodable' } }
 }
 
-# A 7036 the sender cannot read, reported about itself (sender event 4). Built
-# only from the source record, so a re-read gives the identical event.
-function New-Unreadable7036([object[]]$fields, [Xml.XmlDocument]$doc, [string]$reason) {
+# Is this SQL Server's service name, default or named instance?
+function Test-SqlService([string]$name) { (ConvertTo-AsciiLower $name) -cmatch '\A(mssqlserver|mssql\$[^/]+)\z' }
+
+# The service and state of a decoded 7036 as @{ Service; State }, State '1' for
+# stopped and '4' for running; $null for any other service or state.
+function Get-SqlChange([string]$text) {
+    $i = $text.LastIndexOf([char]'/')
+    if ($i -lt 0) { return $null }
+    $service = $text.Substring(0, $i); $state = $text.Substring($i + 1)
+    if ((Test-OneOf $state @('1', '4')) -and (Test-SqlService $service)) { @{ Service = $service; State = $state } }
+}
+
+# What the sender reports of a 7036 about itself: one it cannot read (sender
+# event 4, $name 'reason') or SQL Server running (6, 'service'). Built only
+# from the source record, so a re-read gives the identical event.
+function New-ServiceReport([int]$id, [string]$name, [string]$value, [object[]]$fields, [Xml.XmlDocument]$doc) {
     $sys = $doc.SelectSingleNode('/e:Event/e:System', $script:Ns)
     $pairs = [Collections.Generic.List[object]]::new()
     $pairs.Add([string[]]@('record', $sys.SelectSingleNode('e:EventRecordID', $script:Ns).InnerText))
-    $pairs.Add([string[]]@('reason', $reason))
+    $pairs.Add([string[]]@($name, $value))
     foreach ($n in 'param1', 'param2') {
         $v = Get-FirstField $fields $n
         if ($null -ne $v) { $pairs.Add([string[]]@($n, [string]$v)) }
     }
-    [ordered]@{ channel = 'kvakk-sender'; provider = 'kvakk-sender'; id = 4; record = 0
+    [ordered]@{ channel = 'kvakk-sender'; provider = 'kvakk-sender'; id = $id; record = 0
         time = $sys.SelectSingleNode('e:TimeCreated/@SystemTime', $script:Ns).Value; level = 1; fields = $pairs.ToArray() }
 }
 
@@ -583,8 +612,10 @@ $FirewallChannel = 'Microsoft-Windows-Windows Firewall With Advanced Security/Fi
 # The contract's predicates on top of config.json's event IDs. Events without
 # one are selected by their ID alone.
 # Is the record from the provider the contract names for it (if it names one)?
+# A 17147's is the SQL Server service itself.
 function Test-Provider([string]$ch, [int]$id, [Xml.XmlDocument]$doc) {
     $prov = $doc.SelectSingleNode('/e:Event/e:System/e:Provider/@Name', $script:Ns).Value
+    if ((Test-Same $ch 'Application') -and $id -eq 17147) { return Test-SqlService $prov }
     $want = if (Test-Same $ch $FirewallChannel) { 'Microsoft-Windows-Windows Firewall With Advanced Security' } else { $Providers["$ch/$id"] }
     (-not $want) -or (Test-Same $prov $want)
 }
@@ -608,10 +639,12 @@ function Select-Event([string]$ch, [int]$id, [object[]]$fields, [Xml.XmlDocument
     }
     if ((Test-Same $ch 'System') -and $id -eq 7036) {
         # Sent only for a verified SQL Server stop, default or named instance.
-        # An unreadable Binary is not a 7036 on the wire: Complete-Read
-        # reports it as sender event 4 instead.
+        # A start, or an unreadable Binary, is not a 7036 on the wire:
+        # Complete-Read reports them as sender events 6 and 4 instead.
         $bin = Read-7036Binary $doc
-        return (-not $bin.Reason) -and ((ConvertTo-AsciiLower $bin.Text) -cmatch '\A(mssqlserver|mssql\$[^/]+)/1\z')
+        if ($bin.Reason) { return $false }
+        $change = Get-SqlChange $bin.Text
+        return $null -ne $change -and (Test-Same $change.State '1')
     }
     $true
 }
@@ -1027,7 +1060,7 @@ function New-UnreadableRecord([string]$ch, [long]$number, $id, [string]$time, [s
 # A post body built from already-serialised events: the envelope's JSON with
 # "events":[...] spliced in, so each event is serialised once.
 function New-EventPostBytes([string[]]$eventJson) {
-    $env = New-Envelope
+    $env = New-EventEnvelope $script:HostName (Get-BootTime)
     $head = ($env | ConvertTo-Json -Compress)
     $text = $head.Substring(0, $head.Length - 1) + ',"events":[' + ($eventJson -join ',') + ']}'
     @{ id = $env.id; bytes = $Utf8.GetBytes($text) }
@@ -1293,10 +1326,19 @@ function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
             if (-not $wanted -and -not ($count -and $id -eq 11)) { continue }
             $values = Get-SystemValue $sys
             $fields = Get-EventField $doc
-            if ($wanted -and (Select-Event $ch $id $fields $doc)) { $out.Add((ConvertTo-EventRecord $e $values $fields)) }
+            if ($wanted -and (Select-Event $ch $id $fields $doc)) {
+                if ($id -eq 7036 -and (Test-Same $ch 'System')) {
+                    $fields = @($fields) + , [string[]]@('service', (Get-SqlChange (Read-7036Binary $doc).Text).Service)
+                }
+                $out.Add((ConvertTo-EventRecord $e $values $fields))
+            }
             elseif ($wanted -and $id -eq 7036 -and (Test-Same $ch 'System') -and (Test-Provider $ch 7036 $doc)) {
                 $bin = Read-7036Binary $doc
-                if ($bin.Reason) { $out.Add((New-Unreadable7036 $fields $doc $bin.Reason)) }
+                if ($bin.Reason) { $out.Add((New-ServiceReport 4 'reason' $bin.Reason $fields $doc)) }
+                else {
+                    $change = Get-SqlChange $bin.Text
+                    if ($change) { $out.Add((New-ServiceReport 6 'service' $change.Service $fields $doc)) }
+                }
             }
             if ($count -and $id -eq 11 -and (Test-Provider $ch 11 $doc)) {
                 foreach ($r in @(Add-FileActivity $act $fields $item.number (Get-RecordTime $e))) { $out.Add($r) }
@@ -1516,7 +1558,13 @@ function Invoke-Capture([int]$waitSec) {
         $a = $script:ActivityState
         if ($a -and -not (Test-SameSettings $a['settings'] $script:FileActivity)) { $script:ActivityState = $null }
         Add-Start
-        foreach ($ch in $script:Cfg.channels.Keys) {
+        # Application first, so that a SQL Server's word that a shutdown ends
+        # it is queued ahead of the stop it explains, unless both are written
+        # between the two reads (contract "Sysmon and services"); the rest in
+        # the config's order.
+        $order = @($script:Cfg.channels.Keys | Where-Object { Test-Same $_ 'Application' }) +
+            @($script:Cfg.channels.Keys | Where-Object { -not (Test-Same $_ 'Application') })
+        foreach ($ch in $order) {
             if ($Clock.Elapsed -gt $RunBudget) { Write-SenderLog 'run budget spent; capture continues next run'; break }
             try {
                 $paths += Invoke-CaptureChannel $ch @($script:Cfg.channels[$ch])

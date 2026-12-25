@@ -6,8 +6,8 @@
 use crate::{
     event::{self, Parsed},
     wire::channels::{
-        AUDITING_PROVIDER, FIREWALL_CHANNEL, FIREWALL_PROVIDER, SCM_PROVIDER, SECURITY,
-        SYSMON_CHANNEL, SYSMON_PROVIDER, SYSTEM,
+        APPLICATION, AUDITING_PROVIDER, FIREWALL_CHANNEL, FIREWALL_PROVIDER, SCM_PROVIDER,
+        SECURITY, SYSMON_CHANNEL, SYSMON_PROVIDER, SYSTEM,
     },
 };
 
@@ -35,8 +35,12 @@ fn wanted_provider(channel: &str, id: u32) -> Option<&'static str> {
     }
 }
 
-/// Is the record from the provider the contract names for it, if any?
+/// Is the record from the provider the contract names for it, if any? A
+/// 17147's is the SQL Server service itself.
 pub(crate) fn provider_ok(channel: &str, id: u32, p: &Parsed) -> bool {
+    if (channel, id) == (APPLICATION, 17147) {
+        return p.provider.as_deref().is_some_and(is_sql_service);
+    }
     wanted_provider(channel, id).is_none_or(|want| p.provider.as_deref() == Some(want))
 }
 
@@ -53,17 +57,33 @@ pub(crate) fn final_name(path: Option<&str>) -> String {
     ascii_lower(name)
 }
 
-/// Is this SQL Server's service name stopped, default or named instance:
-/// `mssqlserver/1` or `mssql$<instance>/1`, ASCII-case-insensitively?
-fn is_sql_stop(text: &str) -> bool {
-    let t = ascii_lower(text);
-    let Some(name) = t.strip_suffix("/1") else {
-        return false;
-    };
+/// Is this SQL Server's service name, default or named instance:
+/// `mssqlserver` or `mssql$<instance>`, ASCII-case-insensitively?
+fn is_sql_service(name: &str) -> bool {
+    let name = ascii_lower(name);
     name == "mssqlserver"
         || name
             .strip_prefix("mssql$")
             .is_some_and(|i| !i.is_empty() && !i.contains('/'))
+}
+
+/// A SQL Server service reaching a state the contract sends.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SqlChange {
+    Stopped,
+    Running,
+}
+
+/// The service and its change in a decoded 7036: `<service>/1` for stopped,
+/// `<service>/4` for running; `None` for any other service or state.
+pub(crate) fn sql_change(text: &str) -> Option<(&str, SqlChange)> {
+    let (name, state) = text.rsplit_once('/')?;
+    let change = match state {
+        "1" => SqlChange::Stopped,
+        "4" => SqlChange::Running,
+        _ => return None,
+    };
+    is_sql_service(name).then_some((name, change))
 }
 
 /// Does the contract select this record, once config.json's IDs have?
@@ -92,9 +112,11 @@ pub(crate) fn select(channel: &str, id: u32, p: &Parsed) -> bool {
                         || W3WP_SHELL_ORIGINALS.contains(&orig.as_str())))
         }
         (SYSMON_CHANNEL, 11) => final_name(p.first("TargetFilename")).ends_with(".sorry"),
-        // A verified SQL Server stop only. An unreadable Binary is no 7036
-        // on the wire: capture reports it as sender event 4 instead.
-        (SYSTEM, 7036) => event::decode_7036(p.binary.as_deref()).is_ok_and(|t| is_sql_stop(&t)),
+        // A verified SQL Server stop only. Its start is no 7036 on the wire,
+        // nor is an unreadable Binary: capture reports them as sender events
+        // 6 and 4 instead.
+        (SYSTEM, 7036) => event::decode_7036(p.binary.as_deref())
+            .is_ok_and(|t| matches!(sql_change(&t), Some((_, SqlChange::Stopped)))),
         _ => true,
     }
 }
@@ -112,18 +134,24 @@ mod tests {
     }
 
     #[test]
-    fn sql_stops() {
-        for yes in ["MSSQLSERVER/1", "mssql$INST/1", "MSSQL$a b/1"] {
-            assert!(is_sql_stop(yes), "{yes}");
+    fn sql_changes() {
+        use SqlChange::{Running, Stopped};
+        for (text, name, change) in [
+            ("MSSQLSERVER/1", "MSSQLSERVER", Stopped),
+            ("mssql$INST/1", "mssql$INST", Stopped),
+            ("MSSQL$a b/4", "MSSQL$a b", Running),
+        ] {
+            assert_eq!(sql_change(text), Some((name, change)), "{text}");
         }
         for no in [
             "Spooler/1",
             "mssql$/1",
             "mssql$a/b/1",
-            "MSSQLSERVER/4",
+            "MSSQLSERVER/3",
+            "SQLAgent$INST/4",
             "mssqlserver",
         ] {
-            assert!(!is_sql_stop(no), "{no}");
+            assert_eq!(sql_change(no), None, "{no}");
         }
     }
 }

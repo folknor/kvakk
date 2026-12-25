@@ -75,7 +75,8 @@ receiver: missing heartbeats, which alert.
     `w3wp.exe`, `MSBuild.exe` started at all, `*.sorry` files, and one
     process writing many files or ransom notes within minutes are
     critical. A SQL Server
-    stop is a warning. A service change the sender cannot distinguish
+    stop is a warning, unless a restart of the host explains it and the
+    service is back after the boot. A service change the sender cannot distinguish
     from a SQL Server stop is critical. Known processes configured for a
     host are counted in the digest.
   - Security settings: Defender 5007 is critical when it adds an exclusion
@@ -228,6 +229,7 @@ token = "<64+ hex digits or 43+ base64url chars>"
 # [[host.known_lsass_access]]
 # program = 'C:\Program Files\Agent\service.exe' # both as the alert shows them,
 # user = 'NT AUTHORITY\SYSTEM'                   # byte for byte
+# after_boot_minutes = 5    # 1 to 15: only that soon after a boot; always for svchost.exe
 
 [[host]]
 name = "watcher-01"

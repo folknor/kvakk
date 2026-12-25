@@ -32,10 +32,10 @@ use crate::{
     log::log,
     posts,
     run::Run,
-    select,
+    select::{self, SqlChange},
     state::{Anchor, State},
     sysmon, time,
-    wire::channels::{SYSMON_CHANNEL, SYSTEM},
+    wire::channels::{APPLICATION, SYSMON_CHANNEL, SYSTEM},
 };
 
 /// How long a periodic run waits for capture.lock before leaving the
@@ -257,7 +257,13 @@ pub(crate) fn capture(run: &Run, wait: Duration) -> Result<Vec<PathBuf>> {
     };
     c.state.settle_activity(&run.config.activity);
     c.note_starts();
-    for (ch, ids) in &run.config.channels {
+    // Application first, so that a SQL Server's word that a shutdown ends it
+    // is queued ahead of the stop it explains, unless both are written between
+    // the two reads (contract "Sysmon and services"); the rest in the config's
+    // order.
+    let mut channels: Vec<_> = run.config.channels.iter().collect();
+    channels.sort_by_key(|(ch, _)| ch != APPLICATION);
+    for (ch, ids) in channels {
         if run.over_budget() {
             log!("run budget spent; capture continues next run");
             break;
@@ -610,15 +616,10 @@ impl Capture<'_> {
             } else {
                 Vec::new()
             };
-            if wanted && select::select(ch, event_id, &p) {
+            if wanted && event_id == 7036 && ch == SYSTEM {
+                out.extend(service_change(p, r));
+            } else if wanted && select::select(ch, event_id, &p) {
                 out.push(p.into_wire(r.message()));
-            } else if wanted
-                && event_id == 7036
-                && ch == SYSTEM
-                && select::provider_ok(ch, 7036, &p)
-                && let Err(why) = event::decode_7036(p.binary.as_deref())
-            {
-                out.push(unreadable_7036(&p, &why));
             }
             out.extend(reports);
         }
@@ -671,6 +672,41 @@ fn unreadable(ch: &str, item: &Item, event_id: Option<u32>, why: &Error) -> Wire
     )
 }
 
+/// What a System 7036 goes on the wire as: a SQL Server stop with its service
+/// named, a start as sender event 6, one that cannot be read as sender event
+/// 4, and any other service's not at all.
+fn service_change(p: Parsed, r: &Record) -> Option<WireEvent> {
+    if !select::provider_ok(SYSTEM, 7036, &p) {
+        return None;
+    }
+    let text = match event::decode_7036(p.binary.as_deref()) {
+        Ok(text) => text,
+        Err(why) => return Some(unreadable_7036(&p, &why)),
+    };
+    let (service, change) = select::sql_change(&text)?;
+    let service = pair("service", service);
+    Some(match change {
+        SqlChange::Stopped => {
+            let mut e = p.into_wire(r.message());
+            e.fields.push(service);
+            e
+        }
+        // Built only from the source record, as an event 4 is.
+        SqlChange::Running => {
+            let mut fields = vec![pair("record", p.record.to_string()), service];
+            fields.extend(params(&p));
+            WireEvent::sender(6, p.time.clone().unwrap_or_default(), fields)
+        }
+    })
+}
+
+/// A 7036's first `param1` and first `param2`, where it has them.
+fn params(p: &Parsed) -> impl Iterator<Item = [String; 2]> {
+    ["param1", "param2"]
+        .into_iter()
+        .filter_map(|name| Some(pair(name, p.first(name)?)))
+}
+
 /// A 7036 the sender cannot read, reported about itself (sender event 4).
 /// Built only from the source record, so a re-read gives the identical
 /// event.
@@ -679,10 +715,6 @@ fn unreadable_7036(p: &Parsed, why: &event::Unreadable) -> WireEvent {
         pair("record", p.record.to_string()),
         pair("reason", why.wire()),
     ];
-    for name in ["param1", "param2"] {
-        if let Some(v) = p.first(name) {
-            fields.push(pair(name, v));
-        }
-    }
+    fields.extend(params(p));
     WireEvent::sender(4, p.time.clone().unwrap_or_default(), fields)
 }

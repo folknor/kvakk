@@ -679,6 +679,28 @@ def local_cases(k, r):
     k.expect_stored(data)
     k.expect_messages(0)
 
+    r.start("a SQL Server stop by a restart of the host is held, then counted")
+    fields = [("param1", f"SQL Server ({uuid.uuid4()})"), ("service", "MSSQL$S")]
+    p = events_post("qa", [event("Application", "MSSQL$S", 17147, []),
+                           event("System", "Service Control Manager", 7036, fields)])
+    s, a, data = k.post("/v1/events", p)
+    k.expect_answer(s, a, 200, p, 2, 0)
+    k.expect_stored(data)
+    k.expect_messages(0)
+    boot = now()
+    p = events_post("qa", [event(SENDER, SENDER, 6, fields)])
+    p["boot"] = boot
+    s, a, data = k.post("/v1/events", p)
+    k.expect_answer(s, a, 200, p, 1, 0)
+    k.expect_stored(data)
+    k.expect_messages(0)
+
+    r.start("one with no word of a shutdown warns at once")
+    p = events_post("qa", [event("System", "Service Control Manager", 7036, fields)])
+    s, a, _ = k.post("/v1/events", p)
+    k.expect_answer(s, a, 200, p, 1, 0)
+    k.expect_messages(1, 4, "warning", contains=["SQL Server stopped"])
+
     r.start("a kvakk-sender 3 report with Image twice")
     guid = str(uuid.uuid4())
     p = events_post("qa", [event(SENDER, SENDER, 3, [

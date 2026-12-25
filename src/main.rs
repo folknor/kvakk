@@ -71,6 +71,7 @@ mod server;
 mod settings;
 mod shutdown;
 mod site;
+mod sqlstop;
 mod status;
 mod storage;
 mod subscribe;

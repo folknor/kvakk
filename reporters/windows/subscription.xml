@@ -3,10 +3,12 @@ The event trigger of the sender's event task (Task Scheduler, an
 MSFT_TaskEventTrigger Subscription), for a host with Sysmon. What starts an
 event-triggered run beyond the 5-minute periodic run; config.example.json
 says what each run reads. On a host without Sysmon, drop the two Sysmon
-Selects here and, in config.json, the Sysmon channel and System 7036.
+Selects here and, in config.json, the Sysmon channel; where there is no SQL
+Server, System 7036 and Application there.
 
 Not triggers: Sysmon 11 (the contract forbids a run per file creation),
-System 7036 (any service change would start one), the Firewall channel
+System 7036 (any service change would start one) and Application 17147,
+which is of use only beside one, the Firewall channel
 (rule rewrites come in bursts); the periodic run reads them. Sysmon 1 and
 4624 trigger only for the values that select them; Event Log XPath
 compares exactly, so other spellings wait for the periodic run, which

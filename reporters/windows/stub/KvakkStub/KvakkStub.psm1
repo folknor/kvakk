@@ -13,7 +13,9 @@ Driven by the folder in $env:KVAKK_STUB:
                    "message": "..."}], "error": "<thrown on every query>"}},
                   "defender": {"status": {...}, "threats": [{...}],
                    "error": "...", "sleep": seconds},
-                  "holds": [{"kind": "...", "nth": n}]}
+                  "holds": [{"kind": "...", "nth": n}], "boot": "<time>"};
+                 without a "boot" none is known (Get-StubBootTime, which stands
+                 in for a .NET call)
                  A record's number and event ID are found in its XML, or given
                  beside it as "record" and "id" where the XML has none to
                  find; "xml16", the XML as hex of UTF-16LE, stands in for
@@ -102,6 +104,12 @@ function Get-StubLogInformation {
     [pscustomobject]@{ RecordCount = @($numbers).Count; OldestRecordNumber = @($numbers)[0] }
 }
 
+# The host's last boot, if the scenario has one.
+function Get-StubBootTime {
+    $boot = (Get-Scenario)['boot']
+    if ($boot) { ([datetime]::Parse($boot, [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal')).ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+}
+
 function Get-WinEvent {
     [CmdletBinding()]
     param(
@@ -181,4 +189,4 @@ function Get-CimInstance {
     }
 }
 
-Export-ModuleMember -Function Get-WinEvent, Get-StubLogInformation, Get-CimInstance
+Export-ModuleMember -Function Get-WinEvent, Get-StubLogInformation, Get-StubBootTime, Get-CimInstance

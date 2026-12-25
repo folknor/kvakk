@@ -11,9 +11,11 @@
 use std::{collections::HashMap, fmt};
 
 use crate::{
+    asr::Known,
     config::HostKey,
     logins::{LoginRules, Logins},
     sysmon::KnownProcess,
+    time::Ticks,
 };
 
 /// One host's rules beyond its logons.
@@ -23,8 +25,8 @@ pub(crate) struct HostSite {
     /// IPBan's executable as the firewall logs it, byte for byte; `None`
     /// where the host does not run IPBan (the default).
     pub(crate) ipban: Option<String>,
-    /// Known LSASS accesses, as their blocks' threats ([`crate::asr::known`]).
-    pub(crate) lsass: Vec<String>,
+    /// Known LSASS accesses ([`crate::asr::known`]).
+    pub(crate) lsass: Vec<Known>,
 }
 
 /// Every host's rules, as the config was read at start. Config values are
@@ -65,7 +67,7 @@ pub(crate) struct HostRules {
     logins: Logins,
     processes: Vec<KnownProcess>,
     ipban: Option<String>,
-    lsass: Vec<String>,
+    lsass: Vec<Known>,
 }
 
 impl fmt::Debug for HostRules {
@@ -87,14 +89,17 @@ impl HostRules {
         self.ipban.as_deref()
     }
 
-    /// Whether an ASR block's threat is a known LSASS access on this host.
-    pub(crate) fn knows_lsass_access(&self, threat: &str) -> bool {
-        self.lsass.iter().any(|known| known == threat)
+    /// Whether an ASR block's threat is a known LSASS access on this host,
+    /// `since_boot` after its boot, where that is known.
+    pub(crate) fn knows_lsass_access(&self, threat: &str, since_boot: Option<Ticks>) -> bool {
+        self.lsass
+            .iter()
+            .any(|known| known.covers(threat, since_boot))
     }
 
     /// Test rules: these with these known LSASS accesses.
     #[cfg(test)]
-    pub(crate) fn with_lsass(self, lsass: Vec<String>) -> Self {
+    pub(crate) fn with_lsass(self, lsass: Vec<Known>) -> Self {
         Self { lsass, ..self }
     }
 

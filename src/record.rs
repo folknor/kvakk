@@ -265,15 +265,50 @@ impl What {
         )
     }
 
+    /// Whether this is the warning key of a SQL Server stop naming its
+    /// service: the third key a hold may stand on (kvakk#62).
+    pub(crate) fn is_sql_stop(&self) -> bool {
+        matches!(
+            self,
+            Self::Event {
+                kind,
+                threat: Some(_),
+                ..
+            } if kind.kind() == Kind::SqlServerStopped
+        )
+    }
+
+    /// Whether this is a warning's key that a hold may stand on, judged by
+    /// the held events' own times.
+    pub(crate) fn is_held_warning(&self) -> bool {
+        self.is_update_flag() || self.is_sql_stop()
+    }
+
     /// The warning key a held network sensor flag set
-    /// ([`Kind::DefenderUpdateFlagHeld`]) stands for: the key it would have
-    /// alerted under as [`Kind::DefenderChanged`]. None for any other event.
-    pub(crate) fn held_flag(f: &EventFacts) -> Option<Self> {
-        if f.kind != Kind::DefenderUpdateFlagHeld {
-            return None;
-        }
-        let what = crate::rules::event_what(f, AlertKind::new(Kind::DefenderChanged)?);
-        what.is_update_flag().then_some(what)
+    /// ([`Kind::DefenderUpdateFlagHeld`]) or SQL Server stop
+    /// ([`Kind::SqlServerStopHeld`]) stands for: the key it would have
+    /// alerted under. None for any other event.
+    pub(crate) fn held_warning(f: &EventFacts) -> Option<Self> {
+        let warning = match f.kind {
+            Kind::DefenderUpdateFlagHeld => Kind::DefenderChanged,
+            Kind::SqlServerStopHeld => Kind::SqlServerStopped,
+            _ => return None,
+        };
+        let what = crate::rules::event_what(f, AlertKind::new(warning)?);
+        what.is_held_warning().then_some(what)
+    }
+
+    /// The warning key of a SQL Server stop of the service whose stored
+    /// threat is `name`.
+    pub(crate) fn sql_stop(name: String) -> Option<Self> {
+        use crate::contract::channels::{SCM_PROVIDER, SYSTEM};
+        Some(Self::Event {
+            kind: AlertKind::new(Kind::SqlServerStopped)?,
+            channel: SYSTEM.to_owned(),
+            provider: SCM_PROVIDER.to_owned(),
+            id: 7036,
+            threat: Some(name),
+        })
     }
 }
 
@@ -3136,6 +3171,10 @@ mod tests {
             Kind::KnownLsassAccess,
             Kind::FirewallNarrowed,
             Kind::FirewallRestored,
+            Kind::SqlServerStopHeld,
+            Kind::SqlServerRestarted,
+            Kind::SqlServerShutdown,
+            Kind::SqlServerRunning,
         ] {
             bytes[at] = kind.code();
             assert_eq!(Dec(&bytes).key(), None, "{kind:?}");
@@ -4444,6 +4483,10 @@ mod tests {
                 23, 35, 36
             ]
         );
+    }
+
+    #[test]
+    fn event_kind_codes_are_pinned() {
         let kinds = [
             Kind::DefenderThreat,
             Kind::ProtectionDisabled,
@@ -4498,13 +4541,17 @@ mod tests {
             Kind::KnownLsassAccess,
             Kind::FirewallNarrowed,
             Kind::FirewallRestored,
+            Kind::SqlServerStopHeld,
+            Kind::SqlServerRestarted,
+            Kind::SqlServerShutdown,
+            Kind::SqlServerRunning,
         ];
         assert_eq!(
             kinds.map(Kind::code),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
                 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-                45, 46, 47, 48, 49, 50, 51, 52, 53
+                45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57
             ]
         );
         assert_eq!(Kind::FileDrop.code(), 11);

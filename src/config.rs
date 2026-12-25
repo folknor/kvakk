@@ -819,7 +819,7 @@ impl Watcher {
         check_host_name(&raw.watcher.host).map_err(|e| format!("watcher: host {e}"))?;
         let token = Token::parse(raw.watcher.token).map_err(|e| format!("watcher: token {e}"))?;
         let m = raw.mail;
-        check_server(&m.server).map_err(|e| format!("mail: server {e}"))?;
+        check_server(&m.server)?;
         if m.password.is_empty() {
             return Err("mail: password is empty".to_owned());
         }
@@ -908,15 +908,16 @@ fn receiver_origin(url: &str) -> Result<&str, &'static str> {
     }
 }
 
-/// An SMTP server host name: letters, digits, dots and hyphens.
-fn check_server(server: &str) -> Result<(), &'static str> {
-    let ok = !server.is_empty()
-        && server.len() <= 253
-        && server.bytes().all(crate::contract::is_server_name_byte);
-    if ok {
+/// Keep the watcher's ASCII limits and check the name as TLS will.
+/// Building the SMTP transport alone does not parse its reference name.
+pub(crate) fn check_server(server: &str) -> Result<(), &'static str> {
+    if server.len() <= 253
+        && server.bytes().all(crate::contract::is_server_name_byte)
+        && straumr_tls::tls::ReferenceName::parse(server).is_some()
+    {
         Ok(())
     } else {
-        Err("must be a host name")
+        Err("mail: server must be a host name")
     }
 }
 
@@ -1494,6 +1495,28 @@ mod tests {
             .err()
             .expect("unknown field");
         assert!(e.starts_with("not a valid config"), "{e}");
+    }
+
+    #[test]
+    fn watcher_mail_server_is_checked_before_deploy() {
+        let config = watcher("https://k.example/v1/", "");
+        for bad in [
+            "smtp..example.org",
+            ".example.org",
+            "smtp.example.org..",
+            "-smtp.example.org",
+            "smtp-.example.org",
+            "smtp_1.example.org",
+            &format!("{}.example.org", "a".repeat(64)),
+        ] {
+            let error = Mode::parse(&config.replace("smtp.gmail.com", bad))
+                .err()
+                .expect(bad);
+            assert_eq!(error, "mail: server must be a host name");
+        }
+        for good in ["smtp-1.example.org.", "smtp", "192.0.2.1"] {
+            assert!(Mode::parse(&config.replace("smtp.gmail.com", good)).is_ok());
+        }
     }
 
     #[test]

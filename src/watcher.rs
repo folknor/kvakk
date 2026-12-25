@@ -20,15 +20,17 @@
 //! while a mail is retried.
 //!
 //! Mail that cannot reach the owner must not go unnoticed while the
-//! heartbeats still reach the receiver. A failed send, or a failed login check
-//! (at start, then daily while nothing is owed, and on the retry backoff
-//! while it fails), is held durably as a fault, and every heartbeat reports
+//! heartbeats still reach the receiver. The watcher checks the login at
+//! start and then daily while nothing is owed. It saves the first failed
+//! check and retries with backoff. A success discards that first failure.
+//! A second consecutive failure counts both. A failed send counts at once.
+//! The watcher holds the fault in its state and every heartbeat reports
 //! it as `mail` `check-failed` or `send-failed`, which the receiver alerts on
 //! through ntfy at critical. Only a later success clears it
 //! ([`state::Fault`]). With none held, `mail` says only what this run has
 //! proved (`ok` after a send, `check-ok` after only a check), so whatever
-//! clears an alert at the receiver is evidence of the kind that failed. Every
-//! failure is also counted durably, and its kind is listed in each
+//! clears an alert at the receiver is evidence of the kind that failed.
+//! The kind of each counted failure is listed in each
 //! heartbeat's `mail_failed` until kvakk answers one that carried it, so a
 //! failure cleared before any heartbeat reported it still reaches the
 //! owner ([`state::Report`]). Nothing on disk ever reports `ok`, so a send
@@ -1112,6 +1114,26 @@ mod tests {
                 assert!(std::time::Instant::now() < end, "timed out waiting");
                 tokio::task::yield_now().await;
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retarget_after_one_healthy_answer_leaves_recovery_unconfirmed() {
+            let mut r = rig("watch-retarget", vec![degraded()], vec![], vec![]);
+            // The second probe gets the default healthy answer.
+            r.run(31).await;
+            assert_eq!(r.probes().len(), 2);
+            let incident = saved(&r.watch.root).incident.expect("still open");
+            let mut who = r.watch.who;
+            who.url = "https://other.test/v1/".to_owned();
+            let draft = judge::retarget(&incident, time::now(), &who);
+            assert!(draft.body.contains(&incident.url));
+            assert!(draft.body.contains(&who.url));
+            assert!(draft.body.contains(&format!(
+                "The incident began at {}.",
+                time::show(incident.first)
+            )));
+            assert!(draft.body.contains("Recovery was still unconfirmed"));
+            assert!(!draft.body.contains("no healthy answer"));
         }
 
         #[tokio::test(start_paused = true)]

@@ -722,6 +722,9 @@ Besides those recorded at their points above:
 - **Mail**: the watcher sends through the `bifrost-smtp` crate to a
   configured SMTP relay (implicit TLS and a login, for example Gmail with
   an app password), with the login in the watcher's config (see point
-  10).
+  10). Both config loading and mail startup check the relay name with
+  the TLS library before connecting. It must fit in 253 bytes and use
+  only ASCII letters, digits, hyphens and dots. A DNS name may end in
+  one root dot. An IPv4 address is also accepted.
 - **Tokens**: the owner issues, replaces and revokes tokens by hand, in
   kvakk's config and on the servers. kvakk has no machinery for it.

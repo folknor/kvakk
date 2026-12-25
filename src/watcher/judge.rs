@@ -336,8 +336,8 @@ pub(crate) fn retarget(i: &Incident, wall: Ticks, who: &Who) -> Draft {
     Draft {
         subject: "kvakk watcher: watching a different receiver".to_owned(),
         body: format!(
-            "The watcher on {} now watches {}; at {} it stopped watching {}, which had \
-             had no healthy answer since {}. Whether that one recovered is unknown. \
+            "The watcher on {} now watches {}. At {} it stopped watching {}. \
+             The incident began at {}. Recovery was still unconfirmed when monitoring moved. \
              What the watcher saw:\n{}",
             who.host,
             who.url,

@@ -234,7 +234,7 @@ fn read_waiting<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D:
     }
 }
 
-/// A period without a healthy answer from the receiver.
+/// An incident stays open until two consecutive healthy answers confirm recovery.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Incident {

@@ -72,9 +72,3 @@ notes/hygiene.md has a neighbour with another mechanism: the reporter is silent 
 Source scope: identity-ops.
 
 src/main.rs passes config.hosts().len() to the listening log in src/server.rs. After one configured host and three automatic enrollments, restart reports one host while --hosts shows four watched. Label this count as configured, as --status does, or return the committed watch count from startup.
-
-## OPS-011 - The mail server name check accepts an empty DNS label
-
-Source scope: identity-ops.
-
-src/config.rs check_server accepts an empty DNS label such as smtp..example.org. It only checks total length and the character set. The deploy hook promises to reject invalid watcher configuration before restarting. This spelling passes Mode::load, so the hook can stop a working watcher before mail setup or delivery discovers the error. Share server-name validation with the mail transport preflight. No live SMTP connection is needed.

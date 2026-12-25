@@ -40,6 +40,7 @@ impl Mailer {
     /// Fails, and with it the start, only on a server name that TLS cannot
     /// be set up for: a configuration error no retry fixes.
     pub(super) fn new(config: &config::Mail, tuning: Tuning) -> Result<Self, String> {
+        config::check_server(config.server())?;
         let mailer = Self {
             server: config.server().to_owned(),
             user: config.user().to_owned(),

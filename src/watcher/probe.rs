@@ -327,6 +327,19 @@ fn judge(status: u16, text: &[u8], id: &str, tuning: Tuning) -> ProbeResult {
             "HTTP 200 did not contain a valid receiver answer",
         );
     };
+    // Serde also accepts {"ok":null} for a unit enum variant. The
+    // receiver writes health and each open failure only as strings.
+    if !object.get("health").is_some_and(Value::is_string)
+        || !object
+            .get("mail_open")
+            .and_then(Value::as_array)
+            .is_some_and(|open| open.iter().all(Value::is_string))
+    {
+        return failed(
+            "HTTP 200 carried malformed health or mail_open",
+            "HTTP 200 did not contain a valid heartbeat answer",
+        );
+    }
     let Ok(answer) = serde_json::from_value::<HeartbeatAnswer<Value>>(Value::Object(object)) else {
         return failed(
             "HTTP 200 did not carry the heartbeat acknowledgment and recognized health status",
@@ -571,6 +584,10 @@ mod tests {
             br#"{"ok":true,"id":"abc","health":"ok","mail_open":["check-ok"]}"#,
             br#"{"ok":true,"id":"abc","health":"ok","mail_open":["maybe"]}"#,
             br#"{"ok":true,"id":"abc","health":"ok","mail_open":"send-failed"}"#,
+            br#"{"ok":true,"id":"abc","health":{"ok":null},"mail_open":[]}"#,
+            br#"{"ok":true,"id":"abc","health":{"degraded":null},"mail_open":[]}"#,
+            br#"{"ok":true,"id":"abc","health":"ok","mail_open":[{"send-failed":null}]}"#,
+            br#"{"ok":true,"id":"abc","health":"ok","mail_open":[{"check-failed":null}]}"#,
         ] {
             assert!(matches!(
                 judge_default(200, bad, "abc"),

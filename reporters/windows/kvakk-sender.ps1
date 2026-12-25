@@ -12,8 +12,8 @@ Run as SYSTEM by two scheduled tasks, both MultipleInstances Parallel
 and the state folder as working directory:
 
   -Mode periodic   every 5 min: fresh heartbeat, drain, capture, drain
-  -Mode events     on an event trigger (subscription.xml): capture, send what
-                   was just captured, then queued events; no heartbeat
+  -Mode events     on an event trigger (subscription.xml): capture, drain; no
+                   heartbeat
   -NoSend          queue everything, send nothing (testing)
 
 Installing the tasks, the folder's ACL and the token is the operator's
@@ -58,7 +58,12 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   written in one piece, so anchors and activity move
                   together (contract "File activity reports"). Heartbeats
                   carry "read" (contract "Collection gaps")
-  queue\         <counter>-<kind>-<id>.json, sent oldest first, byte for byte
+  queue\         <counter>-<kind>-<id>.json, sent byte for byte: events posts
+                 never tried first, by number, whichever run captured them,
+                 then oldest first (contract "Order on the wire"). Beside an
+                 events post tried in vain an empty file of its name with
+                 .tried for .json: not part of the post's name, which an older
+                 sender would then not know and leave in the queue for good
   rejected\      posts kvakk refused with its own 400/413 refusal body
   capture.lock   held while reading channels and moving anchors; never across
                  network I/O (contract "One reader")
@@ -117,7 +122,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.17.0'
+$ReporterVersion = '3.18.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -408,16 +413,24 @@ function Open-Claim([IO.FileInfo]$f) {
     $fs
 }
 
-# Send one queued file, holding the claim until its transition is done.
-# Returns the Send-Body result, 'busy' (another run has it) or 'skip'.
-function Send-QueuedFile([IO.FileInfo]$f) {
-    if ($f.Name -notmatch '^\d{12}-(events|heartbeat)-([A-Za-z0-9_-]{1,64})\.json$') {
-        Write-SenderLog "queue: unexpected file $($f.Name), left alone"; return 'skip'
-    }
+$QueueName = '^\d{12}-(events|heartbeat)-([A-Za-z0-9_-]{1,64})\.json$'
+
+# The mark beside a queued events post that says that a try of it failed.
+function Get-TriedMark([string]$path) { [IO.Path]::ChangeExtension($path, '.tried') }
+
+# Send one queued file, holding the claim until its transition is done, or until
+# it is marked as tried. Returns the Send-Body result, 'busy' (another run has
+# it) or 'skip'. -New: picked as never tried; one that another run has tried
+# since is busy too.
+function Send-QueuedFile([string]$path, [switch]$New) {
+    $f = [IO.FileInfo]::new($path)
+    if ($f.Name -notmatch $QueueName) { throw "not a queue file: $path" }
     $kind = $Matches[1]; $id = $Matches[2]
     $fs = Open-Claim $f
     if ($fs -is [string]) { return $fs }
     try {
+        $mark = Get-TriedMark $path
+        if ($New -and [IO.File]::Exists($mark)) { return 'busy' }
         $bytes = [byte[]]::new($fs.Length)
         $read = 0; while ($read -lt $bytes.Length) { $read += $fs.Read($bytes, $read, $bytes.Length - $read) }
         $events = $null; $count = 0; $parentHost = $null; $parentBoot = $null
@@ -441,21 +454,82 @@ function Send-QueuedFile([IO.FileInfo]$f) {
                 [IO.File]::Delete($f.FullName)                 # after both halves are durable
             }
         }
+        try {
+            # Not flushed: a mark that is lost costs one more early try. One that
+            # stays without its post is deleted by a later listing.
+            if ($result -ne 'retry') { [IO.File]::Delete($mark) }
+            elseif ($kind -eq 'events') { [IO.File]::Create($mark).Dispose() }
+        } catch { Write-SenderLog "mark of ${id}: $($_.Exception.Message)" }
         $result
     } finally { $fs.Dispose() }
 }
 
-# Drain oldest first; stop at the first post that must wait or that another
-# run holds (order), and once the run is $until old. -Only: just these files
-# (this run's own posts).
-function Invoke-Drain([string[]]$Only, [TimeSpan]$until = (Get-LastUntil)) {
-    $files = if ($Only) { $Only | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-Item -LiteralPath $_ } }
-             else { Get-ChildItem -LiteralPath $QueueDir -Filter *.json | Sort-Object Name }
-    foreach ($f in $files) {
-        if ($Clock.Elapsed -gt $until -or $NoSend) { return }
-        $r = Send-QueuedFile $f
-        if ($r -in 'retry', 'busy') { return }
+# What the queue holds: oldest, its oldest post; new, the oldest events post no
+# run has tried yet and $picked does not have; unexpected, the *.json files that
+# are none of the sender's. A heartbeat is queued only once its first try has
+# failed, so it is never new. A mark whose post is gone, as after an older sender
+# sent it, is deleted.
+function Get-Queued([Collections.Generic.HashSet[string]]$picked) {
+    $paths = [IO.Directory]::GetFiles($QueueDir, '*.json')
+    [Array]::Sort($paths, [StringComparer]::Ordinal)
+    # After the posts: a mark made meanwhile is seen, and one of a post that is
+    # not in the list is no use to it.
+    $tried = [Collections.Generic.HashSet[string]]::new([IO.Directory]::GetFiles($QueueDir, '*.tried'), [StringComparer]::Ordinal)
+    $queue = @{ oldest = $null; new = $null; unexpected = @() }
+    foreach ($p in $paths) {
+        $name = [IO.Path]::GetFileName($p)
+        if ($name -notmatch $QueueName) { $queue.unexpected += $name; continue }
+        if (-not $queue.oldest) { $queue.oldest = $p }
+        # The mark as Get-TriedMark names it, without a call for each post.
+        if ($tried.Remove($p.Substring(0, $p.Length - 5) + '.tried')) { continue }
+        if (-not $queue.new -and $Matches[1] -eq 'events' -and -not $picked.Contains($p)) { $queue.new = $p }
     }
+    foreach ($mark in $tried) {
+        # Its post may have come after the list was made, so it is asked for, and
+        # only a certain no counts, which File.Exists does not tell from an error.
+        $p = [IO.Path]::ChangeExtension($mark, '.json')
+        if ([IO.Path]::GetFileName($p) -notmatch $QueueName) { continue }
+        try { $null = [IO.File]::GetAttributes($p) }
+        catch {
+            if ($_.Exception.GetBaseException() -is [IO.FileNotFoundException]) {
+                try { [IO.File]::Delete($mark) } catch { $null = $_ }   # the next listing's then
+            }
+        }
+    }
+    $queue
+}
+
+# Send these posts before anything else, whatever the time, until one must wait.
+function Send-Ahead([string[]]$paths) {
+    foreach ($p in $paths) { if ($NoSend -or (Send-QueuedFile $p) -in 'retry', 'busy') { return } }
+}
+
+# Send the queue until the run is $until old: the events posts nobody has tried
+# yet, by number, then the oldest post there is. The folder is listed again
+# before each, so a post any run captures meanwhile goes before the backlog, and
+# no run has to live to send what it captured. A new post that must wait, that
+# another run holds or that cannot be read keeps no other new one back. Among the
+# rest order holds: they end at the first such post. Throws the first failure in
+# the end.
+function Invoke-Drain([TimeSpan]$until = (Get-LastUntil)) {
+    $picked = [Collections.Generic.HashSet[string]]::new()   # new posts had here, so that none is picked as new twice
+    $passed = [Collections.Generic.HashSet[string]]::new()   # posts had here that the rest end at if they are still there
+    $backlog = $true; $failed = $null; $listed = $false
+    while (-not $NoSend -and $Clock.Elapsed -le $until) {
+        try { $queue = Get-Queued $picked } catch { if (-not $failed) { $failed = $_ }; break }
+        if (-not $listed) {
+            $listed = $true
+            foreach ($name in $queue.unexpected) { Write-SenderLog "queue: unexpected file $name, left alone" }
+        }
+        $new = $null -ne $queue.new
+        $path = if ($new) { $queue.new } elseif ($backlog -and $queue.oldest -and -not $passed.Contains($queue.oldest)) { $queue.oldest }
+        if (-not $path) { break }
+        try { $r = Send-QueuedFile $path -New:$new }
+        catch { $r = 'failed'; if (-not $failed) { $failed = $_ } }
+        if ($new) { $null = $picked.Add($path) } else { $backlog = $r -notin 'retry', 'busy', 'failed' }
+        if (-not $new -or $r -ne 'busy') { $null = $passed.Add($path) }
+    }
+    if ($failed) { throw $failed }
 }
 
 # ---------------------------------------------------------------- events
@@ -1123,8 +1197,7 @@ $EnvelopeOverhead = 400                          # envelope + "events":[] , gene
 # Queue events as posts within the event count and the whole-body byte limit.
 # An event too big alone loses its optional 'message'; if still too big it
 # is written straight to rejected\ (counted in heartbeats, so kvakk alerts),
-# never left to block the queue. The files go to $script:Done.paths, which an
-# event run sends first, also when the capture fails after.
+# never left to block the queue. The files go to $script:Done.paths.
 function Add-EventPost([object[]]$records) {
     $batch = [Collections.Generic.List[string]]::new(); $size = $EnvelopeOverhead
     foreach ($r in $records) {
@@ -2019,7 +2092,7 @@ function Invoke-Channel {
 
 # Captures, and again where a capture ended for its reports: what stands in the
 # way of the reading is sent before a read that may never return, ahead of the
-# queue. Returns the queue paths; $script:Failures gets what failed.
+# queue. $script:Failures gets what failed.
 function Invoke-Collection([int]$waitSec) {
     $script:Told = @{ passes = 0; stopped = $null; unsaved = $false }
     do {
@@ -2028,9 +2101,8 @@ function Invoke-Collection([int]$waitSec) {
         if ($done.unqueued.Count) { Send-Unqueued $done.unqueued }
         if ($done.failed) { $script:Failures += $done.failed }
         if ($done.urgent.Count) {
-            try { Invoke-Drain -Only $done.urgent -until ([TimeSpan]::MaxValue) } catch { Write-SenderLog "report not sent ahead: $($_.Exception.Message)" }
+            try { Send-Ahead $done.urgent } catch { Write-SenderLog "report not sent ahead: $($_.Exception.Message)" }
         }
-        $done.paths
     } while ($done.again)
 }
 
@@ -2294,15 +2366,12 @@ try {
             # the channels from being read.
             try { Invoke-Drain -until ($Clock.Elapsed + (Get-BudgetLeft) / 4) } catch { Write-SenderLog "queue not sent before the capture: $($_.Exception.Message)" }
         }
-        $null = Invoke-Collection 30
+        Invoke-Collection 30
         Invoke-Drain
     } else {
-        # Event-triggered: capture, send this run's posts first, then the
-        # queue oldest first (contract "Order on the wire", "Resending").
-        $mine = @(Invoke-Collection 120)
-        $until = Get-LastUntil
-        if ($mine.Count) { Invoke-Drain -Only $mine -until $until }
-        Invoke-Drain -until $until
+        # Event-triggered: capture, then send (contract "Order on the wire").
+        Invoke-Collection 120
+        Invoke-Drain
     }
     if ($script:Failures.Count) { throw $script:Failures[0] }
 } catch {

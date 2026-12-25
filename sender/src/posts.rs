@@ -3,6 +3,7 @@
 //! byte, so its bytes are fixed here, once.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -158,6 +159,68 @@ fn flush(root: &Root, host: &str, batch: &mut Vec<String>) -> Result<PathBuf> {
     let (id, bytes) = event_post(host, crate::boot::time().as_deref(), batch)?;
     batch.clear();
     enqueue(root, "events", &id, &bytes)
+}
+
+/// A post in the queue.
+pub(crate) struct Queued {
+    pub(crate) path: PathBuf,
+    /// An events post no run has tried yet. A heartbeat is queued only once
+    /// its first try has failed, so it is never new.
+    pub(crate) new: bool,
+}
+
+/// What the queue folder holds.
+pub(crate) struct Queue {
+    /// Oldest first.
+    pub(crate) posts: Vec<Queued>,
+    /// `*.json` files that are none of the sender's.
+    pub(crate) unexpected: Vec<PathBuf>,
+}
+
+/// The empty file beside a queued events post that says that a try of it
+/// failed. A file of its own and not part of the post's name, which an older
+/// sender would then not know and leave in the queue for good.
+pub(crate) fn tried_mark(post: &Path) -> PathBuf {
+    post.with_extension("tried")
+}
+
+/// Lists the queue. A mark whose post is gone, as after an older sender sent
+/// it, is deleted.
+pub(crate) fn queued(dir: &Path) -> Result<Queue> {
+    let (mut unexpected, mut tried) = (Vec::new(), HashSet::new());
+    let mut posts = files::json_files(dir)?;
+    posts.retain(|path| {
+        let ours = parse_name(path).is_some();
+        if !ours {
+            unexpected.push(path.clone());
+        }
+        ours
+    });
+    // After the posts: a mark made meanwhile is seen, and one of a post that is
+    // not in the list is no use to it.
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "tried") && entry.file_type()?.is_file() {
+            tried.insert(path);
+        }
+    }
+    let posts = posts
+        .into_iter()
+        .map(|path| Queued {
+            new: !tried.remove(&tried_mark(&path))
+                && matches!(parse_name(&path), Some(("events", _))),
+            path,
+        })
+        .collect();
+    for mark in tried {
+        // Its post may have come after the list was made, so it is asked for.
+        let post = mark.with_extension("json");
+        if parse_name(&post).is_some() && matches!(post.try_exists(), Ok(false)) {
+            std::fs::remove_file(&mark).ok();
+        }
+    }
+    Ok(Queue { posts, unexpected })
 }
 
 /// A queue or rejected file's kind and id from its name, if it is one of

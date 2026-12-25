@@ -10,8 +10,7 @@
 //! ```text
 //! kvakk-sender.exe periodic   every 5 min: fresh heartbeat, capture, drain
 //! kvakk-sender.exe events     on an event trigger (subscription.xml):
-//!                             capture, send what was just captured, then
-//!                             queued posts; no heartbeat
+//!                             capture, drain; no heartbeat
 //! --no-send                   queue everything, send nothing (testing)
 //! ```
 //!

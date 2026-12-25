@@ -11,33 +11,6 @@
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## SENDER-005 - Event priority belongs to the capturing process, not the event
-
-Source scope: windows-senders.
-
-Claim: protocol "Order on the wire" says an event run sends the triggering
-events first and a heartbeat cannot delay a detection.
-
-A periodic capture can already own capture.lock when an event arrives.
-It reads the event, queues it behind existing posts and advances the anchor.
-The event run acquires the lock next, finds nothing new, and gets an empty
-mine list. Run::events and the PowerShell events branch now do a normal
-oldest-first drain. The periodic run also drains oldest first. If another
-run holds the oldest queued heartbeat, both stop at Busy. The detection
-can sit behind that heartbeat without anybody attempting its post.
-The same loss of priority occurs if the capturing process dies after
-saving the anchor but before sending. Even within mine, posts from earlier
-channels come first, since neither action receives a triggering record ID.
-
-This is separate from the documented choice to resend old posts in order.
-The only priority information is a transient list of paths in one process.
-Make the promised ordering explicit. If newly captured events must get an
-attempt ahead of a backlog, persist that obligation with publication and
-let any drainer claim it. Keep existing numbered files readable and the
-per-file claim. Test with an old heartbeat held, a periodic reader between
-channels, and an event task waiting on the lock. Check the order of actual
-HTTP attempts.
-
 ## SENDER-006 - A confirmed tailnet name can be ignored by the run that learned it
 
 Source scope: windows-senders.
@@ -86,17 +59,6 @@ matters for a damaged queue or an older writer's invalid JSON. The
 periodic early catch permits capture but the final drain still fails.
 Make parsing optional for transport and mandatory for a split. Exercise
 a malformed events file followed by a good one on both implementations.
-
-## SENDER-008 - A file finished by another drainer ends the PowerShell event run
-
-Source scope: windows-senders.
-
-Invoke-Drain -Only checks Test-Path and then separately calls Get-Item
-with ErrorActionPreference Stop. A concurrent drainer can finish the
-file between those calls. Get-Item then terminates the run before
-Open-Claim can handle FileNotFoundException as skip. Since the list is
-built first, even other available files lose their priority attempt.
-Construct FileInfo from the path and let the claiming open decide.
 
 ## SENDER-009 - A failed metadata check can restart the queue counter
 

@@ -68,7 +68,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.17.0"
+PS_VERSION = "3.18.0"
 EXE = "--exe" in sys.argv[1:]
 
 
@@ -1549,7 +1549,7 @@ class Stopped(Base):
         # An older post that never goes must not keep the word back.
         self.rx.answer = lambda e, b: (503, b"") if e == "heartbeat" else stored(e, b["id"])
         self.run_sender()
-        self.assertEqual(len(self.queued()), 3, "the heartbeat, and two posts behind it")
+        self.assertEqual(len(self.queued()), 1, "the heartbeat; the posts behind it went ahead")
         for ch in self.channels:
             self.fill(ch, 3)
         p = self.held(1)
@@ -2554,10 +2554,8 @@ class Queue(Base):
         self.assertEqual(len({h["id"] for h in halves}), 2)
         self.assertEqual(halves[0]["events"] + halves[1]["events"], post["events"])
         self.assertEqual(accepted, [])
-        # The next pass sends the original again, splits it again and sends
-        # the two halves it found; the two new ones wait for the pass after.
-        self.run_sender("events")
-        self.assertEqual(len(self.queued()), 2)
+        # The next pass sends the two halves it finds and the original, and
+        # splits that again.
         self.run_sender("events")
         self.assertEqual(self.queued(), [])
         delivered = [x for b in accepted for x in b["events"]]
@@ -2609,6 +2607,204 @@ class Queue(Base):
         self.assertEqual(self.queued(), [])
         self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 6)
         self.assertIn(6, [e["record"] for e in self.rx.events()])
+
+    def heartbeat_stuck(self):
+        """A queued heartbeat, the oldest post, that is never acknowledged,
+        nor is any other heartbeat."""
+        name = f"000000000001-heartbeat-{'h' * 8}.json"
+        os.makedirs(os.path.join(self.state, "queue"), exist_ok=True)
+        with open(os.path.join(self.state, "queue", name), "w") as f:
+            json.dump({"id": "h" * 8, "host": "server-01"}, f)
+        with open(os.path.join(self.state, "queue.counter"), "w") as f:
+            f.write("1")
+        self.rx.answer = lambda e, b: (503, b"") if e == "heartbeat" else stored(e, b["id"])
+        return name
+
+    def two_channels(self):
+        """An event to send in each of two channels, both anchored."""
+        self.channels = {"Security": [1102], "System": [104]}
+        self.config()
+        self.write_state({"anchors": {ch: {"record": 1, "time": rtime(1)} for ch in self.channels}, "read": {}})
+        for ch, number in (("Security", 1102), ("System", 104)):
+            provider = "Microsoft-Windows-Eventlog" if ch == "System" else None
+            self.records(ch, [event(ch, r, number, provider=provider) for r in (1, 2)])
+
+    def marks(self):
+        return sorted(n for n in os.listdir(os.path.join(self.state, "queue")) if n.endswith(".tried"))
+
+    def order(self):
+        """The id of each request, in order."""
+        return [b["id"] for b in self.rx.bodies()]
+
+    def wait_for(self, what, holds):
+        deadline = time.monotonic() + 60
+        while not holds():
+            self.assertLess(time.monotonic(), deadline, f"{what}; log {self.log()!r}")
+            time.sleep(0.02)
+
+    def test_what_another_run_captured_goes_before_a_heartbeat_in_flight(self):
+        self.heartbeat_stuck()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def answer(e, b):
+            if b["id"] == "h" * 8:
+                gate.wait(60)
+            return (503, b"") if e == "heartbeat" else stored(e, b["id"])
+        self.rx.answer = answer
+        holder = self.start("events")
+        self.wait_for("the old heartbeat is on its way", lambda: self.order() == ["h" * 8])
+        self.two_channels()
+        # A periodic run stopped between the channels, the first one's event
+        # queued and its anchor moved, and an event run waiting for the lock.
+        reader = self.held(2, "periodic")
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 2)
+        self.assertEqual(self.rx.events(), [])
+        waiting = self.start("events")
+        time.sleep(1)
+        self.assertIsNone(waiting.poll())
+        self.go_on(reader, 2)
+        self.assertEqual(waiting.wait(timeout=120), 0, self.log())
+        self.assertEqual(sorted(e["channel"] for e in self.rx.events()), ["Security", "System"])
+        self.assertIsNone(holder.poll(), "all while the heartbeat was on its way")
+        self.assertEqual(self.order().count("h" * 8), 1)
+        gate.set()
+        self.assertEqual(holder.wait(timeout=120), 0, self.log())
+
+    def test_what_a_killed_run_captured_goes_before_the_backlog(self):
+        stuck = self.heartbeat_stuck()
+        self.two_channels()
+        p = self.held(2)
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 2, "the anchor has moved")
+        p.kill()
+        p.wait()
+        self.scenario["holds"] = []
+        self.save()
+        self.assertEqual(self.rx.requests, [])
+        self.run_sender("events")
+        self.assertEqual([e["channel"] for e in self.rx.events()], ["kvakk-sender", "Security", "System"],
+                         "the read it was killed in, then the events by number")
+        self.assertEqual(self.order()[3:], ["h" * 8], "then the oldest")
+        self.assertEqual(self.queued(), [stuck])
+
+    def test_a_post_goes_ahead_of_the_queue_once(self):
+        # Refused for now, both are tried, and order holds from then on.
+        a, b = self.queue_post(1, 2), self.queue_post(1, 3)
+        stuck = self.heartbeat_stuck()
+        self.rx.answer = lambda e, b: (503, b"")
+        self.run_sender("events")
+        self.assertEqual(self.order(), [a["id"], b["id"], "h" * 8])
+        self.assertEqual(self.marks(), [n.replace(".json", ".tried") for n in self.queued() if n != stuck])
+        self.rx.requests.clear()
+        c = self.queue_post(1, 4)
+        self.run_sender("events")
+        self.assertEqual(self.order(), [c["id"], "h" * 8], "only the new one, though both older ones wait")
+        self.rx.requests.clear()
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.run_sender("events")
+        self.assertEqual(self.order(), ["h" * 8, a["id"], b["id"], c["id"]], "oldest first")
+        self.assertEqual((self.queued(), self.marks()), ([], []))
+
+    def test_a_post_captured_while_the_backlog_is_sent_goes_next(self):
+        old = [self.queue_post(1, n) for n in (1, 2, 3)]
+        self.rx.answer = lambda e, b: (503, b"")
+        self.run_sender("events")
+        self.rx.requests.clear()
+        new = []
+
+        def answer(e, b):
+            if b["id"] == old[0]["id"]:
+                new.append(self.queue_post(1, 4))
+            return stored(e, b["id"])
+        self.rx.answer = answer
+        self.run_sender("events")
+        self.assertEqual(self.order(), [p["id"] for p in (old[0], new[0], old[1], old[2])])
+
+    def test_a_post_another_run_tried_or_finished_meanwhile_is_not_sent_as_new(self):
+        a, b, c, d = (self.queue_post(1, n) for n in (1, 2, 3, 4))
+        path = {p["id"]: os.path.join(self.state, "queue", n) for p, n in zip((a, b, c, d), self.queued())}
+
+        def answer(e, body):
+            # As if other runs had tried one and sent the other.
+            if body["id"] == a["id"] and os.path.exists(path[c["id"]]):
+                os.remove(path[c["id"]])
+                open(path[b["id"]].replace(".json", ".tried"), "w").close()
+            return (503, b"")
+        self.rx.answer = answer
+        self.run_sender("events")
+        self.assertEqual(self.order(), [a["id"], d["id"]], "and the backlog waits for its oldest")
+
+    @waits(3)
+    def test_a_post_tried_between_its_pick_and_its_claim_is_not_sent_as_new(self):
+        a, b = self.queue_post(1, 1), self.queue_post(1, 2)
+        path = os.path.join(self.state, "queue", self.queued()[1])
+        self.rx.answer = lambda e, body: (503, b"")
+        # The open that claims b is 3 s late, and the mark comes in between.
+        p = self.start(cmd=[STRACE, "-f", "-qq", "-o", os.devnull, "-P", path, "-e", "trace=openat",
+                            "-e", "inject=openat:delay_enter=3000000", *sender_cmd("events")])
+        self.wait_for("the first is tried", self.marks)
+        time.sleep(1)
+        open(path.replace(".json", ".tried"), "w").close()
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        self.assertEqual(self.order(), [a["id"]], self.log())
+        self.assertEqual(len(self.queued()), 2)
+
+    def test_a_folder_in_a_marks_place_is_no_mark(self):
+        a, b = self.queue_post(1, 1), self.queue_post(1, 2)
+        os.makedirs(os.path.join(self.state, "queue", self.queued()[0].replace(".json", ".tried")))
+        self.rx.answer = lambda e, body: (503, b"")
+        for _ in range(2):
+            self.run_sender("events")
+        self.assertEqual(self.order(), [a["id"], b["id"], a["id"]])
+
+    def test_a_post_that_cannot_be_read_keeps_no_newer_one_back(self):
+        self.queue_post(1, 1)
+        bad, = self.queued()
+        os.chmod(os.path.join(self.state, "queue", bad), 0)
+        good = self.queue_post(1, 2)
+        self.run_sender("events", code=1)
+        self.assertEqual(self.order(), [good["id"]])
+        self.assertEqual(self.queued(), [bad])
+
+    def test_a_mark_without_its_post_goes_and_other_files_stay(self):
+        post = self.queue_post(1, 5)
+        queue = os.path.join(self.state, "queue")
+        for name in ("000000000003-events-gone.tried", "notes.tried", "notes.json"):
+            open(os.path.join(queue, name), "w").close()
+        self.run_sender("events")
+        self.assertEqual(self.order(), [post["id"]])
+        self.assertEqual(sorted(os.listdir(queue)), ["notes.json", "notes.tried"])
+        self.assertIn("unexpected file", self.log())
+
+    def test_a_mark_that_cannot_be_made_stops_nothing(self):
+        a, b = self.queue_post(1, 1), self.queue_post(1, 2)
+        queue = os.path.join(self.state, "queue")
+        self.rx.answer = lambda e, b: (503, b"")
+        os.chmod(queue, 0o555)
+        try:
+            self.run_sender("events")
+        finally:
+            os.chmod(queue, 0o755)
+        self.assertEqual(self.order(), [a["id"], b["id"]], "each once a run")
+        self.assertEqual((len(self.queued()), self.marks()), (2, []))
+        self.assertIn("as tried" if EXE else "mark of", self.log())
+
+    def test_either_sender_honours_the_other_ones_mark(self):
+        if not EXE:
+            self.skipTest("the compiled sender is built on the --exe pass")
+        ps = [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        exe = [SENDER_EXE, "events"]
+        for first, second in ((ps, exe), (exe, ps)):
+            a = self.queue_post(1, 2)
+            self.heartbeat_stuck()
+            self.rx.answer = lambda e, b: (503, b"")
+            self.assertEqual(self.start(cmd=first).wait(timeout=120), 0, self.log())
+            self.assertEqual(self.order(), [a["id"], "h" * 8])
+            self.rx.requests.clear()
+            self.assertEqual(self.start(cmd=second).wait(timeout=120), 0, self.log())
+            self.assertEqual(self.order(), ["h" * 8])
+            self.tearDown()
+            self.setUp()
 
     @waits(32)
     def test_lock_contention_waits_and_gives_up(self):

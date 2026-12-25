@@ -225,8 +225,8 @@ Behaviour:
   the compiled sender; from the PowerShell one where Schannel has it, and
   Windows Server 2019 has TLS 1.2 only). Bounded timeout.
 - On failure, queue to a local folder (ACL SYSTEM and Administrators) and
-  resend in order at the next run; never drop. Queue length goes in the
-  heartbeat.
+  resend in order at the next run, after what was captured since and not
+  tried yet; never drop. Queue length goes in the heartbeat.
 - A per-server token, stored readable by SYSTEM only. Admin on the server
   can read it; that only lets them post as that server (and a forged "all
   quiet" heartbeat doesn't hide events sent before they got admin).

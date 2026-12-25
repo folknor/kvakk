@@ -1,10 +1,11 @@
 //! One run of the sender, as a scheduled task starts it, and what it sends:
-//! a fresh heartbeat (periodic runs), and queued posts, oldest first
-//! (contract "Order on the wire", "Resending").
+//! a fresh heartbeat (periodic runs), and queued posts: events posts never tried
+//! first, whichever run captured them, then the oldest (contract "Order on the
+//! wire", "Resending").
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -22,7 +23,7 @@ use crate::{
     files::{self, Claim},
     http::{Client, Outcome},
     log::log,
-    posts::{self, Envelope, REPORTER, VERSION},
+    posts::{self, Envelope, Queued, REPORTER, VERSION},
     root::Root,
     state, tailnet, time,
 };
@@ -37,8 +38,7 @@ const LAST_START: Duration = Duration::from_secs(260);
 pub(crate) enum Mode {
     /// Every 5 minutes: fresh heartbeat, drain, capture, drain.
     Periodic,
-    /// On an event trigger: capture, send what was just captured, then
-    /// the queue; no heartbeat.
+    /// On an event trigger: capture, drain; no heartbeat.
     Events,
 }
 
@@ -141,7 +141,7 @@ impl Run {
     /// channels from being read.
     fn drain_first(&self) {
         let until = self.started.elapsed() + self.budget_left() / 4;
-        if let Err(e) = self.drain(None, until) {
+        if let Err(e) = self.drain(until) {
             log!("queue not sent before the capture: {e}");
         }
     }
@@ -177,8 +177,8 @@ impl Run {
             Ok(_) => self.drain_first(),
             Err(e) => log!("heartbeat failed: {e}"),
         }
-        let (_, captured) = self.collect(capture::PERIODIC_WAIT);
-        let drained = self.drain(None, self.last_until());
+        let captured = self.collect(capture::PERIODIC_WAIT);
+        let drained = self.drain(self.last_until());
         beat.and(captured).and(drained)
     }
 
@@ -200,35 +200,29 @@ impl Run {
         Ok(outcome)
     }
 
-    /// The event run: capture, this run's own posts first, then the queue
-    /// oldest first.
+    /// The event run: capture, then the queue.
     pub(crate) fn events(&self) -> Result<()> {
-        let (mine, captured) = self.collect(capture::EVENTS_WAIT);
-        let until = self.last_until();
-        let drained = self
-            .drain(Some(&mine), until)
-            .and_then(|()| self.drain(None, until));
+        let captured = self.collect(capture::EVENTS_WAIT);
+        let drained = self.drain(self.last_until());
         captured.and(drained)
     }
 
     /// Captures. What a capture finds in the way of its reading, such as a turn
     /// the run before was killed in, it reports and ends with, so that the word
     /// is sent before a read that may never return, ahead of the queue; then it
-    /// is made again. The queue files it wrote, and its failure if any.
-    fn collect(&self, wait: Duration) -> (Vec<PathBuf>, Result<()>) {
-        let mut paths = Vec::new();
+    /// is made again. Fails with the first thing that went wrong.
+    fn collect(&self, wait: Duration) -> Result<()> {
         let mut result = Ok(());
         let mut told = capture::Told::default();
         loop {
             let done = capture::capture(self, wait, &mut told);
             self.send_unqueued(&done.unqueued);
             result = result.and(done.failed.map_or(Ok(()), Err));
-            if let Err(e) = self.drain(Some(&done.urgent), Duration::MAX) {
+            if let Err(e) = self.send_ahead(&done.urgent) {
                 log!("report not sent ahead: {e}");
             }
-            paths.extend(done.paths);
             if !done.again {
-                return (paths, result);
+                return result;
             }
         }
     }
@@ -263,37 +257,82 @@ impl Run {
         (from + budget).max(self.started.elapsed() + self.budget_left() / 4)
     }
 
-    /// Sends the queue oldest first, or only `only` (this run's own posts),
-    /// stopping at the first post that must wait or that another run holds,
-    /// so order holds, and once the run is `until` old.
-    fn drain(&self, only: Option<&[PathBuf]>, until: Duration) -> Result<()> {
-        let files = match only {
-            Some(paths) => paths.iter().filter(|p| p.exists()).cloned().collect(),
-            None => files::json_files(&self.root.queue())?,
-        };
-        for f in files {
-            if self.started.elapsed() > until || self.client.is_none() {
-                return Ok(());
-            }
-            if matches!(self.send_queued(&f)?, None | Some(Outcome::Retry)) {
-                return Ok(());
+    /// Sends these posts before anything else, whatever the time, until one must
+    /// wait.
+    fn send_ahead(&self, paths: &[PathBuf]) -> Result<()> {
+        for path in paths {
+            if self.client.is_none() || self.send_queued(path, false)? != Sent::Done {
+                break;
             }
         }
         Ok(())
     }
 
-    /// Sends one queued file, holding its claim until its move is done.
-    /// `None` when another run holds it; `Some(Stored)` when it is gone.
-    fn send_queued(&self, path: &Path) -> Result<Option<Outcome>> {
-        let Some((kind, id)) = posts::parse_name(path) else {
-            log!("queue: unexpected file {}, left alone", path.display());
-            return Ok(Some(Outcome::Stored));
-        };
+    /// Sends the queue until the run is `until` old: the events posts nobody has
+    /// tried yet, by number, then the oldest post there is. The folder is listed
+    /// again before each, so a post any run captures meanwhile goes before the
+    /// backlog, and no run has to live to send what it captured.
+    ///
+    /// A new post that must wait, that another run holds or that cannot be read
+    /// keeps no other new one back. Among the rest order holds: they end at the
+    /// first such post.
+    fn drain(&self, until: Duration) -> Result<()> {
+        let mut result = Ok(());
+        // New posts had here, so that none is picked as new twice.
+        let mut picked = HashSet::new();
+        // Posts had here that the rest end at if they are still there.
+        let mut passed = HashSet::new();
+        let mut backlog = true;
+        let mut listed = false;
+        while self.client.is_some() && self.started.elapsed() <= until {
+            let queue = match posts::queued(&self.root.queue()) {
+                Ok(queue) => queue,
+                Err(e) => return result.and(Err(e)),
+            };
+            if !listed {
+                listed = true;
+                for path in &queue.unexpected {
+                    log!("queue: unexpected file {}, left alone", path.display());
+                }
+            }
+            let new = queue
+                .posts
+                .iter()
+                .find(|p| p.new && !picked.contains(&p.path));
+            let oldest = queue.posts.first();
+            let oldest = oldest.filter(|p| backlog && !passed.contains(&p.path));
+            let Some(Queued { path, .. }) = new.or(oldest) else {
+                break;
+            };
+            let sent = self.send_queued(path, new.is_some());
+            if new.is_some() {
+                picked.insert(path.clone());
+            } else {
+                backlog = matches!(sent, Ok(Sent::Done));
+            }
+            if new.is_none() || !matches!(sent, Ok(Sent::Held)) {
+                passed.insert(path.clone());
+            }
+            result = result.and(sent.map(|_| ()));
+        }
+        result
+    }
+
+    /// Sends one queued file, holding its claim until its move is done, or
+    /// until it is marked as tried. `new` is for a post picked as never tried:
+    /// one that another run has tried since is left as if that run held it.
+    fn send_queued(&self, path: &Path, new: bool) -> Result<Sent> {
+        let (kind, id) = posts::parse_name(path)
+            .ok_or_else(|| Error::new(format!("not a queue file: {}", path.display())))?;
         let mut file = match files::claim(path)? {
             Claim::Held(f) => f,
-            Claim::Gone => return Ok(Some(Outcome::Stored)),
-            Claim::Busy => return Ok(None),
+            Claim::Gone => return Ok(Sent::Done),
+            Claim::Busy => return Ok(Sent::Held),
         };
+        let mark = posts::tried_mark(path);
+        if new && mark.is_file() {
+            return Ok(Sent::Held);
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let post = (kind == "events")
@@ -315,10 +354,20 @@ impl Run {
                 // After both halves are durable.
                 std::fs::remove_file(path)?;
             }
-            Outcome::Retry => {}
+            Outcome::Retry => {
+                // Not flushed: a mark that is lost costs one more early try.
+                if kind == "events"
+                    && let Err(e) = std::fs::File::create(&mark)
+                {
+                    log!("{id} not marked as tried: {e}");
+                }
+                return Ok(Sent::Waits);
+            }
         }
+        // One that stays is deleted by a later listing.
+        std::fs::remove_file(&mark).ok();
         drop(file);
-        Ok(Some(outcome))
+        Ok(Sent::Done)
     }
 
     /// Splits a post kvakk refused as too large into two new posts with new
@@ -402,6 +451,17 @@ impl Run {
         drop(lock);
         Ok(text)
     }
+}
+
+/// What came of sending a queued file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// It is out of the queue, by this run or another.
+    Done,
+    /// Another run has it, or has just had it.
+    Held,
+    /// kvakk did not take it, so it stays.
+    Waits,
 }
 
 /// A queued events post as far as a drain reads it.

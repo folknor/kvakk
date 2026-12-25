@@ -433,9 +433,7 @@ fn moved(during: &str) -> Error {
 /// What came of a capture.
 #[derive(Default)]
 pub(crate) struct Captured {
-    /// The queue files it wrote, for the event run to send first.
-    pub(crate) paths: Vec<PathBuf>,
-    /// Those of them that tell what stands in the way of the reading, to be
+    /// The queue files that tell what stands in the way of the reading, to be
     /// sent before any other and before anything more is read.
     pub(crate) urgent: Vec<PathBuf>,
     /// Reports the queue did not take, to be posted as they are.
@@ -454,7 +452,12 @@ impl Captured {
     /// Queues reports of the sender about itself, or keeps them to be posted
     /// without the queue. Whether they were queued.
     fn report(&mut self, run: &Run, reports: Vec<WireEvent>) -> bool {
-        match posts::queue_events(&run.root, &run.host, reports.clone(), &mut self.paths) {
+        self.report_to(run, reports, &mut Vec::new())
+    }
+
+    /// The same, and adds the files queued to `paths`.
+    fn report_to(&mut self, run: &Run, reports: Vec<WireEvent>, paths: &mut Vec<PathBuf>) -> bool {
+        match posts::queue_events(&run.root, &run.host, reports.clone(), paths) {
             Ok(()) => true,
             Err(e) => {
                 log!("report not queued: {e}");
@@ -467,9 +470,9 @@ impl Captured {
 
     /// The same for what stands in the way of the reading.
     fn report_urgent(&mut self, run: &Run, reports: Vec<WireEvent>) -> bool {
-        let before = self.paths.len();
-        let queued = self.report(run, reports);
-        self.urgent.extend_from_slice(&self.paths[before..]);
+        let mut urgent = std::mem::take(&mut self.urgent);
+        let queued = self.report_to(run, reports, &mut urgent);
+        self.urgent = urgent;
         queued
     }
 
@@ -749,7 +752,7 @@ impl Capture<'_> {
 
     fn queue(&mut self, events: Vec<WireEvent>) -> Result<()> {
         let run = self.run;
-        posts::queue_events(&run.root, &run.host, events, &mut self.done.paths)
+        posts::queue_events(&run.root, &run.host, events, &mut Vec::new())
     }
 
     /// The channel was read through to its end without a read error: the

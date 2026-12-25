@@ -6,7 +6,9 @@
 //!   tailnet
 //! - `tailnet-host.json`: the automatic tailnet name ([`crate::tailnet`])
 //! - `state.json`: anchors, starts, file activity and read times ([`crate::state`])
-//! - `queue\`: `<counter>-<kind>-<id>.json`, sent oldest first, byte for byte
+//! - `queue\`: `<counter>-<kind>-<id>.json`, sent byte for byte, events posts
+//!   never tried first, then oldest first; beside an events post tried in vain
+//!   an empty file of its name with `.tried` for `.json`
 //! - `queue.counter`: the last queue number given out
 //! - `rejected\`: posts kvakk refused with its own 400 or 413 refusal body
 //! - `capture.lock`: held while reading channels and moving anchors, never

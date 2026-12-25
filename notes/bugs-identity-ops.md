@@ -66,9 +66,3 @@ Requirements 18 and the heartbeat contract give pool health and fill independent
 Keep omission for unknown fill. To convey independently known health, coordinate an optional health-only reading between receiver and reporter, with the receiver accepting it first. Never substitute zero, which would clear a fill episode. Test that unhealthy status alerts while the previous fill episode stays open.
 
 notes/hygiene.md has a neighbour with another mechanism: the reporter is silent when `zpool` itself fails.
-
-## OPS-010 - The listening log counts configured hosts as all hosts
-
-Source scope: identity-ops.
-
-src/main.rs passes config.hosts().len() to the listening log in src/server.rs. After one configured host and three automatic enrollments, restart reports one host while --hosts shows four watched. Label this count as configured, as --status does, or return the committed watch count from startup.

@@ -446,6 +446,8 @@ def local_cases(k, r):
     line = next(l for l in k.journal().splitlines() if "listening on" in l)
     r.check(f"127.0.0.1:{k.port}" in line and f"[::1]:{k.port}" in line,
             f"startup line names both addresses with the real port: {line}")
+    r.check(f", {len(k.HOSTS)} configured hosts" in line,
+            "startup line labels the count of configured hosts")
     st = k.status()
     r.check("held (receiver is running)" in st, "--status reports the lock held")
     r.check(not any(h in st for h in ("lab-02", "mon")), "--status lists no host names")

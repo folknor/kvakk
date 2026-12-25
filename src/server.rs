@@ -186,7 +186,7 @@ async fn serve_with(
 ) -> Result<bool, String> {
     let addresses = addresses(&listeners)?;
     let [a, b] = addresses;
-    log::info!("kvakk", "listening on {a}, {b}, {hosts} hosts");
+    log::info!("kvakk", "listening on {a}, {b}, {hosts} configured hosts");
     let drops = Arc::new(DropCounts::default());
     let failing = addresses.map(|addr| (addr, log::Throttle::new(LOG_EVERY)));
     let mut every = tokio::time::interval(FLUSH_EVERY);

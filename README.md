@@ -92,8 +92,9 @@ receiver: missing heartbeats, which alert.
   - Interactive logons (4624 types 2, 10, 11) and session reconnects (4778)
     notify. Built-in Windows identities (by SID) and configured exclusions
     are stored only. Per-host staff logons count in the digest, and so do
-    an account's RDP logons and reconnects from the one address a host's
-    `known_logon` lists for it, and the logons a program asks Windows for
+    an account's RDP logons from an address a host's `known_logon` lists
+    for it, its reconnects that Windows' own unlock record shows came from
+    there, and the logons a program asks Windows for
     itself where a host's `known_program_logon` lists that account,
     program and caller.
     Two matching linked tokens for one logon notify or count once.
@@ -208,7 +209,9 @@ token = "<64+ hex digits or 43+ base64url chars>"
 
 # An account's RDP logons and reconnects on this host from its usual address
 # are counted in the digest; from anywhere else they notify. Read "Known
-# logons" in reference/protocol.md first. Repeat the table for more.
+# logons" in reference/protocol.md first. Repeat the table for another account
+# or for another address of the same one. A new entry replaces no other: remove
+# a workstation's entry before another machine can get its address.
 # [[host.known_logon]]
 # account = 'DOMAIN\admin'   # as Windows writes it; the computer name if local
 # source = "192.0.2.10"      # one address only that workstation holds

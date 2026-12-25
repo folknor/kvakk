@@ -121,7 +121,8 @@ impl Unlocks {
     }
 
     /// Whether an unspent unlock with this label is near `time` and nothing
-    /// near it says the account came from anywhere else. Spends the unlock.
+    /// near it says the account came from anywhere else, another address
+    /// listed for it included. Spends the unlock.
     fn spend(&mut self, account: &str, label: &str, time: Ticks) -> bool {
         let span = ticks_from_seconds(NEAR_SECONDS);
         if self.lost.is_some_and(|t| t >= time.saturating_sub(span)) {
@@ -152,7 +153,10 @@ impl Unlocks {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::content::EventFacts;
 
     fn unlock(label: Option<&str>, time: Ticks) -> Unlock {
         Unlock {
@@ -175,6 +179,94 @@ mod tests {
         assert!(!u.spend("D\\A", "y", 0), "spent");
         u.add(unlock(Some("y"), s));
         assert!(u.spend("D\\A", "y", s));
+    }
+
+    /// The events post these events make, and each event's verdict as the
+    /// rules of an account listed at two addresses give it. An event is its
+    /// ID, its address and its second.
+    fn post(events: &[(u64, &str, u32)]) -> (Vec<Verdict>, Vec<u8>) {
+        let logins = logins::tests::two_sources();
+        let (verdicts, events): (Vec<_>, Vec<_>) = events
+            .iter()
+            .map(|&(id, ip, second)| {
+                let pairs = if id == RECONNECT {
+                    vec![
+                        ("AccountDomain", "DOM"),
+                        ("AccountName", "adm"),
+                        ("ClientAddress", ip),
+                    ]
+                } else {
+                    vec![
+                        ("LogonType", logins::UNLOCK),
+                        ("TargetDomainName", "DOM"),
+                        ("TargetUserName", "adm"),
+                        ("IpAddress", ip),
+                    ]
+                };
+                let (kind, threat) = if id == RECONNECT {
+                    logins.judge_reconnect(Fields(&pairs))
+                } else {
+                    logins.judge(Fields(&pairs))
+                };
+                let verdict = Verdict::New(EventFacts {
+                    identity: [0; 32],
+                    kind,
+                    threat,
+                    channel: "Security".to_owned(),
+                    provider: "Microsoft-Windows-Security-Auditing".to_owned(),
+                    id,
+                });
+                let time = format!("2026-01-01T00:00:{second:02}Z");
+                (verdict, json!({ "time": time, "fields": pairs }))
+            })
+            .unzip();
+        let body = json!({ "events": events }).to_string().into_bytes();
+        (verdicts, body)
+    }
+
+    #[test]
+    fn each_listed_address_backs_only_its_own_reconnects() {
+        let [a, b] = logins::tests::SOURCES;
+        let take = |u: &mut Unlocks, events: &[(u64, &str, u32)]| {
+            let (verdicts, body) = post(events);
+            u.take(&verdicts, &body)
+        };
+        // Apart in time, each is counted.
+        let apart = [
+            (4624, a, 0),
+            (RECONNECT, a, 0),
+            (4624, b, 10),
+            (RECONNECT, b, 10),
+        ];
+        assert_eq!(
+            take(&mut Unlocks::default(), &apart),
+            [(1, true), (3, true)]
+        );
+        // An unlock from one is no evidence for the other.
+        let crossed = [(4624, b, 0), (RECONNECT, a, 0)];
+        assert_eq!(take(&mut Unlocks::default(), &crossed), [(1, false)]);
+        // Both near each other in one post: each stands against the other,
+        // whatever their order in it.
+        let near = [
+            (RECONNECT, a, 0),
+            (4624, a, 0),
+            (4624, b, 1),
+            (RECONNECT, b, 1),
+        ];
+        assert_eq!(
+            take(&mut Unlocks::default(), &near),
+            [(0, false), (3, false)]
+        );
+        // One already counted on still does.
+        let mut u = Unlocks::default();
+        assert_eq!(
+            take(&mut u, &[(4624, b, 0), (RECONNECT, b, 0)]),
+            [(1, true)]
+        );
+        assert_eq!(
+            take(&mut u, &[(4624, a, 1), (RECONNECT, a, 1)]),
+            [(1, false)]
+        );
     }
 
     #[test]

@@ -127,8 +127,9 @@ struct RawHost {
     /// ([`crate::sysmon::KnownProcess`]).
     #[serde(default)]
     known_process: Vec<RawKnownProcess>,
-    /// Accounts expected from one address each, whose Remote Desktop logons
-    /// and reconnects from it are counted instead of notified (kvakk#51).
+    /// Accounts and an address each is expected from, whose Remote Desktop
+    /// logons and reconnects from it are counted instead of notified
+    /// (kvakk#51). An account with several addresses has an entry for each.
     #[serde(default)]
     known_logon: Vec<RawKnownLogon>,
     /// Programs expected to log an account on to this host themselves, such
@@ -1271,6 +1272,24 @@ mod tests {
         };
         assert_eq!(kind("srv002"), crate::rules::Kind::KnownLogon);
         assert_eq!(kind("qa"), crate::rules::Kind::Logon);
+        // The table repeated for the account's second address keeps both.
+        let c = with(
+            "account = 'DOM\\adm'\nsource = \"192.0.2.9\"\n\n\
+             [[host.known_logon]]\naccount = 'dom\\ADM'\nsource = \"192.0.2.5\"\n",
+        )
+        .expect("two addresses");
+        let from = |ip| {
+            let mut f = fields;
+            f[3].1 = ip;
+            c.rules()
+                .for_host(&HostKey::from_name("srv002"))
+                .logins()
+                .judge(crate::rules::Fields(&f))
+                .0
+        };
+        assert_eq!(from("192.0.2.5"), crate::rules::Kind::KnownLogon);
+        assert_eq!(from("192.0.2.9"), crate::rules::Kind::KnownLogon);
+        assert_eq!(from("192.0.2.6"), crate::rules::Kind::Logon);
         // Both keys are required, and no value is shown.
         assert!(with("account = 'DOM\\adm'\n").is_err());
         let e = with("account = 'DOM\\adm'\nsource = \"sekrit\"\n").expect_err("source");

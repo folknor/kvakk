@@ -5,7 +5,7 @@
 //! its account is excluded in the
 //! config (stored only), or it is a staff account on that host (counted in
 //! the digest per account, never notified), or a known logon: an account
-//! listed for that host with the address it comes from (kvakk#51), also
+//! listed for that host with an address it comes from (kvakk#51), also
 //! counted. A 4778 is that only with an unlock beside it ([`crate::unlocks`]).
 //!
 //! Accounts in the config are exact and domain-qualified, `DOMAIN\name`
@@ -188,7 +188,8 @@ const TYPES: [(&str, &str); 3] = [("2", "console"), ("10", "RDP"), ("11", "cache
 
 /// The logon type of an unlock, which Windows also writes for a session
 /// reconnect: evidence for a 4778 ([`crate::unlocks`]), not a logon of its
-/// own, unless a known logon's account came from anywhere else.
+/// own, unless a known logon's account came from an address not listed for
+/// it.
 pub(crate) const UNLOCK: &str = "7";
 
 /// The longest account entry kvakk accepts, in bytes. A staff entry is
@@ -262,7 +263,9 @@ impl Account {
     }
 }
 
-/// An account expected to log on to a host from one address (kvakk#51).
+/// An account expected to log on to a host from an address (kvakk#51). One
+/// entry is one accepted pair: an account may have several on a host, each
+/// with another address.
 #[derive(Clone)]
 struct Known {
     key: String,
@@ -465,7 +468,12 @@ impl LoginRules {
     }
 
     /// One host's known logons. An account that is also staff there or
-    /// excluded is refused: either would quiet it from any address.
+    /// excluded is refused: either would quiet it from any address. An
+    /// account listed again with another address is not: it may have two
+    /// workstations, or one the server sees by IPv4 and by IPv6. Refusing
+    /// that would not catch a replaced workstation's entry in time either:
+    /// it is a risk from when the old address changes hands, whether or not
+    /// a new one is ever listed.
     fn known(&self, entries: &[(String, String)], staff: &[Account]) -> Result<Vec<Known>, String> {
         let mut out: Vec<Known> = Vec::with_capacity(entries.len());
         for (i, (account, source)) in entries.iter().enumerate() {
@@ -603,7 +611,7 @@ impl Logins {
     }
 
     /// The kind of a 4624 of type 7. For an account with a known logon on
-    /// this host, one from anywhere but its source is a notice itself, a
+    /// this host, one from any address not listed for it is a notice itself, a
     /// console unlock or unreadable address included, so whatever the 4778
     /// beside it claims, the authentication is heard. An account that cannot
     /// be read may be one of them. Any other account's is stored only.
@@ -1090,6 +1098,54 @@ pub(crate) mod tests {
             ("ClientAddress", "192.0.2.5"),
         ];
         assert_eq!(l.judge_reconnect(Fields(&reconnect)).0, Kind::Logon);
+    }
+
+    /// The two addresses of [`two_sources`].
+    pub(crate) const SOURCES: [&str; 2] = ["192.0.2.5", "2001:db8::5"];
+
+    /// One account listed at two addresses, its second entry in another case.
+    pub(crate) fn two_sources() -> Logins {
+        known(&[], &[("DOM\\adm", SOURCES[0]), ("dom\\ADM", SOURCES[1])])
+    }
+
+    #[test]
+    fn an_account_may_be_known_from_several_addresses() {
+        let l = two_sources();
+        let at = |t, ip| {
+            let mut f = logon(t, "DOM", "adm").to_vec();
+            f.push(("IpAddress", ip));
+            judge(&l, &f)
+        };
+        let reconnect = |ip| {
+            l.judge_reconnect(Fields(&[
+                ("AccountDomain", "DOM"),
+                ("AccountName", "adm"),
+                ("ClientAddress", ip),
+            ]))
+        };
+        for (ip, label) in [
+            (SOURCES[0], "DOM\\adm from 192.0.2.5"),
+            (SOURCES[1], "dom\\ADM from 2001:db8::5"),
+        ] {
+            let label = || Some(label.to_owned());
+            assert_eq!(at("10", ip), (Kind::KnownLogon, label()));
+            assert_eq!(at("7", ip), (Kind::KnownUnlock, label()));
+            assert_eq!(reconnect(ip), (Kind::Logon, label()));
+        }
+        for judged in [
+            at("10", "192.0.2.6"),
+            at("7", "192.0.2.6"),
+            reconnect("192.0.2.6"),
+        ] {
+            assert_eq!(judged, (Kind::Logon, None));
+        }
+        // An address is listed for its own account only.
+        let l = known(&[], &[("DOM\\adm", SOURCES[0]), ("DOM\\ops", SOURCES[1])]);
+        for t in ["7", "10"] {
+            let mut f = logon(t, "DOM", "adm").to_vec();
+            f.push(("IpAddress", SOURCES[1]));
+            assert_eq!(judge(&l, &f), (Kind::Logon, None), "{t}");
+        }
     }
 
     /// A backup agent's service checking a password, as Windows writes it.

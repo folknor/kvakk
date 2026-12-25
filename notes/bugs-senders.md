@@ -11,48 +11,6 @@
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## SENDER-003 - A healthy heartbeat can consume every periodic capture opportunity
-
-Source scope: windows-senders.
-
-Claims: requirements.md, "The sender" promises missed triggers are picked
-up by the periodic run. The protocol also relies on periodic collection
-for events deliberately absent from subscription.xml.
-
-Run::capture_over and Invoke-Capture compare total elapsed run time with
-three quarters of the configured budget. The clock includes the Defender
-child, retry sleep, Tailscale version, heartbeat request, early drain and
-capture lock wait. The first turn is optional even with a free lock.
-
-For a concrete case set the supported run_budget_seconds to 15. Let the
-first Defender query fail promptly on each run and the second succeed
-after the default 15 second delay. Each fresh heartbeat can report entirely
-healthy state. At 11.25 seconds the capture cutoff has already passed.
-With an empty queue both tasks' periodic implementations can exit
-successfully every time without a single turn. No id 2 is made. Without
-an event trigger, even a quiet channel's one periodic-only event can wait
-forever. On a new install note_starts/Add-Start can keep saving the duty
-without ever reading it. The documented soft overrun of an in-flight read
-is a different case.
-
-Give periodic capture an independent opportunity to run, for example by
-starting it independently of heartbeat collection, with a shared hard task
-deadline and the existing capture lock. At minimum make repeated zero-turn
-runs observable and reconcile the permitted budget with the guarantees.
-A single successful retry plus a periodic-only record makes a useful test.
-
-## SENDER-004 - An unreadable state file stops collection behind fresh heartbeats
-
-Source scope: windows-senders.
-
-A related limit applies at the default budget. State::load/Read-State
-failures occur outside the per-channel error handler, after the heartbeat.
-A persistently unreadable state file can therefore give fresh heartbeats
-and zero queue indefinitely too. In this case the task exits unsuccessfully,
-so the separate operator check in requirements.md matters. Preserve the
-fail-closed cursor behavior and surface the collection failure independently
-of the heartbeat's optional read map.
-
 ## SENDER-005 - Event priority belongs to the capturing process, not the event
 
 Source scope: windows-senders.
@@ -140,18 +98,16 @@ Open-Claim can handle FileNotFoundException as skip. Since the list is
 built first, even other available files lose their priority attempt.
 Construct FileInfo from the path and let the claiming open decide.
 
-## SENDER-009 - A failed metadata check can replace real anchors or the queue counter
+## SENDER-009 - A failed metadata check can restart the queue counter
 
 Source scope: windows-senders.
 
-Rust State::load uses Path::exists before reading. A metadata error is
-indistinguishable there from absence. If the check fails transiently
-and the next save works, note_starts or begin can replace real anchors
-with fresh state before reading a record. This contradicts load's own
-reason for failing on unreadable state. The same check in posts::enqueue
-can restart queue.counter and reorder new work ahead of older files.
-Read directly and default only on NotFound. Inject a one-shot metadata
-error followed by successful I/O and check both files.
+Rust posts::enqueue uses Path::exists before reading queue.counter, and the
+PowerShell Add-ToQueue uses Test-Path. A metadata error is indistinguishable
+there from absence, so one that passes before the next write restarts the
+counter and orders new work ahead of older files. Read directly and default
+only on NotFound, as State::load and Read-State do. Inject a one-shot metadata
+error followed by successful I/O.
 
 ## SENDER-010 - PowerShell compares the echoed id and a file name linguistically
 

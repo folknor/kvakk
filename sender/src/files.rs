@@ -28,6 +28,21 @@ use crate::{
 /// How long a lock waiter sleeps between tries.
 const LOCK_RETRY: Duration = Duration::from_millis(500);
 
+/// How often what holds up a capture is tried, a second apart: another
+/// program can have the file open for a moment.
+const TRIES: usize = 3;
+
+/// The first success of a few tries, or else the last failure.
+pub(crate) fn patiently<T>(attempt: impl Fn() -> Result<T>) -> Result<T> {
+    for _ in 1..TRIES {
+        if let Ok(done) = attempt() {
+            return Ok(done);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    attempt()
+}
+
 /// Writes `bytes` to `path` durably, replacing what is there.
 pub(crate) fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
@@ -206,10 +221,15 @@ pub(crate) fn json_files(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// A file's text, a UTF-8 byte order mark dropped, as .NET reads text.
 pub(crate) fn read_text(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)?;
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| Error::new(format!("{} is not UTF-8", path.display())))
+    text(std::fs::read(path)?).ok_or_else(|| Error::new(format!("{} is not UTF-8", path.display())))
+}
+
+/// The same of bytes already read; `None` if they are not UTF-8.
+pub(crate) fn text(mut bytes: Vec<u8>) -> Option<String> {
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        bytes.drain(..3);
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// The state folder's semantics, on whichever system runs the tests: two

@@ -136,7 +136,8 @@ pub(crate) fn helper() -> ExitCode {
 /// that was fine. A read that fails twice is the `error`, in the same run.
 /// The retry gets [`RETRY_DEADLINE`]: for a read hanging twice the two
 /// deadlines and `retry` add up to 120 seconds at most, plus child start
-/// and cleanup, leaving the periodic run time to capture.
+/// and cleanup, leaving the periodic run time to capture before the task's
+/// limit.
 pub(crate) fn report(retry: Duration) -> Report {
     match read(DEADLINE) {
         Report::Error { error } => {

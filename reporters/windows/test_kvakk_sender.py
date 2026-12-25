@@ -68,7 +68,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.16.0"
+PS_VERSION = "3.17.0"
 EXE = "--exe" in sys.argv[1:]
 
 
@@ -321,9 +321,10 @@ class Base(unittest.TestCase):
                 "KVAKK_STUB": self.stub, "POWERSHELL_TELEMETRY_OPTOUT": "1",
                 "POWERSHELL_UPDATECHECK": "Off", "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
 
-    def start(self, mode="periodic", out=subprocess.DEVNULL):
-        """A run left going; its failures show in sender.log."""
-        p = subprocess.Popen(sender_cmd(mode),
+    def start(self, mode="periodic", out=subprocess.DEVNULL, cmd=None):
+        """A run left going, of this pass's sender or by `cmd`; its failures
+        show in sender.log."""
+        p = subprocess.Popen(cmd or sender_cmd(mode),
                              env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
                              stdout=out, stderr=out, text=True)
         self.started.append(p)
@@ -359,6 +360,23 @@ class Base(unittest.TestCase):
 
     def release(self, kind, nth):
         open(os.path.join(self.stub, f"release-{kind}-{nth}"), "w").close()
+
+    def held(self, nth, mode="events", cmd=None):
+        """A run stopped in its range read `nth`."""
+        for name in os.listdir(self.stub):
+            if name.startswith(("held-", "release-")):
+                os.remove(os.path.join(self.stub, name))
+        self.scenario["holds"] = [{"kind": "range", "nth": nth}]
+        self.save()
+        p = self.start(mode, cmd=cmd)
+        self.wait_held("range", nth)
+        return p
+
+    def go_on(self, p, nth):
+        self.scenario["holds"] = []
+        self.save()
+        self.release("range", nth)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
 
     def queued(self):
         return sorted(n for n in os.listdir(os.path.join(self.state, "queue")) if n.endswith(".json"))
@@ -1349,23 +1367,6 @@ class Turns(Base):
             os.remove(path)
         return got
 
-    def held(self, nth, mode="events"):
-        """A run stopped in its range read `nth`."""
-        for name in os.listdir(self.stub):
-            if name.startswith(("held-", "release-")):
-                os.remove(os.path.join(self.stub, name))
-        self.scenario["holds"] = [{"kind": "range", "nth": nth}]
-        self.save()
-        p = self.start(mode)
-        self.wait_held("range", nth)
-        return p
-
-    def go_on(self, p, nth):
-        self.scenario["holds"] = []
-        self.save()
-        self.release("range", nth)
-        self.assertEqual(p.wait(timeout=120), 0, self.log())
-
     def test_a_backlog_waits_behind_the_other_channels(self):
         self.fill("Security", 4500)
         self.run_sender("events")
@@ -1405,9 +1406,8 @@ class Turns(Base):
         # Three quarters of the budget are for reading: 9 of 12 seconds. The
         # hold ends in the last quarter.
         self.config(run_budget_seconds=12)
-        started = time.monotonic()
         p = self.held(1)
-        time.sleep(max(0, started + 9.8 - time.monotonic()))
+        time.sleep(9.5)
         self.go_on(p, 1)
         self.assertEqual(self.reads(), ["Security"])
         self.assertEqual(self.read_state()["turn"], "Security")
@@ -1435,6 +1435,270 @@ class Turns(Base):
         self.run_sender("periodic", code=1)
         self.assertIn("queue not sent before the capture", self.log())
         self.assertEqual(self.reads(), self.ORDER)
+
+
+class Stopped(Base):
+    """What keeps channels from being read is told, whatever it is: a run that
+    never comes to them, a state that cannot be used, a read that never
+    returns."""
+
+    channels = {"Security": [1102], "System": [104]}
+
+    def setUp(self):
+        super().setUp()
+        self.write_state({"anchors": {ch: {"record": 1, "time": rtime(1)} for ch in self.channels}, "read": {}})
+        for ch in self.channels:
+            self.fill(ch, 2)
+
+    def fill(self, channel, last):
+        """Records 1 to `last`, all but the first events to send."""
+        provider = "Microsoft-Windows-Eventlog" if channel == "System" else None
+        self.records(channel, [event(channel, r, self.channels[channel][0], provider=provider)
+                               for r in range(1, last + 1)])
+
+    def unread(self):
+        return [tuple(v for _, v in e["fields"]) for e in self.gaps(2)]
+
+    def stopped(self):
+        return [ch for ch, why in self.unread() if why.endswith("was never recorded as done")]
+
+    def sent(self):
+        return sorted((e["channel"], e["record"]) for e in self.rx.events() if e["channel"] != "kvakk-sender")
+
+    def block(self, name):
+        """A folder where the sender wants a file: it can neither be read nor
+        written."""
+        os.makedirs(os.path.join(self.state, name, "in-the-way"))
+
+    def kill(self, p):
+        p.kill()
+        p.wait()
+        self.scenario["holds"] = []
+        self.save()
+
+    @waits(15)
+    def test_a_slow_heartbeat_takes_no_time_from_the_channels(self):
+        # Defender fails at first, and its retry comes after the whole budget.
+        self.config(run_budget_seconds=12, defender_retry_seconds=15)
+        self.scenario["defender"] = {"error": "Invalid namespace"}
+        self.save()
+        self.run_sender()
+        self.assertEqual(self.sent(), [("Security", 2), ("System", 2)])
+        self.assertEqual(self.gaps(2), [])
+
+    def test_a_state_unreadable_for_a_moment_is_read_the_next(self):
+        import fcntl
+        self.config(run_budget_seconds=1)
+        path = os.path.join(self.state, "state.json")
+        os.rename(path, path + ".kept")
+        self.block("state.json")
+        p = self.start("events")
+        deadline = time.monotonic() + 60
+        with open(os.path.join(self.state, "capture.lock"), "a+") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    break
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                self.assertLess(time.monotonic(), deadline, "the run takes the lock")
+                time.sleep(0.02)
+        time.sleep(0.3)
+        shutil.rmtree(path)
+        os.rename(path + ".kept", path)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        # The second try came after the budget's part for reading, and the
+        # first turn is had all the same.
+        self.assertIn(("Security", 2), self.sent())
+        self.assertEqual(self.gaps(2), [])
+
+    @waits(40)
+    def test_a_state_that_cannot_be_used_is_told_for_every_channel(self):
+        path = os.path.join(self.state, "state.json")
+        with open(path, "rb") as f:
+            good = f.read()
+        anchor = '{"anchors":{"Security":%s},"read":{}}'
+        texts = ["{", "[]", "null", '{"read":{}}', '{"anchors":null}', '{"anchors":[]}', anchor % 5,
+                 anchor % "null", anchor % '{"record":1}', anchor % '{"record":1,"time":null}', anchor % '[1,""]']
+        texts += [anchor % f'{{"record":{n},"time":""}}' for n in ("1.0", "1e0", '"1"', "true", "null", "-1", str(2 ** 63))]
+        texts = [text.encode() for text in texts] + [(anchor % '{"record":1,"time":"?"}').encode().replace(b"?", b"\xff")]
+        for n, text in enumerate(texts):
+            with open(path, "wb") as f:
+                f.write(text)
+            self.rx.requests.clear()
+            self.run_sender("periodic" if n == 0 else "events", code=1)
+            self.assertEqual([ch for ch, _ in self.unread()], ["Security", "System"], text)
+            self.assertTrue(all(why.startswith("state.json: ") for _, why in self.unread()), self.unread())
+            self.assertEqual((self.sent(), self.queued()), ([], []), text)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), text, "left as it is")
+        told = self.gaps(2)[0]["time"]
+        with open(path, "wb") as f:
+            f.write(good)
+        self.run_sender("events")
+        self.assertEqual(self.sent(), [("Security", 2), ("System", 2)])
+        self.assertGreater(min(self.read_state()["read"].values()), told, "readable again")
+
+    def test_a_lock_that_cannot_be_opened_is_told_for_every_channel(self):
+        self.block("capture.lock")
+        self.run_sender("events", code=1)
+        self.assertEqual([ch for ch, _ in self.unread()], ["Security", "System"])
+        self.assertTrue(all(why.startswith("capture.lock: ") for _, why in self.unread()), self.unread())
+
+    def test_a_stopped_read_is_told_before_the_next_one_begins(self):
+        # An older post that never goes must not keep the word back.
+        self.rx.answer = lambda e, b: (503, b"") if e == "heartbeat" else stored(e, b["id"])
+        self.run_sender()
+        self.assertEqual(len(self.queued()), 3, "the heartbeat, and two posts behind it")
+        for ch in self.channels:
+            self.fill(ch, 3)
+        p = self.held(1)
+        self.assertEqual(self.read_state()["reading"]["channel"], "Security")
+        self.kill(p)
+        self.rx.requests.clear()
+        p = self.held(1)
+        self.assertEqual(self.stopped(), ["Security"])
+        self.assertEqual(self.read_state()["reading"]["channel"], "System", "each has its turn")
+        self.kill(p)
+        self.run_sender("events")
+        self.assertEqual(self.stopped(), ["Security", "System"])
+        self.assertEqual(self.sent(), [("Security", 3), ("System", 3)])
+        self.assertNotIn("reading", self.read_state())
+        self.run_sender("events")
+        self.assertEqual(len(self.gaps(2)), 2, "told once")
+
+    def test_the_note_of_a_turn_that_says_nothing_is_dropped(self):
+        for reading in ({"channel": "Gone/Operational", "time": "2025-01-01T00:00:00.0000000Z"},
+                        {"channel": "Security", "time": "yesterday"}, {"channel": 5}, "Security", None):
+            state = self.read_state()
+            state["reading"] = reading
+            self.write_state(state)
+            self.run_sender("events")
+            self.assertNotIn("reading", self.read_state())
+        self.assertEqual(self.gaps(2), [])
+
+    def test_a_read_stopped_each_time_is_told_though_nothing_can_be_queued(self):
+        self.channels = {"Security": [1102]}
+        self.config()
+        self.kill(self.held(1))
+        self.block("queue.counter")
+        p = self.held(1, "periodic")
+        self.assertEqual(self.stopped(), ["Security"])
+        self.kill(p)
+        self.run_sender("events", code=1)
+        self.assertEqual(self.stopped(), ["Security"] * 2)
+        # What it read cannot be queued either, which is told the same way.
+        self.assertEqual(len(self.unread()), 3)
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 1)
+
+    def test_a_heartbeat_that_cannot_be_kept_stops_no_capture(self):
+        self.block("queue.counter")
+        self.rx.answer = lambda e, b: (503, b"") if e == "heartbeat" else stored(e, b["id"])
+        self.run_sender(code=1)
+        self.assertEqual([ch for ch, _ in self.unread()], ["Security", "System"])
+
+    def test_either_sender_tells_of_a_read_the_other_one_was_stopped_in(self):
+        if not EXE:
+            self.skipTest("the compiled sender is built on the --exe pass")
+        ps = [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        exe = [SENDER_EXE, "events"]
+        for first, second in ((ps, exe), (exe, ps)):
+            self.kill(self.held(1, cmd=first))
+            self.assertEqual(self.start(cmd=second).wait(timeout=120), 0, self.log())
+            self.assertEqual(self.stopped(), ["Security"])
+            self.assertNotIn("reading", self.read_state())
+            self.tearDown()
+            self.setUp()
+
+    def test_a_state_folder_that_takes_no_writes_is_told_before_any_read(self):
+        self.run_sender("events")
+        for ch in self.channels:
+            self.fill(ch, 3)
+        self.rx.requests.clear()
+        before = self.read_state()
+        os.chmod(self.state, 0o555)
+        try:
+            p = self.held(1)
+            self.assertEqual([ch for ch, _ in self.unread()], ["Security", "System"])
+            self.assertTrue(all("could not be saved before a read" in why for _, why in self.unread()))
+            self.release("range", 1)
+            self.assertEqual(p.wait(timeout=120), 1, self.log())
+        finally:
+            os.chmod(self.state, 0o755)
+        # Reading went on, and each channel says what became of it.
+        self.assertEqual([ch for ch, _ in self.unread()], ["Security", "System"] * 2)
+        self.assertEqual(self.read_state(), before)
+        self.scenario["holds"] = []
+        self.save()
+        self.run_sender("events")
+        self.assertEqual(self.sent(), [("Security", 3), ("System", 3)])
+
+    def test_a_state_that_cannot_be_saved_before_a_later_turn_is_told_before_it(self):
+        self.run_sender("events")
+        for ch in self.channels:
+            self.fill(ch, 3)
+        self.rx.requests.clear()
+        p = self.held(1)
+        self.scenario["holds"] = [{"kind": "range", "nth": 2}]
+        self.save()
+        os.chmod(self.state, 0o555)
+        try:
+            self.release("range", 1)
+            self.wait_held("range", 2)
+            unsaved = [ch for ch, why in self.unread() if "could not be saved before a read" in why]
+            self.assertEqual(unsaved, ["Security", "System"])
+            self.assertEqual([c["log"] for c in self.calls() if c["kind"] == "range"][-1], "System")
+        finally:
+            os.chmod(self.state, 0o755)
+            self.kill(p)
+
+    def test_what_stands_in_the_way_is_told_ahead_of_what_was_read(self):
+        # The event is refused for now, and is first in the queue.
+        self.rx.answer = lambda e, b: (stored(e, b["id"]) if b["events"][0]["channel"] == "kvakk-sender"
+                                       else (503, b""))
+        # toxml: before-check 1, after-check 2, the record read 3, the anchor's time 4.
+        self.scenario["holds"] = [{"kind": "toxml", "nth": 4}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("toxml", 4)
+        self.assertEqual(len(self.queued()), 1)
+        os.remove(os.path.join(self.state, "state.json"))
+        self.block("state.json")
+        self.release("toxml", 4)
+        self.assertEqual(p.wait(timeout=120), 1, self.log())
+        unsaved = [ch for ch, why in self.unread() if "could not be saved before a read" in why]
+        self.assertEqual(unsaved, ["Security", "System"])
+        unusable = [ch for ch, why in self.unread() if why.startswith("state.json: ")]
+        self.assertEqual(unusable, ["Security", "System"], "and nothing is read by the next capture")
+        self.assertIn(("Security", 2), self.sent())
+
+    def test_a_failed_read_resets_the_detector_before_it_is_told(self):
+        import fcntl
+        t = 1735689600000
+        guid = "{11111111-2222-3333-4444-555555555555}"
+        self.channels = {"System": [104], SYSMON: [1]}
+        self.config()
+        self.records(SYSMON, [event(SYSMON, 1, 1)])
+        self.scenario["channels"]["System"] = {"error": "The RPC server is unavailable"}
+        self.save()
+        self.write_state({
+            "anchors": {ch: {"record": 1, "time": rtime(1)} for ch in self.channels}, "read": {},
+            "activity": {"version": 3, "settings": {"files": 500, "notes": 20, "minutes": 10}, "watermark": t,
+                         "processes": {guid: {"newest": t, "files": [[t, t]], "burst": None, "notes": [],
+                                              "notes_burst": None}}}})
+        with open(os.path.join(self.state, "queue.lock"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = self.start("events")
+            deadline = time.monotonic() + 25
+            while self.read_state()["activity"]["processes"]:
+                self.assertLess(time.monotonic(), deadline, "reset while the report waits")
+                time.sleep(0.02)
+            self.assertEqual(self.read_state()["reading"]["channel"], "System")
+            self.assertEqual(self.queued(), [])
+            self.kill(p)
+        self.run_sender("events")
+        self.assertEqual(self.unread()[1:], [("System", "The RPC server is unavailable")])
+        self.assertEqual(self.stopped(), ["System"], "the report the crash cost")
 
 
 class Anchored(Base):

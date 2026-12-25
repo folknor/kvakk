@@ -114,13 +114,14 @@ pub(crate) fn enqueue(root: &Root, kind: &str, id: &str, bytes: &[u8]) -> Result
 /// Queues events as posts within the event count and the whole-body byte
 /// limit. An event too big alone loses its optional `message`; if still too
 /// big it goes straight to rejected\ (counted in heartbeats, so kvakk
-/// alerts), never left to block the queue.
+/// alerts), never left to block the queue. Each file queued is added to `paths`
+/// at once, so one that fails takes none before it along.
 pub(crate) fn queue_events(
     root: &Root,
     host: &str,
     events: Vec<WireEvent>,
-) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+    paths: &mut Vec<PathBuf>,
+) -> Result<()> {
     let mut batch: Vec<String> = Vec::new();
     let mut size = ENVELOPE_OVERHEAD;
     for mut e in events {
@@ -150,7 +151,7 @@ pub(crate) fn queue_events(
     if !batch.is_empty() {
         paths.push(flush(root, host, &mut batch)?);
     }
-    Ok(paths)
+    Ok(())
 }
 
 fn flush(root: &Root, host: &str, batch: &mut Vec<String>) -> Result<PathBuf> {

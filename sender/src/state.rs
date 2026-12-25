@@ -4,16 +4,17 @@
 //! clock, its last capture finished without a read error (`read`, contract
 //! "Collection gaps"). For a channel never anchored, `starts` has the time its
 //! first read goes back to (contract "No anchor"). `turn` is where a run was
-//! cut (contract "Turns"), and `looks` the record numbers found missing in a
+//! cut (contract "Turns"), `reading` the turn under way (contract "Stopped
+//! reads"), and `looks` the record numbers found missing in a
 //! channel and not passed yet (contract "Missing numbers"). One file written in one
 //! piece, so all of it moves together. The lifetime `counts` of senders before
 //! kvakk#26 are neither read nor written: a cutover between the two forms
 //! starts the detector afresh, keeping the anchors and the queue.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::ErrorKind, path::Path};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
     error::{Error, Result},
@@ -138,6 +139,13 @@ impl Look {
     }
 }
 
+/// A channel's turn under way: which, and since when by the sender's clock.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(crate) struct Reading {
+    pub(crate) channel: String,
+    pub(crate) time: String,
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct State {
     pub(crate) anchors: BTreeMap<String, Anchor>,
@@ -153,6 +161,11 @@ pub(crate) struct State {
     /// one: the next run begins after it. An older sender drops it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) turn: Option<String>,
+    /// The turn under way, saved before it begins and gone with the save that
+    /// ends it. Found under capture.lock, it is one whose end no run could
+    /// save. An older sender drops it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reading: Option<Reading>,
     /// Per channel the missing numbers that stand in its way, kept until its
     /// anchor is set anew. An older sender drops it, and the look starts over.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -161,8 +174,7 @@ pub(crate) struct State {
 
 #[derive(Deserialize)]
 struct Raw {
-    #[serde(default)]
-    anchors: Option<BTreeMap<String, Anchor>>,
+    anchors: BTreeMap<String, Anchor>,
     #[serde(default)]
     activity: Value,
     #[serde(default)]
@@ -172,22 +184,42 @@ struct Raw {
     #[serde(default)]
     turn: Value,
     #[serde(default)]
+    reading: Value,
+    #[serde(default)]
     looks: Value,
 }
 
 impl State {
     /// The state as saved, or empty when there is none. A state file that
     /// cannot be read fails the capture: starting over would silently skip
-    /// what lies between the anchors and a first read's start. Activity that does not read as this
+    /// what lies between the anchors and a first read's start. So does one
+    /// without the anchors every sender writes, or with a number the
+    /// PowerShell sender cannot hold. Activity that does not read as this
     /// sender's shape is dropped instead: it only delays a detection.
     pub(crate) fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
+        let unusable = |why: &dyn std::fmt::Display| Error::new(format!("state.json: {why}"));
+        // Only its absence is a first run, not a failure to look for it.
+        let bytes = match std::fs::read(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            read => read.map_err(|e| unusable(&e))?,
+        };
+        let text = files::text(bytes).ok_or_else(|| unusable(&"not UTF-8"))?;
+        let doc: Map<String, Value> = serde_json::from_str(&text).map_err(|e| unusable(&e))?;
+        // Objects all of them: serde takes an array for a struct too.
+        let anchors = doc.get("anchors").and_then(Value::as_object);
+        if !anchors.is_some_and(|a| a.values().all(Value::is_object)) {
+            return Err(unusable(&"it has no anchors, or one that is no record"));
         }
-        let raw: Raw = serde_json::from_str(&files::read_text(path)?)
-            .map_err(|e| Error::new(format!("state.json: {e}")))?;
+        let raw: Raw = serde_json::from_value(Value::Object(doc)).map_err(|e| unusable(&e))?;
+        if let Some((ch, _)) = raw
+            .anchors
+            .iter()
+            .find(|(_, a)| i64::try_from(a.record).is_err())
+        {
+            return Err(unusable(&format_args!("the anchor of {ch} is no record")));
+        }
         Ok(Self {
-            anchors: raw.anchors.unwrap_or_default(),
+            anchors: raw.anchors,
             // Processes are counted against a watermark: none without one.
             activity: serde_json::from_value::<Activity>(raw.activity)
                 .ok()
@@ -196,6 +228,10 @@ impl State {
             read: times(&raw.read),
             starts: times(&raw.starts),
             turn: raw.turn.as_str().map(str::to_owned),
+            reading: Some(raw.reading)
+                .filter(Value::is_object)
+                .and_then(|r| Reading::deserialize(r).ok())
+                .filter(|r| time::parse_exact(&r.time).is_some()),
             looks: raw
                 .looks
                 .as_object()

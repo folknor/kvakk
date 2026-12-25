@@ -9,8 +9,9 @@
 //! `channels` is read in the file's order, which is the order a run gives
 //! them their turns in, but for Application (`capture::order`). Its event IDs pre-select; the contract's own predicates apply
 //! after ([`crate::select`]). `run_budget_seconds` (optional, 1 to 240,
-//! default 240) is a soft cutoff for starting more work: reads, lock waits
-//! and requests under way can overrun it. `defender_retry_seconds`
+//! default 240) is a soft cutoff for starting more work, counted from when
+//! capture.lock is had, or what the task's 5 minutes leave of it: reads and
+//! requests under way can overrun it. `defender_retry_seconds`
 //! (optional, 1 to 30, default 15) is how long a failed Defender read waits
 //! before it is read again (kvakk#40). With `"tailnet": true` the
 //! sender posts to kvakk's tailnet listener: `url` must then be

@@ -18,6 +18,7 @@ use crate::{
     config::Config,
     defender,
     error::{Error, Result},
+    event::WireEvent,
     files::{self, Claim},
     http::{Client, Outcome},
     log::log,
@@ -28,6 +29,9 @@ use crate::{
 
 /// How long a heartbeat waits for capture.lock to read the read times.
 const READ_TIMES_WAIT: Duration = Duration::from_secs(2);
+/// How old a run gets before it starts no more posts and no turn but its
+/// first. The task's limit is 5 minutes, and a request may take 30 seconds.
+const LAST_START: Duration = Duration::from_secs(260);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -63,6 +67,8 @@ pub(crate) struct Run {
     /// `--no-send`. Everything is then queued.
     client: Option<Client>,
     started: Instant,
+    /// How old the run was when its budget began to count, and the budget.
+    budget: Cell<(Duration, Duration)>,
     /// Whether the host is the automatic tailnet name, and whether it is
     /// confirmed yet.
     auto_name: bool,
@@ -73,6 +79,7 @@ impl Run {
     /// Sets up a run from the state folder. Fails before anything is
     /// captured when the config is unusable or no host name is known.
     pub(crate) fn new(root: Root, no_send: bool) -> Result<Self> {
+        let started = Instant::now();
         let config = Config::read(&root.file("config.json"))?;
         for d in [root.queue(), root.rejected()] {
             std::fs::create_dir_all(&d)?;
@@ -98,28 +105,42 @@ impl Run {
             root,
             host,
             client: if no_send { None } else { client },
-            started: Instant::now(),
+            started,
+            budget: Cell::new((Duration::ZERO, config.budget)),
             auto_name,
             name_confirmed: Cell::new(confirmed),
             config,
         })
     }
 
+    /// The run budget, or what the task's limit leaves of it.
+    fn budget_left(&self) -> Duration {
+        let left = LAST_START.saturating_sub(self.started.elapsed());
+        self.config.budget.min(left)
+    }
+
+    /// The budget counts from here, once capture.lock is had or given up: what
+    /// came before (Defender, the heartbeat, the lock) is waiting, and must not
+    /// take the time to read from the channels.
+    pub(crate) fn start_budget(&self) {
+        self.budget
+            .set((self.started.elapsed(), self.budget_left()));
+    }
+
     /// Past capture's part of the run budget: start no more reading. The last
     /// quarter is for sending what was read, which a channel always behind
     /// would otherwise keep from ever going out.
     pub(crate) fn capture_over(&self) -> bool {
-        self.started.elapsed() > self.config.budget * 3 / 4
+        let (from, budget) = self.budget.get();
+        self.started.elapsed() > from + budget * 3 / 4
     }
 
     /// Sends what earlier runs left in the queue before reading more, so that
-    /// a run that overruns or is killed in a read has sent something: for a
-    /// quarter of the run budget, and not past its half, so that reading gets
-    /// its part after a slow heartbeat too. A failure must not keep the
+    /// a run that overruns or is killed in a read has sent something: for as
+    /// long as a quarter of the run budget. A failure must not keep the
     /// channels from being read.
     fn drain_first(&self) {
-        let budget = self.config.budget;
-        let until = (self.started.elapsed() + budget / 4).min(budget / 2);
+        let until = self.started.elapsed() + self.budget_left() / 4;
         if let Err(e) = self.drain(None, until) {
             log!("queue not sent before the capture: {e}");
         }
@@ -147,8 +168,22 @@ impl Run {
 
     /// The periodic run: a fresh heartbeat first, outside the queue and
     /// without any lock, then what the queue holds, if kvakk answered, then
-    /// capture, then the queue.
+    /// capture, then the queue. A failure of one part does not keep the others
+    /// from their work, and is the run's in the end.
     pub(crate) fn periodic(&self) -> Result<()> {
+        let beat = self.beat();
+        match &beat {
+            Ok(Outcome::Retry) => {}
+            Ok(_) => self.drain_first(),
+            Err(e) => log!("heartbeat failed: {e}"),
+        }
+        let (_, captured) = self.collect(capture::PERIODIC_WAIT);
+        let drained = self.drain(None, self.last_until());
+        beat.and(captured).and(drained)
+    }
+
+    /// Builds the heartbeat and sends it, or queues it if kvakk did not answer.
+    fn beat(&self) -> Result<Outcome> {
         let hb = self.heartbeat()?;
         let bytes = serde_json::to_vec(&hb)?;
         let outcome = self.send("heartbeat", &hb.envelope.id, &bytes, 0);
@@ -162,21 +197,70 @@ impl Run {
                 posts::enqueue(&self.root, "heartbeat", &hb.envelope.id, &bytes)?;
             }
         }
-        if outcome != Outcome::Retry {
-            self.drain_first();
-        }
-        capture::capture(self, capture::PERIODIC_WAIT)?;
-        self.drain(None, self.config.budget)
+        Ok(outcome)
     }
 
     /// The event run: capture, this run's own posts first, then the queue
     /// oldest first.
     pub(crate) fn events(&self) -> Result<()> {
-        let mine = capture::capture(self, capture::EVENTS_WAIT)?;
-        if !mine.is_empty() {
-            self.drain(Some(&mine), self.config.budget)?;
+        let (mine, captured) = self.collect(capture::EVENTS_WAIT);
+        let until = self.last_until();
+        let drained = self
+            .drain(Some(&mine), until)
+            .and_then(|()| self.drain(None, until));
+        captured.and(drained)
+    }
+
+    /// Captures. What a capture finds in the way of its reading, such as a turn
+    /// the run before was killed in, it reports and ends with, so that the word
+    /// is sent before a read that may never return, ahead of the queue; then it
+    /// is made again. The queue files it wrote, and its failure if any.
+    fn collect(&self, wait: Duration) -> (Vec<PathBuf>, Result<()>) {
+        let mut paths = Vec::new();
+        let mut result = Ok(());
+        let mut told = capture::Told::default();
+        loop {
+            let done = capture::capture(self, wait, &mut told);
+            self.send_unqueued(&done.unqueued);
+            result = result.and(done.failed.map_or(Ok(()), Err));
+            if let Err(e) = self.drain(Some(&done.urgent), Duration::MAX) {
+                log!("report not sent ahead: {e}");
+            }
+            paths.extend(done.paths);
+            if !done.again {
+                return (paths, result);
+            }
         }
-        self.drain(None, self.config.budget)
+    }
+
+    /// Posts reports of the sender about itself that the queue did not take,
+    /// once and without keeping them (contract "Stopped reads").
+    fn send_unqueued(&self, reports: &[WireEvent]) {
+        if reports.is_empty() {
+            return;
+        }
+        let post = reports
+            .iter()
+            .map(|e| serde_json::to_string(e).map_err(Error::from))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|events| {
+                posts::event_post(&self.host, crate::boot::time().as_deref(), &events)
+            });
+        match post {
+            Ok((id, bytes)) => {
+                if self.send("events", &id, &bytes, reports.len()) != Outcome::Stored {
+                    log!("report neither queued nor stored: {id}");
+                }
+            }
+            Err(e) => log!("report neither queued nor sent: {e}"),
+        }
+    }
+
+    /// When the last drain ends: with the budget, but after a quarter of it at
+    /// the soonest, so that reading that overran leaves it something.
+    fn last_until(&self) -> Duration {
+        let (from, budget) = self.budget.get();
+        (from + budget).max(self.started.elapsed() + self.budget_left() / 4)
     }
 
     /// Sends the queue oldest first, or only `only` (this run's own posts),

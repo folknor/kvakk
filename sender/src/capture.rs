@@ -22,6 +22,12 @@
 //! after the last one, or reports a gap or a failed read. Only after one of
 //! those in the same run does it leave a log that moved to the next run.
 //!
+//! No read that never returns goes untold either (contract "Stopped reads"):
+//! each turn is noted in the state before it begins ([`Capture::begin`]), and a
+//! note found there is of a turn whose end nobody saved. That, a state that
+//! cannot be read or saved, and a lock that cannot be opened are reported
+//! before anything is read.
+//!
 //! With no anchor (contract "No anchor", kvakk#50) a channel is read from
 //! where the sender's duty for it began: from its oldest record if it was
 //! recorded empty, else from its first recent one ([`Capture::walk`]).
@@ -48,7 +54,7 @@ use crate::{
     posts,
     run::Run,
     select::{self, SqlChange},
-    state::{Anchor, State},
+    state::{Anchor, Reading, State},
     sysmon, time,
     wire::channels::{APPLICATION, SYSMON_CHANNEL, SYSTEM},
 };
@@ -424,10 +430,100 @@ fn moved(during: &str) -> Error {
     Error::new(format!("the log moved during {during}"))
 }
 
+/// What came of a capture.
+#[derive(Default)]
+pub(crate) struct Captured {
+    /// The queue files it wrote, for the event run to send first.
+    pub(crate) paths: Vec<PathBuf>,
+    /// Those of them that tell what stands in the way of the reading, to be
+    /// sent before any other and before anything more is read.
+    pub(crate) urgent: Vec<PathBuf>,
+    /// Reports the queue did not take, to be posted as they are.
+    pub(crate) unqueued: Vec<WireEvent>,
+    /// The first thing that went wrong beyond a channel's own read.
+    pub(crate) failed: Option<Error>,
+    /// It ended for its reports to be sent, and is to be made again.
+    pub(crate) again: bool,
+}
+
+impl Captured {
+    fn fail(&mut self, e: Error) {
+        self.failed.get_or_insert(e);
+    }
+
+    /// Queues reports of the sender about itself, or keeps them to be posted
+    /// without the queue. Whether they were queued.
+    fn report(&mut self, run: &Run, reports: Vec<WireEvent>) -> bool {
+        match posts::queue_events(&run.root, &run.host, reports.clone(), &mut self.paths) {
+            Ok(()) => true,
+            Err(e) => {
+                log!("report not queued: {e}");
+                self.fail(e);
+                self.unqueued.extend(reports);
+                false
+            }
+        }
+    }
+
+    /// The same for what stands in the way of the reading.
+    fn report_urgent(&mut self, run: &Run, reports: Vec<WireEvent>) -> bool {
+        let before = self.paths.len();
+        let queued = self.report(run, reports);
+        self.urgent.extend_from_slice(&self.paths[before..]);
+        queued
+    }
+
+    /// Reports every channel unread, for something that keeps them all from
+    /// being read or their reading from being kept.
+    fn stopped(&mut self, run: &Run, why: Error) {
+        log!("capture stopped: {why}");
+        let reports = run.config.channels.iter();
+        let reports = reports.map(|(ch, _)| unread(ch, &why)).collect();
+        self.report_urgent(run, reports);
+        self.fail(why);
+    }
+
+    /// Ends the capture for its reports to be sent before a read: [`PASSES`]
+    /// times a run at most, and then the reading is left to the next run.
+    fn interrupt(&mut self, told: &mut Told) {
+        told.passes += 1;
+        self.again = told.passes < PASSES;
+        if !self.again {
+            self.fail(Error::new("captures kept being stopped"));
+        }
+    }
+}
+
+/// How many captures of a run may end for a report. More than one takes other
+/// runs that die meanwhile.
+const PASSES: usize = 3;
+
+/// What a run's captures have reported, so that none is reported again.
+#[derive(Default)]
+pub(crate) struct Told {
+    passes: usize,
+    /// The stopped turn last found.
+    stopped: Option<Reading>,
+    /// That the state cannot be saved before a turn. Reading then goes on, as
+    /// what it finds is still sent.
+    unsaved: bool,
+}
+
+/// A channel that could not be read (sender event 2).
+fn unread(ch: &str, why: &Error) -> WireEvent {
+    WireEvent::sender(
+        2,
+        time::format_utc(time::now()),
+        vec![pair("channel", ch), pair("error", why.to_string())],
+    )
+}
+
 struct Capture<'a> {
     run: &'a Run,
     state: State,
-    paths: Vec<PathBuf>,
+    /// Whether state.json as last saved or read notes a turn under way.
+    noted: bool,
+    done: Captured,
     /// The channels that committed a slice in this run.
     progressed: HashSet<String>,
 }
@@ -466,73 +562,174 @@ fn order<'a>(channels: &'a [Channel], turn: Option<&str>) -> VecDeque<&'a Channe
 
 /// Captures the configured channels in turns of one slice (contract
 /// "Turns"): one that has more goes behind the others, so none that is always
-/// behind keeps them from being read. Returns the queue files this capture
-/// wrote, for the event run to send first.
-pub(crate) fn capture(run: &Run, wait: Duration) -> Result<Vec<PathBuf>> {
-    let Some(lock) = files::lock(&run.root.capture_lock(), wait)? else {
-        log!("capture.lock held by another run; it captures");
-        return Ok(Vec::new());
+/// behind keeps them from being read.
+pub(crate) fn capture(run: &Run, wait: Duration, told: &mut Told) -> Captured {
+    let lock = files::lock(&run.root.capture_lock(), wait);
+    run.start_budget();
+    let mut done = Captured::default();
+    let _lock = match lock {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            log!("capture.lock held by another run; it captures");
+            return done;
+        }
+        Err(e) => {
+            done.stopped(run, Error::new(format!("capture.lock: {e}")));
+            return done;
+        }
+    };
+    let state = match files::patiently(|| State::load(&run.root.state())) {
+        Ok(state) => state,
+        Err(e) => {
+            done.stopped(run, e);
+            return done;
+        }
     };
     let mut c = Capture {
         run,
-        state: State::load(&run.root.state())?,
-        paths: Vec::new(),
+        noted: state.reading.is_some(),
+        state,
+        done,
         progressed: HashSet::new(),
     };
     c.state.settle_activity(&run.config.activity);
-    c.note_starts();
-    let mut waiting = order(&run.config.channels, c.state.turn.as_deref());
-    // The first turns come before every second one.
-    let mut firsts = waiting.len();
-    while let Some(channel) = waiting.pop_front() {
-        let (ch, ids) = channel;
-        if run.capture_over() {
-            log!("run budget spent; capture continues next run");
-            break;
-        }
-        if firsts > 0 {
-            firsts -= 1;
-            c.begin((firsts > 0).then_some(ch));
-        }
-        match c.turn(ch, ids) {
-            Ok(Turn::Through) => c.read_through(ch),
-            Ok(Turn::More) => waiting.push_back(channel),
-            Ok(Turn::Stopped) => {}
-            Err(e) => {
-                // Every failed pass sends id 2, not only the first; the
-                // channel's read time stays as it was.
-                log!("read {ch} failed: {e}");
-                let gap = WireEvent::sender(
-                    2,
-                    time::format_utc(time::now()),
-                    vec![pair("channel", ch.as_str()), pair("error", e.to_string())],
-                );
-                c.queue(vec![gap])?;
-                c.state.reset_activity();
-                c.save()?;
-            }
-        }
+    if !c.report_stopped(told) {
+        c.note_starts();
+        c.turns(told);
     }
-    drop(lock);
-    Ok(c.paths)
+    c.done
 }
 
 impl Capture<'_> {
-    fn save(&self) -> Result<()> {
-        self.state.save(&self.run.root.state())
+    fn save(&mut self) -> Result<()> {
+        self.state.save(&self.run.root.state())?;
+        self.noted = self.state.reading.is_some();
+        Ok(())
     }
 
-    /// Saves, before a channel's first turn, that it is the last to have had
-    /// one, `None` where that turn completes the round. So a run cut by its
-    /// budget or killed in the read is carried on with the next channel. A
-    /// failed save only costs that, and the next one carries it.
-    fn begin(&mut self, ch: Option<&String>) {
-        if self.state.turn.as_ref() == ch {
-            return;
+    /// Gives the channels their turns, until none has more to read or the
+    /// budget's part for it is spent. The first turn is given whatever is left:
+    /// a run that never came to one would leave every channel unread in
+    /// silence, where a turn too many is found by the next run.
+    fn turns(&mut self, told: &mut Told) {
+        let run = self.run;
+        let mut waiting = order(&run.config.channels, self.state.turn.as_deref());
+        // The first turns come before every second one.
+        let mut firsts = waiting.len();
+        let mut any = false;
+        while let Some(channel) = waiting.pop_front() {
+            let (ch, ids) = channel;
+            if any && run.capture_over() {
+                log!("run budget spent; capture continues next run");
+                break;
+            }
+            any = true;
+            if firsts > 0 {
+                firsts -= 1;
+                self.state.turn = (firsts > 0).then(|| ch.clone());
+            }
+            if !self.begin(ch, told) {
+                return;
+            }
+            let reading = self.state.reading.clone();
+            match self.turn(ch, ids) {
+                Ok(Turn::Through) => self.read_through(ch),
+                Ok(Turn::More) => waiting.push_back(channel),
+                Ok(Turn::Stopped) => {}
+                Err(e) => {
+                    // Every failed pass sends id 2, not only the first; the
+                    // channel's read time stays as it was.
+                    log!("read {ch} failed: {e}");
+                    // The detector's reset is saved before the report is
+                    // queued, with the turn still noted, so that a crash
+                    // between the two leaves both the reset and the word.
+                    self.state.reading = reading;
+                    self.state.reset_activity();
+                    if let Err(e) = self.save() {
+                        log!("state not saved: {e}");
+                        self.done.fail(e);
+                    }
+                    self.done.report(run, vec![unread(ch, &e)]);
+                }
+            }
+            self.state.reading = None;
         }
-        self.state.turn = ch.cloned();
-        if let Err(e) = self.save() {
-            log!("turn not saved: {e}");
+        self.end_reading();
+    }
+
+    /// Reports the turn state.json notes, whose end no run could save: the one
+    /// it was in was killed or crashed, as a read that never returns ends. The
+    /// note goes only once the report is queued. Whether the capture ends here
+    /// for the report to be sent. What was kept of the turn is whole, so the
+    /// detector goes on.
+    fn report_stopped(&mut self, told: &mut Told) -> bool {
+        let Some(reading) = self.state.reading.take() else {
+            return false;
+        };
+        let ch = &reading.channel;
+        // One reported before in this run stays until the next turn is noted.
+        if told.stopped.as_ref() == Some(&reading) {
+            return false;
+        }
+        // No later read of it would ever show it readable again.
+        if !self.run.config.channels.iter().any(|(c, _)| c == ch) {
+            log!("{ch} : a read of it was stopped, but it is no longer configured");
+            return false;
+        }
+        let why = Error::new(format!(
+            "the read begun at {} was never recorded as done",
+            reading.time
+        ));
+        log!("{ch} : {why}");
+        if self.done.report_urgent(self.run, vec![unread(ch, &why)]) {
+            self.end_reading();
+        }
+        told.stopped = Some(reading);
+        self.done.interrupt(told);
+        true
+    }
+
+    /// Notes and saves, before a channel's turn, that it is under way, with
+    /// `turn`, the last channel to have had its first one, or `None` where that
+    /// completes the round. So a run cut by its budget or killed in the read is
+    /// carried on with the next channel, and a read that never returns is
+    /// reported. Whether to go on: where the save fails, every channel is
+    /// reported first, once a run.
+    fn begin(&mut self, ch: &str, told: &mut Told) -> bool {
+        self.state.reading = Some(Reading {
+            channel: ch.to_owned(),
+            time: time::format_utc(time::now()),
+        });
+        let path = self.run.root.state();
+        let saved = if told.unsaved {
+            self.save()
+        } else {
+            files::patiently(|| self.state.save(&path))
+        };
+        let Err(e) = saved else {
+            self.noted = true;
+            return true;
+        };
+        let e = Error::new(format!("state.json could not be saved before a read: {e}"));
+        if told.unsaved {
+            log!("{e}");
+            self.done.fail(e);
+            return true;
+        }
+        told.unsaved = true;
+        self.done.stopped(self.run, e);
+        self.done.interrupt(told);
+        false
+    }
+
+    /// Takes the note of a turn that is over out of state.json, where no save
+    /// has yet. One that stays is reported by the next run.
+    fn end_reading(&mut self) {
+        self.state.reading = None;
+        if self.noted
+            && let Err(e) = self.save()
+        {
+            log!("end of the reading not saved: {e}");
         }
     }
 
@@ -551,9 +748,8 @@ impl Capture<'_> {
     }
 
     fn queue(&mut self, events: Vec<WireEvent>) -> Result<()> {
-        let paths = posts::queue_events(&self.run.root, &self.run.host, events)?;
-        self.paths.extend(paths);
-        Ok(())
+        let run = self.run;
+        posts::queue_events(&run.root, &run.host, events, &mut self.done.paths)
     }
 
     /// The channel was read through to its end without a read error: the
@@ -563,6 +759,7 @@ impl Capture<'_> {
     /// cannot publish it. The channel was read fine, so a failed save of
     /// this time alone is logged, not a read failure.
     fn read_through(&mut self, ch: &str) {
+        self.state.reading = None;
         let before = self
             .state
             .read
@@ -603,7 +800,7 @@ impl Capture<'_> {
 
     /// Commits a verified slice up to the first run of missing numbers that may
     /// not be passed yet. One the slice begins with is a failed read, noted
-    /// for a later run; the caller queues the report before the note is saved.
+    /// for a later run; the caller saves the note and queues the report.
     fn commit(&mut self, ch: &str, ids: &[u32], mut slice: Slice) -> Result<Turn> {
         let now = time::now();
         let runs = || slice.items.iter().filter_map(Item::missing);
@@ -907,6 +1104,7 @@ impl Capture<'_> {
                 time: last.time(),
             };
             self.state.anchors.insert(ch.to_owned(), anchor);
+            self.state.reading = None;
             self.state.starts.remove(ch);
             self.state.looks.remove(ch);
             if sysmon {

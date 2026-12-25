@@ -23,7 +23,7 @@ use crate::{
 const NS: &str = "http://schemas.microsoft.com/win/2004/08/events/event";
 
 /// An event as it goes on the wire.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct WireEvent {
     pub(crate) channel: Option<String>,
     pub(crate) provider: Option<String>,

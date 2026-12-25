@@ -1,8 +1,11 @@
-//! The ingest paths, `POST /v1/events` and `POST /v1/heartbeat`, answered in
+//! Host posts to `events`, `heartbeat` and `linux` under `/v1/` are answered in
 //! the sender contract's order ("The answers"): token, path, size and JSON,
 //! host, then the store and what follows it ([`crate::ledger`]).
 //!
-//! A body is read only after the token and the path pass, at most
+//! Machine notes share the host posts' body limit and admission gates,
+//! with slots per machine instead of per host. Claims have separate,
+//! smaller bodies and their own limits ([`crate::claims::http`]).
+//! A post body is read only after authentication and the path pass, at most
 //! [`crate::contract::BODY_MAX`] bytes whatever the framing (`Content-Length`
 //! or chunked), and only while holding a per-host slot and one of [`BODIES`]
 //! global permits. Both slots cover the accepted body's trip through the
@@ -831,11 +834,16 @@ async fn acquire_body_slots(
         .await
         .ok()?
         .ok()?;
+    // timeout_at can return a permit when both it and the timer are
+    // ready. Check each grant against the same admission deadline.
+    if Instant::now() >= deadline {
+        return None;
+    }
     let body_permit = timeout_at(deadline, bodies.acquire_owned())
         .await
         .ok()?
         .ok()?;
-    Some((host_permit, body_permit))
+    (Instant::now() < deadline).then_some((host_permit, body_permit))
 }
 
 /// Step 4's refusal, if the body's `host` is not the caller's: a node may
@@ -1035,6 +1043,46 @@ pub(crate) mod tests {
 
     fn assert_pending(task: &tokio::task::JoinHandle<(String, Instant)>) {
         assert!(!task.is_finished(), "answered too early");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_body_permits_never_reach_the_writer() {
+        let (ingest, rx, _stop) = fixture("ingest-late-permits", 1);
+        let host = ingest.host_body_gate(HOSTS[0]).await;
+        for gate in [&host, &ingest.bodies] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            client.write_all(&post(0, None)).await.expect("post");
+            let receiver = Arc::clone(&ingest);
+            let pool = Arc::clone(gate);
+            let handler = move |req| {
+                let receiver = Arc::clone(&receiver);
+                let count = u32::try_from(pool.available_permits()).expect("pool size");
+                let held = Arc::clone(&pool)
+                    .try_acquire_many_owned(count)
+                    .expect("fill pool");
+                async move {
+                    let conn = Conn::new(None);
+                    let request = receiver.handle(req, &conn, Listener::Public);
+                    tokio::pin!(request);
+                    tokio::select! {
+                        biased;
+                        _ = &mut request => panic!("admitted while full"),
+                        () = std::future::ready(()) => {}
+                    }
+                    tokio::time::advance(ADMIT + Duration::from_secs(1)).await;
+                    drop(held);
+                    request.await
+                }
+            };
+            let (_stop, stopping) = watch::channel(false);
+            drop(crate::exchange::serve(server, REQUEST_BUDGET, stopping, handler).await);
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.expect("answer");
+            assert_eq!(status_of(&response), "503");
+            assert!(rx.is_empty());
+            assert_eq!(host.available_permits(), BODIES_PER_HOST);
+            assert_eq!(ingest.bodies.available_permits(), BODIES);
+        }
     }
 
     #[tokio::test(start_paused = true)]

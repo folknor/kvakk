@@ -405,14 +405,14 @@ fn mail_failed(v: &Value) -> Option<MailFailed> {
 /// malformed as a whole and judged as absent. An empty name has no gap
 /// episode to end and is skipped.
 fn read(v: &Value) -> Option<Vec<(String, Ticks)>> {
-    v.as_object()?
-        .iter()
-        .filter(|(channel, _)| !channel.is_empty())
-        .map(|(channel, t)| {
-            let at = t.as_str().and_then(time::parse)?;
-            Some((rules::bounded_threat(channel.clone()), at))
-        })
-        .collect()
+    let mut reads = Vec::new();
+    for (channel, value) in v.as_object()? {
+        let at = time::parse(value.as_str()?)?;
+        if !channel.is_empty() {
+            reads.push((rules::bounded_threat(channel.clone()), at));
+        }
+    }
+    Some(reads)
 }
 
 /// Either `error` alone (of the known fields) or all five state fields;
@@ -476,6 +476,33 @@ mod tests {
         format!(
             r#"{{"id":"a-1","host":"qa","sent":"2026-12-10T20:14:05Z","sender":"s","events":[{events}]}}"#
         )
+    }
+
+    #[test]
+    fn protocol_examples_echo_the_accepted_id() {
+        let protocol = include_str!("../reference/protocol.md");
+        for (endpoint, heading) in [
+            (Endpoint::Events, "## `POST events`"),
+            (Endpoint::Heartbeat, "## `POST heartbeat`"),
+        ] {
+            let section = protocol.split_once(heading).expect("section").1;
+            let mut examples = section
+                .split("```json\n")
+                .skip(1)
+                .map(|block| block.split_once("\n```").expect("end of example").0);
+            let request = examples.next().expect("request");
+            let Prepared::Accepted(post) = prep(endpoint, request) else {
+                panic!("refused {request}");
+            };
+            assert!(post.findings.is_empty());
+            let answer = parse_object(examples.next().expect("answer").as_bytes()).expect("JSON");
+            assert_eq!(answer["ok"], true);
+            assert_eq!(answer["id"], post.id);
+            if endpoint == Endpoint::Events {
+                assert_eq!(answer["new"], post.events.len());
+                assert_eq!(answer["known"], 0);
+            }
+        }
     }
 
     #[test]

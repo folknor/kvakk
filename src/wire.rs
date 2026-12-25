@@ -7,7 +7,8 @@
 /// One mebibyte, in bytes.
 pub(crate) const MIB: usize = 1 << 20;
 
-/// Maximum UTF-8 body size accepted by either `POST` endpoint.
+/// Maximum UTF-8 body size for events, heartbeats, Linux reports and
+/// machine notes. Claims have their own smaller limit.
 pub(crate) const BODY_MAX: usize = MIB;
 
 /// Maximum number of events accepted in one `POST /v1/events` body.

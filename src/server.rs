@@ -135,10 +135,9 @@ const FLUSH_EVERY: Duration = Duration::from_secs(10);
 
 /// Logs the bound addresses, serves until `stop` turns true, then drains.
 /// Returns whether the general connection permits all came back within the
-/// drain: every request connection finished. A live JSON stream gave its
-/// permit back when it started and closes when its own task sees the stop,
-/// which may be after this returns; an upgraded WebSocket handles the stop
-/// in its own task ([`crate::subscribe`]).
+/// drain. Live JSON streams and admitted claims return theirs early and
+/// may still be closing. An upgraded WebSocket handles the stop in its
+/// own task ([`crate::subscribe`]).
 pub(crate) async fn serve(
     listeners: [TcpListener; 2],
     hosts: usize,
@@ -297,7 +296,8 @@ async fn accept_and_drain(
     // listeners can close before the drain.
     drop((accept_a, accept_b));
     drop((a, b));
-    // Every open connection holds a permit until it is done.
+    // This waits only for connections still in the general pool. Live
+    // JSON streams and admitted claims have already returned their permits.
     let all = u32::try_from(CONNECTIONS).unwrap_or(u32::MAX);
     tokio::time::timeout(timing.drain, connections.acquire_many(all))
         .await
@@ -1102,6 +1102,79 @@ mod tests {
             .await
             .expect("read answer");
         response
+    }
+
+    #[tokio::test]
+    async fn a_malformed_read_leaves_held_and_paged_gaps_open() {
+        use crate::record::{Detail, Outcome, Record};
+        for (name, grace) in [("held", 10), ("paged", 0)] {
+            let timing = format!("[timing]\ngap_grace_minutes = {grace}\n");
+            let fixture = TailnetFixture::of(name, "node = \"nTest1\"\n", &timing).await;
+            let socket = test_socket().await;
+            let address = socket.local_addr().expect("address");
+            drop(socket);
+            let tail = fixture.serve(address, BIND_RETRY);
+            wait_for_unbound(&fixture.health, false).await;
+            let sent = crate::time::rfc3339(crate::time::now());
+            let gap = serde_json::json!({
+                "host":"H0", "sender":"s", "id":"gap", "sent":sent,
+                "events":[{"channel":"kvakk-sender", "provider":"kvakk-sender",
+                    "id":2, "record":0, "level":1, "time":"2026-12-10T20:14:00Z",
+                    "fields":[["channel","System"],["error","denied"]]}]
+            });
+            let mut beat = serde_json::json!({
+                "host":"H0", "sender":"s", "id":"bad", "sent":sent, "queue":0, "rejected":0,
+                "read":{"":null, "System":"2026-12-10T20:15:00Z"}
+            });
+            let bad = beat.to_string();
+            beat["id"] = "good".into();
+            beat["read"].as_object_mut().expect("read map").remove("");
+            for (path, body) in [
+                ("/v1/events", gap.to_string()),
+                ("/v1/heartbeat", bad),
+                ("/v1/heartbeat", beat.to_string()),
+            ] {
+                let (answer, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        tailnet_post(address, path, &body),
+                        answer_whois(&fixture.whois)
+                    )
+                })
+                .await
+                .expect("answered");
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            }
+            let frames = fixture.finish(tail).await;
+            let posts: Vec<_> = frames
+                .iter()
+                .filter(|f| matches!(f.record, Record::Post(_)))
+                .collect();
+            let [failure, malformed, valid] = posts.as_slice() else {
+                panic!("expected three posts");
+            };
+            assert_eq!(failure.dedup.holds.len(), usize::from(grace > 0));
+            for frame in [malformed, valid] {
+                let Record::Post(post) = &frame.record else {
+                    panic!("expected post")
+                };
+                let Outcome::Accepted { findings, .. } = &post.outcome else {
+                    panic!("refused")
+                };
+                assert!(findings.is_empty());
+                assert!(matches!(
+                    post.outcome.detail(),
+                    Some(Detail::Heartbeat {
+                        fresh: true,
+                        current: true,
+                        ..
+                    })
+                ));
+            }
+            assert!(malformed.dedup.resolved.is_empty());
+            assert!(malformed.dedup.cleared.is_empty());
+            assert_eq!(valid.dedup.resolved.len(), usize::from(grace > 0));
+            assert_eq!(valid.dedup.cleared.len(), usize::from(grace == 0));
+        }
     }
 
     #[tokio::test]

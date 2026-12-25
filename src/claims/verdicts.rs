@@ -76,8 +76,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     };
     let printed = Role::Receiver
         .root()
-        .and_then(|root| read(&root, since, form))
-        .and_then(|text| crate::commands::print(&text));
+        .and_then(|root| read(&root, since, form, crate::commands::print_on));
     match printed {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => crate::cli_error(&format!("kvakk --verdicts: {e}"), ExitCode::FAILURE),
@@ -86,7 +85,12 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 
 /// What the mode prints of the receiver in `root`, of `since` in Unix
 /// seconds and later.
-pub(crate) fn read(root: &data::Root, since: i64, form: Form) -> Result<String, String> {
+pub(crate) fn read(
+    root: &data::Root,
+    since: i64,
+    form: Form,
+    mut print: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<(), String> {
     let config = match config::Mode::load(&root.config())? {
         config::Mode::Receiver(c) => c,
         config::Mode::Watcher(_) => return Err(Role::Receiver.mismatch(root)),
@@ -110,20 +114,22 @@ pub(crate) fn read(root: &data::Root, since: i64, form: Form) -> Result<String, 
         .flat_map(|r| r.kvakks.iter().copied())
         .collect();
     let alerts = alerts(&root.file(DataFile::Store), &wanted, &name)?;
-    let mut out = String::new();
-    for r in &resolutions {
-        match form {
-            Form::Json => {
-                out.push_str(&crate::text::json(&line(r, &alerts)));
-                out.push('\n');
-            }
-            Form::Text(width) => out.push_str(&text(r, &alerts, width)),
+    drop(wanted);
+    // Neither file is read again once output begins. Render only one
+    // resolution at a time, and stop when the reader closes the pipe.
+    if resolutions.is_empty() && matches!(form, Form::Text(_)) {
+        print("No resolved alerts.\n")?;
+    }
+    for r in resolutions {
+        let entry = match form {
+            Form::Json => format!("{}\n", crate::text::json(&line(&r, &alerts))),
+            Form::Text(width) => text(&r, &alerts, width),
+        };
+        if !print(&entry)? {
+            break;
         }
     }
-    if resolutions.is_empty() && matches!(form, Form::Text(_)) {
-        out.push_str("No resolved alerts.\n");
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// The resolutions from `since` on, in the order they were stored: the

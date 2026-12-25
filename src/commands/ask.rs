@@ -37,8 +37,6 @@ pub(super) struct Row {
     /// Unix seconds, by the receiver's clock.
     pub(super) time: i64,
     pub(super) holder: Option<Holder>,
-    /// The row as the receiver gave it.
-    pub(super) whole: Value,
 }
 
 #[derive(Debug)]
@@ -66,8 +64,7 @@ impl Holder {
 
 /// What reading the open alerts came to.
 pub(super) enum Open {
-    /// All of them, oldest first.
-    All(Vec<Row>),
+    Done,
     Refused(Why),
     Later(Why),
 }
@@ -221,32 +218,44 @@ impl Receiver {
         }
     }
 
-    /// Every open alert, page after page.
-    pub(super) fn open(&self, tell: &mut dyn FnMut(&str)) -> Open {
-        let mut rows: Vec<Row> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+    /// Visit newest first until the caller has everything it needs. Check
+    /// the whole page even when the last requested name is near its start.
+    pub(super) fn open(
+        &self,
+        tell: &mut dyn FnMut(&str),
+        mut visit: impl FnMut(Row, &Value) -> bool,
+    ) -> Open {
+        // A repeated name, even one nobody picked, can mean a loop. Keep
+        // only its fixed-size key across pages.
+        let mut seen = HashSet::new();
+        let mut path = "open".to_owned();
         loop {
-            let path = match rows.last() {
-                None => "open".to_owned(),
-                Some(last) => format!("open?before={}", last.kvakk),
-            };
-            let first = rows.is_empty();
+            let first = seen.is_empty();
             let sent = self.send(&path, None, None, |m| page(m, None, first).is_some(), tell);
-            let page = match sent.told {
-                Told::Yes(m) => page(&m, sent.at.as_ref(), first),
+            let m = match sent.told {
+                Told::Yes(m) => m,
                 Told::No(status, m) => return Open::Refused(refusal_of(status, &m)),
                 Told::Later(_, _, why) | Told::Unsure(_, why) => return Open::Later(why),
             };
-            let (page, more) = page.unwrap_or_default();
-            // It ends by the contract; one that came again would not.
-            let fresh = page.iter().all(|r| seen.insert(r.kvakk.clone()));
-            if !fresh {
+            let Some(Page { rows, whole, more }) = page(&m, sent.at.as_ref(), first) else {
+                return Open::Later("the receiver's list could not be read".into());
+            };
+            if !rows
+                .iter()
+                .all(|r| Kvakk::parse(&r.kvakk).is_some_and(|k| seen.insert(k)))
+            {
                 return Open::Later("the receiver's list does not end".into());
             }
-            rows.extend(page);
+            if let Some(last) = rows.last() {
+                path = format!("open?before={}", last.kvakk);
+            }
+            for (row, whole) in rows.into_iter().zip(whole) {
+                if visit(row, whole) {
+                    return Open::Done;
+                }
+            }
             if !more {
-                rows.reverse();
-                return Open::All(rows);
+                return Open::Done;
             }
         }
     }
@@ -483,7 +492,13 @@ fn holder(m: &Map<String, Value>, sent: Option<&Moment>) -> Option<Holder> {
 }
 
 /// A page's rows, newest first, and whether more follow.
-fn page(m: &Map<String, Value>, sent: Option<&Moment>, first: bool) -> Option<(Vec<Row>, bool)> {
+struct Page<'a> {
+    rows: Vec<Row>,
+    whole: &'a [Value],
+    more: bool,
+}
+
+fn page<'a>(m: &'a Map<String, Value>, sent: Option<&Moment>, first: bool) -> Option<Page<'a>> {
     let list = m.get("kvakks")?.as_array()?;
     let more = m.get("more")?.as_bool()?;
     let open = usize::try_from(m.get("open")?.as_u64()?).ok()?;
@@ -500,7 +515,11 @@ fn page(m: &Map<String, Value>, sent: Option<&Moment>, first: bool) -> Option<(V
         .iter()
         .map(|v| open_row(v, sent))
         .collect::<Option<_>>()?;
-    Some((rows, more))
+    Some(Page {
+        rows,
+        whole: list,
+        more,
+    })
 }
 
 fn open_row(v: &Value, sent: Option<&Moment>) -> Option<Row> {
@@ -544,7 +563,6 @@ fn open_row(v: &Value, sent: Option<&Moment>) -> Option<Row> {
             }
             _ => return None,
         },
-        whole: v.clone(),
     })
 }
 
@@ -693,7 +711,7 @@ mod tests {
             v["kvakks"][0]["lapses_in"] = json!(seconds);
             page(v.as_object().expect("object"), Some(&now), true)
                 .expect("page")
-                .0
+                .rows
         };
         let mut both = rows(1);
         let stale = both[0].holder.as_ref().expect("holder");
@@ -702,7 +720,8 @@ mod tests {
         v["kvakks"][0]["kvakk"] = json!("9fQ2LmXw07Bd-51d27be4860f3a9c");
         v["kvakks"][0]["message"]["id"] = json!("9fQ2LmXw07Bd");
         both.push(open_row(&v["kvakks"][0], Some(&now)).expect("live"));
-        let footer = super::super::footer(&both, true, Some(&now));
+        let footer =
+            super::super::footer(&both, &super::super::short_counts(&both), true, Some(&now));
         assert!(footer.contains("1 of them claimed"));
         assert!(footer.contains("kvakk claim 0f3a9c51d27b"));
     }

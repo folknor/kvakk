@@ -83,12 +83,6 @@ pressure, index both time boundaries and preserve inclusive equality,
 rollback behavior, commit-only expiry and deterministic batch ordering.
 I found no separate range or default mismatch in src/timing.rs.
 
-## HYGIENE-293 - The claim commands hold every open page in memory
-
-Source scope: claims.
-
-The size bound on an open page does not bound the command's memory. Receiver::open holds every page, including both whole JSON and cloned display text. Command::open then builds the entire output, and call scans all rows for every short name, giving quadratic work. Even a claim by whole name fetches all pages for titles. A ledger with years of unresolved alerts has no retention cutoff. Index short-name counts once, retain only matches and ambiguity counts for named operations, and write the completed listing incrementally. Likewise --verdicts holds all selected messages and a second rendered copy. Preserve its no-output-on-read-failure guarantee if changing this.
-
 ## HYGIENE-294 - The senders' file activity bookkeeping does avoidable work
 
 Source scope: windows-senders.

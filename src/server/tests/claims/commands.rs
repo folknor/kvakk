@@ -250,7 +250,13 @@ impl Office {
 
     fn verdicts(&self, form: Form) -> String {
         let root = crate::data::Root::at(&self.dir).expect("root");
-        verdicts::read(&root, i64::MIN, form).expect("verdicts")
+        let mut out = String::new();
+        verdicts::read(&root, i64::MIN, form, |entry| {
+            out.push_str(entry);
+            Ok(true)
+        })
+        .expect("verdicts");
+        out
     }
 }
 
@@ -1493,6 +1499,82 @@ async fn a_day_that_is_over_is_shown_until_it_is_not() {
     office.live.finish().await;
 }
 
+fn repeating_page(page: String) -> Person {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let to = format!("http://{}", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = [0; 1024];
+            let got = stream.read(&mut head).expect("request");
+            assert!(got > 0);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            )
+            .expect("answer");
+        }
+    });
+    Person {
+        name: "kim",
+        kept: PathBuf::from("/nonexistent"),
+        to,
+    }
+}
+
+/// The whole name is enough on the first page. A prefix still needs
+/// the next page, and a loop there must leave stdout empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_whole_names_can_finish_on_an_earlier_page() {
+    let name = "9fQ2LmXw07Bd-51d27be4860f3a9c";
+    let row = json!({"kvakk": name, "state": "free", "future": 7,
+        "message": {"id": "9fQ2LmXw07Bd", "topic": "alerts", "event": "message",
+            "priority": 5, "tags": ["rotating_light"], "title": "title", "time": 1_800_000_000, "message": "body"}});
+    let person =
+        repeating_page(json!({"ok": true, "open": 2, "more": true, "kvakks": [row]}).to_string());
+    let ran = person.types(&["open", name, name, "--json"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.told);
+    assert_eq!(
+        serde_json::from_str::<Value>(&ran.out).expect("one row"),
+        row
+    );
+    for line in [&["open", "--json"][..], &["open", name, short(name)]] {
+        let ran = person.types(line).await;
+        assert_eq!(ran.code, 75, "{}", ran.told);
+        assert!(ran.out.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_short_name_is_whole_in_the_list_and_ambiguous_when_picked() {
+    let older = "9fQ2LmXw07Bd-51d27be4860f3a9c";
+    let newer = "cDW7KRTryIis-51d27be4860f4abc";
+    let row = |name: &str| {
+        json!({"kvakk": name, "state": "free",
+        "message": {"id": &name[..12], "topic": "alerts", "event": "message",
+            "priority": 5, "tags": ["rotating_light"], "title": "title", "time": 1_800_000_000, "message": "body"}})
+    };
+    let person = repeating_page(
+        json!({"ok": true, "open": 2, "more": false,
+        "kvakks": [row(newer), row(older)]})
+        .to_string(),
+    );
+    let list = person.types(&["open"]).await;
+    assert!(list.out.starts_with(older), "{}", list.out);
+    assert!(list.out.contains(&format!("kvakk claim {newer}")));
+    let ran = person.types(&["open", short(older)]).await;
+    assert_eq!(ran.code, 2);
+    assert!(ran.out.is_empty());
+    assert!(
+        ran.told.contains(older) && ran.told.contains(newer),
+        "{}",
+        ran.told
+    );
+    let picked = person.types(&["open", "51D27BE4860F3"]).await;
+    assert!(picked.out.starts_with(older), "{}", picked.out);
+    assert!(!picked.out.contains(newer));
+}
+
 /// A receiver that is none, or hostile: figures no clock can hold and titles
 /// made to look like another row are refused or stay behind their indent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1510,33 +1592,43 @@ async fn a_forged_list_makes_no_row() {
              "at": "2026-12-23T10:00:00.0000000Z", "lapses_in": lapses_in,
              "message": {"id": "9fQ2LmXw07Bd", "topic": "alerts", "event": "message",
                 "priority": 5, "tags": ["rotating_light"], "title": title, "time": 1_800_000_000, "message": forged}}]});
-        let page = page.to_string();
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-        let to = format!("http://{}", listener.local_addr().expect("address"));
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let mut head = [0; 1024];
-                let got = stream.read(&mut head).expect("request");
-                assert!(got > 0);
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-                    page.len()
-                )
-                .expect("answer");
-            }
-        });
-        let person = Person {
-            name: "kim",
-            kept: PathBuf::from("/nonexistent"),
-            to,
-        };
+        let person = repeating_page(page.to_string());
         let ran = person.types(&["open"]).await;
         assert_eq!(ran.code, code, "{}", ran.told);
         let rows = |l: &&str| l.starts_with(&forged[..12]);
         assert_eq!(ran.out.lines().filter(rows).count(), 0, "{}", ran.out);
         assert!(ran.out.lines().all(|l| l.chars().count() <= 80));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdicts_write_one_at_a_time_only_after_both_reads() {
+    let office = Office::new("commands-verdict-output", 2).await;
+    let kim = office.person("kim");
+    for name in office.live.open().await {
+        let claim = kim.claims(&[&name]).await;
+        assert_eq!(
+            kim.types(&["resolve", &claim, "fixed", "Done"]).await.code,
+            0
+        );
+    }
+    let root = crate::data::Root::at(&office.dir).expect("root");
+    let store = office.live.fixture.store.clone();
+    office.live.finish().await;
+    let mut lines = 0;
+    verdicts::read(&root, i64::MIN, Form::Json, |entry| {
+        lines += entry.lines().count();
+        Ok(false)
+    })
+    .expect("closed pipe");
+    assert_eq!(lines, 1);
+    std::fs::remove_file(store).expect("remove test store");
+    let read = verdicts::read(&root, i64::MIN, Form::Json, |_| {
+        lines += 1;
+        Ok(true)
+    });
+    assert!(read.is_err());
+    assert_eq!(lines, 1);
 }
 
 /// A store restored from before an alert gives the next one the same message
@@ -1628,6 +1720,20 @@ async fn every_page_of_the_list_is_read() {
         let text = row["message"]["message"].as_str().expect("text");
         assert!(text.contains(&format!("other-{n}\"")), "{n}: {text}");
     }
+    let first = rows[0]["kvakk"].as_str().expect("first");
+    let last = rows[102]["kvakk"].as_str().expect("last");
+    let kim = office.person("kim");
+    let ran = kim
+        .types(&["open", short(last), first, last, "--json"])
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.told);
+    let selected: Vec<Value> = ran
+        .out
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("row"))
+        .collect();
+    assert_eq!(selected, [rows[102].clone(), rows[0].clone()]);
+    kim.claims(&[short(first), last]).await;
     office.live.finish().await;
 }
 

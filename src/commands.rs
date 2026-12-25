@@ -26,6 +26,7 @@ mod kept;
 mod show;
 
 use std::{
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs::File,
     io::{self, IsTerminal as _, Read, Write},
@@ -441,10 +442,48 @@ impl Command<'_, '_> {
         show::alert(claim.call(kvakk), claim.title(kvakk), self.host.width)
     }
 
-    fn list(&mut self, to: &str) -> Result<Vec<Row>, Stop> {
+    /// Project each wanted row to just what this command needs. Nothing
+    /// goes to stdout until the last page and every pick have checked out.
+    fn list<T>(
+        &mut self,
+        to: &str,
+        picks: &[Pick],
+        keep: impl Fn(Row, &Value) -> T,
+        missing: impl Fn(String) -> Result<T, Stop>,
+    ) -> Result<Vec<T>, Stop> {
         let receiver = self.receiver(to);
-        let (code, why) = match receiver.open(self.host.tell) {
-            Open::All(rows) => return Ok(rows),
+        let mut all = Vec::new();
+        let mut index = Picks::new(picks);
+        let mut found = HashMap::new();
+        let visit = |row: Row, whole: &Value| {
+            if picks.is_empty() {
+                all.push(keep(row, whole));
+                return false;
+            }
+            if index.note(&row.kvakk) {
+                found.insert(row.kvakk.clone(), keep(row, whole));
+            }
+            index.whole.is_empty() && index.prefixes.is_empty()
+        };
+        let (code, why) = match receiver.open(self.host.tell, visit) {
+            Open::Done if picks.is_empty() => {
+                all.reverse();
+                return Ok(all);
+            }
+            Open::Done => {
+                // Ambiguities list the oldest first too.
+                for names in index.prefixes.values_mut() {
+                    names.reverse();
+                }
+                let picked = index.complete(picks, "open alert").map_err(Miss::of_open)?;
+                return picked
+                    .into_iter()
+                    .map(|k| match found.remove(&k) {
+                        Some(row) => Ok(row),
+                        None => missing(k),
+                    })
+                    .collect();
+            }
             Open::Refused(why) => (REFUSED, why),
             Open::Later(why) => (LATER, why),
         };
@@ -461,39 +500,45 @@ impl Command<'_, '_> {
 
     fn open(&mut self, to: Option<&str>, picks: &[Pick], json: bool) -> Result<(), Stop> {
         let to = self.origin(to)?;
-        let rows = self.list(&to)?;
-        let chosen: Vec<&Row> = if picks.is_empty() {
-            rows.iter().collect()
-        } else {
-            let names: Vec<&str> = rows.iter().map(|r| r.kvakk.as_str()).collect();
-            let picked = complete(picks, &names, "open alert").map_err(Miss::of_open)?;
-            let one = |k: &String| rows.iter().find(|r| r.kvakk == *k);
-            if let Some(gone) = picked.iter().find(|k| one(k).is_none()) {
-                return Err(Miss::none("open alert", gone).of_open());
-            }
-            picked.iter().filter_map(one).collect()
-        };
-        let mut text = String::new();
+        let missing = |k: String| Miss::none("open alert", &k).of_open();
         if json {
-            for row in &chosen {
-                writeln!(text, "{}", crate::text::json(&row.whole)).ok();
+            let line = |_: Row, whole: &Value| format!("{}\n", crate::text::json(whole));
+            for line in self.list(&to, picks, line, |k| Err(missing(k)))? {
+                if !put(self.host.out, &line)? {
+                    break;
+                }
             }
-            return self.say(&text);
+            return Ok(());
         }
+        let whole = !picks.is_empty();
+        let width = self.host.width;
+        // The ordinary list needs only a one-line preview of each body.
+        let display = |mut row: Row, _: &Value| {
+            row.message = show::quoted(&row.message, 4, width, whole);
+            row
+        };
+        let rows = self.list(&to, picks, display, |k| Err(missing(k)))?;
+        let counts = short_counts(&rows);
         let up = Moment::now();
-        for row in &chosen {
-            text.push_str(&self.row(row, &rows, !picks.is_empty(), up.as_ref()));
+        for row in &rows {
+            let name = if whole {
+                &row.kvakk
+            } else {
+                call(row, &counts)
+            };
+            let text = self.row(row, name, up.as_ref());
+            if !put(self.host.out, &text)? {
+                return Ok(());
+            }
         }
-        if picks.is_empty() {
-            text.push_str(&footer(&rows, self.host.terminal, up.as_ref()));
+        if !whole {
+            self.say(&footer(&rows, &counts, self.host.terminal, up.as_ref()))?;
         }
-        self.say(&text)
+        Ok(())
     }
 
     /// One open alert: a line of its own, and its text behind a bar.
-    fn row(&self, row: &Row, all: &[Row], whole: bool, up: Option<&Moment>) -> String {
-        // The whole name where the short one is not one alert's alone.
-        let name = if whole { &*row.kvakk } else { call(row, all) };
+    fn row(&self, row: &Row, name: &str, up: Option<&Moment>) -> String {
         let held = row
             .holder
             .as_ref()
@@ -505,7 +550,7 @@ impl Command<'_, '_> {
             crate::text::visible(&row.title)
         );
         let mut out = show::lines(&line, 2 + show::SHORT, self.host.width);
-        out.push_str(&show::quoted(&row.message, 4, self.host.width, whole));
+        out.push_str(&row.message);
         out
     }
 
@@ -534,18 +579,17 @@ impl Command<'_, '_> {
         let shelf = self.shelf()?;
         // Before anything is asked: what cannot be kept is not sent.
         shelf.book()?;
-        let rows = self.list(&to)?;
-        let names: Vec<&str> = rows.iter().map(|r| r.kvakk.as_str()).collect();
-        let picked = complete(picks, &names, "open alert").map_err(Miss::of_open)?;
-        let titled = |kvakk: String| Named {
-            title: rows
-                .iter()
-                .find(|r| r.kvakk == kvakk)
-                .map(|r| r.title.clone()),
-            kvakk,
-        };
+        // A whole name goes to the receiver even if no longer listed.
+        let alerts = self.list(
+            &to,
+            picks,
+            |row, _| Named {
+                kvakk: row.kvakk,
+                title: Some(row.title),
+            },
+            |kvakk| Ok(Named { kvakk, title: None }),
+        )?;
         let id = Secret(crate::entropy::hex().map_err(|e| Stop::new(CANNOT, &e))?);
-        let alerts = picked.into_iter().map(titled).collect();
         let claim = shelf.add(Kept::new(to, id, by.or_else(|| self.by()), alerts))?;
         let sending = shelf.sending(&claim.handle, Sending::Claim)?;
         // Now, so that whoever is cut off here knows which one was theirs.
@@ -1612,23 +1656,53 @@ impl Miss {
     }
 }
 
-/// The whole names `picks` stand for among `names`, each once.
-fn complete(picks: &[Pick], names: &[&str], what: &str) -> Result<Vec<String>, Miss> {
-    let mut out: Vec<String> = Vec::new();
-    for pick in picks {
-        let name = match pick {
-            // The receiver knows better than a list why it is not on one.
-            Pick::Whole(name) => name.clone(),
-            Pick::Digits(digits) => {
-                let fits: Vec<&&str> = names
-                    .iter()
-                    .filter(|n| show::digits(n).starts_with(digits.as_str()))
-                    .collect();
-                match fits.as_slice() {
-                    [one] => (**one).to_owned(),
+/// Whole names still to find, and all the names to list if a requested
+/// prefix is ambiguous. Only its first match can ever need a title or body.
+struct Picks<'a> {
+    whole: HashSet<&'a str>,
+    prefixes: HashMap<&'a str, Vec<String>>,
+}
+
+impl<'a> Picks<'a> {
+    fn new(picks: &'a [Pick]) -> Self {
+        let mut whole = HashSet::new();
+        let mut prefixes = HashMap::new();
+        for pick in picks {
+            match pick {
+                Pick::Whole(k) => {
+                    whole.insert(k.as_str());
+                }
+                Pick::Digits(d) => {
+                    prefixes.insert(d.as_str(), Vec::new());
+                }
+            }
+        }
+        Self { whole, prefixes }
+    }
+
+    fn note(&mut self, name: &str) -> bool {
+        let mut keep = self.whole.remove(name);
+        let digits = show::digits(name);
+        for n in show::SHORT..=digits.len() {
+            if let Some(matches) = self.prefixes.get_mut(&digits[..n]) {
+                keep |= matches.is_empty();
+                matches.push(name.to_owned());
+            }
+        }
+        keep
+    }
+
+    /// Each once, in argument order.
+    fn complete(&self, picks: &[Pick], what: &str) -> Result<Vec<String>, Miss> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for pick in picks {
+            let name = match pick {
+                Pick::Whole(name) => name,
+                Pick::Digits(digits) => match self.prefixes[digits.as_str()].as_slice() {
+                    [one] => one,
                     [] => return Err(Miss::none(what, digits)),
                     several => {
-                        let several: Vec<&str> = several.iter().map(|n| **n).collect();
                         return Err(Miss {
                             several: true,
                             text: format!(
@@ -1637,24 +1711,29 @@ fn complete(picks: &[Pick], names: &[&str], what: &str) -> Result<Vec<String>, M
                             ),
                         });
                     }
-                }
+                },
+            };
+            if seen.insert(name) {
+                out.push(name.clone());
             }
-        };
-        if !out.contains(&name) {
-            out.push(name);
         }
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// `only` among the names a claim was made with: one resolved long ago is
 /// still among those, and no other alert is.
 fn among(claim: &Kept, only: &[Pick]) -> Result<Vec<String>, Stop> {
     let names = claim.names();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut index = Picks::new(only);
+    for name in &names {
+        index.note(name);
+    }
     let what = format!("alert of claim {}", claim.handle);
-    let picked = complete(only, &refs, &what).map_err(|e| Stop::new(USAGE, &e.text))?;
-    match picked.iter().find(|k| !names.contains(k)) {
+    let picked = index
+        .complete(only, &what)
+        .map_err(|e| Stop::new(USAGE, &e.text))?;
+    match picked.iter().find(|k| index.whole.contains(k.as_str())) {
         Some(k) => Err(Stop::new(USAGE, &Miss::none(&what, k).text)),
         None => Ok(picked),
     }
@@ -1701,18 +1780,29 @@ fn line(claim: &Kept, r: Option<&Resolution>, asked: &Asked) -> String {
     format!("{}\n", crate::text::json(&line))
 }
 
-/// What a list calls an alert: the whole name where the short one is not its
-/// alone.
-fn call<'a>(row: &'a Row, all: &[Row]) -> &'a str {
-    let alike = |r: &&Row| show::short(&r.kvakk) == show::short(&row.kvakk);
-    if all.iter().filter(alike).count() > 1 {
-        &row.kvakk
+fn short_counts(rows: &[Row]) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    for row in rows {
+        *counts.entry(show::short(&row.kvakk)).or_default() += 1;
+    }
+    counts
+}
+
+fn call<'a>(row: &'a Row, counts: &HashMap<&str, usize>) -> &'a str {
+    let short = show::short(&row.kvakk);
+    if counts.get(short) == Some(&1) {
+        short
     } else {
-        show::short(&row.kvakk)
+        &row.kvakk
     }
 }
 
-fn footer(rows: &[Row], terminal: bool, up: Option<&Moment>) -> String {
+fn footer(
+    rows: &[Row],
+    counts: &HashMap<&str, usize>,
+    terminal: bool,
+    up: Option<&Moment>,
+) -> String {
     let Some(newest) = rows.last() else {
         return "No open alerts.\n".to_owned();
     };
@@ -1729,7 +1819,7 @@ fn footer(rows: &[Row], terminal: bool, up: Option<&Moment>) -> String {
     if terminal {
         // One nobody is on, if there is any.
         let free = rows.iter().rev().find(|r| !held(r));
-        let name = call(free.unwrap_or(newest), rows);
+        let name = call(free.unwrap_or(newest), counts);
         text.push_str(&format!(
             "To read all of one: kvakk open {name}\nTo take it on:      kvakk claim {name}\n"
         ));

@@ -375,7 +375,8 @@ pub(crate) struct Index {
     unreadable: HashMap<(String, String), Ticks>,
     /// Each host's current heartbeat (the contract's "current state"): the
     /// fresh one with the latest `sent`, the later in the store among
-    /// equals.
+    /// equals. None once a frame of any host was stored at an arrival it no
+    /// longer [holds](Current::holds) at ([`Self::retire`]), until the next.
     current: HashMap<String, Current>,
     /// Each watched host's liveness (R4), from every fresh heartbeat by
     /// arrival, apart from `current`'s choice by `sent`, and every node the
@@ -413,6 +414,17 @@ struct Current {
     /// What the same heartbeat's `version` reported, from its stored body,
     /// so a digest compares the heartbeat whose state it shows.
     versions: crate::lag::Versions,
+}
+
+impl Current {
+    /// Whether it can still be current state at `at`: not once its `sent`
+    /// lies further ahead of kvakk's clock than freshness allows. That
+    /// clock has then been set back, and keeping the sample would let no
+    /// correctly dated heartbeat replace it until the clock reached it
+    /// again.
+    fn holds(&self, at: Ticks) -> bool {
+        self.sent <= at.saturating_add(FRESH)
+    }
 }
 
 /// A configured host as the writer needs it.
@@ -594,6 +606,11 @@ impl Index {
     /// Takes in a frame [`Self::check`] passed, with the delta it returned
     /// against this same state. Never fails.
     fn fold(&mut self, frame: &Frame, delta: Delta) {
+        // First, whatever the record: the writer decided a current heartbeat
+        // in this frame against what is left, and it takes its place after.
+        // One stored before heartbeats were retired for good may have been
+        // decided against one dropped here, and stays as stored.
+        self.retire(frame.arrival);
         self.windows.fold(delta);
         self.recent.apply(frame);
         // Liveness and bindings: a host a watch gives to another node
@@ -797,15 +814,26 @@ impl Index {
         }
     }
 
-    /// `host`'s current heartbeat as judged at `at`: none once its `sent`
-    /// lies further ahead of kvakk's clock than freshness allows, since it
-    /// then came from a clock that was ahead and has been set back, and
-    /// keeping it would let no correctly dated heartbeat replace it until
-    /// the clock reached it again.
+    /// Drops, for good, every host's current heartbeat that does not
+    /// [hold](Current::holds) at the committed `arrival`. Every host's,
+    /// since it is kvakk's own clock that was set back. Dropped and not only
+    /// passed over, or it would be current again, over newer heartbeats,
+    /// once the clock came back within the margin. The arrival is stored, so
+    /// replay drops the same ones. A clock reading at which nothing was
+    /// stored drops none, since replay could not know of it. Episodes and
+    /// quiet openings stay: they are ended by evidence, not by a clock.
+    ///
+    /// A store written before this rule can hold a fresh heartbeat stored as
+    /// not current because of a sample dropped here. It stays not current,
+    /// so its host has no current state until its next one.
+    fn retire(&mut self, arrival: Ticks) {
+        self.current.retain(|_, c| c.holds(arrival));
+    }
+
+    /// `host`'s current heartbeat for a decision at `at`, whose frame, once
+    /// committed, will [`retire`](Self::retire) the ones passed over here.
     fn current_at(&self, host: &str, at: Ticks) -> Option<&Current> {
-        self.current
-            .get(host)
-            .filter(|c| c.sent <= at.saturating_add(FRESH))
+        self.current.get(host).filter(|c| c.holds(at))
     }
 
     /// A fresh heartbeat sent at `sent`, arriving at `at`, would become
@@ -6488,44 +6516,290 @@ AAAAAAAAAAAAAAAA";
         )
     }
 
+    /// A writer at `d` for the servers "qa" and "qb", reading `clock`.
+    fn pair(d: &std::path::Path, clock: &Arc<std::sync::atomic::AtomicI64>) -> Writer {
+        let mut w = timed(d, crate::timing::DEFAULT, clock);
+        w.hosts = ["qa", "qb"]
+            .into_iter()
+            .map(|k| {
+                (
+                    k.to_owned(),
+                    HostView {
+                        name: k.to_ascii_uppercase(),
+                        defender: Defender::Absent,
+                        class: Class::Server,
+                        node: None,
+                    },
+                )
+            })
+            .collect();
+        w
+    }
+
+    /// Stores a heartbeat of `host`; `version` is its member, comma first,
+    /// or nothing.
+    fn beat_of(w: &mut Writer, host: &str, id: &str, sent: Ticks, queue: u32, version: &str) {
+        let body = format!(
+            r#"{{"id":"{id}","host":"{host}","sent":"{}","sender":"s","queue":{queue},"rejected":0{version}}}"#,
+            crate::time::rfc3339(sent)
+        );
+        let p = prepared(Endpoint::Heartbeat, &body);
+        let answer = w.post(
+            host.to_owned(),
+            Endpoint::Heartbeat,
+            body.into_bytes(),
+            p,
+            &Via::Token,
+        );
+        assert!(matches!(answer, Answer::Stored { .. }), "{answer:?}");
+    }
+
+    /// A stored record that is no post and moves no host's state.
+    fn no_post(w: &mut Writer, arrival: Ticks) {
+        let refused = Record::PathRefused(Principal::Host("qb".to_owned()), None);
+        assert!(w.commit(refused, arrival, &[]).is_ok());
+    }
+
+    /// Host "qa"'s stored heartbeats, in store order.
+    fn beats_of_qa(d: &std::path::Path) -> Vec<Frame> {
+        frames(d)
+            .into_iter()
+            .filter(|f| matches!(&f.record, Record::Post(p) if p.host == "qa"))
+            .collect()
+    }
+
+    fn is_current(f: &Frame) -> bool {
+        match detail_of(f) {
+            Some(Detail::Heartbeat { current, .. }) => *current,
+            _ => panic!("heartbeat expected"),
+        }
+    }
+
+    /// The digest row of "qa", as a digest decided at `arrival` has it.
+    fn row_of_qa(w: &Writer, arrival: Ticks) -> crate::record::HostDigest {
+        let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
+        let (digest, _) = w.digest(slot, 0, arrival);
+        digest
+            .hosts
+            .into_iter()
+            .find(|h| h.host == "qa")
+            .expect("host")
+    }
+
+    #[test]
+    fn a_heartbeat_retired_by_a_clock_set_back_never_becomes_current_again() {
+        #[derive(Debug, Clone, Copy)]
+        enum Stored {
+            LateHeartbeat,
+            OtherHost,
+            NoPost,
+        }
+
+        let version = |v: &str| {
+            format!(r#","version":{{"reporter":{{"name":"kvakk-linux","version":"{v}"}}}}"#)
+        };
+        let back = noon() - 5 * TICKS_PER_MINUTE;
+        let near = noon() - TICKS_PER_MINUTE;
+        for stored in [Stored::LateHeartbeat, Stored::OtherHost, Stored::NoPost] {
+            for reopened in [false, true] {
+                // The queue of the new heartbeat and of the one after it.
+                for (queue, next) in [(0, 1), (2, 3)] {
+                    let case = format!("{stored:?}-{reopened}-{queue}");
+                    let d = dir(&format!("ledger-retired-{case}"));
+                    let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+                    let mut w = pair(&d, &clock);
+                    w.start(|| Ok([1; 16])).expect("start");
+                    beat_of(&mut w, "qa", "a1", noon(), 3, &version("1.0"));
+                    // Any stored arrival this far back retires it.
+                    clock.store(back, Ordering::Relaxed);
+                    match stored {
+                        Stored::LateHeartbeat => {
+                            let late = back - 10 * TICKS_PER_MINUTE;
+                            beat_of(&mut w, "qa", "a0", late, 9, "");
+                        }
+                        Stored::OtherHost => beat_of(&mut w, "qb", "b0", back, 0, ""),
+                        Stored::NoPost => no_post(&mut w, back),
+                    }
+                    // Within two minutes of its `sent` again.
+                    clock.store(near, Ordering::Relaxed);
+                    if reopened {
+                        drop(w);
+                        w = pair(&d, &clock);
+                    }
+                    // Neither its state nor its version is shown.
+                    beat_of(&mut w, "qb", "b1", near, 0, &version("2.0"));
+                    let row = row_of_qa(&w, near);
+                    assert_eq!(row.state, None, "{case}");
+                    assert!(row.lag.is_empty(), "{case}: {:?}", row.lag);
+                    assert_eq!(row.last_fresh, Some(noon()), "{case}");
+                    beat_of(&mut w, "qa", "a2", near, queue, &version("1.5"));
+                    let row = row_of_qa(&w, near);
+                    assert_eq!(row.state, Some(Vec::new()), "{case}");
+                    let behind = crate::lag::Behind {
+                        own: "1.5".to_owned(),
+                        newest: "2.0".to_owned(),
+                    };
+                    assert_eq!(
+                        row.lag.reporter,
+                        Some(("kvakk-linux".to_owned(), behind)),
+                        "{case}"
+                    );
+                    // The next one is compared with the new one's queue.
+                    clock.store(noon(), Ordering::Relaxed);
+                    beat_of(&mut w, "qa", "a3", noon(), next, &version("1.5"));
+                    drop(w);
+                    let f = beats_of_qa(&d);
+                    let [.., new, after] = &f[..] else {
+                        panic!("two heartbeats expected");
+                    };
+                    assert!(is_current(new) && is_current(after), "{case}");
+                    assert_eq!(state_findings(new), Vec::new(), "{case}");
+                    let backlog = StateFinding::QueueBacklog { from: 2, to: 3 };
+                    let expected = if queue == 2 {
+                        vec![backlog]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(state_findings(after), expected, "{case}");
+                    assert_eq!((drained(new), drained(after)), (None, None), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_heartbeat_is_retired_past_two_minutes_ahead_and_not_at_them() {
+        let d = dir("ledger-retired-boundary");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pair(&d, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        beat_of(&mut w, "qa", "a", noon(), 0, "");
+        beat_of(&mut w, "qb", "b", noon() + 1, 0, "");
+        no_post(&mut w, noon() - FRESH);
+        let kept = |w: &Writer| ["qa", "qb"].map(|h| w.index.current_at(h, noon()).is_some());
+        assert_eq!(kept(&w), [true, false]);
+        drop(w);
+        assert_eq!(kept(&pair(&d, &clock)), [true, false]);
+    }
+
+    #[test]
+    fn the_heartbeat_that_retires_another_is_the_next_ones_baseline() {
+        let d = dir("ledger-retired-replaced");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pair(&d, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        beat_of(&mut w, "qa", "a1", noon(), 5, "");
+        let back = noon() - 5 * TICKS_PER_MINUTE;
+        clock.store(back, Ordering::Relaxed);
+        beat_of(&mut w, "qa", "a2", back, 2, "");
+        drop(w);
+        let mut w = pair(&d, &clock);
+        clock.store(back + TICKS_PER_MINUTE, Ordering::Relaxed);
+        beat_of(&mut w, "qa", "a3", back + TICKS_PER_MINUTE, 3, "");
+        drop(w);
+        let f = beats_of_qa(&d);
+        assert_eq!(state_findings(&f[1]), Vec::new());
+        assert_eq!(
+            state_findings(&f[2]),
+            vec![StateFinding::QueueBacklog { from: 2, to: 3 }]
+        );
+    }
+
+    /// Another host's post under a clock briefly wrong retires a heartbeat
+    /// too, so one sent before it and delayed can end an open episode. The
+    /// store cannot tell this from a clock set right, and the contract
+    /// accepts it.
+    #[test]
+    fn a_heartbeat_sent_before_a_retired_one_ends_the_queue_warning_and_is_no_drain() {
+        let d = dir("ledger-retired-episode");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pair(&d, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        beat_of(&mut w, "qa", "a1", noon(), 1, "");
+        beat_of(&mut w, "qa", "a2", noon(), 2, "");
+        let back = noon() - 5 * TICKS_PER_MINUTE;
+        clock.store(back, Ordering::Relaxed);
+        beat_of(&mut w, "qb", "b", back, 0, "");
+        clock.store(noon(), Ordering::Relaxed);
+        beat_of(
+            &mut w,
+            "qa",
+            "a0",
+            noon() - 90 * ticks_from_seconds(1),
+            0,
+            "",
+        );
+        drop(w);
+        let f = beats_of_qa(&d);
+        assert_eq!(
+            state_findings(&f[1]),
+            vec![StateFinding::QueueBacklog { from: 1, to: 2 }]
+        );
+        assert!(is_current(&f[2]));
+        assert_eq!(drained(&f[2]), None);
+        assert_eq!(
+            lines(&f[2], "queue"),
+            vec![
+                "info: cleared in current state: the sender's queue held posts at two current heartbeats running"
+                    .to_owned()
+            ]
+        );
+    }
+
+    /// A store written while a retired heartbeat could become current again:
+    /// what it decided from one stays as stored.
+    #[test]
+    fn decisions_stored_from_a_heartbeat_since_retired_replay_as_stored() {
+        let d = dir("ledger-retired-old-store");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pair(&d, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        beat_of(&mut w, "qa", "a1", noon(), 3, "");
+        let old = w.index.current["qa"].clone();
+        clock.store(noon() - 5 * TICKS_PER_MINUTE, Ordering::Relaxed);
+        beat_of(&mut w, "qb", "b", noon() - 5 * TICKS_PER_MINUTE, 0, "");
+        // As the older kvakk went on: the old heartbeat was still there.
+        w.index.current.insert("qa".to_owned(), old.clone());
+        let near = noon() - TICKS_PER_MINUTE;
+        clock.store(near, Ordering::Relaxed);
+        beat_of(&mut w, "qa", "a2", near, 0, "");
+        drop(w);
+        // Stored as not current, so nothing is until the next.
+        let mut w = pair(&d, &clock);
+        assert!(!w.index.current.contains_key("qa"));
+        w.index.current.insert("qa".to_owned(), old);
+        clock.store(noon(), Ordering::Relaxed);
+        beat_of(&mut w, "qa", "a3", noon(), 0, "");
+        drop(w);
+        // A drain counted from the old one stays, and its heartbeat is the
+        // baseline from then on.
+        let mut w = pair(&d, &clock);
+        let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
+        assert_eq!(row_of_qa(&w, slot).drains, 1);
+        assert_eq!(w.index.current["qa"].queue, 0);
+        clock.store(noon() + TICKS_PER_MINUTE, Ordering::Relaxed);
+        beat_of(&mut w, "qa", "a4", noon() + TICKS_PER_MINUTE, 4, "");
+        drop(w);
+        let f = beats_of_qa(&d);
+        assert_eq!(
+            f.iter().map(is_current).collect::<Vec<_>>(),
+            [true, false, true, true]
+        );
+        assert_eq!(
+            f.iter().map(drained).collect::<Vec<_>>(),
+            [None, None, Some(3), None]
+        );
+        assert_eq!(state_findings(&f[3]), Vec::new());
+    }
+
     #[test]
     fn the_digest_lists_versions_behind_the_fleet_from_current_heartbeats() {
         let d = dir("ledger-version-lag");
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
-        let writer = |clock: &Arc<std::sync::atomic::AtomicI64>| {
-            let mut w = timed(&d, crate::timing::DEFAULT, clock);
-            w.hosts = ["qa", "qb"]
-                .into_iter()
-                .map(|k| {
-                    (
-                        k.to_owned(),
-                        HostView {
-                            name: k.to_ascii_uppercase(),
-                            defender: Defender::Absent,
-                            class: Class::Server,
-                            node: None,
-                        },
-                    )
-                })
-                .collect();
-            w
-        };
-        let mut w = writer(&clock);
+        let mut w = pair(&d, &clock);
         w.start(|| Ok([1; 16])).expect("start");
         let beat = |w: &mut Writer, host: &str, id: &str, sent: Ticks, version: &str| {
-            let body = format!(
-                r#"{{"id":"{id}","host":"{host}","sent":"{}","sender":"s","queue":0,"rejected":0{version}}}"#,
-                crate::time::rfc3339(sent)
-            );
-            let p = prepared(Endpoint::Heartbeat, &body);
-            let answer = w.post(
-                host.to_owned(),
-                Endpoint::Heartbeat,
-                body.into_bytes(),
-                p,
-                &Via::Token,
-            );
-            assert!(matches!(answer, Answer::Stored { .. }), "{answer:?}");
+            beat_of(w, host, id, sent, 0, version);
         };
         let both = |r: &str, t: &str| {
             format!(
@@ -6580,7 +6854,7 @@ AAAAAAAAAAAAAAAA";
         check(&w);
         drop(w);
         // Replay rebuilds the same comparison from the stored bodies.
-        check(&writer(&clock));
+        check(&pair(&d, &clock));
     }
 
     #[test]

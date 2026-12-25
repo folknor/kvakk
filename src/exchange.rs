@@ -40,7 +40,7 @@ use tokio::{
 use crate::{
     conn::Streaming,
     ingest::Dropped,
-    subscribe::{Socket, WRITE},
+    subscribe::{Line, Socket, WRITE},
 };
 
 pub(crate) type Request = http::Request<Incoming>;
@@ -106,13 +106,13 @@ impl Body {
 /// A streamed body fed one line at a time: the next is taken once the last is
 /// written. It holds its stream permit until the connection lets go of it.
 pub(crate) struct Lines {
-    lines: mpsc::Receiver<Bytes>,
+    lines: mpsc::Receiver<Line>,
     _permit: OwnedSemaphorePermit,
     _streaming: Option<Streaming>,
 }
 
 impl Lines {
-    pub(crate) const fn new(lines: mpsc::Receiver<Bytes>, permit: OwnedSemaphorePermit) -> Self {
+    pub(crate) const fn new(lines: mpsc::Receiver<Line>, permit: OwnedSemaphorePermit) -> Self {
         Self {
             lines,
             _permit: permit,
@@ -125,7 +125,9 @@ impl Stream for Lines {
     type Item = io::Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.lines.poll_recv(cx).map(|line| line.map(Ok))
+        self.lines
+            .poll_recv(cx)
+            .map(|line| line.map(|line| Ok(line.bytes)))
     }
 }
 
@@ -401,7 +403,7 @@ mod tests {
         let streams = Arc::new(Semaphore::new(1));
         let permit = Arc::clone(&streams).try_acquire_owned().expect("permit");
         let (feed, lines) = mpsc::channel(1);
-        feed.send(Bytes::from(vec![b'x'; 1 << 10]))
+        feed.send(Line::event(Bytes::from(vec![b'x'; 1 << 10])))
             .await
             .expect("line");
         let lines = Mutex::new(Some(Lines::new(lines, permit)));

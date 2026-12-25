@@ -143,8 +143,10 @@ receiver: missing heartbeats, which alert.
 - **Judge.** Decides from the answers (or their absence) when an incident
   opens and closes.
 - **Mail.** Sends one mail when an incident opens and one when it closes,
-  over SMTP with implicit TLS and a login. Gmail with an app password is
-  one example. Mail owed and the open incident survive a restart. Mail
+  and in between when an alert the phone should have by then has not been
+  taken (`reference/protocol.md` says how often), over SMTP with
+  implicit TLS and a login. Gmail with an app password is one example.
+  Mail owed and the open incident survive a restart. Mail
   failures are reported in the watcher's heartbeats, so the receiver alerts
   on them through the phone.
 

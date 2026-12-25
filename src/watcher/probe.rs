@@ -59,6 +59,8 @@ pub(crate) enum ProbeResult {
         what: String,
         mail: String,
         send_open: bool,
+        /// The highest priority of which a message is overdue.
+        waiting: Option<u8>,
     },
     Failed {
         what: String,
@@ -357,9 +359,23 @@ fn judge(status: u16, text: &[u8], id: &str, tuning: Tuning) -> ProbeResult {
                 what,
                 mail,
                 send_open,
+                waiting: waiting(&answer.problems),
             }
         }
     }
+}
+
+/// The highest priority of which the receiver reports a message overdue,
+/// among all its problems, however many [`problems`] shows.
+fn waiting(problems: &Value) -> Option<u8> {
+    let texts = problems.as_array()?.iter().filter_map(Value::as_str);
+    texts
+        .filter_map(|problem| match problem {
+            crate::publish::UNSENT_PROBLEM => Some(5),
+            crate::publish::HIGH_UNSENT_PROBLEM => Some(4),
+            _ => None,
+        })
+        .max()
 }
 
 /// Quotes only exact matches for fixed receiver descriptions. Mail can use
@@ -381,6 +397,9 @@ fn problems(problems: &Value, tuning: Tuning) -> (String, String) {
                 crate::publish::ABSENT_PROBLEM => crate::publish::ABSENT_PROBLEM,
                 crate::publish::UNSENT_PROBLEM => {
                     "a priority 5 message is waiting for the phone; check the alert stream"
+                }
+                crate::publish::HIGH_UNSENT_PROBLEM => {
+                    "a priority 4 message is waiting for the phone; check the alert stream"
                 }
                 crate::publish::FAILED_PROBLEM => {
                     "a notification stream stalled or fell behind recently"
@@ -652,8 +671,29 @@ mod tests {
                 )
                 .to_owned(),
                 send_open: false,
+                waiting: None,
             }
         );
+    }
+
+    #[test]
+    fn the_highest_overdue_priority_is_found_beyond_the_problems_shown() {
+        let high = crate::publish::HIGH_UNSENT_PROBLEM;
+        let mut problems = vec![high];
+        assert_eq!(waiting(&json!(problems)), Some(4));
+        problems.resize(super::super::tuning::DEFAULT.health_problem_count, high);
+        problems.push(crate::publish::UNSENT_PROBLEM);
+        assert_eq!(waiting(&json!(problems)), Some(5));
+        assert_eq!(waiting(&json!([crate::publish::ABSENT_PROBLEM, 5])), None);
+        assert_eq!(waiting(&Value::Null), None);
+        let answer = crate::ingest::heartbeat_answer("abc".to_owned(), vec![high], vec![]);
+        let ProbeResult::Degraded { mail, waiting, .. } =
+            judge_default(200, answer.to_string().as_bytes(), "abc")
+        else {
+            panic!("not degraded");
+        };
+        assert_eq!(waiting, Some(4));
+        assert!(mail.contains("a priority 4 message is waiting"), "{mail}");
     }
 
     #[test]
@@ -679,6 +719,7 @@ mod tests {
                 )
                 .to_owned(),
                 send_open: true,
+                waiting: None,
             }
         );
         let bare = br#"{"ok":true,"id":"a","health":"degraded","mail_open":[]}"#;
@@ -689,6 +730,7 @@ mod tests {
                 mail: "the receiver reported degraded health without a problem description"
                     .to_owned(),
                 send_open: false,
+                waiting: None,
             }
         );
     }

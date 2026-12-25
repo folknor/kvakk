@@ -7,7 +7,8 @@
 //! 30 seconds while it is not, so the receiver's dead-man covers the watcher like
 //! any server. The answer carries the receiver's health; [`judge`] decides
 //! when that amounts to an incident, and the owner gets one mail when it
-//! opens and one when it closes ([`mail`]), sent through SMTP so the watcher can
+//! opens, one when it closes and one when an alert comes to wait for the phone
+//! in between ([`mail`]), sent through SMTP so the watcher can
 //! report a failure without the receiver's ntfy connection. It serves nothing, receives no
 //! posts, publishes nothing to ntfy and keeps no store: what it must not
 //! forget across a restart is the open incident and the mails it still
@@ -465,14 +466,23 @@ impl Watch {
                 );
                 judge::Verdict::Healthy
             }
-            probe::ProbeResult::Degraded { what, mail, .. } => {
+            probe::ProbeResult::Degraded {
+                what,
+                mail,
+                waiting,
+                ..
+            } => {
                 crate::log::warning!(
                     "watcher",
                     "probe at {}: receiver {} reported degraded: {what}",
                     time::show(wall),
                     self.who.url
                 );
-                judge::Verdict::Degraded { what, mail }
+                judge::Verdict::Degraded {
+                    what,
+                    mail,
+                    waiting,
+                }
             }
             probe::ProbeResult::Failed { what, mail } => {
                 crate::log::warning!(
@@ -484,6 +494,7 @@ impl Watch {
                 judge::Verdict::Failed { what, mail }
             }
         };
+        let was_open = self.state.incident.is_some();
         let outcome = self.judge.observe(
             &mut self.state.incident,
             verdict,
@@ -496,11 +507,12 @@ impl Watch {
             judge::Outcome::Nothing => {}
             judge::Outcome::Changed => self.state.save(&self.root)?,
             judge::Outcome::Mail(draft) => {
-                // The incident as observe left it: open now is an opening.
+                // The incident as observe left it.
                 if self.state.incident.is_some() {
                     crate::log::warning!(
                         "watcher",
-                        "incident opened at {} for receiver {}: {}",
+                        "incident {} at {} for receiver {}: {}",
+                        if was_open { "worse" } else { "opened" },
                         time::show(wall),
                         self.who.url,
                         draft.subject
@@ -820,6 +832,7 @@ mod tests {
                 what: "store".to_owned(),
                 mail: "store".to_owned(),
                 send_open: false,
+                waiting: None,
             }
         }
 

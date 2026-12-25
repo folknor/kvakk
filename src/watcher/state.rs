@@ -41,7 +41,10 @@ use crate::{
     time::Ticks,
 };
 
-const VERSION: u64 = 5;
+const VERSION: u64 = 6;
+
+/// The version before [`Incident::waiting`], still read like the next.
+const VERSION_NO_WAITING: u64 = 5;
 
 /// The version before `check_streak`, still read; written back as
 /// [`VERSION`] by the save every start makes.
@@ -164,7 +167,7 @@ pub(crate) enum Fault {
 
 fn read_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     let version = u64::deserialize(d)?;
-    if version != VERSION && version != VERSION_NO_STREAK {
+    if ![VERSION, VERSION_NO_WAITING, VERSION_NO_STREAK].contains(&version) {
         return Err(serde::de::Error::custom(format!(
             "unsupported watcher state version {version}, expected {VERSION}"
         )));
@@ -185,6 +188,12 @@ pub(crate) struct Incident {
     pub(crate) seen: Vec<Observation>,
     /// At least one distinct observation exceeded the retained detail.
     pub(crate) more: bool,
+    /// The highest priority of which an overdue message was mailed about,
+    /// queued with that mail; none again once no message is overdue
+    /// ([`super::judge`]). Absent from older files, which load as none: an
+    /// alert waiting then is mailed about, perhaps once more.
+    #[serde(default)]
+    pub(crate) waiting: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -218,6 +227,7 @@ impl Incident {
             first,
             seen: Vec::new(),
             more: false,
+            waiting: None,
         }
     }
 
@@ -690,7 +700,10 @@ mod tests {
         let temp = root.file(DataFile::WatcherTemp);
         assert_eq!(State::load_from(&file), Ok(State::default()));
         let mut s = State {
-            incident: Some(Incident::new("u".to_owned(), 7)),
+            incident: Some(Incident {
+                waiting: Some(4),
+                ..Incident::new("u".to_owned(), 7)
+            }),
             ..State::default()
         };
         let mut a = mail("a");
@@ -760,8 +773,18 @@ mod tests {
                 ..State::default()
             })
         );
+        let open = r#"{"url":"u","first":0,"seen":[],"more":false}"#;
+        let before = current.replace(r#""incident":null"#, &format!(r#""incident":{open}"#));
+        assert_eq!(
+            serde_json::from_str::<State>(&before).ok(),
+            Some(State {
+                incident: Some(Incident::new("u".to_owned(), 0)),
+                check_streak: 1,
+                ..State::default()
+            })
+        );
         for invalid in [
-            state.replace(r#""version":4"#, r#""version":6"#),
+            state.replace(r#""version":4"#, r#""version":7"#),
             state.replace(r#""version":4,"#, ""),
             state.replace(r#""version":4"#, r#""version":3"#),
             state.replace(r#""incident":null,"#, ""),

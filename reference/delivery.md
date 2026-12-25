@@ -46,12 +46,15 @@ bodies are still closing. Past the cap a new live JSON request is answered
 503 before it takes a slot, so it never replaces a live subscriber; the
 app retries. Polls and WebSockets do not count against it.
 
-WebSocket streams send a ping after 30 seconds and require a matching
-pong within 30 seconds of sending it. The next ping is due 30 seconds
-after the previous one was sent. An in-progress write can delay sending
-the ping and has its own timeout. A late pong ends the stream and gives
-its slot back without touching health: a phone that lost its network is
-routine. A JSON stream cannot be probed that way, since Caddy and TCP can
+WebSocket streams send a ping every 30 seconds and end when the oldest one
+unanswered has waited 2 minutes for a pong, to it or to a later one. An
+in-progress write can delay sending a ping and has its own timeout. A late
+pong ends the stream and gives its slot back without touching health by
+itself: a phone that lost its network is routine, and a message it did not
+confirm keeps waiting ("Health"). A phone gone without a word so keeps its
+slot for up to about two and a half minutes after its last pong, and the
+time without a subscriber counts from there. A JSON stream cannot be
+probed that way, since Caddy and TCP can
 keep taking writes after the phone is gone, so kvakk ends every JSON
 stream after 10 minutes; the app reconnects with its saved id and the
 margin above replays what it might have missed. A vanished phone's JSON
@@ -75,6 +78,30 @@ connections still carrying a live JSON response, even if a write is
 stalled. A JSON response whose body finished before the server handles
 the stop can end cleanly. WebSockets drop without a close handshake
 when they see the stop, and process exit closes any still open.
+
+### When the app stays away
+
+The official Android app (read at 1.25.2 and 1.26.0) can stay without a
+stream for an hour or more while it runs, with unrestricted battery use too
+(kvakk#65), and kvakk can neither wake it nor see why it is away:
+
+- When its connection breaks it sets an alarm for the reconnect, 5 seconds
+  to 2 minutes ahead, with Android's `setExact`. Android holds such an alarm
+  back while the phone dozes, until a maintenance window or until someone
+  uses the phone (ntfy issue 1634).
+- It takes no notice of a WebSocket Close: it neither answers nor
+  reconnects, and stays "connected" until a ping of its own fails, which
+  takes minutes of the phone being awake, and then the alarm above. A
+  dropped connection it notices at once. kvakk therefore never sends a
+  Close. Caddy does, to every WebSocket, whenever it loads its config again.
+- It counts a broken connection as no error and shows nothing. Its own
+  "connection lost" notification comes only with other errors.
+
+So a stream is best not ended at all: that is why a late pong is given 2
+minutes, and why the proxy in front should not be reloaded without need.
+Opening the app can be enough to bring it back; after a Close it took
+restarting the subscription in the app. The owner learns of it by the watcher's
+mail ("Health").
 
 ## Messages
 
@@ -207,7 +234,13 @@ A known id replays from before it: at least 50 messages and at least 10
 minutes earlier, the id's own message included, because the app can save
 a later id before it has stored an earlier message. That margin is a
 heuristic: an earlier message the app dropped further back is not
-repeated. Since message ids have 12 base62 characters, a 12-digit value
+repeated, with one exception. A live stream from a known id starts no later
+than the oldest retained message still waited on ("Health"), however far
+back: a poll cuts off older messages at its 1 MiB and the app saves the
+newest id all the same, so the id does not prove that the app has them. What
+the app already holds in between it drops, but a fresh message comes after
+all of it. Polls keep the margin. Since message ids have 12 base62
+characters, a 12-digit value
 is checked as an id first. An id kvakk does not hold, if all digits, is
 read as Unix seconds: replay starts at the first retained message at or
 after it in publication order. After a backward clock step, that can
@@ -555,27 +588,39 @@ The heartbeat answer (`protocol.md`) reports delivery as degraded when no
 subscription slot has been occupied for over 15 minutes (counted from kvakk's
 start after a restart, so a deploy gives the phone that long to
 reconnect), when a priority 5 message published since kvakk started
-has not been handed to any stream for over 2 minutes, when a stream
+has not been handed to any stream for over 2 minutes, or a priority 4 one
+for over 5 minutes, when a stream
 missed a 60-second handoff or WebSocket write deadline or fell behind the
 retained log in the last 15 minutes, or when two messages retained
 together got the same id.
 
-The priority 5 check does not wait for the 15 minutes without a
-subscriber: a critical alert, or a note sent at priority 5, waiting for
-the phone shows at the watcher's next probe after 2 minutes, which opens
-an incident mail unless one is already open; one taken before a probe
-sees it shows nowhere. It holds whether or
+The checks of priority 5 and 4 do not wait for the 15 minutes without a
+subscriber: an alert or a note waiting for the phone shows at the watcher's
+next probe after its 2 or 5 minutes, and the watcher mails it, also when it
+has already mailed that no one is subscribed (`protocol.md`, "The answer
+carries kvakk's health"). One taken before a probe
+sees it shows nowhere. Priority 4 is a warning, the summary of a
+critical's repeats, or a note sent at 4; it waits longer because phones often
+come back by themselves within minutes. The mail names the priority and
+nothing of the message: no service but kvakk carries the alerts.
+
+A message counts as handed over a WebSocket when the app answers a ping
+kvakk sent after it. The official app reads in order and passes a message on
+before it reads the next frame, so it has then read the message; whether it
+stored and showed it kvakk cannot know. A stream that ends before that
+leaves the message waiting. A JSON stream has no such answer: there it counts once its line is
+handed to the connection, and may still sit in a buffer on the way. Any
+stream with the ntfy token counts, the phone's or not, and polls do not.
+The check holds whether or
 not a subscription is held, since a stream that started after the
 message, or one stuck behind it, has not taken it either; it ends when
-some stream hands that exact message to its connection. Handed is not
-delivered: the line may still sit in a buffer on the way to the phone,
-and a stream that ends then leaves it to the phone's next replay.
-Polls do not count. Messages replayed at startup are not watched, since
+some stream has handed over that exact message. Messages replayed at
+startup are not watched, since
 kvakk keeps no record of what streams took before it restarted. One
-that leaves the retained log before any stream took it counts as a
+that leaves the retained log before that counts as a
 stream that fell behind, with or without a subscription held, from when
-kvakk next appends or reports health; one that expires after its days
-of retention has long been reported as waiting by then. A missed pong and a JSON
+kvakk next appends or reports health, and is itself reported from the end of
+its 2 or 5 minutes until 15 minutes after it left. A missed pong and a JSON
 stream's lifetime end a stream but are not failures; a phone that stays
 away shows as no subscription once its last slot is given back. A digest
 too large to store (above) is reported in the same answer.

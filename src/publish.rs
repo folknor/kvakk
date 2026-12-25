@@ -35,6 +35,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    ops::Range,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -243,15 +244,22 @@ health_window!(
     "no ntfy subscription has been active for over "
 );
 health_window!(
-    /// How long a priority 5 publication pushed live may wait for a stream
-    /// to take it before that is a problem, whether or not any is held.
+    /// How long a priority 5 publication pushed live may wait to be handed
+    /// on ([`Outbox::handed`]) before that is a problem, whether or not any
+    /// stream is held.
     UNSENT,
     UNSENT_PROBLEM,
     2,
     "a priority 5 message has not been handed to any ntfy stream for over "
 );
-/// The ntfy priority whose publications [`UNSENT`] watches.
-const URGENT: u8 = 5;
+health_window!(
+    /// The same for a priority 4 publication, a warning or a critical's
+    /// summary: long enough for a phone that lost its network to be back.
+    HIGH_UNSENT,
+    HIGH_UNSENT_PROBLEM,
+    5,
+    "a priority 4 message has not been handed to any ntfy stream for over "
+);
 /// Subscriptions at once.
 pub(crate) const SUBSCRIBERS: usize = 8;
 
@@ -897,24 +905,77 @@ struct Health {
     absent_since: Instant,
     /// When a subscriber last missed a deadline or fell behind the log.
     failed: Option<Instant>,
-    /// Positions of priority 5 publications pushed live that no stream has
-    /// taken yet, each with when it was pushed. Never filled by replay:
-    /// kvakk keeps no record of what streams took before a restart.
-    unsent: BTreeMap<u64, Instant>,
+    /// The priorities whose publications are waited on, the higher first.
+    watches: [Watch; 2],
     collided: bool,
     pending_collisions: Vec<Collision>,
     skipped_collisions: usize,
 }
 
+/// The publications of one ntfy priority pushed live that have not been
+/// handed on yet. Never filled by replay: kvakk keeps no record of what
+/// streams took before a restart.
+struct Watch {
+    priority: u8,
+    window: Duration,
+    problem: &'static str,
+    /// Positions in the log, each with when it was pushed.
+    unsent: BTreeMap<u64, Instant>,
+    /// When to report those that left the log before that: each from the end
+    /// of its window until [`FAILED_FOR`] after its leaving. Merged where
+    /// they overlap, in order. Those begun all hold now, and those yet to
+    /// begin overlap each other, so there are never more than two.
+    lost: Vec<(Instant, Instant)>,
+}
+
+impl Watch {
+    const fn new(priority: u8, window: Duration, problem: &'static str) -> Self {
+        Self {
+            priority,
+            window,
+            problem,
+            unsent: BTreeMap::new(),
+            lost: Vec::new(),
+        }
+    }
+
+    /// Moves what is below `floor` to the lost. True if there was any.
+    fn sweep(&mut self, floor: u64, now: Instant) -> bool {
+        self.lost.retain(|(_, end)| *end > now);
+        let kept = self.unsent.split_off(&floor);
+        let gone = std::mem::replace(&mut self.unsent, kept);
+        // Pushed and lost in order, so neither bound is ever before the last.
+        for pushed in gone.values() {
+            let (from, end) = (*pushed + self.window, now + FAILED_FOR);
+            match self.lost.last_mut() {
+                Some(last) if from <= last.1 => last.1 = end,
+                _ => self.lost.push((from, end)),
+            }
+        }
+        !gone.is_empty()
+    }
+
+    fn overdue(&self, now: Instant) -> bool {
+        let oldest = self.unsent.values().next();
+        oldest.is_some_and(|pushed| now.duration_since(*pushed) > self.window)
+            || self
+                .lost
+                .iter()
+                .any(|(from, end)| *from < now && now < *end)
+    }
+}
+
 impl Health {
     /// Drops the unsent publications below `floor`, the log's: one that left
-    /// the log before any stream took it counts as a stream that fell behind.
-    /// A feed that read it just before can still hand it on afterwards; the
+    /// the log before it was handed on counts as a stream that fell behind.
+    /// A stream that read it just before can still hand it on afterwards; the
     /// failure stands.
     fn sweep(&mut self, floor: u64) {
-        let kept = self.unsent.split_off(&floor);
-        if !std::mem::replace(&mut self.unsent, kept).is_empty() {
-            self.failed = Some(Instant::now());
+        let now = Instant::now();
+        for watch in &mut self.watches {
+            if watch.sweep(floor, now) {
+                self.failed = Some(now);
+            }
         }
     }
 }
@@ -955,7 +1016,10 @@ impl Outbox {
                 subscribers: VecDeque::new(),
                 absent_since: Instant::now(),
                 failed: None,
-                unsent: BTreeMap::new(),
+                watches: [
+                    Watch::new(5, UNSENT, UNSENT_PROBLEM),
+                    Watch::new(4, HIGH_UNSENT, HIGH_UNSENT_PROBLEM),
+                ],
                 collided: false,
                 pending_collisions: Vec::new(),
                 skipped_collisions: 0,
@@ -990,7 +1054,7 @@ impl Outbox {
         self.append(pubs, false);
     }
 
-    /// `live` registers its priority 5 publications as unsent while the log
+    /// `live` registers the publications waited on as unsent while the log
     /// lock is still held, so no stream can take one before it is waited on.
     fn append(&self, pubs: Vec<(Publication, Instant)>, live: bool) {
         if pubs.is_empty() {
@@ -1007,11 +1071,11 @@ impl Outbox {
         let mut collided = Vec::new();
         let mut log = lock(&self.log);
         let start = log.end();
-        let mut urgent = Vec::new();
+        let mut pushed = Vec::new();
         for e in entries {
             let pos = log.end();
-            if live && e.p.presentation.ntfy().0 == URGENT {
-                urgent.push(pos);
+            if live {
+                pushed.push((pos, e.p.presentation.ntfy().0));
             }
             if log
                 .entries
@@ -1042,9 +1106,10 @@ impl Outbox {
             // is a failure too.
             let mut health = lock(&self.health);
             let now = Instant::now();
-            health
-                .unsent
-                .extend(urgent.into_iter().map(|pos| (pos, now)));
+            for watch in &mut health.watches {
+                let watched = pushed.iter().filter(|(_, p)| *p == watch.priority);
+                watch.unsent.extend(watched.map(|(pos, _)| (*pos, now)));
+            }
             health.sweep(log.floor);
         }
         drop(log);
@@ -1080,12 +1145,21 @@ impl Outbox {
         lock(&self.log).end()
     }
 
-    /// The position a subscription starting at `since` reads from.
+    /// The position a stream starting at `since` reads from. After a known
+    /// id that is no later than the oldest publication still waited on: the
+    /// id does not prove that the app got what is before it (a poll can cut
+    /// off older messages and the app saves the newest id), so the stream
+    /// offers it again.
     pub(crate) fn start(&self, since: &Since) -> u64 {
         let mut log = lock(&self.log);
         log.prune(Instant::now());
-        log.cursor(since)
-            .map_or_else(|| log.start_without_id(since), |pos| log.id_start(pos))
+        let Some(pos) = log.cursor(since) else {
+            return log.start_without_id(since);
+        };
+        let mut health = lock(&self.health);
+        health.sweep(log.floor);
+        let waiting = health.watches.iter().filter_map(|w| w.unsent.keys().next());
+        waiting.copied().fold(log.id_start(pos), u64::min)
     }
 
     /// Up to `max` publications from `pos`, the position after them, and
@@ -1190,11 +1264,21 @@ impl Outbox {
         lock(&self.health).failed = Some(Instant::now());
     }
 
-    /// A stream handed the publication at `pos` to its connection.
-    pub(crate) fn handed(&self, pos: u64) {
+    /// A stream handed on every publication of `range` that was in the log
+    /// for it to read. What left the log meanwhile stays lost: the stream may
+    /// have skipped it.
+    pub(crate) fn handed(&self, range: Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut log = lock(&self.log);
+        log.prune(Instant::now());
         let mut h = lock(&self.health);
-        if !h.unsent.is_empty() {
-            h.unsent.remove(&pos);
+        h.sweep(log.floor);
+        for watch in &mut h.watches {
+            while let Some((&pos, _)) = watch.unsent.range(range.clone()).next() {
+                watch.unsent.remove(&pos);
+            }
         }
     }
 
@@ -1211,13 +1295,13 @@ impl Outbox {
         if h.subscribers.is_empty() && h.absent_since.elapsed() > ABSENT {
             p.push(ABSENT_PROBLEM);
         }
-        if h.unsent
-            .values()
-            .next()
-            .is_some_and(|t| t.elapsed() > UNSENT)
-        {
-            p.push(UNSENT_PROBLEM);
-        }
+        let now = Instant::now();
+        p.extend(
+            h.watches
+                .iter()
+                .filter(|w| w.overdue(now))
+                .map(|w| w.problem),
+        );
         if h.failed.is_some_and(|t| t.elapsed() < FAILED_FOR) {
             p.push(FAILED_PROBLEM);
         }
@@ -1475,7 +1559,15 @@ mod tests {
                 minutes(UNSENT)
             ),
         );
+        states(
+            &d,
+            &format!(
+                "or a priority 4 one for over {} minutes",
+                minutes(HIGH_UNSENT)
+            ),
+        );
         assert!(UNSENT_PROBLEM.ends_with(&format!(" {} minutes", minutes(UNSENT))));
+        assert!(HIGH_UNSENT_PROBLEM.ends_with(&format!(" {} minutes", minutes(HIGH_UNSENT))));
         // The heartbeat's problem texts name the same windows.
         assert!(ABSENT_PROBLEM.ends_with(&format!(" {} minutes", minutes(ABSENT))));
         assert!(FAILED_PROBLEM.ends_with(&format!(" {} minutes", minutes(FAILED_FOR))));
@@ -1859,17 +1951,110 @@ mod tests {
         // Reported with a subscriber held: that stream has not taken it.
         assert_eq!(o.problems(), [UNSENT_PROBLEM]);
         // Another position taken does not end it; its own does.
-        o.handed(0);
+        o.handed(0..1);
         assert_eq!(o.problems(), [UNSENT_PROBLEM]);
-        o.handed(1);
+        o.handed(1..2);
         assert!(o.problems().is_empty());
-        // A priority 4 summary of a critical is not watched.
+    }
+
+    fn high(id: &str) -> Publication {
+        Publication {
+            presentation: Presentation::alert(Severity::Warning, false),
+            ..p(id, 1)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn priority_4_waits_longer_and_hides_no_priority_5() {
+        let second = Duration::from_secs(1);
+        let o = Arc::new(Outbox::default());
+        let _slot = o.enter();
+        // A critical's summary is priority 4 too, and is waited on alike.
         o.push(vec![Publication {
             presentation: Presentation::alert(Severity::Critical, true),
-            ..p("summary", 2)
+            ..p("summary", 1)
         }]);
-        tokio::time::advance(2 * UNSENT).await;
+        tokio::time::advance(second).await;
+        o.push(vec![urgent("loud")]);
+        tokio::time::advance(UNSENT + second).await;
+        assert_eq!(o.problems(), [UNSENT_PROBLEM]);
+        tokio::time::advance(HIGH_UNSENT - UNSENT - second).await;
+        assert_eq!(o.problems(), [UNSENT_PROBLEM, HIGH_UNSENT_PROBLEM]);
+        o.handed(1..2);
+        assert_eq!(o.problems(), [HIGH_UNSENT_PROBLEM]);
+        o.handed(0..2);
         assert!(o.problems().is_empty());
+    }
+
+    #[test]
+    fn a_stream_from_a_known_id_starts_no_later_than_what_waits() {
+        let o = Outbox::default();
+        let t0 = base();
+        let at = |id: &str, i: i64, q: Publication| Publication {
+            time: t0 + i * SECONDS_PER_MINUTE,
+            ..Publication {
+                id: id.to_owned(),
+                ..q
+            }
+        };
+        o.push(vec![at("a", 0, p("a", 0)), at("w", 1, high("w"))]);
+        o.push(
+            (2..200)
+                .map(|i| at(&format!("m{i}"), i, p("", 0)))
+                .collect(),
+        );
+        assert_eq!(o.start(&given("m150")), 1);
+        // A time is the reader's own bound, and a poll keeps its margin.
+        let time = given(&(t0 + 180 * SECONDS_PER_MINUTE).to_string());
+        assert_eq!(o.start(&time), 180);
+        assert_eq!(
+            times(&o.poll(&given("m150")), t0)[0],
+            100 * SECONDS_PER_MINUTE
+        );
+        // A stream that started after it does not settle it.
+        o.handed(180..200);
+        assert_eq!(o.start(&given("m150")), 1);
+        o.handed(1..200);
+        assert_eq!(o.start(&given("m150")), 100);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overdue_message_stays_reported_as_it_leaves_the_log() {
+        let o = Outbox::default();
+        o.push(vec![urgent("loud")]);
+        tokio::time::advance(UNSENT + Duration::from_secs(1)).await;
+        assert_eq!(o.problems(), [UNSENT_PROBLEM]);
+        lock(&o.log).entries[0].deadline = Instant::now();
+        assert_eq!(o.problems(), [UNSENT_PROBLEM, FAILED_PROBLEM]);
+        tokio::time::advance(FAILED_FOR - Duration::from_secs(1)).await;
+        assert!(o.problems().contains(&UNSENT_PROBLEM));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!o.problems().contains(&UNSENT_PROBLEM));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_message_is_reported_after_its_window_for_as_long_as_the_failure() {
+        let second = Duration::from_secs(1);
+        let now = Instant::now();
+        let mut w = Watch::new(4, HIGH_UNSENT, HIGH_UNSENT_PROBLEM);
+        // Lost at once, every second for over an hour: always the same as asking
+        // each loss by itself, and never more than two spans.
+        let losses: Vec<u64> = (0..4000)
+            .filter(|s| !(600..1440).contains(s) && !(1500..2600).contains(s))
+            .collect();
+        for s in 0..6000 {
+            let t = now + s * second;
+            if losses.binary_search(&u64::from(s)).is_ok() {
+                w.unsent.insert(u64::from(s), t);
+            }
+            w.sweep(u64::MAX, t);
+            assert!(w.lost.len() <= 2, "{} at {s}", w.lost.len());
+            let own = losses.iter().filter(|l| **l <= u64::from(s)).any(|l| {
+                let age = t.duration_since(now + Duration::from_secs(*l));
+                age > HIGH_UNSENT && age < FAILED_FOR
+            });
+            assert_eq!(w.overdue(t), own, "at {s}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1894,7 +2079,11 @@ mod tests {
         o.push(vec![urgent("loud")]);
         o.push((0..CAP_MIN).map(|n| p(&format!("q{n}"), 1)).collect());
         assert_eq!(o.problems(), [FAILED_PROBLEM]);
-        tokio::time::advance(FAILED_FOR).await;
+        // Its window over, it is named, and a late receipt takes nothing back.
+        o.handed(0..1);
+        tokio::time::advance(UNSENT + Duration::from_secs(1)).await;
+        assert_eq!(o.problems(), [UNSENT_PROBLEM, FAILED_PROBLEM]);
+        tokio::time::advance(FAILED_FOR - UNSENT).await;
         assert!(o.problems().is_empty());
         // One pruned by the very append that brought it fails the same way.
         let mut batch = vec![urgent("loud2")];

@@ -124,7 +124,16 @@ impl Run {
 
     /// The run budget, or what the task's limit leaves of it.
     fn budget_left(&self) -> Duration {
-        let left = LAST_START.saturating_sub(self.started.elapsed());
+        let age = self.started.elapsed();
+        // Off Windows the conformance suite can spend the task allowance
+        // before capture.lock without holding a test up for four minutes.
+        #[cfg(not(windows))]
+        let age = if std::env::var_os("KVAKK_STUB_AGED").is_some() {
+            age + Duration::from_secs(260)
+        } else {
+            age
+        };
+        let left = LAST_START.saturating_sub(age);
         self.config.budget.min(left)
     }
 

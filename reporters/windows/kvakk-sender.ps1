@@ -127,7 +127,7 @@ $ErrorActionPreference = 'Stop'
 # by number, since a name such as localhost is looked up and could be another's.
 $PublicUrl = '\A(?:(?i:https)://[^/]|(?i:http)://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?/)'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.20.0'
+$ReporterVersion = '3.21.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -235,7 +235,10 @@ function Get-Lock([string]$path, [int]$waitSec) {
 
 # The run budget, or what the task's limit leaves of it.
 function Get-BudgetLeft {
-    $left = $LastStart - $Clock.Elapsed
+    $age = $Clock.Elapsed
+    # The conformance suite can spend the task allowance before capture.lock.
+    if (-not $IsWindows -and $env:KVAKK_STUB_AGED) { $age += [TimeSpan]::FromSeconds(260) }
+    $left = $LastStart - $age
     if ($left -lt [TimeSpan]::Zero) { $left = [TimeSpan]::Zero }
     if ($left -lt $RunBudget) { $left } else { $RunBudget }
 }
@@ -1075,15 +1078,15 @@ function ConvertFrom-Activity($a) {
         foreach ($g in $ps.Keys) {
             $p = $ps[$g]
             if (-not ($p -is [Collections.IDictionary]) -or -not (Test-Whole $p['newest'])) { return $null }
-            $files = [Collections.Generic.List[object]]::new()
+            $files = [Collections.Generic.Queue[object]]::new()
             foreach ($f in @($p['files'])) {
                 if (@($f).Count -ne 2 -or -not (Test-Whole $f[0]) -or -not (Test-Whole $f[1])) { return $null }
-                $files.Add([long[]]@($f[0], $f[1]))
+                $files.Enqueue([long[]]@($f[0], $f[1]))
             }
-            $notes = [Collections.Generic.List[object]]::new()
+            $notes = [Collections.Generic.LinkedList[object]]::new()
             foreach ($n in @($p['notes'])) {
                 if (@($n).Count -ne 3 -or -not ($n[0] -is [string]) -or -not (Test-Whole $n[1]) -or -not (Test-Whole $n[2])) { return $null }
-                $notes.Add([object[]]@($n[0], [long]$n[1], [long]$n[2]))
+                $null = $notes.AddLast([object[]]@($n[0], [long]$n[1], [long]$n[2]))
             }
             $b = $p['burst']; $burst = $null
             if ($null -ne $b) {
@@ -1106,20 +1109,12 @@ function ConvertFrom-Activity($a) {
     } catch { $null }
 }
 
-# How many entries of $list, oldest first, to drop from the front: those
-# whose time at $at is at or before $cut, and any beyond the newest $keep.
-function Get-Excess($list, [int]$at, [long]$cut, [long]$keep) {
-    $drop = 0
-    while ($drop -lt $list.Count -and $list[$drop][$at] -le $cut) { $drop++ }
-    [math]::Max([long]$drop, [long]$list.Count - $keep)
-}
-
 # Count one Sysmon 11 into $act; returns the reports it makes. Every rule
 # reads only the stream of counted records, so how reads are sliced into
 # runs changes when a report goes out, never whether. $recordTime is the
 # record's System/TimeCreated, used only if Sysmon's UtcTime is missing or
 # malformed; a record with neither time, or no ProcessGuid, is not counted.
-function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [long]$record, [string]$recordTime) {
+function Add-FileActivity([Collections.IDictionary]$act, [hashtable]$indexes, [object[]]$fields, [long]$record, [string]$recordTime) {
     $guid = [string](Get-FirstField $fields 'ProcessGuid')
     if (-not $guid) { return @() }
     $utc = ConvertFrom-SysmonTime ([string](Get-FirstField $fields 'UtcTime'))
@@ -1140,15 +1135,19 @@ function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [lon
         $e = [math]::Max($t, [long]$p['newest'])                # within the tolerance: at its latest
     } else {
         $e = $t
-        $p = [ordered]@{ newest = $t; files = [Collections.Generic.List[object]]::new(); burst = $null; notes = [Collections.Generic.List[object]]::new(); notes_burst = $null }
+        $p = [ordered]@{ newest = $t; files = [Collections.Generic.Queue[object]]::new(); burst = $null; notes = [Collections.Generic.LinkedList[object]]::new(); notes_burst = $null }
         $procs[$guid] = $p
     }
     $p['newest'] = $e
     $cut = $e - $window
     $reports = @()
     # Notes past the window go with any file, so none is kept stale.
-    $stale = Get-Excess $p['notes'] 1 $cut ([long]::MaxValue)
-    if ($stale -gt 0) { $p['notes'].RemoveRange(0, [int]$stale) }
+    $notes = $p['notes']
+    $index = $indexes.get_Item($notes)
+    while ($notes.Count -and $notes.First.Value[1] -le $cut) {
+        if ($null -ne $index) { $null = $index.Remove($notes.First.Value[0]) }
+        $notes.RemoveFirst()
+    }
 
     # Files. An excluded file (kvakk#31) has moved the clock and its
     # process's time above; it only stays out of the files burst.
@@ -1161,10 +1160,9 @@ function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [lon
         # burst, before this record counts.
         if ($p['burst'] -and $e - $p['burst']['last_hit'] -ge $window) { $p['burst'] = $null }
         $files = $p['files']
-        $files.Add([long[]]@($e, $t))
+        $files.Enqueue([long[]]@($e, $t))
         $n = [long]$settings['files']
-        $drop = Get-Excess $files 0 $cut $n
-        if ($drop -gt 0) { $files.RemoveRange(0, [int]$drop) }
+        while ($files.Count -gt $n -or ($files.Count -and $files.Peek()[0] -le $cut)) { $null = $files.Dequeue() }
         $holds = $files.Count -eq $n
         if (-not $p['burst']) {
             if ($holds) {
@@ -1187,14 +1185,20 @@ function Add-FileActivity([Collections.IDictionary]$act, [object[]]$fields, [lon
         if ($p['notes_burst'] -and $e - $p['notes_burst']['last_hit'] -ge $window) { $p['notes_burst'] = $null }
         $i = $tf.LastIndexOf('\')
         $dir = ConvertTo-AsciiLower $(if ($i -ge 0) { $tf.Substring(0, $i) } else { '' })
-        $notes = $p['notes']
-        $at = -1
-        for ($k = 0; $k -lt $notes.Count; $k++) { if ([string]::Equals($notes[$k][0], $dir, [StringComparison]::Ordinal)) { $at = $k; break } }
-        if ($at -ge 0) { $notes.RemoveAt($at) }
-        $notes.Add([object[]]@($dir, $e, $t))
+        # One index per list in this slice. A reset or expiry gives the
+        # process a new list. Only the ordered triples go to disk.
+        if ($null -eq $index) {
+            $index = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+            for ($node = $notes.First; $null -ne $node; $node = $node.Next) { $index[$node.Value[0]] = $node }
+            $indexes.set_Item($notes, $index)
+        }
+        if ($index.ContainsKey($dir)) { $notes.Remove($index[$dir]) }
+        $index[$dir] = $notes.AddLast([object[]]@($dir, $e, $t))
         $n = [long]$settings['notes']
-        $drop = Get-Excess $notes 1 $cut $n
-        if ($drop -gt 0) { $notes.RemoveRange(0, [int]$drop) }
+        while ($notes.Count -gt $n) {
+            $null = $index.Remove($notes.First.Value[0])
+            $notes.RemoveFirst()
+        }
         if ($notes.Count -eq $n) {
             if ($p['notes_burst']) { $p['notes_burst']['last_hit'] = $e }
             else {
@@ -1580,13 +1584,17 @@ function Read-After([string]$ch, [long]$record, [string]$time) {
 # written: a cutover between the two forms starts the detector afresh.
 function Save-State {
     $s = [ordered]@{ anchors = $script:Anchors }
-    if ($script:ActivityState) { $s.activity = $script:ActivityState }
     $s.read = $script:ReadTimes
     if ($script:Starts.Count) { $s.starts = $script:Starts }
     if ($script:LastTurn) { $s.turn = $script:LastTurn }
     if ($script:Reading) { $s.reading = $script:Reading }
     if ($script:Looks.Count) { $s.looks = $script:Looks }
-    Write-Durable (Join-Path $Root 'state.json') (ConvertTo-Byte $s)
+    $json = $s | ConvertTo-Json -Depth 12 -Compress
+    if ($script:ActivityState) {
+        # Append the already encoded member inside the outer object.
+        $json = $json.Substring(0, $json.Length - 1) + ',"activity":' + (Get-ActivityJson) + '}'
+    }
+    Write-Durable (Join-Path $Root 'state.json') $Utf8.GetBytes($json)
     $script:Noted = $null -ne $script:Reading
 }
 
@@ -1647,7 +1655,7 @@ function Read-State {
         }
     }
     $script:Anchors = $s['anchors']
-    $script:ActivityState = ConvertFrom-Activity $s['activity']
+    Set-Activity (ConvertFrom-Activity $s['activity'])
     $script:ReadTimes = if ($s['read'] -is [Collections.IDictionary]) { $s['read'] } else { [ordered]@{} }
     $script:Starts = if ($s['starts'] -is [Collections.IDictionary]) { $s['starts'] } else { [ordered]@{} }
     $script:LastTurn = if ($s['turn'] -is [string]) { $s['turn'] }
@@ -1698,7 +1706,19 @@ function Test-UtcString([string]$s) {
 
 # A gap or a failed read: the detector starts afresh (contract "File
 # activity reports").
-function Clear-Count { if ($script:ActivityState) { $script:ActivityState = New-Activity $script:ActivityState['settings'] } }
+function Clear-Count { if ($script:ActivityState) { Set-Activity (New-Activity $script:ActivityState['settings']) } }
+
+# Each turn writes the whole state. Encode the committed detector only
+# once, until it is replaced together with its cached JSON.
+function Set-Activity($activity) {
+    $script:ActivityState = $activity
+    $script:ActivityJson = $null
+}
+
+function Get-ActivityJson {
+    if (-not $script:ActivityJson) { $script:ActivityJson = $script:ActivityState | ConvertTo-Json -Depth 12 -Compress }
+    $script:ActivityJson
+}
 
 # The activity to count into: a deep copy of the saved one if it was kept
 # under the configured settings, else a fresh one.
@@ -1706,7 +1726,7 @@ function Get-ActivityCopy {
     $a = $script:ActivityState
     $same = $a -and (Test-SameSettings $a['settings'] $script:FileActivity)
     if (-not $same) { return New-Activity $script:FileActivity }
-    ConvertFrom-Activity (Read-JsonText ($a | ConvertTo-Json -Depth 12 -Compress))
+    ConvertFrom-Activity (Read-JsonText (Get-ActivityJson))
 }
 
 # Queue the selected events of a verified read (and, for Sysmon, the file
@@ -1717,7 +1737,7 @@ function Get-ActivityCopy {
 function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
     $count = $ch -ceq $SysmonChannel
     # A copy, committed only with the anchor.
-    $act = if ($count) { Get-ActivityCopy } else { $null }
+    $act = $null; $indexes = @{}
     $out = [Collections.Generic.List[object]]::new()
     foreach ($item in $records) {
         if ($item.Contains('missing')) { $out.Add((New-UnreadableRecord $ch $item.number $null '' $item.missing)); continue }
@@ -1750,7 +1770,8 @@ function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
                 }
             }
             if ($count -and $id -eq 11 -and (Test-Provider $ch 11 $doc)) {
-                foreach ($r in @(Add-FileActivity $act $fields $item.number (Get-RecordTime $e))) { $out.Add($r) }
+                if (-not $act) { $act = Get-ActivityCopy }
+                foreach ($r in @(Add-FileActivity $act $indexes $fields $item.number (Get-RecordTime $e))) { $out.Add($r) }
             }
         } catch { $out.Add((New-UnreadableRecord $ch $item.number $known (Get-RecordTime $e) $_.Exception.GetBaseException().Message)) }
     }
@@ -1760,7 +1781,7 @@ function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
         $script:Anchors[$ch] = [ordered]@{ record = [long]$last.number; time = (Get-RecordTime $last.record) }   # after the posts are durable
         $script:Reading = $null
         $script:Starts.Remove($ch); $script:Looks.Remove($ch)
-        if ($count) { Remove-ExpiredActivity $act; $script:ActivityState = $act }
+        if ($act) { Remove-ExpiredActivity $act; Set-Activity $act }
         Save-State
     }
 }
@@ -2116,7 +2137,7 @@ function Invoke-Capture([int]$waitSec) {
         # Activity kept under other settings is dropped now, so the next save
         # of any channel removes it and settings changed back cannot revive it.
         $a = $script:ActivityState
-        if ($a -and -not (Test-SameSettings $a['settings'] $script:FileActivity)) { $script:ActivityState = $null }
+        if ($a -and -not (Test-SameSettings $a['settings'] $script:FileActivity)) { Set-Activity $null }
         if (Test-Stopped) { return }
         Add-Start
         Invoke-Channel

@@ -152,8 +152,7 @@ impl Activity {
         let e = if fresh { t } else { t.max(proc.newest) };
         proc.newest = e;
         // Notes past the window go with any file, so none is kept stale.
-        let stale = excess(&proc.notes, |x| x.1, e.saturating_sub(window), usize::MAX);
-        proc.notes.drain(..stale);
+        proc.notes.trim(e.saturating_sub(window), usize::MAX);
         let reported = |reason, (count, first)| Report {
             reason,
             guid,
@@ -348,16 +347,6 @@ fn folder(path: &str) -> &str {
     path.rfind('\\').map_or("", |i| &path[..i])
 }
 
-/// How many of `times`, oldest first, to drop from the front: those at or
-/// before `cut`, and any beyond the newest `keep`.
-fn excess<T>(times: &[T], at: impl Fn(&T) -> i64, cut: i64, keep: usize) -> usize {
-    times
-        .iter()
-        .take_while(|x| at(x) <= cut)
-        .count()
-        .max(times.len().saturating_sub(keep))
-}
-
 impl Process {
     /// Counts one file at effective time `e`, real time `t`, under a
     /// threshold of `n` files within `window` ms. The report it makes, if
@@ -372,10 +361,12 @@ impl Process {
         {
             self.burst = None;
         }
-        self.files.push((e, t));
+        self.files.push_back((e, t));
         let keep = usize::try_from(n).unwrap_or(usize::MAX);
-        let drop = excess(&self.files, |x| x.0, e.saturating_sub(window), keep);
-        self.files.drain(..drop);
+        let cut = e.saturating_sub(window);
+        while self.files.len() > keep || self.files.front().is_some_and(|x| x.0 <= cut) {
+            self.files.pop_front();
+        }
         let holds = self.files.len() == keep;
         match &mut self.burst {
             None if holds => {
@@ -412,11 +403,9 @@ impl Process {
         {
             self.notes_burst = None;
         }
-        self.notes.retain(|x| x.0 != dir);
-        self.notes.push((dir, e, t));
+        self.notes.record(dir, e, t);
         let keep = usize::try_from(n).unwrap_or(usize::MAX);
-        let drop = excess(&self.notes, |x| x.1, e.saturating_sub(window), keep);
-        self.notes.drain(..drop);
+        self.notes.trim(e.saturating_sub(window), keep);
         if self.notes.len() != keep {
             return None;
         }
@@ -424,7 +413,7 @@ impl Process {
             b.last_hit = e;
             return None;
         }
-        let first = self.notes.iter().map(|x| x.2).min().unwrap_or(t);
+        let first = self.notes.earliest().unwrap_or(t);
         self.notes_burst = Some(NotesBurst { last_hit: e });
         Some((n, first))
     }

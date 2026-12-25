@@ -11,7 +11,8 @@ are stood in for: stub/KvakkStub, put on PSModulePath, answers Get-WinEvent
 with raw event XML and Get-CimInstance with CIM-shaped Defender objects, in
 the run and in its Defender child pwsh alike. HTTP, JSON, the queue, the
 state file and the locks are the sender's own. scripts/session.py local
-runs the same script against kvakk itself.
+runs the same script against kvakk itself. Off Windows KVAKK_STUB_AGED
+adds 260 seconds to the age both senders use to cap the run budget.
 
 With --exe the script runs the compiled sender that `brokkr check` built
 (SENDER_EXE) as `kvakk-sender <mode>`; it builds nothing itself. Off Windows it answers
@@ -68,7 +69,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.20.0"
+PS_VERSION = "3.21.0"
 EXE = "--exe" in sys.argv[1:]
 ABSENT = object()        # a config.json key left out
 
@@ -1490,6 +1491,22 @@ class Turns(Base):
             os.remove(path)
         return got
 
+    def test_at_260_seconds_only_the_first_turn_starts_and_the_queue_waits(self):
+        env = self.env()
+        env["KVAKK_STUB_AGED"] = "1"
+        run = subprocess.run(sender_cmd("events"), env=env, cwd=self.state,
+                             capture_output=True, text=True, timeout=180)
+        self.assertEqual(run.returncode, 0, f"{run.stdout!r} {run.stderr!r} {self.log()!r}")
+        self.assertEqual(self.reads(), ["Security"])
+        state = self.read_state()
+        self.assertEqual(state["turn"], "Security")
+        self.assertEqual(state["anchors"]["Security"]["record"], 3)
+        self.assertEqual(self.rx.requests, [])
+        self.assertEqual(len(self.queued()), 1)
+        self.run_sender("events")
+        self.assertEqual(self.reads(), self.ORDER[1:] + ["Security"])
+        self.assertEqual([e["channel"] for e in self.rx.events()], self.ORDER)
+
     def test_a_backlog_waits_behind_the_other_channels(self):
         self.fill("Security", 4500)
         self.run_sender("events")
@@ -2253,6 +2270,38 @@ class Sysmon(Base):
         self.setUp()
         self.config(file_activity={"files": 2, "minutes": 10})
         self.assertEqual(self.capture([[r] for r in first + second]), want)
+
+    def test_file_and_folder_order_survives_slice_boundaries(self):
+        guid = "aaaaaaaa-1111-2222-3333-444444444444"
+        # Refresh A behind B, then evict B. Times run backwards inside
+        # the tolerance, so effective times tie and real times differ.
+        writes = [("a", 5), ("b", 4), ("A", 3), ("c", 2), ("d", 1)]
+        records = [self.file(i, guid, t, f"C:\\{folder}\\README.md")
+                   for i, (folder, t) in enumerate(writes, 2)]
+        for batches in ([records], [records[:2], records[2:4], records[4:]]):
+            if len(batches) > 1:
+                self.tearDown()
+                self.setUp()
+            self.config(file_activity={"files": 3, "notes": 3})
+            self.assertEqual(self.capture(batches), [
+                ("files", 3, "a", "2025-01-01T00:00:03.000Z", 4),
+                ("notes", 3, "a", "2025-01-01T00:00:02.000Z", 5)])
+            proc = self.read_state()["activity"]["processes"]["{%s}" % guid]
+            start = 1735689600000
+            times = [[start + 5000, start + t * 1000] for t in (3, 2, 1)]
+            self.assertEqual(proc["files"], times)
+            self.assertEqual(proc["notes"], [[f"c:\\{d}", *pair] for d, pair in zip("acd", times)])
+
+    def test_a_plain_file_expires_a_folder_that_can_then_return(self):
+        guid = "aaaaaaaa-1111-2222-3333-444444444444"
+        self.config(file_activity={"files": 10, "notes": 2})
+        a = "C:\\a\\README.md"
+        b = "C:\\b\\README.md"
+        # The plain file drops A at the exact cutoff. A's next write
+        # must see neither an old list node nor its old time.
+        self.assertEqual(self.capture([[self.file(2, guid, 0, a), self.file(3, guid, 600),
+                                        self.file(4, guid, 601, b), self.file(5, guid, 602, a)]]),
+                         [("notes", 2, "a", "2025-01-01T00:10:01.000Z", 5)])
 
     def test_a_burst_escalates_tenfold_and_notes_count_folders(self):
         self.config(file_activity={"files": 2, "notes": 2, "minutes": 10})

@@ -1045,7 +1045,7 @@ impl Capture<'_> {
     fn complete(&mut self, ch: &str, ids: &[u32], items: &[Item]) -> Result<()> {
         let sysmon = ch == SYSMON_CHANNEL;
         // A copy, committed only with the anchor.
-        let mut activity = self.state.activity_for(&self.run.config.activity);
+        let mut activity = None;
         let mut out = Vec::new();
         for item in items {
             let r = match item {
@@ -1084,7 +1084,9 @@ impl Capture<'_> {
             let wanted = ids.contains(&event_id);
             let counted = sysmon && event_id == 11;
             let reports = if counted && select::provider_ok(ch, 11, &p) {
-                activity.count(&p)
+                activity
+                    .get_or_insert_with(|| self.state.activity_for(&self.run.config.activity))
+                    .count(&p)
             } else {
                 Vec::new()
             };
@@ -1110,9 +1112,9 @@ impl Capture<'_> {
             self.state.reading = None;
             self.state.starts.remove(ch);
             self.state.looks.remove(ch);
-            if sysmon {
+            if let Some(mut activity) = activity {
                 activity.prune();
-                self.state.activity = Some(activity);
+                self.state.commit_activity(activity);
             }
             self.save()?;
         }

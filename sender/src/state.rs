@@ -11,7 +11,12 @@
 //! kvakk#26 are neither read nor written: a cutover between the two forms
 //! starts the detector afresh, keeping the anchors and the queue.
 
-use std::{collections::BTreeMap, io::ErrorKind, path::Path};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, VecDeque},
+    io::ErrorKind,
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -87,13 +92,100 @@ pub(crate) struct Process {
     pub(crate) newest: i64,
     /// Its latest files as `[effective, real]` times, oldest first: those
     /// within the window, at most the threshold.
-    pub(crate) files: Vec<(i64, i64)>,
+    pub(crate) files: VecDeque<(i64, i64)>,
     pub(crate) burst: Option<Burst>,
     /// Folders it wrote a README.md into as `[folder, effective, real]`,
     /// by latest write, oldest first: those within the window, at most the
     /// threshold.
-    pub(crate) notes: Vec<(String, i64, i64)>,
+    pub(crate) notes: Notes,
     pub(crate) notes_burst: Option<NotesBurst>,
+}
+
+/// The latest write by folder and by position in the stream. Equal
+/// effective times still have an order. Only the triples go to disk.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Notes {
+    positions: BTreeMap<String, u64>,
+    writes: BTreeMap<u64, (String, i64, i64)>,
+}
+
+impl Notes {
+    pub(crate) fn record(&mut self, dir: String, e: i64, t: i64) {
+        // Numbered afresh on load, so at most the saved window plus
+        // the records of this run.
+        let next = self.writes.last_key_value().map_or(0, |(i, _)| i + 1);
+        if let Some(old) = self.positions.insert(dir.clone(), next) {
+            self.writes.remove(&old);
+        }
+        self.writes.insert(next, (dir, e, t));
+    }
+
+    pub(crate) fn trim(&mut self, cut: i64, keep: usize) {
+        while let Some(entry) = self.writes.first_entry() {
+            if entry.get().1 > cut && self.positions.len() <= keep {
+                break;
+            }
+            self.positions.remove(&entry.remove().0);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.writes.len()
+    }
+
+    pub(crate) fn earliest(&self) -> Option<i64> {
+        self.writes.values().map(|x| x.2).min()
+    }
+}
+
+impl Serialize for Notes {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.writes.values())
+    }
+}
+
+impl<'de> Deserialize<'de> for Notes {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let mut notes = Self::default();
+        for (dir, e, t) in Vec::<(String, i64, i64)>::deserialize(deserializer)? {
+            notes.record(dir, e, t);
+        }
+        Ok(notes)
+    }
+}
+
+/// Every turn writes the whole state. Encode the committed detector once,
+/// replacing it and its cached JSON together when a slice commits or resets.
+struct SavedActivity {
+    detector: Activity,
+    json: OnceCell<serde_json::Result<Box<serde_json::value::RawValue>>>,
+}
+
+impl SavedActivity {
+    fn new(detector: Activity) -> Self {
+        Self {
+            detector,
+            json: OnceCell::new(),
+        }
+    }
+}
+
+impl Serialize for SavedActivity {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.json
+            .get_or_init(|| serde_json::value::to_raw_value(&self.detector))
+            .as_ref()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
 }
 
 /// An open files burst.
@@ -151,7 +243,7 @@ pub(crate) struct State {
     pub(crate) anchors: BTreeMap<String, Anchor>,
     /// None until a Sysmon read has counted under this sender's settings.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) activity: Option<Activity>,
+    activity: Option<SavedActivity>,
     pub(crate) read: BTreeMap<String, String>,
     /// Per channel without an anchor, the time its first read goes back to,
     /// kept until it has one. A sender before kvakk#50 drops it.
@@ -224,7 +316,8 @@ impl State {
             activity: serde_json::from_value::<Activity>(raw.activity)
                 .ok()
                 .filter(|a| a.version == ACTIVITY_VERSION)
-                .filter(|a| a.watermark.is_some() || a.processes.is_empty()),
+                .filter(|a| a.watermark.is_some() || a.processes.is_empty())
+                .map(SavedActivity::new),
             read: times(&raw.read),
             starts: times(&raw.starts),
             turn: raw.turn.as_str().map(str::to_owned),
@@ -293,25 +386,29 @@ impl State {
         if self
             .activity
             .as_ref()
-            .is_some_and(|a| a.settings != *settings)
+            .is_some_and(|a| a.detector.settings != *settings)
         {
             self.activity = None;
         }
     }
 
-    /// The activity to count into under `settings`: the saved one if it was
-    /// kept under the same settings, else a fresh one.
+    /// After settle_activity, stage a copy of the saved detector or
+    /// start one under the current settings.
     pub(crate) fn activity_for(&self, settings: &Settings) -> Activity {
         self.activity
-            .clone()
-            .filter(|a| a.settings == *settings)
+            .as_ref()
+            .map(|a| a.detector.clone())
             .unwrap_or_else(|| Activity::new(settings.clone()))
+    }
+
+    pub(crate) fn commit_activity(&mut self, activity: Activity) {
+        self.activity = Some(SavedActivity::new(activity));
     }
 
     /// A gap or a failed read: the detector starts afresh.
     pub(crate) fn reset_activity(&mut self) {
         if let Some(a) = &mut self.activity {
-            *a = Activity::new(a.settings.clone());
+            *a = SavedActivity::new(Activity::new(a.detector.settings.clone()));
         }
     }
 

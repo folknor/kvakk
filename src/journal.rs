@@ -1,8 +1,9 @@
 //! The append-only store file, `data/store` (requirements R7): every post
 //! kvakk accepted and every refusal that alerts, one frame each, in commit
 //! order, kept for good. Keeping everything meets R7's retention requirement
-//! of at least as long as the archive's interval plus margin. At five hosts
-//! the file grows by well under a megabyte a day.
+//! of at least as long as the archive's interval plus margin. The pilot
+//! measured 9.7 MB over about two days on five Windows servers. See
+//! `reference/performance.md` for how growth depends on traffic.
 //!
 //! A frame is `[u32 len][u32 crc32 of len][u32 crc32 of payload][payload]`,
 //! the payload a [`Frame`] encoded. Each append is written and then

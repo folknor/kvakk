@@ -22,9 +22,3 @@ Start with a changed watch and a silence or R5 summary due during downtime. In `
 Capture the position immediately after replay and before settlement, and give that cursor to the logger. This keeps historical replay quiet and lets the normal lag accounting cover startup. Test a restart with a changed watch, an old retained message and a due summary. Expect just the new summary in the ordinary publication log.
 
 The hunter's label: medium.
-
-## DELIVERY-009 - Two details of a grouped message's layout are undocumented
-
-Source scope: delivery.
-
-"Messages" in `reference/delivery.md` says a cut alert ends with the cut marker. `capped_with` puts the repetition count after that marker, explicitly tested by `identical_lines_in_one_message_share_a_line`. The same section should spell out that all standalone logons precede the host groups, even if a grouped alert occurred first. `the_layout_of_stored_frames_is_fixed` pins this order. Document both details and preserve the deployed grouping.

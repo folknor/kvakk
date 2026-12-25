@@ -44,9 +44,3 @@ Keep the episode history independent. Test with different queue counts
 and reporter versions, and with a restart after the 11:55 frame. Existing
 coverage of a fresh replacement during the rollback misses the return
 inside the two-minute margin.
-
-## STORE-008 - The performance reference understates what grows with the store
-
-Source scope: store.
-
-`reference/performance.md` says everything outside the retry, post ID and event identity indexes is bounded. The ledger explicitly keeps distinct IPBan hashes, package rule IDs, unreadable channels and every note ID and digest. The note budget only bounds the arrival deque. Also, the journal header estimates well under 1 MB per day for five hosts, while the measured pilot in the performance reference is about 9.7 MB in two days. Update the capacity description and distinguish measured traffic from estimates.

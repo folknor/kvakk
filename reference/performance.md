@@ -7,12 +7,22 @@ measured, on what, with what build, so a later run can be compared with it.
 
 The receiver replays its whole store before it binds its listeners
 (`replay` in `src/main.rs`), and deploy needs a listener within 30 seconds.
-Replay rebuilds the index (`Index` in `src/ledger.rs`), which keeps, for
-every post ever stored, the answer to an exact retry and its (host, path,
-`id`), and for every event ever stored its identity. Those grow with the
-store and are never pruned: append-only retention, exact retries and
-duplicate events (`reference/requirements.md`, `reference/protocol.md`)
-depend on them. Everything else in the index is bounded.
+Replay rebuilds the index (`Index` in `src/ledger.rs`). For exact retries
+and duplicate detection it keeps every stored post's answer, every
+accepted (host, path, `id`) and every stored event identity. These grow
+with the store and have no age or count limit.
+
+Memory also depends on what the hosts report. For each host the index
+keeps every distinct combination of IPBan rule ID and property hash,
+a flag for each firewall rule ID recording whether all its adds and
+changes were package adds, and the latest failure time for each channel
+reported unreadable. When a watch gives a host name to another node,
+kvakk drops these indexes for that host, including its retry and event
+history. The records stay on disk.
+
+For each machine the index keeps every stored note's `id` and body
+digest for retries. Only the list of arrival times used to check the
+note budget stops at the latest 100 notes per machine.
 
 ### Method
 
@@ -100,8 +110,9 @@ done about it: an index kept for claims would be one more thing to fit to the st
 ### What it means for the receiver host
 
 The receiver host has 7.9 GB RAM, about 7 GB of it available, and no swap.
-At the pilot's rate the store grows about 1.8 GB a year, startup about 2 s
-and memory about 0.4 GB a year on this machine: the 30-second deadline
+Extrapolating from the generated stores at the pilot's rate gives about
+1.8 GB of disk, 2 s of startup time and 0.4 GB of memory per year on the
+benchmark machine. At that rate the 30-second deadline
 would come after about a decade and memory sooner only if traffic is far
 denser in identities. Even the high-volume year, sixteen times the
 pilot's events from four times the hosts, starts in under 17 s and fits.

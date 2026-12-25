@@ -2,11 +2,11 @@
 
 When something happens on one of your servers, kvakk sends an alert to the
 phone. Each of those messages is called a **kvakk**. The commands here let you
-see which ones nobody has dealt with yet, say "I'm on it", and write down what
-it turned out to be.
+see which alerts are still open, say "I'm on it", and write down what each
+turned out to be.
 
 You claim an alert before you work on it, so that two people never spend the
-night on the same one. Only one can hold it. Everyone else is told who does.
+night on the same one. Only one claim can hold it at a time.
 
 Nothing you do here changes what the phone gets. Every alert still arrives,
 claimed or not.
@@ -32,6 +32,9 @@ a31d13e563c0  2026-12-23 15:28 UTC (just now)  qa: critical
     | malware detected, Threat Name "Trojan:Win32/Session.1", Path "file:_C:\...
 2 alerts open; the newest is last
 ```
+
+`kvakk open` includes alerts someone has already claimed. It shows who
+holds them and whether the claim has lapsed.
 
 Each alert starts with its name, then when it came and which server it is
 about. The text is cut to one line. To read all of it, name the alert:
@@ -71,14 +74,18 @@ For the others: kvakk claim 71577a866d86
 
 ## If it takes longer than 15 minutes
 
-Run `kvakk renew 4zgswj` now and then. Each time gives you 15 minutes from that
-moment. It works from 5 minutes after the last time.
+Run `kvakk renew 4zgswj` before the claim lapses. You can extend it from
+5 minutes after you claimed it or last extended it. Each extension gives
+you 15 minutes from then, up to 24 hours from the original claim. After
+those 24 hours you can only release the claim. Claim again to keep working.
 
-If you forget, you don't lose your work. The alert becomes free for others to
-take, but until someone does you can still renew the claim or resolve the
-alert. If somebody did take it, you are told so.
+If the claim lapses, others can take the alerts. Until the 24 hours are up,
+you can still resolve any that nobody has taken or renew the claim for
+those alerts. Renewal of a lapsed claim has to wait if your machine already
+has 50 live claims.
 
-A claim lasts 24 hours at most. After that, release it and claim again.
+If others have taken all your alerts, `kvakk renew` tells you the claim
+holds nothing. Run `kvakk open` to see who holds any that are still open.
 
 ## Say what it was
 

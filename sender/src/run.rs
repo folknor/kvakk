@@ -31,7 +31,7 @@ const READ_TIMES_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Every 5 minutes: fresh heartbeat, capture, drain.
+    /// Every 5 minutes: fresh heartbeat, drain, capture, drain.
     Periodic,
     /// On an event trigger: capture, send what was just captured, then
     /// the queue; no heartbeat.
@@ -105,9 +105,24 @@ impl Run {
         })
     }
 
-    /// Past the run budget: start no more work.
-    pub(crate) fn over_budget(&self) -> bool {
-        self.started.elapsed() > self.config.budget
+    /// Past capture's part of the run budget: start no more reading. The last
+    /// quarter is for sending what was read, which a channel always behind
+    /// would otherwise keep from ever going out.
+    pub(crate) fn capture_over(&self) -> bool {
+        self.started.elapsed() > self.config.budget * 3 / 4
+    }
+
+    /// Sends what earlier runs left in the queue before reading more, so that
+    /// a run that overruns or is killed in a read has sent something: for a
+    /// quarter of the run budget, and not past its half, so that reading gets
+    /// its part after a slow heartbeat too. A failure must not keep the
+    /// channels from being read.
+    fn drain_first(&self) {
+        let budget = self.config.budget;
+        let until = (self.started.elapsed() + budget / 4).min(budget / 2);
+        if let Err(e) = self.drain(None, until) {
+            log!("queue not sent before the capture: {e}");
+        }
     }
 
     /// Posts one body and logs the outcome with when it went out and how
@@ -131,11 +146,13 @@ impl Run {
     }
 
     /// The periodic run: a fresh heartbeat first, outside the queue and
-    /// without any lock, then capture, then the queue.
+    /// without any lock, then what the queue holds, if kvakk answered, then
+    /// capture, then the queue.
     pub(crate) fn periodic(&self) -> Result<()> {
         let hb = self.heartbeat()?;
         let bytes = serde_json::to_vec(&hb)?;
-        match self.send("heartbeat", &hb.envelope.id, &bytes, 0) {
+        let outcome = self.send("heartbeat", &hb.envelope.id, &bytes, 0);
+        match outcome {
             Outcome::Stored => {}
             Outcome::Rejected | Outcome::Split => {
                 let name = posts::queue_name(0, "heartbeat", &hb.envelope.id);
@@ -145,8 +162,11 @@ impl Run {
                 posts::enqueue(&self.root, "heartbeat", &hb.envelope.id, &bytes)?;
             }
         }
+        if outcome != Outcome::Retry {
+            self.drain_first();
+        }
         capture::capture(self, capture::PERIODIC_WAIT)?;
-        self.drain(None)
+        self.drain(None, self.config.budget)
     }
 
     /// The event run: capture, this run's own posts first, then the queue
@@ -154,21 +174,21 @@ impl Run {
     pub(crate) fn events(&self) -> Result<()> {
         let mine = capture::capture(self, capture::EVENTS_WAIT)?;
         if !mine.is_empty() {
-            self.drain(Some(&mine))?;
+            self.drain(Some(&mine), self.config.budget)?;
         }
-        self.drain(None)
+        self.drain(None, self.config.budget)
     }
 
     /// Sends the queue oldest first, or only `only` (this run's own posts),
     /// stopping at the first post that must wait or that another run holds,
-    /// so order holds.
-    fn drain(&self, only: Option<&[PathBuf]>) -> Result<()> {
+    /// so order holds, and once the run is `until` old.
+    fn drain(&self, only: Option<&[PathBuf]>, until: Duration) -> Result<()> {
         let files = match only {
             Some(paths) => paths.iter().filter(|p| p.exists()).cloned().collect(),
             None => files::json_files(&self.root.queue())?,
         };
         for f in files {
-            if self.over_budget() || self.client.is_none() {
+            if self.started.elapsed() > until || self.client.is_none() {
                 return Ok(());
             }
             if matches!(self.send_queued(&f)?, None | Some(Outcome::Retry)) {

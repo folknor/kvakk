@@ -194,6 +194,19 @@ All notable changes to kvakk are recorded here. The format follows
   the logon of whoever installs it included. Channels with an anchor are
   read as before, and `state.json` may get a new member, `starts`, which an
   older sender ignores and drops. No receiver change.
+- A channel with a long backlog no longer keeps the Windows sender from
+  reading the channels after it, nor from sending what it read. kvakk-sender
+  3.15.0 (PowerShell) and 4.11.0 (compiled) read the channels in turns of
+  2,000 records, and a run that was cut short is carried on by the next one
+  where it stopped. Reading ends at three quarters of `run_budget_seconds`,
+  and a periodic run sends what is queued before it reads as well as after.
+  `Application` is read just before `System` and no longer before all others.
+  `state.json` may get a new member, `turn`, which an older sender ignores and
+  drops. The config is unchanged. No receiver change.
+- After a gap, the same versions of the sender read on from a log that is
+  full and overwrites its oldest records all the time. Before, everything read
+  could be discarded on every run, with the gap reported anew each time and
+  the channel not read at all. No receiver change.
 - A subscription or poll whose reader takes nothing ends after 120 seconds
   without progress, where its connection could stay for as long as the
   reader did.

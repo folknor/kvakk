@@ -11,7 +11,7 @@ Run as SYSTEM by two scheduled tasks, both MultipleInstances Parallel
   pwsh.exe -NoProfile -NonInteractive -File "<state>\kvakk-sender.ps1" -Mode <mode>
 and the state folder as working directory:
 
-  -Mode periodic   every 5 min: fresh heartbeat, capture, drain
+  -Mode periodic   every 5 min: fresh heartbeat, drain, capture, drain
   -Mode events     on an event trigger (subscription.xml): capture, send what
                    was just captured, then queued events; no heartbeat
   -NoSend          queue everything, send nothing (testing)
@@ -28,7 +28,8 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   own predicates apply (Select-Event). run_budget_seconds
                   (optional, 1 to 240, default 240) is a soft cutoff for
                   starting more work; reads, lock waits and requests
-                  already under way can overrun it.
+                  already under way can overrun it. Its last quarter is
+                  for sending alone.
                   defender_retry_seconds (optional, 1 to 30, default 15)
                   is how long a failed Defender read waits before it is
                   read again (kvakk#40). file_activity (optional,
@@ -47,7 +48,8 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   (New-Activity), "read": per channel the time (sender
                   clock) its last capture finished without a read error,
                   "starts": per channel without an anchor the time its first
-                  read goes back to (contract "No anchor")}:
+                  read goes back to (contract "No anchor"), "turn": where a
+                  run was cut (contract "Turns")}:
                   written in one piece, so anchors and activity move
                   together (contract "File activity reports"). Heartbeats
                   carry "read" (contract "Collection gaps")
@@ -110,7 +112,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.14.0'
+$ReporterVersion = '3.15.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -400,12 +402,13 @@ function Send-QueuedFile([IO.FileInfo]$f) {
 }
 
 # Drain oldest first; stop at the first post that must wait or that another
-# run holds (order). -Only: just these files (this run's own posts).
-function Invoke-Drain([string[]]$Only) {
+# run holds (order), and once the run is $until old. -Only: just these files
+# (this run's own posts).
+function Invoke-Drain([string[]]$Only, [TimeSpan]$until = $RunBudget) {
     $files = if ($Only) { $Only | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-Item -LiteralPath $_ } }
              else { Get-ChildItem -LiteralPath $QueueDir -Filter *.json | Sort-Object Name }
     foreach ($f in $files) {
-        if ($Clock.Elapsed -gt $RunBudget -or $NoSend) { return }
+        if ($Clock.Elapsed -gt $until -or $NoSend) { return }
         $r = Send-QueuedFile $f
         if ($r -in 'retry', 'busy') { return }
     }
@@ -1203,7 +1206,9 @@ function Get-EndRecord([string]$ch, [switch]$Oldest) {
 # read has the one it follows to. Returns @{ ok; end; records }: records as
 # @{ number; record }, or @{ number; why } for one that cannot be fetched;
 # end when the channel ended there. A full slice, or one cut at a record that
-# could not be fetched, has more after it.
+# could not be fetched, has more after it. Not ok when they do not follow,
+# with the oldest record as wrapped where the log is seen to have wrapped past
+# $from.
 function Read-From([string]$ch, [long]$from) {
     $evs = [Collections.Generic.List[object]]::new()
     $failure = $null
@@ -1214,7 +1219,13 @@ function Read-From([string]$ch, [long]$from) {
     if ($failure -and -not $evs.Count) {
         # Broken at its first record: that one by itself.
         $one = Read-One $ch $from
-        if (-not $one.Count) { throw $failure }
+        if (-not $one.Count) {
+            # Overwritten since, or else not to be had: with the anchor the
+            # newest record, the one after it is just not written yet.
+            $oldest = Get-EndRecord $ch -Oldest
+            if ($oldest -and $oldest.record -gt $from) { return @{ ok = $false; end = $false; records = @(); wrapped = $oldest } }
+            throw $failure
+        }
         $one.number = $from
         return @{ ok = $true; end = $false; records = @($one) }
     }
@@ -1237,17 +1248,20 @@ function Save-State {
     if ($script:ActivityState) { $s.activity = $script:ActivityState }
     $s.read = $script:ReadTimes
     if ($script:Starts.Count) { $s.starts = $script:Starts }
+    if ($script:LastTurn) { $s.turn = $script:LastTurn }
     Write-Durable (Join-Path $Root 'state.json') (ConvertTo-Byte $s)
 }
 
 function Read-State {
     $sp = Join-Path $Root 'state.json'
+    $script:LastTurn = $null
     if (Test-Path -LiteralPath $sp) {
         $s = Read-JsonText ([IO.File]::ReadAllText($sp))
         $script:Anchors = if ($s['anchors']) { $s['anchors'] } else { [ordered]@{} }
         $script:ActivityState = ConvertFrom-Activity $s['activity']
         $script:ReadTimes = if ($s['read'] -is [Collections.IDictionary]) { $s['read'] } else { [ordered]@{} }
         $script:Starts = if ($s['starts'] -is [Collections.IDictionary]) { $s['starts'] } else { [ordered]@{} }
+        if ($s['turn'] -is [string]) { $script:LastTurn = $s['turn'] }
     } else {
         $script:Anchors = [ordered]@{}; $script:ActivityState = $null; $script:ReadTimes = [ordered]@{}; $script:Starts = [ordered]@{}
     }
@@ -1387,11 +1401,11 @@ function Find-Recent([string]$ch, [long]$low, [long]$high, [long]$newest, [long]
     $at = $low
     $unknown = $null
     while ($at -le $high) {
-        if ($at -gt $low -and $Clock.Elapsed -gt $RunBudget) { return @{ unfinished = $true } }
+        if ($at -gt $low -and $Clock.Elapsed -gt $CaptureBudget) { return @{ unfinished = $true } }
         $read = Read-From $ch $at
         if (-not ($read.ok -and $read.records.Count)) {
             # Wrapped past it, or else the log is changing.
-            $oldest = Get-EndRecord $ch -Oldest
+            $oldest = if ($read.wrapped) { $read.wrapped } else { Get-EndRecord $ch -Oldest }
             if (-not $oldest -or $oldest.record -le $at) { return @{ moved = $true } }
             $at = $oldest.record; $unknown = $null
             continue
@@ -1443,7 +1457,7 @@ function Find-Start([string]$ch, [hashtable]$newest) {
         }
         $found = $chunk.found
         if ($low -le $oldest.record) { return $found }
-        if ($Clock.Elapsed -gt $RunBudget) {
+        if ($Clock.Elapsed -gt $CaptureBudget) {
             Write-SenderLog "$ch : run budget spent; its first read starts at record $($found.record)"
             return $found
         }
@@ -1451,26 +1465,45 @@ function Find-Start([string]$ch, [hashtable]$newest) {
     }
 }
 
+# Reads a slice from the record $from (@{ record; time }), which was in the log
+# a moment ago. It must be the first one read, with its time, and $newest,
+# sampled before it, must still be there afterwards: so the log was not cleared
+# meanwhile and all that was read is of one log, though it may have wrapped
+# past $from by then. Where the time of $newest is not known, its number alone
+# shows too little, and $from itself must still be there. Returns @{ read },
+# @{ wrapped } with the oldest record now when the log wrapped past $from, or
+# @{} when it moved otherwise.
+function Read-Left([string]$ch, [hashtable]$from, [hashtable]$newest) {
+    $read = Read-From $ch $from.record
+    if ($read.ok -and $read.records.Count -and (Test-KeptTime (Get-RecordTime $read.records[0].record) $from.time)) {
+        $mark = if ($newest.time) { $newest } else { $from }
+        if (Test-Mark $ch $mark.record $mark.time) { return @{ read = $read } }
+        if ($newest.time) { return @{} }
+    }
+    # Wrapped past it: what is left begins at the oldest. Not asked for again
+    # where the read saw it: it may be all that shows a gap.
+    $oldest = if ($read.wrapped) { $read.wrapped } else { Get-EndRecord $ch -Oldest }
+    if ($oldest -and $oldest.record -gt $from.record) { @{ wrapped = $oldest } } else { @{} }
+}
+
+# Commits a slice; returns the queue paths and sets $script:Turn.
+function Complete-Slice([string]$ch, [int[]]$ids, [hashtable]$read) {
+    Complete-Read $ch $ids $read.records
+    $script:Progressed[$ch] = $true
+    $script:Turn = if ($read.end) { 'through' } else { 'more' }
+}
+
 # No anchor (contract "No anchor", kvakk#50): from the oldest record if the log
 # was recorded empty, since all of it is new, else from the first recent one.
-# Not a gap. One slice; the newest record sampled first must still be there
-# after it, so the log was not cleared meanwhile and what was read is of one
-# log. Returns the queue paths; $script:ReadComplete as Invoke-CaptureChannel.
+# Not a gap. Returns the queue paths; $script:Turn as Invoke-Turn.
 function Invoke-FirstRead([string]$ch, [int[]]$ids) {
     $newest = Get-EndRecord $ch
-    if (-not $newest) { $script:ReadComplete = $true; return }   # empty
+    if (-not $newest) { $script:Turn = 'through'; return }   # empty
     $next = if (Test-Emptied $ch) { Get-EndRecord $ch -Oldest } else { Find-Start $ch $newest }
     while ($next -and $next.record -le $newest.record) {
-        $read = Read-From $ch $next.record
-        if ($read.ok -and $read.records.Count -and (Test-KeptTime (Get-RecordTime $read.records[0].record) $next.time)) {
-            if (-not (Test-Mark $ch $newest.record $newest.time)) { break }
-            Complete-Read $ch $ids $read.records
-            $script:ReadComplete = $read.end
-            return
-        }
-        # Wrapped past it: what is left begins at the oldest.
-        $oldest = Get-EndRecord $ch -Oldest
-        $next = if ($oldest -and $oldest.record -gt $next.record) { $oldest } else { $null }
+        $left = Read-Left $ch $next $newest
+        if ($left.read) { Complete-Slice $ch $ids $left.read; return }
+        $next = if ($Clock.Elapsed -gt $CaptureBudget) { $null } else { $left.wrapped }
     }
     Write-SenderLog "$ch : log moved during its first read; again next run"
 }
@@ -1491,62 +1524,94 @@ function Clear-Anchor([string]$ch) {
     }
 }
 
-# Sets $script:ReadComplete: $true only when this pass verified the channel
-# through to its end (or verified it empty), so the `read` time may move;
-# $false when it stopped early (run budget, a full slice, continuity broken,
-# the log moving under it) and the work is deferred. Those are not read
-# errors: no id 2, the next run carries on.
-function Invoke-CaptureChannel([string]$ch, [int[]]$ids) {
-    $paths = @()
-    $script:ReadComplete = $false
-    $sliced = $false
-    if (-not $script:Anchors[$ch]) {
-        $paths += @(Invoke-FirstRead $ch $ids)
-        if ($script:ReadComplete -or -not $script:Anchors[$ch] -or $Clock.Elapsed -gt $RunBudget) { return $paths }
-        $sliced = $true
-    }
-    $a = $script:Anchors[$ch]
-    $ar = [long]$a.record; $at = [string]$a.time
-    # Before, during, after: the anchor is there, the records continue from it,
-    # the anchor is still there. In slices, each committed (posts durable, then
-    # anchor) before the next, so a run killed at the task limit keeps its progress.
-    while (Test-Mark $ch $ar $at) {
-        $read = Read-From $ch ($ar + 1)
-        if (-not ($read.ok -and (Test-Mark $ch $ar $at))) { break }
-        $paths += Complete-Read $ch $ids $read.records
-        $sliced = $true
-        if ($read.end) { $script:ReadComplete = $true; return $paths }   # read to the end
-        if ($Clock.Elapsed -gt $RunBudget) { return $paths }                                              # deferred
-        $ar = [long]$script:Anchors[$ch].record; $at = [string]$script:Anchors[$ch].time
-    }
-    if ($sliced) { return $paths }   # continuity broke after progress: recover from the new anchor next run
-    # Continuity failed: cleared, wrapped past the anchor, or renumbered.
-    $oldest = Get-EndRecord $ch -Oldest
-    $newest = Get-EndRecord $ch
-    if (-not ($oldest -and $oldest.record -eq $ar + 1)) {
-        $g = New-GapEvent 1 @(@('channel', $ch), @('anchor record', [string]$ar), @('anchor time', $at),
-            @('oldest', $(if ($oldest) { [string]$oldest.record } else { '' })), @('newest', $(if ($newest) { [string]$newest.record } else { '' })))
-        $paths += Add-EventPost @($g)                    # durable before the anchor changes
-        Clear-Count; Save-State                          # saved at once: a recovery that stops short keeps the reset
-    }
-    if (-not $oldest -or -not $newest) {
-        # Truly empty only if both samples say so; if they disagree the log is
-        # being refilled right now: keep the anchor and recover next run.
-        if (-not $oldest -and -not $newest) { Clear-Anchor $ch; $script:ReadComplete = $true }   # verified empty
-        else { Write-SenderLog "$ch : oldest/newest disagree during recovery; again next run" }
-        return $paths
-    }
-    # Re-read from the sampled oldest, inclusive: it must be the first record
-    # read and still be there afterwards; otherwise try again next run.
-    $or = $oldest.record; $ot = $oldest.time
-    $read = Read-From $ch $or
-    if ($read.ok -and $read.records.Count -and (Test-KeptTime (Get-RecordTime $read.records[0].record) $ot) -and (Test-Mark $ch $or $ot)) {
-        $paths += Complete-Read $ch $ids $read.records
-        $script:ReadComplete = $read.end
-    } else { Write-SenderLog "$ch : log moved during recovery; again next run" }
-    $paths
+# Reports a gap (sender event 1), durable before the anchor changes. The
+# detector's reset is saved at once: a recovery that stops short keeps it.
+function Add-Gap([string]$ch, [long]$ar, [string]$at, $oldest, $newest) {
+    Add-EventPost @(New-GapEvent 1 @(@('channel', $ch), @('anchor record', [string]$ar), @('anchor time', $at),
+            @('oldest', $(if ($oldest) { [string]$oldest.record } else { '' })), @('newest', $(if ($newest) { [string]$newest.record } else { '' }))))
+    Clear-Count; Save-State
 }
 
+# Continuity failed: cleared, wrapped past the anchor, or renumbered. The
+# channel is read again from its oldest record, or from the oldest one left
+# when it wraps on meanwhile. A gap, unless that is the one after the anchor's.
+# Returns the queue paths; $script:Turn as Invoke-Turn.
+function Invoke-Recovery([string]$ch, [int[]]$ids, [long]$ar, [string]$at) {
+    # The newest first: a log cleared after that no longer has it.
+    $newest = Get-EndRecord $ch
+    $next = Get-EndRecord $ch -Oldest
+    $reported = $tried = $false
+    while ($true) {
+        # Before anything else is decided, so that no way out of here leaves a
+        # known gap unreported.
+        if (-not $reported -and -not ($next -and $next.record -eq $ar + 1)) { Add-Gap $ch $ar $at $next $newest; $reported = $true }
+        if (-not $next -and -not $newest) { Clear-Anchor $ch; $script:Turn = 'through'; return }   # verified empty
+        if (-not $next -or -not $newest) {
+            # Truly empty only if both samples say so; if they disagree the log
+            # is being refilled right now: keep the anchor.
+            Write-SenderLog "$ch : oldest/newest disagree during recovery; again next run"
+            return
+        }
+        if ($next.record -gt $newest.record -or ($tried -and $Clock.Elapsed -gt $CaptureBudget)) { break }
+        $tried = $true
+        $left = Read-Left $ch $next $newest
+        if ($left.read) { Complete-Slice $ch $ids $left.read; return }
+        if (-not $left.wrapped) { break }
+        $next = $left.wrapped
+    }
+    Write-SenderLog "$ch : log moved during recovery; again next run"
+}
+
+# One turn of a channel: one slice, or a first read or a recovery, which end
+# with one. Returns the queue paths and sets $script:Turn: 'through' only when
+# this verified the channel through to its end (or verified it empty), so the
+# `read` time may move; 'more' when a slice was committed with more after it;
+# 'stopped' when the rest waits for the next run (the log moving, continuity
+# broken after progress). None is a read error: no id 2.
+function Invoke-Turn([string]$ch, [int[]]$ids) {
+    $script:Turn = 'stopped'
+    if (-not $script:Anchors[$ch]) { return Invoke-FirstRead $ch $ids }
+    $ar = [long]$script:Anchors[$ch].record; $at = [string]$script:Anchors[$ch].time
+    # Before, during, after: the anchor is there, the records continue from it,
+    # the anchor is still there. Each slice is committed (posts durable, then
+    # anchor) before the next, so a run killed at the task limit keeps its progress.
+    if (Test-Mark $ch $ar $at) {
+        $read = Read-From $ch ($ar + 1)
+        if ($read.ok -and (Test-Mark $ch $ar $at)) { return Complete-Slice $ch $ids $read }
+    }
+    if ($script:Progressed[$ch]) { return }   # continuity broke after progress: recover from the new anchor next run
+    Invoke-Recovery $ch $ids $ar $at
+}
+
+# The order a run gives the channels their first turns in: the config's, with
+# Application moved to just before System, so that a SQL Server's word that a
+# shutdown ends it is as a rule queued ahead of the stop it explains (contract
+# "Sysmon and services"), and begun after the state's `turn`, where the run
+# before was cut.
+function Get-Order {
+    $names = @($script:Cfg.channels.Keys)
+    $order = @(foreach ($n in $names) {
+            if ((Test-Same $n 'Application') -and (Test-OneOf 'System' $names)) { continue }
+            if (Test-Same $n 'System') { $names | Where-Object { Test-Same $_ 'Application' } }
+            $n
+        })
+    $at = if ($script:LastTurn) { [Array]::IndexOf($order, $script:LastTurn) } else { -1 }
+    if ($at -lt 0) { $order } else { @($order | Select-Object -Skip ($at + 1)) + @($order | Select-Object -First ($at + 1)) }
+}
+
+# Saves, before a channel's first turn, that it is the last to have had one,
+# $null where that turn completes the round. So a run cut by its budget or
+# killed in the read is carried on with the next channel. A failed save only
+# costs that, and the next one carries it.
+function Set-Turn($ch) {
+    if ($ch -ceq $script:LastTurn) { return }
+    $script:LastTurn = $ch
+    try { Save-State } catch { Write-SenderLog "turn not saved: $($_.Exception.Message)" }
+}
+
+# Captures the configured channels in turns of one slice (contract "Turns"):
+# one that has more goes behind the others, so none that is always behind keeps
+# them from being read.
 function Invoke-Capture([int]$waitSec) {
     $lock = Get-Lock (Join-Path $Root 'capture.lock') $waitSec
     if (-not $lock) { Write-SenderLog 'capture.lock held by another run; it captures'; return @() }
@@ -1558,17 +1623,17 @@ function Invoke-Capture([int]$waitSec) {
         $a = $script:ActivityState
         if ($a -and -not (Test-SameSettings $a['settings'] $script:FileActivity)) { $script:ActivityState = $null }
         Add-Start
-        # Application first, so that a SQL Server's word that a shutdown ends
-        # it is queued ahead of the stop it explains, unless both are written
-        # between the two reads (contract "Sysmon and services"); the rest in
-        # the config's order.
-        $order = @($script:Cfg.channels.Keys | Where-Object { Test-Same $_ 'Application' }) +
-            @($script:Cfg.channels.Keys | Where-Object { -not (Test-Same $_ 'Application') })
-        foreach ($ch in $order) {
-            if ($Clock.Elapsed -gt $RunBudget) { Write-SenderLog 'run budget spent; capture continues next run'; break }
+        $script:Progressed = @{}                         # the channels that committed a slice in this run
+        $waiting = [Collections.Generic.Queue[string]]::new([string[]]@(Get-Order))
+        $firsts = $waiting.Count                         # the first turns come before every second one
+        while ($waiting.Count) {
+            $ch = $waiting.Dequeue()
+            if ($Clock.Elapsed -gt $CaptureBudget) { Write-SenderLog 'run budget spent; capture continues next run'; break }
+            if ($firsts -gt 0) { $firsts--; Set-Turn $(if ($firsts) { $ch }) }
             try {
-                $paths += Invoke-CaptureChannel $ch @($script:Cfg.channels[$ch])
-                if ($script:ReadComplete) {
+                $paths += @(Invoke-Turn $ch @($script:Cfg.channels[$ch]))
+                if ($script:Turn -eq 'more') { $waiting.Enqueue($ch) }
+                if ($script:Turn -eq 'through') {
                     # Read through to the end without a read error: the time
                     # kvakk compares with this channel's latest id 2 to call it
                     # readable again. Taken after the capture, so later than any
@@ -1797,6 +1862,9 @@ try {
         if (-not ($b -is [long] -or $b -is [int]) -or $b -lt 1 -or $b -gt 240) { throw 'run_budget_seconds must be a whole number from 1 to 240' }
         $RunBudget = [TimeSpan]::FromSeconds($b)
     }
+    # Capture's part. The last quarter is for sending what was read, which a
+    # channel always behind would otherwise keep from ever going out.
+    $CaptureBudget = $RunBudget * 0.75
     if ($script:Cfg.Contains('defender_retry_seconds')) {
         $r = $script:Cfg.defender_retry_seconds
         if (-not (Test-Whole $r) -or $r -lt 1 -or $r -gt 30) { throw 'defender_retry_seconds must be a whole number from 1 to 30' }
@@ -1843,6 +1911,16 @@ try {
         $r = Send-Body 'heartbeat' $hb.id $bytes 0
         if ($r -eq 'rejected') { Write-Durable (Join-Path $RejectDir ('000000000000-heartbeat-{0}.json' -f $hb.id)) $bytes }
         elseif ($r -ne 'stored') { $null = Add-ToQueue 'heartbeat' $hb.id $bytes }
+        if ($r -ne 'retry') {
+            # What earlier runs left in the queue, before reading more, so that
+            # a run that overruns or is killed in a read has sent something: for
+            # a quarter of the run budget, and not past its half, so that
+            # reading gets its part after a slow heartbeat too. A failure must
+            # not keep the channels from being read.
+            $until = $Clock.Elapsed + $RunBudget / 4
+            if ($until -gt $RunBudget / 2) { $until = $RunBudget / 2 }
+            try { Invoke-Drain -until $until } catch { Write-SenderLog "queue not sent before the capture: $($_.Exception.Message)" }
+        }
         $null = Invoke-Capture 30
         Invoke-Drain
     } else {

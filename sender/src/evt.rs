@@ -5,8 +5,9 @@
 //! The end of the results is told apart from a failure: `ERROR_NO_MORE_ITEMS`
 //! ends a read, a timeout or any other error fails it (a collection gap, id
 //! 2), and results gone stale under the reader (`ERROR_EVT_QUERY_RESULT_STALE`,
-//! the channel cleared or wrapped while it was read) discard the read
-//! without an error: capture's continuity check decides what that means.
+//! the channel cleared or wrapped while it was read) end it at the events
+//! before that, or discard it without an error if there are none: capture's
+//! continuity check decides what that means.
 //! An error part way keeps the events before it ([`Read::broken`]), except a
 //! timeout, which fails the read.
 
@@ -414,7 +415,12 @@ pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Option<Read>
             records,
             broken: Some(e),
         }),
-        Ended::Stale => None,
+        // A log that wraps all the time may do this to every read.
+        Ended::Stale if records.is_empty() => None,
+        Ended::Stale => Some(Read {
+            records,
+            broken: Some(Error::new("the results went stale")),
+        }),
     })
 }
 

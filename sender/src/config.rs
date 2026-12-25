@@ -6,8 +6,8 @@
 //!  "tailnet": false}
 //! ```
 //!
-//! `channels` is read in the file's order, which is the order a run reads
-//! them in. Its event IDs pre-select; the contract's own predicates apply
+//! `channels` is read in the file's order, which is the order a run gives
+//! them their turns in, but for Application (`capture::order`). Its event IDs pre-select; the contract's own predicates apply
 //! after ([`crate::select`]). `run_budget_seconds` (optional, 1 to 240,
 //! default 240) is a soft cutoff for starting more work: reads, lock waits
 //! and requests under way can overrun it. `defender_retry_seconds`

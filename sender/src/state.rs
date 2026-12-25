@@ -3,7 +3,8 @@
 //! "File activity reports"), and per channel the time, by the sender's
 //! clock, its last capture finished without a read error (`read`, contract
 //! "Collection gaps"). For a channel never anchored, `starts` has the time its
-//! first read goes back to (contract "No anchor"). One file written in one
+//! first read goes back to (contract "No anchor"). `turn` is where a run was
+//! cut (contract "Turns"). One file written in one
 //! piece, so all of it moves together. The lifetime `counts` of senders before
 //! kvakk#26 are neither read nor written: a cutover between the two forms
 //! starts the detector afresh, keeping the anchors and the queue.
@@ -121,6 +122,10 @@ pub(crate) struct State {
     /// kept until it has one. A sender before kvakk#50 drops it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) starts: BTreeMap<String, String>,
+    /// The channel that had its turn last, where a run ended before each had
+    /// one: the next run begins after it. An older sender drops it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) turn: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +138,8 @@ struct Raw {
     read: Value,
     #[serde(default)]
     starts: Value,
+    #[serde(default)]
+    turn: Value,
 }
 
 impl State {
@@ -155,6 +162,7 @@ impl State {
                 .filter(|a| a.watermark.is_some() || a.processes.is_empty()),
             read: times(&raw.read),
             starts: times(&raw.starts),
+            turn: raw.turn.as_str().map(str::to_owned),
         })
     }
 

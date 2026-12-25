@@ -422,12 +422,43 @@ and kvakk's duplicate rule absorbs a repeat.
   past the anchor, or renumbered before or during the read, and events
   after the anchor may have gone unread: the sender reports a gap (below)
   unless the oldest record now in the channel is exactly the anchor's
-  record plus one (the log wrapped and nothing unread was lost). It then
-  reads the channel again from its oldest record, inclusive: that record
-  must be the first one read, and must still be there after the read. An
+  record plus one (the log wrapped and nothing unread was lost). An
   empty channel with an anchor is a gap.
   A gap report is queued durably before the anchor is replaced or cleared,
   so a crash cannot turn a detected gap into a quiet start.
+- **Reading again.** After that the sender reads the channel from its oldest
+  record, inclusive, and the oldest may be overwritten at any moment on a log
+  that wraps all the time (kvakk-sender 3.15.0, PowerShell, and 4.11.0,
+  compiled). So the newest record is sampled before the oldest. The oldest must
+  be the first one read, and the newest must still be there after the read,
+  with its time: the log was then not cleared meanwhile, and what was read
+  stands, though its first records may be gone by then. Where the time of the
+  newest cannot be read, the record that reading began at must still be there
+  instead. If the log wraps past the record to begin at, reading begins at the
+  oldest one left, unless that is above the newest sampled. Records lost that
+  way belong to the gap reported, whose `oldest` is as first noticed; if none
+  was, because the oldest record did follow the anchor, it is reported then.
+  When nothing can be kept the anchor stays, and the next run reports the gap
+  again and tries again.
+- **Turns.** A channel with more to read than a run gets through must not keep
+  the others from being read (the same versions). A run reads the channels in
+  turns of one slice of 2,000 records, or one first read. Each gets a first
+  turn before any gets a second, in the config's order, but for `Application`,
+  which comes just before `System` ("Sysmon and services"). One with more to
+  read then goes behind the others until the reading part of the run budget is
+  spent. If the run ends before each channel had a turn, cut by the budget or
+  killed in a read, the next one begins with the channel after the last that
+  had one, which `state.json` names as `turn`. A turn counts from its start,
+  so one the run is killed in is had. So a channel gets a turn in every run
+  that comes that far, and else within as many runs as there are channels,
+  counting the runs that start any turn at all, and as long as `turn` can be
+  saved. An older sender drops it, and then begins with the first channel.
+  What a channel loses because it is always behind, it reports as a gap.
+- **Time to send.** Reading may take three quarters of the run budget, and the
+  rest is for sending, so that a run with more to read than it has time for
+  still sends. One read that goes on longer can use that up, or the run can be
+  killed in it, so a periodic run also sends from the queue before it reads
+  ("Order on the wire").
 - **No anchor.** A channel with no anchor is read from where the sender's
   duty for it began, which can be before the record that is the newest by
   then, so that a newer one does not hide the one that started the run
@@ -455,7 +486,8 @@ and kvakk's duplicate rule absorbs a repeat.
   - **The read.** The newest record is sampled first and must still be there,
     with its time, after the first slice is read, or nothing of that is
     kept and the next run begins again. If the log wraps past the record to
-    begin at, reading begins at the oldest one left.
+    begin at, reading begins at the oldest one left. Where the newest's time
+    cannot be read, the rule under "Reading again" holds.
 
 What escapes the continuity check: a channel cleared and refilled between
 the checks so that the new record with the anchor's number has the
@@ -495,6 +527,8 @@ channel's `read` time moves, and file activity counting goes on.
   holds it. If it does, the record is unreadable; if not, it is gone, and the
   continuity check decides. If the channel gives nothing else either, or its
   metadata cannot be read, the channel failed: id 2, and the anchor stays.
+  The same goes for a record that is gone though the log has not wrapped past
+  it.
 - **As the anchor.** The time of a record that cannot be fetched is not
   known, so its anchor has none, and the continuity check then goes by the
   number alone. An anchor saved with a time, whose record can no longer be
@@ -983,9 +1017,11 @@ The sender sends:
 - **Application 17147** ("SQL Server is terminating because of a system
   shutdown") from SQL Server itself: provider `MSSQLSERVER` or
   `MSSQL$<name>`, the service's own name. The `Application` channel is read
-  for it alone, and before every other channel of a run, so that a 17147 is
-  queued ahead of the stop that follows it, unless both are written between
-  the two reads.
+  for it alone, and just before `System`, so that a 17147 is as a rule sent
+  ahead of the stop that follows it. It is not when both are written between
+  the two reads, when `Application` could not be read or is more than one
+  slice behind, or when a run is cut between the two ("Turns" under "What the
+  sender owes") and the next one sends its own posts first.
 - **A 7036 the sender cannot read.** One whose `Binary` is missing or
   cannot be decoded is not sent as a 7036: the sender cannot tell whether
   it was a SQL Server stop, so it reports that about itself, so a changed
@@ -1063,9 +1099,9 @@ service explains nothing and ends a hold.
 What this accepts: a service that started once counts as back, and a later
 stop is judged by itself; a boot between that no post stated is not seen; a
 start that arrives after the 15 minutes finds the hold paged; and a 17147
-written between a run's read of `Application` and of `System` arrives after
-its stop, which then warns. A clock set back can place a 17147 before a stop
-that it followed. A host that does not read `Application`, or whose sender is
+that arrives after its stop, as when it was written between a run's read of
+`Application` and of `System`, explains nothing, and the stop warns. A clock
+set back can place a 17147 before a stop that it followed. A host that does not read `Application`, or whose sender is
 older, warns on every stop as before. On a client a stop is counted as any
 warning is.
 
@@ -2136,7 +2172,12 @@ rightly: it was built by a running sender within those two minutes.
 
 **Order on the wire.** On its periodic run the sender sends the fresh
 heartbeat first, outside the queue, and only if that fails does the
-heartbeat go into the queue; then it drains the queue. On an event-triggered
+heartbeat go into the queue; then it reads the channels and drains the queue.
+If the heartbeat got kvakk's answer it also drains the queue before reading,
+for at most a quarter of the run budget and until half of it is spent, so that
+what earlier runs queued goes out whatever becomes of the reading
+(kvakk-sender 3.15.0, PowerShell, and 4.11.0, compiled); a failure there does
+not stop the reading. On an event-triggered
 run it sends the triggering events first and builds no heartbeat. With the
 rule under "One reader", a stuck queue or an earlier run still sending
 cannot keep the heartbeat out, and a heartbeat cannot delay a detection.

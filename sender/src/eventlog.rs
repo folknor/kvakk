@@ -42,9 +42,9 @@ pub(crate) fn mark(channel: &str, record: u64) -> Result<Option<Record>> {
 }
 
 /// Up to `max` records numbered `from` and above, oldest first,
-/// unfiltered. `None` when Windows reports the results went stale while
-/// they were read (the channel was cleared or wrapped under the reader):
-/// that read cannot stand, which is no read error.
+/// unfiltered. `None` when Windows reports the results went stale before the
+/// first of them was read (the channel was cleared or wrapped under the
+/// reader), which is no read error; gone stale later, the read breaks there.
 pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Option<Read>> {
     backend::range(channel, from, max)
 }

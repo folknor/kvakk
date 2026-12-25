@@ -68,7 +68,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.14.0"
+PS_VERSION = "3.15.0"
 EXE = "--exe" in sys.argv[1:]
 
 
@@ -1251,14 +1251,20 @@ class ReadTimes(Base):
         self.records("Security", [event("Security", r, 4688) for r in range(1, 2502)])
         self.write_state({"anchors": {"Security": {"record": 9000, "time": rtime(9000)}},
                           "counts": {}, "read": {"Security": seeded}})
-        self.run_sender("events")
+        self.scenario["holds"] = [{"kind": "range", "nth": 2}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("range", 2)
         st = self.read_state()
         self.assertEqual(st["anchors"]["Security"]["record"], 2000, "the recovery read one full slice")
         self.assertEqual(st["read"]["Security"], seeded)
-        self.run_sender("events")
+        self.assertEqual(p.returncode, None, "and the run goes on")
+        self.release("range", 2)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
         st = self.read_state()
         self.assertEqual(st["anchors"]["Security"]["record"], 2501)
         self.assertNotEqual(st["read"]["Security"], seeded)
+        self.assertEqual(len(self.gaps(1)), 1)
 
     @waits(15)
     def test_run_budget_stops_after_a_full_slice_and_leaves_read_time(self):
@@ -1311,6 +1317,229 @@ class ReadTimes(Base):
         self.release("newest", 1)
         self.assertEqual(held.wait(timeout=120), 0, self.log())
         self.assertEqual(periodic.wait(timeout=120), 0, self.log())
+
+
+class Turns(Base):
+    """Every channel gets its turn, whatever the others have waiting."""
+
+    channels = {"Security": [1102], "Application": [17147], SYSMON: [1], "System": [104]}
+    ORDER = ["Security", SYSMON, "Application", "System"]
+
+    def setUp(self):
+        super().setUp()
+        self.write_state({"anchors": {ch: {"record": 1, "time": rtime(1)} for ch in self.ORDER}, "read": {}})
+        for ch in self.ORDER:
+            self.fill(ch, 3)
+
+    def fill(self, channel, last):
+        """Records 1 to `last`, the last one an event to send."""
+        recs = [event(channel, r, 9999) for r in range(1, last)]
+        number = self.channels[channel][0]
+        provider = "MSSQLSERVER" if channel == "Application" else "Microsoft-Windows-Eventlog" if channel == "System" else None
+        fields = [("Image", "C:\\x\\MSBuild.exe")] if channel == SYSMON else ()
+        self.records(channel, recs + [event(channel, last, number, fields, provider=provider)])
+
+    def reads(self):
+        """The channels whose slices were read since last asked, in order."""
+        path = os.path.join(self.stub, "calls.log")
+        got = [c["log"] for c in self.calls() if c["kind"] == "range"]
+        if os.path.exists(path):
+            os.remove(path)
+        return got
+
+    def held(self, nth, mode="events"):
+        """A run stopped in its range read `nth`."""
+        for name in os.listdir(self.stub):
+            if name.startswith(("held-", "release-")):
+                os.remove(os.path.join(self.stub, name))
+        self.scenario["holds"] = [{"kind": "range", "nth": nth}]
+        self.save()
+        p = self.start(mode)
+        self.wait_held("range", nth)
+        return p
+
+    def go_on(self, p, nth):
+        self.scenario["holds"] = []
+        self.save()
+        self.release("range", nth)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+
+    def test_a_backlog_waits_behind_the_other_channels(self):
+        self.fill("Security", 4500)
+        self.run_sender("events")
+        self.assertEqual(self.reads(), self.ORDER + ["Security"] * 2)
+        self.assertEqual([e["channel"] for e in self.rx.events()], self.ORDER[1:] + ["Security"])
+        state = self.read_state()
+        self.assertEqual({ch: a["record"] for ch, a in state["anchors"].items()},
+                         {"Security": 4500, SYSMON: 3, "Application": 3, "System": 3})
+        self.assertEqual(set(state["read"]), set(self.ORDER))
+        self.assertNotIn("turn", state)
+
+    def test_a_run_killed_in_a_read_is_carried_on_with_the_next_channel(self):
+        for nth, turn, after in ((2, SYSMON, ["Application", "System", "Security", SYSMON]),
+                                 # The last turn of a round leaves nobody waiting.
+                                 (4, None, self.ORDER)):
+            p = self.held(nth)
+            self.assertEqual(self.read_state().get("turn"), turn)
+            p.kill()
+            p.wait()
+            self.scenario["holds"] = []
+            self.save()
+            self.reads()
+            self.run_sender("events")
+            self.assertEqual(self.reads(), after)
+            self.assertNotIn("turn", self.read_state())
+
+    def test_an_unknown_turn_begins_at_the_top(self):
+        for turn in ("Gone/Operational", 5, None):
+            state = self.read_state()
+            state["turn"] = turn
+            self.write_state(state)
+            self.run_sender("events")
+            self.assertEqual(self.reads(), self.ORDER)
+
+    @waits(9)
+    def test_a_run_cut_by_the_budget_is_carried_on_and_still_sends(self):
+        # Three quarters of the budget are for reading: 9 of 12 seconds. The
+        # hold ends in the last quarter.
+        self.config(run_budget_seconds=12)
+        started = time.monotonic()
+        p = self.held(1)
+        time.sleep(max(0, started + 9.8 - time.monotonic()))
+        self.go_on(p, 1)
+        self.assertEqual(self.reads(), ["Security"])
+        self.assertEqual(self.read_state()["turn"], "Security")
+        self.assertEqual([e["channel"] for e in self.rx.events()], ["Security"], self.log())
+        self.config()
+        self.run_sender("events")
+        self.assertEqual(self.reads(), self.ORDER[1:] + ["Security"])
+
+    def test_what_is_queued_goes_out_before_the_capture(self):
+        self.rx.answer = lambda e, b: (503, b"")
+        self.run_sender("events")
+        self.assertEqual(len(self.queued()), 4)
+        self.rx.answer = lambda e, b: stored(e, b["id"])
+        self.rx.requests.clear()
+        p = self.held(1, "periodic")
+        self.assertEqual([e for e, _, _ in self.rx.requests], ["heartbeat"] + ["events"] * 4)
+        self.assertEqual(self.queued(), [])
+        self.go_on(p, 1)
+
+    def test_a_queue_that_cannot_be_sent_stops_no_capture(self):
+        queue = os.path.join(self.state, "queue")
+        os.makedirs(queue)
+        with open(os.path.join(queue, "000000000001-events-x.json"), "w") as f:
+            os.fchmod(f.fileno(), 0)
+        self.run_sender("periodic", code=1)
+        self.assertIn("queue not sent before the capture", self.log())
+        self.assertEqual(self.reads(), self.ORDER)
+
+
+class Recovery(Base):
+    """A channel read again after a gap, on a log that goes on wrapping."""
+
+    def setUp(self):
+        super().setUp()
+        self.anchor = {"record": 1, "time": rtime(1)}
+        self.write_state({"anchors": {"Security": self.anchor}, "read": {}})
+
+    def log_of(self, *numbers, **extra):
+        return [{**event("Security", r, 1102), **extra} for r in numbers]
+
+    def moved(self, kind, nth, before, after):
+        """A capture of `before` whose log becomes `after` as call `nth` of
+        `kind` starts."""
+        self.records("Security", before)
+        self.scenario["holds"] = [{"kind": kind, "nth": nth}]
+        self.save()
+        p = self.start("events")
+        self.wait_held(kind, nth)
+        self.scenario["holds"] = []
+        self.records("Security", after)
+        self.release(kind, nth)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+
+    def sent(self):
+        return [e["record"] for e in self.rx.events() if e["channel"] == "Security"]
+
+    def oldest(self):
+        return [dict(e["fields"])["oldest"] for e in self.gaps(1)]
+
+    def test_a_slice_stands_though_its_first_record_is_overwritten(self):
+        # Marks: the anchor, gone, then the newest after the read.
+        self.moved("mark", 2, self.log_of(*range(5, 10)), self.log_of(*range(7, 12)))
+        self.assertEqual(self.sent()[:5], [5, 6, 7, 8, 9])
+        self.assertEqual((self.oldest(), self.gaps(2)), (["5"], []))
+        self.run_sender("events")
+        self.assertEqual(sorted(self.sent()), list(range(5, 12)))
+        self.assertEqual(self.oldest(), ["5"])
+
+    def test_reading_goes_on_from_the_oldest_record_left(self):
+        self.moved("range", 1, self.log_of(*range(5, 10)), self.log_of(*range(7, 12)))
+        self.assertEqual((self.sent(), self.oldest(), self.gaps(2)), ([7, 8, 9, 10, 11], ["5"], []))
+        self.assertIn("Security", self.read_state()["read"])
+
+    def test_records_lost_only_during_the_recovery_are_a_gap(self):
+        # Record 2 follows the anchor, so nothing was lost before the read.
+        self.moved("range", 1, self.log_of(*range(2, 6)), self.log_of(*range(4, 8)))
+        self.assertEqual((self.sent(), self.oldest()), ([4, 5, 6, 7], ["4"]))
+
+    def test_records_lost_past_the_newest_sampled_are_a_gap_at_once(self):
+        self.moved("range", 1, self.log_of(2, 3), self.log_of(8, 9))
+        self.assertEqual((self.sent(), self.oldest()), ([], ["8"]))
+        self.assertEqual(self.read_state()["anchors"]["Security"], self.anchor)
+        self.run_sender("events")
+        self.assertEqual(self.sent(), [8, 9])
+
+    def test_no_record_lost_is_no_gap(self):
+        self.records("Security", self.log_of(2, 3))
+        self.run_sender("events")
+        self.assertEqual((self.sent(), self.oldest()), ([2, 3], []))
+
+    def test_a_log_cleared_during_the_recovery_keeps_nothing_of_it(self):
+        # Refilled past the newest number of before, by other records.
+        new = [event("Security", r, 1102, shift=500) for r in range(1, 12)]
+        for kind, nth in (("range", 1), ("mark", 2)):
+            self.moved(kind, nth, self.log_of(*range(5, 10)), new)
+            self.assertEqual((self.sent(), self.oldest()), ([], ["5"]))
+            self.assertEqual(self.read_state()["anchors"]["Security"], self.anchor)
+            self.run_sender("events")
+            self.assertEqual((self.sent(), self.oldest()), (list(range(1, 12)), ["5", "1"]))
+            self.tearDown()
+            self.setUp()
+
+    def test_a_newest_record_of_unknown_time_does_not_vouch_for_a_slice(self):
+        # Its number is there after the clear too; the first record's time
+        # tells the logs apart.
+        lost = {"render_error": "no XML"}
+        old = self.log_of(5, 6) + self.log_of(7, **lost)
+        new = [event("Security", r, 1102, shift=500) for r in range(1, 9)]
+        self.moved("mark", 2, old, new)
+        self.assertEqual((self.sent(), self.oldest()), ([], ["5"]))
+        self.run_sender("events")
+        self.assertEqual(self.sent(), list(range(1, 9)))
+
+    def test_a_newest_record_of_unknown_time_stops_no_recovery(self):
+        self.records("Security", self.log_of(5, 6) + self.log_of(7, render_error="no XML"))
+        self.run_sender("events")
+        self.assertEqual((self.sent(), self.oldest()), ([5, 6], ["5"]))
+        self.assertEqual(self.read_state()["anchors"]["Security"], {"record": 7, "time": ""})
+
+    def test_a_gap_seen_as_the_read_breaks_is_reported_from_that_sight(self):
+        # Record 2 follows the anchor and is gone when asked for by itself.
+        before = self.log_of(2, fetch_error="The data is invalid") + self.log_of(3, 4)
+        self.moved("mark", 2, before, self.log_of(8, 9))
+        self.assertEqual((self.sent(), self.oldest(), self.gaps(2)), ([], ["8"], []))
+        kinds = [c["kind"] for c in self.calls()]
+        after = kinds[[i for i, k in enumerate(kinds) if k == "mark"][1]:]
+        self.assertEqual(after.count("oldest"), 1, "what the first look shows is not asked for again")
+
+    def test_a_first_record_gone_when_asked_for_is_no_failed_read(self):
+        # The read breaks at record 5, and by the time it is asked for by
+        # itself the log has wrapped past it.
+        before = self.log_of(5, fetch_error="The data is invalid") + self.log_of(6, 7, 8)
+        self.moved("mark", 2, before, self.log_of(*range(6, 10)))
+        self.assertEqual((self.sent(), self.oldest(), self.gaps(2)), ([6, 7, 8, 9], ["5"], []))
 
 
 class Sysmon(Base):

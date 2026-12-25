@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use super::{
     TERM,
-    kept::{Standing, Until},
+    kept::{Moment, Standing, Until},
     show::{left, who},
 };
 use crate::{
@@ -52,7 +52,7 @@ pub(super) struct Holder {
 impl Holder {
     /// Seconds left now, or as it was answered where that cannot be told: the
     /// first of many pages can be old when the last is there.
-    pub(super) fn left(&self, now: Option<&Until>) -> i64 {
+    pub(super) fn left(&self, now: Option<&Moment>) -> i64 {
         let left = self.lapses.as_ref().and_then(|l| l.left(now));
         left.unwrap_or(self.lapses_in)
     }
@@ -149,8 +149,8 @@ enum Told {
 struct Sent {
     told: Told,
     /// When the attempt was sent that `told` answers, or a moment before.
-    at: Option<Until>,
-    /// The same, where [`Until`] cannot be told.
+    at: Option<Moment>,
+    /// The same, where [`Moment`] cannot be told.
     began: Instant,
     /// Whether an attempt before it can have been stored.
     unsure: bool,
@@ -187,7 +187,7 @@ impl Receiver {
         let mut pauses = self.pauses.iter();
         let mut unsure = false;
         loop {
-            let (at, began) = (Until::now(), Instant::now());
+            let (at, began) = (Moment::now(), Instant::now());
             let read = |status| matches!(status, 200 | 400 | 409 | 413 | 429);
             let told = match self.client.once(&url, body, ANSWER_MAX, read) {
                 Err(why) => Told::Unsure(None, (&*why).into()),
@@ -434,7 +434,7 @@ fn term(m: &Map<String, Value>) -> Option<i64> {
 }
 
 /// How a claim stands, from an answer to what was sent at `sent`.
-fn standing(m: &Map<String, Value>, sent: Option<&Until>) -> Option<Standing> {
+fn standing(m: &Map<String, Value>, sent: Option<&Moment>) -> Option<Standing> {
     let lapses_in = term(m)?;
     Some(Standing {
         kvakks: m
@@ -450,7 +450,7 @@ fn standing(m: &Map<String, Value>, sent: Option<&Until>) -> Option<Standing> {
     })
 }
 
-fn holder(m: &Map<String, Value>, lapsed: bool, sent: Option<&Until>) -> Option<Holder> {
+fn holder(m: &Map<String, Value>, lapsed: bool, sent: Option<&Moment>) -> Option<Holder> {
     let lapses_in = term(m)?;
     Some(Holder {
         who: who(text(m, "by").as_deref(), &text(m, "machine")?),
@@ -461,7 +461,7 @@ fn holder(m: &Map<String, Value>, lapsed: bool, sent: Option<&Until>) -> Option<
 }
 
 /// A page's rows, newest first, and whether more follow.
-fn page(m: &Map<String, Value>, sent: Option<&Until>) -> Option<(Vec<Row>, bool)> {
+fn page(m: &Map<String, Value>, sent: Option<&Moment>) -> Option<(Vec<Row>, bool)> {
     let rows = m.get("kvakks")?.as_array()?.iter().map(|v| {
         let row = v.as_object()?;
         let message = row.get("message")?.as_object()?;

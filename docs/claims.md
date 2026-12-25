@@ -116,11 +116,13 @@ The command says that it doesn't know whether it got through, and what to run
 next. Nothing you wrote is lost.
 
 - **After a claim:** `kvakk renew` with the claim's name tells you whether you
-  have it. `kvakk retry` with that name tries again to take it.
+  have it. If the receiver doesn't know it, what you sent may still be on its
+  way: ask again in a minute. `kvakk retry` with that name tries again to take it.
 - **After resolving:** the command gives your answer a name of its own. Run
   `kvakk retry` with that name to send it again. It is never stored twice.
 
-`kvakk claims` shows everything that still waits for an answer.
+`kvakk claims` shows everything that still waits for an answer, and
+`kvakk claims --all` also the claims the receiver refused or didn't know.
 
 ## Read what was decided
 

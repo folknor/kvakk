@@ -4,7 +4,8 @@
 //! clock, its last capture finished without a read error (`read`, contract
 //! "Collection gaps"). For a channel never anchored, `starts` has the time its
 //! first read goes back to (contract "No anchor"). `turn` is where a run was
-//! cut (contract "Turns"). One file written in one
+//! cut (contract "Turns"), and `looks` the record numbers found missing in a
+//! channel and not passed yet (contract "Missing numbers"). One file written in one
 //! piece, so all of it moves together. The lifetime `counts` of senders before
 //! kvakk#26 are neither read nor written: a cutover between the two forms
 //! starts the detector afresh, keeping the anchors and the queue.
@@ -111,6 +112,32 @@ pub(crate) struct NotesBurst {
     pub(crate) last_hit: i64,
 }
 
+/// How long after numbers were first found missing in a channel they may be
+/// passed, so that a record that only shows late is still read.
+const SECOND_LOOK: i64 = time::minutes(1);
+
+/// The first look at numbers missing in a channel: when, and which, as
+/// `[first, last]` runs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(crate) struct Look {
+    time: String,
+    missing: Vec<(u64, u64)>,
+}
+
+impl Look {
+    /// How long ago it was. None for a time that is none, or is yet to come:
+    /// the clock was set back.
+    fn age(&self, now: i64) -> Option<i64> {
+        time::parse_exact(&self.time)
+            .map(|t| now - t)
+            .filter(|age| *age >= 0)
+    }
+
+    fn covers(&self, (first, last): (u64, u64)) -> bool {
+        self.missing.iter().any(|m| m.0 <= first && last <= m.1)
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct State {
     pub(crate) anchors: BTreeMap<String, Anchor>,
@@ -126,6 +153,10 @@ pub(crate) struct State {
     /// one: the next run begins after it. An older sender drops it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) turn: Option<String>,
+    /// Per channel the missing numbers that stand in its way, kept until its
+    /// anchor is set anew. An older sender drops it, and the look starts over.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) looks: BTreeMap<String, Look>,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +171,8 @@ struct Raw {
     starts: Value,
     #[serde(default)]
     turn: Value,
+    #[serde(default)]
+    looks: Value,
 }
 
 impl State {
@@ -163,7 +196,34 @@ impl State {
             read: times(&raw.read),
             starts: times(&raw.starts),
             turn: raw.turn.as_str().map(str::to_owned),
+            looks: raw
+                .looks
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(ch, look)| Some((ch.clone(), Look::deserialize(look).ok()?)))
+                .collect(),
         })
+    }
+
+    /// Whether the numbers missing from `run.0` to `run.1` were already
+    /// missing at a look long enough ago.
+    pub(crate) fn passable(&self, ch: &str, run: (u64, u64), now: i64) -> bool {
+        self.looks
+            .get(ch)
+            .is_some_and(|l| l.covers(run) && l.age(now).is_some_and(|age| age >= SECOND_LOOK))
+    }
+
+    /// Notes the runs of numbers missing in a channel, the first of which
+    /// stands in its way, unless that one's first look is noted.
+    pub(crate) fn note_look(&mut self, ch: &str, missing: Vec<(u64, u64)>, now: i64) {
+        let noted = self.looks.get(ch).is_some_and(|l| {
+            l.age(now).is_some() && missing.first().is_some_and(|first| l.covers(*first))
+        });
+        if !noted {
+            let time = time::format_utc(now);
+            self.looks.insert(ch.to_owned(), Look { time, missing });
+        }
     }
 
     /// Whether this channel's log was found empty when it was last read

@@ -49,7 +49,10 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   clock) its last capture finished without a read error,
                   "starts": per channel without an anchor the time its first
                   read goes back to (contract "No anchor"), "turn": where a
-                  run was cut (contract "Turns")}:
+                  run was cut (contract "Turns"), "looks": per channel
+                  the record numbers found missing after its anchor and when,
+                  {"time", "missing": [[first, last], ...]} (contract
+                  "Missing numbers")}:
                   written in one piece, so anchors and activity move
                   together (contract "File activity reports"). Heartbeats
                   carry "read" (contract "Collection gaps")
@@ -112,7 +115,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.15.0'
+$ReporterVersion = '3.16.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -129,6 +132,8 @@ $MaxPostBytes = 500KB                            # contract: keep posts to 512 K
 $MaxReadPerChannel = 2000                        # records per read slice; the anchor is saved after each
 $LookbackMinutes = 10                            # how far back the first read of a channel goes: periodic runs come every
                                                  # 5 minutes, and as much again for a late start
+$SecondLookMinutes = 1                           # how long after numbers were first found missing they may be passed
+$StaleTries = 3                                  # how often a query is made whose results go stale before their first record
 $CmdletTimeoutSec = 60
 $DefenderRetrySec = 15                           # wait before a failed Defender read is read again; config may set it
 $DefenderRetryTimeoutSec = 30                    # that second read's timeout
@@ -488,8 +493,14 @@ function Get-SystemNumber([Xml.XmlNode]$sys, [string]$xpath) {
     $n
 }
 
-# A record's own number or event ID, $null when Windows cannot give it.
-function Get-RecordNumber($e) { try { $e.RecordId } catch { $null } }
+# A record's own number: Windows' value, or else the one in its XML; $null when
+# neither gives one.
+function Get-RecordNumber($e) {
+    $n = try { $e.RecordId } catch { $null }
+    if ($null -ne $n) { return [long]$n }
+    try { Get-SystemNumber (Get-EventXml $e).SelectSingleNode('/e:Event/e:System', $script:Ns) 'e:EventRecordID' } catch { $null }
+}
+# Its event ID, $null when Windows cannot give it.
 function Get-RecordEventId($e) { try { $e.Id } catch { $null } }
 
 # Contract "POST events": fields as [name, value] pairs in XML order; Data
@@ -1101,15 +1112,29 @@ function Add-EventPost([object[]]$records) {
 
 function Test-NoMatch($failure) { $failure.FullyQualifiedErrorId -match 'NoMatchingEventsFound' }
 
-# The first record $xpath matches, or $null.
+# Did the results go stale under the reader, the channel cleared or wrapped
+# meanwhile? That says nothing of what the log holds: never an empty answer nor
+# one bad record. By code, ERROR_EVT_QUERY_RESULT_STALE and
+# ERROR_EVT_QUERY_RESULT_INVALID_POSITION, which .NET's EventLogReadingException
+# carries.
+function Test-Stale($failure) { $failure.Exception.GetBaseException().HResult -in 0x80073AA3, 0x80073AA4 }
+
+# The first record $xpath matches, or $null. Stale results are asked for again;
+# stale every time, that is the error.
 function Get-OneRecord([string]$ch, [string]$xpath, [switch]$Oldest) {
-    try { $r = Get-WinEvent -LogName $ch -FilterXPath $xpath -MaxEvents 1 -Oldest:$Oldest -ErrorAction Stop }
-    catch {
-        if (Test-NoMatch $_) { return $null }
-        $failure = $_
-        try { $r = Read-WithoutMessage $ch $xpath -Oldest:$Oldest } catch { throw $failure }
+    for ($try = 1; ; $try++) {
+        try { return Get-WinEvent -LogName $ch -FilterXPath $xpath -MaxEvents 1 -Oldest:$Oldest -ErrorAction Stop }
+        catch {
+            if (Test-NoMatch $_) { return $null }
+            $failure = $_
+        }
+        try { return Read-WithoutMessage $ch $xpath -Oldest:$Oldest }
+        catch {
+            if (Test-NoMatch $_) { return $null }
+            if (Test-Stale $_) { $failure = $_ }
+        }
+        if ($try -ge $StaleTries -or -not (Test-Stale $failure)) { throw $failure }
     }
-    $r
 }
 
 # The same past Get-WinEvent, which formats every record's message and fails
@@ -1131,7 +1156,8 @@ function Read-WithoutMessage([string]$ch, [string]$xpath, [switch]$Oldest) {
 }
 
 # The channel's oldest and newest record numbers as its log's own metadata
-# has them, which fetches no record; nothing when it is empty. Read from .NET,
+# has them, which fetches no record; nothing when it is empty. It counts its
+# records, so where numbers are missing the newest is above this. Read from .NET,
 # since the PowerShell lines differ over Get-WinEvent's list of logs; off
 # Windows only the tests' stub module has the command.
 function Get-Extent([string]$ch) {
@@ -1142,11 +1168,19 @@ function Get-Extent([string]$ch) {
 }
 
 # Does the channel answer apart from record $record: the next number, with a
-# record or with nothing, or else its oldest or newest record?
+# record or with nothing, or else its oldest or newest record? Throws on a stale
+# answer, which is none.
 function Test-Answer([string]$ch, [long]$record) {
-    try { $null = Get-OneRecord $ch "*[System[EventRecordID >= $($record + 1)]]" -Oldest; return $true } catch { $null = $_ }
-    try { if (Get-OneRecord $ch '*' -Oldest) { return $true } } catch { $null = $_ }
-    try { [bool](Get-OneRecord $ch '*') } catch { $false }
+    try { $null = Get-OneRecord $ch "*[System[EventRecordID >= $($record + 1)]]" -Oldest; return $true } catch { if (Test-Stale $_) { throw } }
+    try { if (Get-OneRecord $ch '*' -Oldest) { return $true } } catch { if (Test-Stale $_) { throw } }
+    try { [bool](Get-OneRecord $ch '*') } catch { if (Test-Stale $_) { throw }; $false }
+}
+
+# Does the channel's newest record give a number no lower than $record?
+function Test-Reach([string]$ch, [long]$record) {
+    try { $r = Get-OneRecord $ch '*' } catch { if (Test-Stale $_) { throw }; return $false }
+    $n = if ($r) { Get-RecordNumber $r }
+    $null -ne $n -and $n -ge $record
 }
 
 # Record $record asked for by itself: @{ record }, @{} when the channel has
@@ -1157,14 +1191,16 @@ function Read-One([string]$ch, [long]$record) {
     $first = $null
     try { $r = Get-OneRecord $ch $xpath } catch { $first = $_ }
     if ($first) {
-        if (-not (Test-Answer $ch $record)) { throw $first }
+        if ((Test-Stale $first) -or -not (Test-Answer $ch $record)) { throw $first }
         # Asked again now that the channel is known to answer, so a failure of
         # the channel that has just passed is not taken for the record's.
         try { $r = Get-OneRecord $ch $xpath }
         catch {
             $again = $_
+            if (Test-Stale $again) { throw }
             try { $extent = @(Get-Extent $ch) } catch { throw $again }
-            if ($extent.Count -and $record -ge $extent[0] -and $record -le $extent[1]) {
+            # The metadata's newest is too low where numbers are missing.
+            if ($extent.Count -and $record -ge $extent[0] -and ($record -le $extent[1] -or (Test-Reach $ch $record))) {
                 return @{ why = $again.Exception.GetBaseException().Message }
             }
             return @{}
@@ -1195,49 +1231,112 @@ function Get-EndRecord([string]$ch, [switch]$Oldest) {
         throw 'a record without a readable number'
     } catch {
         $failure = $_
+        # Nor does the metadata stand in for a stale answer.
+        if (Test-Stale $failure) { throw }
         try { $extent = @(Get-Extent $ch) } catch { throw $failure }
         if (-not $extent.Count) { throw $failure }
         @{ record = $(if ($Oldest) { $extent[0] } else { $extent[1] }); time = '' }
     }
 }
 
-# Read records with numbers >= $from, unfiltered, oldest first, requiring the
-# first to be exactly $from and each next one +1; one whose number cannot be
-# read has the one it follows to. Returns @{ ok; end; records }: records as
-# @{ number; record }, or @{ number; why } for one that cannot be fetched;
-# end when the channel ended there. A full slice, or one cut at a record that
-# could not be fetched, has more after it. Not ok when they do not follow,
-# with the oldest record as wrapped where the log is seen to have wrapped past
-# $from.
+# What stands for numbers $first to $last missing in a log that has the record
+# after them (contract "Missing numbers"). A slice never ends with it.
+function New-MissingRun([long]$first, [long]$last) {
+    $why = if ($first -eq $last) { "record $first is not in the log, which goes on at record $($last + 1)" }
+    else { "records $first to $last are not in the log, which goes on at record $($last + 1)" }
+    @{ number = $first; last = $last; missing = $why }
+}
+
+# Up to a slice of records with numbers >= $from, oldest first, as
+# @{ events; failure }: the error the read broke at after them, if any. Stale
+# results are asked for again while there is no record.
+function Get-Slice([string]$ch, [long]$from) {
+    for ($try = 1; ; $try++) {
+        $evs = [Collections.Generic.List[object]]::new()
+        $failure = $null
+        try {
+            Get-WinEvent -LogName $ch -FilterXPath "*[System[EventRecordID >= $from]]" -Oldest -MaxEvents $MaxReadPerChannel -ErrorAction Stop |
+                ForEach-Object { $evs.Add($_) }
+        } catch { if (-not (Test-NoMatch $_)) { $failure = $_ } }
+        if ($evs.Count -or -not $failure -or $try -ge $StaleTries -or -not (Test-Stale $failure)) {
+            return @{ events = $evs; failure = $failure }
+        }
+    }
+}
+
+# Read records with numbers >= $from, unfiltered, oldest first, with the numbers
+# missing among them; one whose number cannot be had has the one it follows to.
+# Returns @{ ok; end; records }: records as @{ number; record }, @{ number; why }
+# for one that cannot be fetched, or New-MissingRun's; end when the channel ended
+# there. A full slice, or one cut short, has more after it. Not ok when nothing
+# can be kept, with the oldest record as wrapped where the log is seen to have
+# wrapped past $from, or else with the reason as refused: a failed read, unless
+# the log turns out to have moved.
 function Read-From([string]$ch, [long]$from) {
-    $evs = [Collections.Generic.List[object]]::new()
-    $failure = $null
-    try {
-        Get-WinEvent -LogName $ch -FilterXPath "*[System[EventRecordID >= $from]]" -Oldest -MaxEvents $MaxReadPerChannel -ErrorAction Stop |
-            ForEach-Object { $evs.Add($_) }
-    } catch { if (-not (Test-NoMatch $_)) { $failure = $_ } }
-    if ($failure -and -not $evs.Count) {
+    $stale = { param($failure) @{ ok = $false; end = $false; records = @(); refused = $failure.Exception.GetBaseException().Message } }
+    $slice = Get-Slice $ch $from
+    if ($slice.failure -and -not $slice.events.Count) {
+        if (Test-Stale $slice.failure) { return & $stale $slice.failure }
         # Broken at its first record: that one by itself.
         $one = Read-One $ch $from
-        if (-not $one.Count) {
-            # Overwritten since, or else not to be had: with the anchor the
-            # newest record, the one after it is just not written yet.
-            $oldest = Get-EndRecord $ch -Oldest
-            if ($oldest -and $oldest.record -gt $from) { return @{ ok = $false; end = $false; records = @(); wrapped = $oldest } }
-            throw $failure
+        if ($one.Count) {
+            $one.number = $from
+            return @{ ok = $true; end = $false; records = @($one) }
         }
-        $one.number = $from
-        return @{ ok = $true; end = $false; records = @($one) }
+        # Overwritten since, or missing.
+        $oldest = Get-EndRecord $ch -Oldest
+        if ($oldest -and $oldest.record -gt $from) { return @{ ok = $false; end = $false; records = @(); wrapped = $oldest } }
+        $broken = $slice.failure
+        $slice = Get-Slice $ch ($from + 1)
+        if (-not $slice.events.Count) {
+            if ($slice.failure -and (Test-Stale $slice.failure)) { return & $stale $slice.failure }
+            # With the anchor the newest record, the one after it is just not
+            # written yet.
+            throw $broken
+        }
     }
     $records = [Collections.Generic.List[object]]::new()
+    $end = -not $slice.failure -and $slice.events.Count -lt $MaxReadPerChannel
     $expect = $from
-    foreach ($e in $evs) {
+    foreach ($e in $slice.events) {
         $n = Get-RecordNumber $e
-        if ($null -ne $n -and $n -ne $expect) { return @{ ok = $false; end = $false; records = @() } }
-        $records.Add(@{ number = $expect; record = $e })
-        $expect++
+        if ($null -eq $n) { $n = $expect }
+        if ($n -lt $expect) {
+            return @{ ok = $false; end = $false; records = @(); refused = "the record numbers run backwards: $n where $expect or a later one was due" }
+        }
+        if ($n -gt $expect) {
+            # Asked for by itself now that a later one is seen, since it may
+            # only just have been written.
+            $one = Read-One $ch $expect
+            if ($one.Contains('record')) {
+                $records.Add(@{ number = $expect; record = $one.record }); $end = $false
+                break
+            }
+            $records.Add((New-MissingRun $expect ($n - 1)))
+        }
+        $records.Add(@{ number = $n; record = $e })
+        $expect = $n + 1
     }
-    @{ ok = $true; end = (-not $failure -and $evs.Count -lt $MaxReadPerChannel); records = $records.ToArray() }
+    @{ ok = $true; end = $end; records = $records.ToArray() }
+}
+
+# The records after the anchor's. Where there are none, the anchor's must be the
+# newest, or numbers that run backwards would hide what came after it.
+function Read-After([string]$ch, [long]$record, [string]$time) {
+    $read = Read-From $ch ($record + 1)
+    if (-not $read.ok -or $read.records.Count) { return $read }
+    try {
+        $r = Get-OneRecord $ch '*'
+        $n = if ($r) { Get-RecordNumber $r }
+        $isAnchor = $r -and $(if ($null -ne $n) { $n -eq $record } else { Test-KeptTime (Get-RecordTime $r) $time })
+    } catch {
+        if (Test-Stale $_) { throw }
+        $isAnchor = -not $time                       # cannot be had, as the anchor's could not
+    }
+    if ($isAnchor) { return $read }
+    $read = Read-From $ch ($record + 1)              # one may just have been written
+    if (-not $read.ok -or $read.records.Count) { return $read }
+    @{ ok = $false; end = $false; records = @(); refused = "nothing follows record $record, which is not the newest" }
 }
 
 # Anchors, file activity and read times in one file, so they move together.
@@ -1249,12 +1348,47 @@ function Save-State {
     $s.read = $script:ReadTimes
     if ($script:Starts.Count) { $s.starts = $script:Starts }
     if ($script:LastTurn) { $s.turn = $script:LastTurn }
+    if ($script:Looks.Count) { $s.looks = $script:Looks }
     Write-Durable (Join-Path $Root 'state.json') (ConvertTo-Byte $s)
+}
+
+# Is this a look at missing numbers as Add-Look keeps it?
+function Test-Look($look) {
+    if ($look -isnot [Collections.IDictionary] -or $look['time'] -isnot [string] -or $look['missing'] -isnot [Array]) { return $false }
+    foreach ($run in $look['missing']) {
+        if ($run -isnot [Array] -or $run.Count -ne 2 -or -not (Test-Whole $run[0]) -or -not (Test-Whole $run[1])) { return $false }
+    }
+    $true
+}
+
+# How many milliseconds ago the look at a channel's missing numbers was; $null
+# when there is none, or it is yet to come: the clock was set back.
+function Get-LookAge([string]$ch) {
+    $look = $script:Looks[$ch]
+    if (-not $look -or -not (Test-UtcString $look.time)) { return $null }
+    $age = (ConvertTo-Millis (Get-UtcString (Get-Date))) - (ConvertTo-Millis $look.time)
+    if ($age -ge 0) { $age }
+}
+
+# Is $run within one of the $noted runs? Both are in the log's order, so $at,
+# where the last one asked for was found, is where to go on.
+function Test-Noted([object[]]$noted, [ref]$at, [hashtable]$run) {
+    while ($at.Value -lt $noted.Count -and $noted[$at.Value][1] -lt $run.last) { $at.Value++ }
+    $at.Value -lt $noted.Count -and $noted[$at.Value][0] -le $run.number
+}
+
+# Notes the runs of numbers missing in a channel, the first of which stands in
+# its way, unless that one's first look is noted.
+function Add-Look([string]$ch, [object[]]$runs) {
+    $at = 0
+    if ($null -ne (Get-LookAge $ch) -and (Test-Noted $script:Looks[$ch].missing ([ref]$at) $runs[0])) { return }
+    $script:Looks[$ch] = [ordered]@{ time = (Get-UtcString (Get-Date)); missing = @($runs | ForEach-Object { , [long[]]@($_.number, $_.last) }) }
 }
 
 function Read-State {
     $sp = Join-Path $Root 'state.json'
     $script:LastTurn = $null
+    $script:Looks = [ordered]@{}
     if (Test-Path -LiteralPath $sp) {
         $s = Read-JsonText ([IO.File]::ReadAllText($sp))
         $script:Anchors = if ($s['anchors']) { $s['anchors'] } else { [ordered]@{} }
@@ -1262,6 +1396,9 @@ function Read-State {
         $script:ReadTimes = if ($s['read'] -is [Collections.IDictionary]) { $s['read'] } else { [ordered]@{} }
         $script:Starts = if ($s['starts'] -is [Collections.IDictionary]) { $s['starts'] } else { [ordered]@{} }
         if ($s['turn'] -is [string]) { $script:LastTurn = $s['turn'] }
+        if ($s['looks'] -is [Collections.IDictionary]) {
+            foreach ($ch in $s['looks'].Keys) { if (Test-Look $s['looks'][$ch]) { $script:Looks[$ch] = $s['looks'][$ch] } }
+        }
     } else {
         $script:Anchors = [ordered]@{}; $script:ActivityState = $null; $script:ReadTimes = [ordered]@{}; $script:Starts = [ordered]@{}
     }
@@ -1317,8 +1454,9 @@ function Get-ActivityCopy {
 # Queue the selected events of a verified read (and, for Sysmon, the file
 # activity reports it reaches), then move the anchor and the activity
 # together to its last record. A record the sender would have read and cannot
-# is reported instead (sender event 5); one whose event ID it does not read is
-# passed over unseen. Returns the queue paths.
+# is reported instead (sender event 5), and so is a run of missing numbers,
+# once; one whose event ID it does not read is passed over unseen. Returns the
+# queue paths.
 function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
     $paths = @()
     $count = $ch -ceq $SysmonChannel
@@ -1326,6 +1464,7 @@ function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
     $act = if ($count) { Get-ActivityCopy } else { $null }
     $out = [Collections.Generic.List[object]]::new()
     foreach ($item in $records) {
+        if ($item.Contains('missing')) { $out.Add((New-UnreadableRecord $ch $item.number $null '' $item.missing)); continue }
         if ($item.Contains('why')) { $out.Add((New-UnreadableRecord $ch $item.number $null '' $item.why)); continue }
         $e = $item.record
         $known = Get-RecordEventId $e
@@ -1363,7 +1502,7 @@ function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
     if ($records.Count) {
         $last = $records[-1]
         $script:Anchors[$ch] = [ordered]@{ record = [long]$last.number; time = (Get-RecordTime $last.record) }   # after the posts are durable
-        $script:Starts.Remove($ch)
+        $script:Starts.Remove($ch); $script:Looks.Remove($ch)
         if ($count) { Remove-ExpiredActivity $act; $script:ActivityState = $act }
         Save-State
     }
@@ -1392,11 +1531,11 @@ function Add-Start {
 
 # Goes through the records $low to $high for the first recent one, at or after
 # $since (milliseconds). A record whose time is unknown goes with the one after
-# it. Returns @{ found } with that record as @{ record; time }; @{ old }, the
+# it, and so does a missing number, since a record that only shows late may be
+# recent. Returns @{ found } with that record as @{ record; time }; @{ old }, the
 # number that those of an unknown time just before what follows $high begin at,
-# or $null;
-# @{ unfinished } when the run budget was spent first; @{ moved } when the log
-# moved.
+# or $null; @{ unfinished } when the run budget was spent first. Throws when the
+# log moved.
 function Find-Recent([string]$ch, [long]$low, [long]$high, [long]$newest, [long]$since) {
     $at = $low
     $unknown = $null
@@ -1406,13 +1545,13 @@ function Find-Recent([string]$ch, [long]$low, [long]$high, [long]$newest, [long]
         if (-not ($read.ok -and $read.records.Count)) {
             # Wrapped past it, or else the log is changing.
             $oldest = if ($read.wrapped) { $read.wrapped } else { Get-EndRecord $ch -Oldest }
-            if (-not $oldest -or $oldest.record -le $at) { return @{ moved = $true } }
+            if (-not $oldest -or $oldest.record -le $at) { throw $(if ($read.refused) { $read.refused } else { $MovedFirst }) }
             $at = $oldest.record; $unknown = $null
             continue
         }
         foreach ($item in $read.records) {
             if ($item.number -gt $high) { break }
-            $at = $item.number + 1
+            $at = 1 + $(if ($item.Contains('last')) { $item.last } else { $item.number })
             $time = Get-RecordTime $item.record
             $ms = ConvertTo-Millis $time
             if ($null -eq $ms) { if ($null -eq $unknown) { $unknown = $item.number } }
@@ -1433,20 +1572,20 @@ function Find-Recent([string]$ch, [long]$low, [long]$high, [long]$newest, [long]
 # channel or at most $LookbackMinutes ago, or the newest one if none is. Times
 # need not follow the numbers (a clock may be set), so the records are gone
 # through and not searched: the newest slice, and each slice before one that has
-# a recent record. $null when the log moved.
+# a recent record. Throws when the log moved.
+$MovedFirst = 'the log moved during its first read'
 function Find-Start([string]$ch, [hashtable]$newest) {
     $since = ConvertTo-Millis (Get-UtcString (Get-Date).AddMinutes(-$LookbackMinutes))
     if ($script:Starts[$ch] -is [string] -and (Test-UtcString $script:Starts[$ch])) {
         $since = [Math]::Min($since, (ConvertTo-Millis $script:Starts[$ch]))
     }
     $oldest = Get-EndRecord $ch -Oldest
-    if (-not $oldest) { return $null }
+    if (-not $oldest) { throw $MovedFirst }
     $found = $newest
     $high = $newest.record
     while ($true) {
         $low = [Math]::Max($oldest.record, $high + 1 - $MaxReadPerChannel)
         $chunk = Find-Recent $ch $low $high $newest.record $since
-        if ($chunk.moved) { return $null }
         if ($chunk.unfinished) {
             Write-SenderLog "$ch : run budget spent; its first read starts at record $low"
             return @{ record = $low; time = '' }
@@ -1470,27 +1609,58 @@ function Find-Start([string]$ch, [hashtable]$newest) {
 # sampled before it, must still be there afterwards: so the log was not cleared
 # meanwhile and all that was read is of one log, though it may have wrapped
 # past $from by then. Where the time of $newest is not known, its number alone
-# shows too little, and $from itself must still be there. Returns @{ read },
+# shows too little, and $from itself must still be there. A $Placed one without
+# a time was not sampled but is where a first read goes back to, and may be a
+# missing number. Returns @{ read },
 # @{ wrapped } with the oldest record now when the log wrapped past $from, or
-# @{} when it moved otherwise.
-function Read-Left([string]$ch, [hashtable]$from, [hashtable]$newest) {
+# @{} when it moved otherwise. Throws when it did not move and still cannot be
+# read from there.
+function Read-Left([string]$ch, [hashtable]$from, [hashtable]$newest, [switch]$Placed) {
     $read = Read-From $ch $from.record
-    if ($read.ok -and $read.records.Count -and (Test-KeptTime (Get-RecordTime $read.records[0].record) $from.time)) {
-        $mark = if ($newest.time) { $newest } else { $from }
-        if (Test-Mark $ch $mark.record $mark.time) { return @{ read = $read } }
-        if ($newest.time) { return @{} }
+    # Not asked for again: it may be all that shows a gap.
+    if ($read.wrapped) { return @{ wrapped = $read.wrapped } }
+    $first = if ($read.ok -and $read.records.Count) { $read.records[0] }
+    $begins = $first -and -not $first.Contains('missing') -and (Test-KeptTime (Get-RecordTime $first.record) $from.time)
+    if (-not $begins) {
+        $oldest = Get-EndRecord $ch -Oldest
+        if ($oldest -and $oldest.record -gt $from.record) { return @{ wrapped = $oldest } }
     }
-    # Wrapped past it: what is left begins at the oldest. Not asked for again
-    # where the read saw it: it may be all that shows a gap.
-    $oldest = if ($read.wrapped) { $read.wrapped } else { Get-EndRecord $ch -Oldest }
-    if ($oldest -and $oldest.record -gt $from.record) { @{ wrapped = $oldest } } else { @{} }
+    $mark = if ($newest.time) { $newest } else { $from }
+    if (-not (Test-Mark $ch $mark.record $mark.time)) {
+        if ($newest.time) { return @{} }
+        # Wrapped past it: what is left begins at the oldest.
+        $oldest = Get-EndRecord $ch -Oldest
+        if ($oldest -and $oldest.record -gt $from.record) { return @{ wrapped = $oldest } }
+        return @{}
+    }
+    if ($read.refused) { throw $read.refused }
+    if (-not $begins -and ($from.time -or -not $first -or -not $Placed)) { throw "record $($from.record) was in the log and cannot be read from" }
+    @{ read = $read }
 }
 
-# Commits a slice; returns the queue paths and sets $script:Turn.
+# Commits a verified slice up to the first run of missing numbers that may not be
+# passed yet; returns the queue paths and sets $script:Turn. A run the slice
+# begins with is a failed read, noted for a later run: the caller queues the
+# report before the note is saved.
 function Complete-Slice([string]$ch, [int[]]$ids, [hashtable]$read) {
-    Complete-Read $ch $ids $read.records
+    $records = $read.records; $end = $read.end
+    $age = Get-LookAge $ch
+    $noted = @()                                     # not from an if: that would unroll a single run
+    if ($null -ne $age -and $age -ge $SecondLookMinutes * 60000) { $noted = @($script:Looks[$ch].missing) }
+    $at = 0
+    for ($i = 0; $i -lt $records.Count; $i++) {
+        if (-not $records[$i].Contains('missing')) { continue }
+        if (Test-Noted $noted ([ref]$at) $records[$i]) { continue }
+        if ($i -eq 0) {
+            Add-Look $ch @($records | Where-Object { $_.Contains('missing') })
+            throw $records[0].missing
+        }
+        $records = $records[0..($i - 1)]; $end = $false
+        break
+    }
+    Complete-Read $ch $ids $records
     $script:Progressed[$ch] = $true
-    $script:Turn = if ($read.end) { 'through' } else { 'more' }
+    $script:Turn = if ($end) { 'through' } else { 'more' }
 }
 
 # No anchor (contract "No anchor", kvakk#50): from the oldest record if the log
@@ -1499,13 +1669,15 @@ function Complete-Slice([string]$ch, [int[]]$ids, [hashtable]$read) {
 function Invoke-FirstRead([string]$ch, [int[]]$ids) {
     $newest = Get-EndRecord $ch
     if (-not $newest) { $script:Turn = 'through'; return }   # empty
-    $next = if (Test-Emptied $ch) { Get-EndRecord $ch -Oldest } else { Find-Start $ch $newest }
+    $placed = -not (Test-Emptied $ch)
+    $next = if ($placed) { Find-Start $ch $newest } else { Get-EndRecord $ch -Oldest }
     while ($next -and $next.record -le $newest.record) {
-        $left = Read-Left $ch $next $newest
+        $left = Read-Left $ch $next $newest -Placed:$placed
         if ($left.read) { Complete-Slice $ch $ids $left.read; return }
+        $placed = $false
         $next = if ($Clock.Elapsed -gt $CaptureBudget) { $null } else { $left.wrapped }
     }
-    Write-SenderLog "$ch : log moved during its first read; again next run"
+    throw $MovedFirst
 }
 
 # The log was found empty where an anchor was: the anchor goes and the read
@@ -1537,6 +1709,7 @@ function Add-Gap([string]$ch, [long]$ar, [string]$at, $oldest, $newest) {
 # when it wraps on meanwhile. A gap, unless that is the one after the anchor's.
 # Returns the queue paths; $script:Turn as Invoke-Turn.
 function Invoke-Recovery([string]$ch, [int[]]$ids, [long]$ar, [string]$at) {
+    $script:Looks.Remove($ch)                        # a look at missing numbers was at the log as it was
     # The newest first: a log cleared after that no longer has it.
     $newest = Get-EndRecord $ch
     $next = Get-EndRecord $ch -Oldest
@@ -1549,8 +1722,8 @@ function Invoke-Recovery([string]$ch, [int[]]$ids, [long]$ar, [string]$at) {
         if (-not $next -or -not $newest) {
             # Truly empty only if both samples say so; if they disagree the log
             # is being refilled right now: keep the anchor.
-            Write-SenderLog "$ch : oldest/newest disagree during recovery; again next run"
-            return
+            Write-SenderLog "$ch : oldest/newest disagree during recovery"
+            break
         }
         if ($next.record -gt $newest.record -or ($tried -and $Clock.Elapsed -gt $CaptureBudget)) { break }
         $tried = $true
@@ -1559,6 +1732,7 @@ function Invoke-Recovery([string]$ch, [int[]]$ids, [long]$ar, [string]$at) {
         if (-not $left.wrapped) { break }
         $next = $left.wrapped
     }
+    if (-not $reported) { throw 'the log moved during recovery' }
     Write-SenderLog "$ch : log moved during recovery; again next run"
 }
 
@@ -1566,18 +1740,23 @@ function Invoke-Recovery([string]$ch, [int[]]$ids, [long]$ar, [string]$at) {
 # with one. Returns the queue paths and sets $script:Turn: 'through' only when
 # this verified the channel through to its end (or verified it empty), so the
 # `read` time may move; 'more' when a slice was committed with more after it;
-# 'stopped' when the rest waits for the next run (the log moving, continuity
-# broken after progress). None is a read error: no id 2.
+# 'stopped' when the rest waits for the next run (the log moved after a slice
+# was committed or a gap reported). None is a read error: no id 2. A turn that
+# keeps nothing and has reported nothing throws.
 function Invoke-Turn([string]$ch, [int[]]$ids) {
     $script:Turn = 'stopped'
     if (-not $script:Anchors[$ch]) { return Invoke-FirstRead $ch $ids }
     $ar = [long]$script:Anchors[$ch].record; $at = [string]$script:Anchors[$ch].time
-    # Before, during, after: the anchor is there, the records continue from it,
-    # the anchor is still there. Each slice is committed (posts durable, then
-    # anchor) before the next, so a run killed at the task limit keeps its progress.
+    # Before and after: the anchor is there, and is still there, so numbers
+    # missing after it are so in the log itself, and a read refused is no gap.
+    # Each slice is committed (posts durable, then anchor) before the next, so a
+    # run killed at the task limit keeps its progress.
     if (Test-Mark $ch $ar $at) {
-        $read = Read-From $ch ($ar + 1)
-        if ($read.ok -and (Test-Mark $ch $ar $at)) { return Complete-Slice $ch $ids $read }
+        $read = Read-After $ch $ar $at
+        if (Test-Mark $ch $ar $at) {
+            if ($read.ok) { return Complete-Slice $ch $ids $read }
+            if ($read.refused) { throw $read.refused }
+        }
     }
     if ($script:Progressed[$ch]) { return }   # continuity broke after progress: recover from the new anchor next run
     Invoke-Recovery $ch $ids $ar $at

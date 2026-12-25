@@ -68,7 +68,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.15.0"
+PS_VERSION = "3.16.0"
 EXE = "--exe" in sys.argv[1:]
 
 
@@ -845,7 +845,9 @@ class FirstRead(Base):
         new = [self.at(r, 30 - r, 4719) for r in (1, 2, 3)]
         self.swapped([self.at(r, 60 - r) for r in (1, 2, 3)], new)
         self.assertEqual((self.sent(), self.read_state()["anchors"]), ([], {}))
-        self.assertIn("log moved during its first read", self.log())
+        gap, = self.gaps(2)
+        self.assertEqual(dict(gap["fields"])["error"], "the log moved during its first read")
+        self.rx.requests.clear()
         self.run_sender("events")
         self.assertEqual([(e["id"], e["record"]) for e in self.rx.events()], [(4719, 1), (4719, 2), (4719, 3)])
 
@@ -1435,12 +1437,15 @@ class Turns(Base):
         self.assertEqual(self.reads(), self.ORDER)
 
 
-class Recovery(Base):
-    """A channel read again after a gap, on a log that goes on wrapping."""
+class Anchored(Base):
+    """A channel with an anchor, over a log that differs from what the anchor
+    lets expect."""
+
+    ANCHOR = 1
 
     def setUp(self):
         super().setUp()
-        self.anchor = {"record": 1, "time": rtime(1)}
+        self.anchor = {"record": self.ANCHOR, "time": rtime(self.ANCHOR)}
         self.write_state({"anchors": {"Security": self.anchor}, "read": {}})
 
     def log_of(self, *numbers, **extra):
@@ -1464,6 +1469,10 @@ class Recovery(Base):
 
     def oldest(self):
         return [dict(e["fields"])["oldest"] for e in self.gaps(1)]
+
+
+class Recovery(Anchored):
+    """A channel read again after a gap, on a log that goes on wrapping."""
 
     def test_a_slice_stands_though_its_first_record_is_overwritten(self):
         # Marks: the anchor, gone, then the newest after the read.
@@ -1540,6 +1549,227 @@ class Recovery(Base):
         before = self.log_of(5, fetch_error="The data is invalid") + self.log_of(6, 7, 8)
         self.moved("mark", 2, before, self.log_of(*range(6, 10)))
         self.assertEqual((self.sent(), self.oldest(), self.gaps(2)), ([6, 7, 8, 9], ["5"], []))
+
+
+class MissingNumbers(Anchored):
+    """Numbers the log goes on without, and results that go stale: neither
+    stops a channel in silence, and no guess is made of what they hide."""
+
+    ANCHOR = 2
+
+    def run_on(self, *numbers):
+        self.records("Security", self.log_of(*numbers))
+        self.run_sender("events")
+
+    def later(self):
+        """The first look at the missing numbers was two minutes ago."""
+        state = self.read_state()
+        t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=2)
+        state["looks"]["Security"]["time"] = t.strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z"
+        self.write_state(state)
+
+    def failed(self):
+        return [dict(e["fields"])["error"] for e in self.gaps(2)]
+
+    def passed(self):
+        fields = [dict(e["fields"]) for e in self.gaps(5)]
+        return [(f["record"], f["event"], f["error"]) for f in fields]
+
+    def looks(self):
+        return self.read_state().get("looks", {}).get("Security", {}).get("missing")
+
+    def test_numbers_still_missing_later_are_reported_once_and_passed(self):
+        three = "record 3 is not in the log, which goes on at record 4"
+        for n in (1, 2):    # the second too soon after the first
+            self.run_on(1, 2, 4, 5, 9)
+            self.assertEqual((self.sent(), self.failed(), self.passed()), ([], [three] * n, []))
+            state = self.read_state()
+            self.assertEqual((state["anchors"]["Security"], state["read"]), (self.anchor, {}))
+            self.assertEqual(self.looks(), [[3, 3], [6, 8]])
+        self.later()
+        self.run_sender("events")
+        self.assertEqual(self.sent(), [4, 5, 9])
+        self.assertEqual(self.passed(), [
+            ("3", "", three), ("6", "", "records 6 to 8 are not in the log, which goes on at record 9")])
+        state = self.read_state()
+        self.assertEqual((state["anchors"]["Security"]["record"], self.looks(), "Security" in state["read"]),
+                         (9, None, True))
+        before = len(self.rx.events())
+        self.run_sender("events")
+        self.assertEqual((self.rx.events()[before:], self.oldest()), ([], []))
+
+    def test_a_record_that_shows_late_is_read(self):
+        self.run_on(2, 4)
+        self.later()
+        self.run_on(2, 3, 4)
+        self.assertEqual((self.sent(), self.passed(), self.looks()), ([3, 4], [], None))
+
+    def test_what_precedes_the_missing_number_is_sent_at_once(self):
+        self.run_on(2, 3, 5)
+        self.assertEqual((self.sent(), len(self.failed())), ([3], 1))
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 3)
+
+    def test_only_numbers_missing_at_both_looks_are_passed(self):
+        self.run_on(2, 4, 5, 6)
+        self.later()
+        self.run_on(2, 4, 6)
+        self.assertEqual((self.sent(), [r for r, _, _ in self.passed()], self.looks()), ([4], ["3"], [[5, 5]]))
+        self.later()
+        # The run of missing numbers grew: looked at afresh.
+        self.run_on(2, 4, 7)
+        self.assertEqual((self.sent(), self.looks()), ([4], [[5, 6]]))
+
+    def test_a_look_yet_to_come_starts_over(self):
+        self.run_on(2, 4)
+        state = self.read_state()
+        state["looks"]["Security"]["time"] = "2999-01-01T00:00:00.0000000Z"
+        self.write_state(state)
+        self.run_sender("events")
+        self.assertEqual((self.sent(), len(self.failed())), ([], 2))
+        self.later()
+        self.run_sender("events")
+        self.assertEqual(self.sent(), [4])
+
+    def test_a_look_that_is_none_starts_over(self):
+        for look in (5, {"time": "x", "missing": [[3, 3]]}, {"time": rtime(1), "missing": [3]}, {"missing": [[3, 3]]}):
+            state = self.read_state()
+            state["looks"] = {"Security": look}
+            self.write_state(state)
+            self.run_on(2, 4)
+            self.assertEqual((self.sent(), self.looks()), ([], [[3, 3]]))
+
+    def test_a_cleared_log_is_looked_at_afresh(self):
+        self.run_on(2, 4)
+        self.later()
+        self.records("Security", [event("Security", r, 1102, shift=500) for r in (1, 2, 4)])
+        self.run_sender("events")
+        self.assertEqual((self.sent(), self.oldest(), self.passed(), len(self.failed())), ([1, 2], ["1"], [], 2))
+        # The same after a clear that a run finds the log empty by.
+        self.later()
+        self.run_on()
+        self.run_on(1, 2, 4)
+        self.assertEqual((self.sent(), self.passed(), len(self.failed())), ([1, 2] * 2, [], 3))
+
+    def test_a_log_that_wrapped_to_the_record_after_the_anchor_is_read_past_a_missing_one(self):
+        self.write_state({"anchors": {"Security": {"record": 1, "time": rtime(1)}}, "read": {}})
+        self.run_on(2, 4)
+        self.assertEqual((self.sent(), len(self.failed()), self.oldest()), ([2], 1, []))
+        self.later()
+        self.run_sender("events")
+        self.assertEqual((self.sent(), len(self.passed()), self.oldest()), ([2, 4], 1, []))
+
+    def test_a_first_read_looks_twice_at_a_missing_number_too(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def log(*numbers):
+            return [{"xml": event("Security", r, 1102)["xml"].replace(rtime(r), now.strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z")}
+                    for r in numbers]
+        self.write_state({"anchors": {}, "read": {}})
+        # Record 3 is before the first recent one seen, and recent.
+        self.records("Security", self.log_of(1, 2) + log(4, 5))
+        self.run_sender("events")
+        self.assertEqual((self.sent(), len(self.failed()), self.looks()), ([], 1, [[3, 3]]))
+        self.records("Security", self.log_of(1, 2) + log(3, 4, 6))
+        self.run_sender("events")
+        self.assertEqual((self.sent(), self.looks()), ([3, 4], [[5, 5]]))
+
+    def test_a_record_gone_as_it_is_asked_for_is_a_missing_number(self):
+        before = self.log_of(2) + self.log_of(3, fetch_error="The data is invalid") + self.log_of(4)
+        self.moved("mark", 2, before, self.log_of(2, 4))
+        self.assertEqual((self.sent(), self.oldest(), self.looks()), ([], [], [[3, 3]]))
+
+    def test_a_bad_record_behind_missing_numbers_is_told_from_a_missing_one(self):
+        # By a count of its records the log would end at number 5.
+        self.write_state({"anchors": {"Security": {"record": 10, "time": rtime(10)}}, "read": {}})
+        self.records("Security", self.log_of(2, 10) + self.log_of(11, fetch_error="The data is invalid") + self.log_of(12))
+        self.run_sender("events")
+        self.assertEqual((self.sent(), self.passed(), self.failed()), ([12], [("11", "", "The data is invalid")], []))
+
+    def test_numbers_that_run_backwards_are_a_failed_read(self):
+        for log, error in (((3, 2), "nothing follows record 3, which is not the newest"),
+                           ((3, 5, 6, 5), "the record numbers run backwards: 5 where 7 or a later one was due")):
+            self.write_state({"anchors": {"Security": {"record": 3, "time": rtime(3)}}, "read": {}})
+            self.run_on(*log)
+            self.run_sender("events")
+            self.assertEqual((self.sent(), self.failed(), self.oldest()), ([], [error] * 2, []))
+            self.assertEqual(self.read_state()["read"], {})
+            self.tearDown()
+            self.setUp()
+
+    def stale(self, kinds, *recs):
+        self.records("Security", list(recs))
+        self.scenario["channels"]["Security"]["stale"] = kinds
+        self.save()
+        self.run_sender("events")
+
+    def test_a_first_read_whose_query_goes_stale_does_not_make_a_log_empty(self):
+        for kind in ("newest", "oldest", "range"):
+            self.write_state({"anchors": {}, "read": {}})
+            self.stale({kind: True}, *self.log_of(1, 2, 3))
+            state = self.read_state()
+            self.assertEqual((state["read"], state["anchors"], "Security" in state["starts"]), ({}, {}, True), kind)
+            self.assertEqual((len(self.failed()), self.sent()), (1, []), kind)
+            self.run_on(1, 2, 3)
+            self.assertEqual(self.sent(), [3], "none of what was there before")
+            self.tearDown()
+            self.setUp()
+
+    def test_a_stale_query_is_no_gap_and_clears_no_anchor(self):
+        # The last with an anchor that is gone.
+        for kinds, log in (({"mark": True}, (2, 3)), ({"range": True}, (2, 3)), ({"newest": True, "oldest": True}, ())):
+            self.stale(kinds, *self.log_of(*log))
+            state = self.read_state()
+            self.assertEqual((state["anchors"]["Security"], state["read"]), (self.anchor, {}), kinds)
+            self.assertEqual((len(self.gaps(1)), len(self.failed()), self.sent()), (0, 1, []), kinds)
+            self.tearDown()
+            self.setUp()
+
+    def test_results_stale_once_are_asked_for_again(self):
+        for kind in ("mark", "range", "newest", "oldest"):
+            anchor = {"record": 1, "time": rtime(1)} if kind == "oldest" else self.anchor
+            self.write_state({"anchors": {"Security": anchor}, "read": {}})
+            self.stale({kind: [1]}, *(self.log_of(2) if kind == "newest" else self.log_of(2, 3)))
+            want = {"newest": [], "oldest": [2, 3]}.get(kind, [3])
+            self.assertEqual((self.sent(), self.failed(), self.oldest()), (want, [], []), kind)
+            self.assertIn("Security", self.read_state()["read"])
+            self.tearDown()
+            self.setUp()
+
+    def test_a_record_whose_query_goes_stale_is_not_a_bad_one(self):
+        # Asked for by itself after the read broke there, or once more after
+        # an error of its own.
+        log = self.log_of(2) + self.log_of(3, fetch_error="The data is invalid") + self.log_of(4)
+        for first in (2, 3):
+            self.stale({"mark": list(range(first, 12))}, *log)
+            self.assertEqual((len(self.failed()), self.passed(), self.oldest(), self.sent()), (1, [], [], []))
+            self.assertEqual(self.read_state()["anchors"]["Security"], self.anchor)
+            self.tearDown()
+            self.setUp()
+
+    def test_either_sender_takes_the_second_look_of_the_other_ones_first(self):
+        if not EXE:
+            self.skipTest("the compiled sender is built on the --exe pass")
+        ps = [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        exe = [SENDER_EXE, "events"]
+        for first, second in ((ps, exe), (exe, ps)):
+            for cmd, log in ((first, (2, 4, 5, 9, 10)), (second, (2, 4, 5, 10))):
+                self.records("Security", self.log_of(*log))
+                p = subprocess.run(cmd, env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=180, check=False)
+                self.assertEqual(p.returncode, 0, f"{p.stdout!r} {p.stderr!r} {self.log()!r}")
+                if cmd is first:
+                    self.assertEqual((self.looks(), self.sent()), ([[3, 3], [6, 8]], []))
+                    self.later()
+            # The run from 6 on has grown since.
+            self.assertEqual((self.sent(), [r for r, _, _ in self.passed()], self.looks()), ([4, 5], ["3"], [[6, 9]]))
+            self.tearDown()
+            self.setUp()
+
+    def test_results_stale_part_way_keep_what_came_before(self):
+        self.records("Security", self.log_of(2, 3) + self.log_of(4, goes_stale=True) + self.log_of(5))
+        self.run_sender("events")
+        self.assertEqual((self.sent(), len(self.failed()), self.passed(), self.oldest()), ([3], 1, [], []))
+        self.assertEqual(self.read_state()["read"], {})
 
 
 class Sysmon(Base):

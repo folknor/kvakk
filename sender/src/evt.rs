@@ -3,13 +3,10 @@
 //! XPath, without PowerShell.
 //!
 //! The end of the results is told apart from a failure: `ERROR_NO_MORE_ITEMS`
-//! ends a read, a timeout or any other error fails it (a collection gap, id
-//! 2), and results gone stale under the reader (`ERROR_EVT_QUERY_RESULT_STALE`,
-//! the channel cleared or wrapped while it was read) end it at the events
-//! before that, or discard it without an error if there are none: capture's
-//! continuity check decides what that means.
-//! An error part way keeps the events before it ([`Read::broken`]), except a
-//! timeout, which fails the read.
+//! ends a read, a timeout fails it, and results gone stale under the reader
+//! (`ERROR_EVT_QUERY_RESULT_STALE`, the channel cleared or wrapped while it was
+//! read) or any other error end it at the events before that ([`Ended`]).
+//! What those mean is decided in `eventlog`, for the tests' stand-in too.
 
 use std::{cell::RefCell, collections::HashMap, io, rc::Rc, sync::OnceLock};
 
@@ -29,7 +26,7 @@ use windows_sys::Win32::{
 use crate::{
     error::{Error, Result},
     event::from_units,
-    eventlog::Read,
+    eventlog::{Ended, Results},
 };
 
 /// `ERROR_EVT_QUERY_RESULT_STALE` and `ERROR_EVT_QUERY_RESULT_INVALID_POSITION`.
@@ -54,6 +51,18 @@ fn os_error(what: &str, code: u32) -> Error {
         io::Error::from_raw_os_error,
     );
     Error::new(format!("{what}: {e}"))
+}
+
+/// Why a query ended or could not be made, by its code.
+fn query_error(what: &str, code: u32) -> Error {
+    match code {
+        ERROR_TIMEOUT => Error::timeout(format!(
+            "{what} timed out after {} s",
+            NEXT_TIMEOUT_MS / 1000
+        )),
+        code if STALE.contains(&code) => Error::stale(os_error(what, code).to_string()),
+        code => os_error(what, code),
+    }
 }
 
 /// An event log handle, closed when dropped.
@@ -310,18 +319,8 @@ fn format_message(publisher: EVT_HANDLE, event: EVT_HANDLE) -> Option<String> {
     Some(from_units(&buf))
 }
 
-/// How a query's results ended.
-enum Ended {
-    /// No more items: all were read, or `max` was reached.
-    Done,
-    /// The results went stale under the reader.
-    Stale,
-    /// An error at the next event; those before it were read.
-    Broken(Error),
-}
-
 /// Up to `max` events of `channel` matching `xpath`, in either direction.
-fn query(channel: &str, xpath: &str, reverse: bool, max: usize) -> Result<(Vec<Event>, Ended)> {
+fn query(channel: &str, xpath: &str, reverse: bool, max: usize) -> Result<Results> {
     let (path, q) = (wide(channel), wide(xpath));
     let direction = if reverse {
         EvtQueryReverseDirection
@@ -338,10 +337,11 @@ fn query(channel: &str, xpath: &str, reverse: bool, max: usize) -> Result<(Vec<E
         )
     };
     if results == 0 {
-        return Err(os_error(&format!("query {channel}"), last_error()));
+        return Err(query_error(&format!("query {channel}"), last_error()));
     }
     let results = Rc::new(Handle(results));
     let mut out = Vec::new();
+    let ended = |records, ended| Ok(Results { records, ended });
     while out.len() < max {
         let want = BATCH.min(max - out.len());
         let mut handles = [0_isize; BATCH];
@@ -360,16 +360,13 @@ fn query(channel: &str, xpath: &str, reverse: bool, max: usize) -> Result<(Vec<E
         };
         if ok == 0 {
             return match last_error() {
-                ERROR_NO_MORE_ITEMS => Ok((out, Ended::Done)),
-                ERROR_TIMEOUT => Err(Error::timeout(format!(
-                    "reading {channel} timed out after {} s",
-                    NEXT_TIMEOUT_MS / 1000
-                ))),
-                code if STALE.contains(&code) => Ok((out, Ended::Stale)),
-                code => Ok((
+                ERROR_NO_MORE_ITEMS => ended(out, Ended::Done),
+                ERROR_TIMEOUT => Err(query_error(&format!("reading {channel}"), ERROR_TIMEOUT)),
+                code if STALE.contains(&code) => ended(out, Ended::Stale),
+                code => ended(
                     out,
                     Ended::Broken(os_error(&format!("read {channel}"), code)),
-                )),
+                ),
             };
         }
         out.extend(
@@ -378,50 +375,25 @@ fn query(channel: &str, xpath: &str, reverse: bool, max: usize) -> Result<(Vec<E
                 .map(|h| Event::new(Handle(*h), Rc::clone(&results))),
         );
     }
-    Ok((out, Ended::Done))
+    ended(out, Ended::Done)
 }
 
-/// The one event of a query for one.
-fn single(channel: &str, xpath: &str, reverse: bool) -> Result<Option<Event>> {
-    let (events, ended) = query(channel, xpath, reverse, 1)?;
-    match (events.into_iter().next(), ended) {
-        (None, Ended::Broken(e)) => Err(e),
-        (event, _) => Ok(event),
-    }
+pub(crate) fn newest(channel: &str) -> Result<Results> {
+    query(channel, "*", true, 1)
 }
 
-pub(crate) fn newest(channel: &str) -> Result<Option<Event>> {
-    single(channel, "*", true)
+pub(crate) fn oldest(channel: &str) -> Result<Results> {
+    query(channel, "*", false, 1)
 }
 
-pub(crate) fn oldest(channel: &str) -> Result<Option<Event>> {
-    single(channel, "*", false)
-}
-
-pub(crate) fn mark(channel: &str, record: u64) -> Result<Option<Event>> {
+pub(crate) fn mark(channel: &str, record: u64) -> Result<Results> {
     let xpath = format!("*[System[EventRecordID={record}]]");
-    Ok(single(channel, &xpath, false)?.filter(|e| e.record_id.is_none_or(|n| n == record)))
+    query(channel, &xpath, false, 1)
 }
 
-pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Option<Read>> {
+pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Results> {
     let xpath = format!("*[System[EventRecordID >= {from}]]");
-    let (records, ended) = query(channel, &xpath, false, max)?;
-    Ok(match ended {
-        Ended::Done => Some(Read {
-            records,
-            broken: None,
-        }),
-        Ended::Broken(e) => Some(Read {
-            records,
-            broken: Some(e),
-        }),
-        // A log that wraps all the time may do this to every read.
-        Ended::Stale if records.is_empty() => None,
-        Ended::Stale => Some(Read {
-            records,
-            broken: Some(Error::new("the results went stale")),
-        }),
-    })
+    query(channel, &xpath, false, max)
 }
 
 fn log_number(log: &Handle, property: EVT_LOG_PROPERTY_ID) -> Result<u64> {
@@ -461,7 +433,11 @@ pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
 /// which is never empty on a CI runner.
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Event, extent};
+    use crate::{
+        error::Result,
+        eventlog::{mark, newest, oldest, range},
+    };
 
     const APPLICATION: &str = "Application";
 
@@ -474,7 +450,7 @@ mod tests {
         };
         assert!(oldest.record_id <= newest.record_id);
         let first = oldest.record_id.unwrap_or_default();
-        let slice = range(APPLICATION, first, 5).ok().flatten();
+        let slice = range(APPLICATION, first, 5).ok();
         let slice = slice.map(|r| r.records).unwrap_or_default();
         let ids: Vec<u64> = slice.iter().filter_map(|e| e.record_id).collect();
         assert_eq!(ids.first(), Some(&first), "oldest first");
@@ -526,7 +502,7 @@ mod tests {
 
     #[test]
     fn nothing_matched_is_empty_and_a_missing_channel_is_an_error() {
-        let past_end = range(APPLICATION, u64::MAX >> 1, 10).ok().flatten();
+        let past_end = range(APPLICATION, u64::MAX >> 1, 10).ok();
         assert!(past_end.is_some_and(|r| r.records.is_empty() && r.broken.is_none()));
         assert!(newest("kvakk-no-such-channel/Operational").is_err());
     }

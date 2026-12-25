@@ -4,13 +4,23 @@
 //! capture.lock, never across network I/O.
 //!
 //! Continuity: before a slice, the anchor's record must still be in the
-//! channel with the anchor's time; the slice must continue one by one from
-//! it; after the slice the anchor must be there still. Anything else means
-//! the channel was cleared, wrapped past the anchor or renumbered: a gap
-//! (sender event 1) unless the oldest record is exactly the anchor's plus
-//! one, then the channel is read again from its oldest record, or the oldest
-//! one left if it wraps on ([`Capture::recover`]). A gap is queued before the
-//! anchor changes, so a crash cannot turn it into a quiet start.
+//! channel with the anchor's time; after the slice it must be there still.
+//! Anything else means the channel was cleared, wrapped past the anchor or
+//! renumbered: a gap (sender event 1) unless the oldest record is exactly the
+//! anchor's plus one, then the channel is read again from its oldest record,
+//! or the oldest one left if it wraps on ([`Capture::recover`]). A gap is
+//! queued before the anchor changes, so a crash cannot turn it into a quiet
+//! start.
+//!
+//! With the anchor in place, numbers the slice skips are missing from the log
+//! itself (contract "Missing numbers"). The first time they are a failed read
+//! (sender event 2), since a record might only show late; a later run that
+//! still misses them reports them (sender event 5) and reads on. Numbers that
+//! run backwards are a failed read every time.
+//!
+//! No turn of a channel ends in silence: it commits records, or finds nothing
+//! after the last one, or reports a gap or a failed read. Only after one of
+//! those in the same run does it leave a log that moved to the next run.
 //!
 //! With no anchor (contract "No anchor", kvakk#50) a channel is read from
 //! where the sender's duty for it began: from its oldest record if it was
@@ -20,7 +30,8 @@
 //! kvakk#64). One that cannot be parsed, rendered or fetched is reported
 //! (sender event 5) and the anchor moves on, onto it if it is the last. Its
 //! time may then be unknown, and is kept as "". Only a channel that gives no
-//! other record either, or a read that runs out of time, is a failed read.
+//! other record either, or a read that runs out of time or goes stale, is a
+//! failed read.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -70,6 +81,12 @@ fn record_time(r: &Record) -> String {
         .unwrap_or_default()
 }
 
+/// A record's own number: Windows' value, or else the one in its XML.
+fn number(r: &Record) -> Option<u64> {
+    r.record_id
+        .or_else(|| Parsed::new(&r.xml().ok()?).ok()?.number())
+}
+
 /// Whether a record that has the time `now` can be the one kept under its
 /// number with the time `kept`. One kept without a time goes by its number; a
 /// time that was known and is not any more shows nothing.
@@ -91,7 +108,7 @@ fn fetch(channel: &str, record: u64) -> Result<Fetched> {
     let found = |r: Option<Record>| r.map_or(Fetched::Absent, Fetched::Here);
     let first = match eventlog::mark(channel, record) {
         Ok(r) => return Ok(found(r)),
-        Err(e) if e.is_timeout() => return Err(e),
+        Err(e) if e.is_channels() => return Err(e),
         Err(e) => e,
     };
     if !answers(channel, record)? {
@@ -101,35 +118,46 @@ fn fetch(channel: &str, record: u64) -> Result<Fetched> {
     // the channel that has just passed is not taken for the record's.
     let again = match eventlog::mark(channel, record) {
         Ok(r) => return Ok(found(r)),
-        Err(e) if e.is_timeout() => return Err(e),
+        Err(e) if e.is_channels() => return Err(e),
         Err(e) => e,
     };
-    match eventlog::extent(channel) {
-        Ok(Some((oldest, newest))) if (oldest..=newest).contains(&record) => {
-            Ok(Fetched::Unreadable(again))
+    let Ok(extent) = eventlog::extent(channel) else {
+        return Err(again);
+    };
+    Ok(match extent {
+        // The metadata's newest is too low where numbers are missing.
+        Some((oldest, newest))
+            if record >= oldest && (record <= newest || newest_reaches(channel, record)?) =>
+        {
+            Fetched::Unreadable(again)
         }
-        Ok(_) => Ok(Fetched::Absent),
-        Err(_) => Err(again),
-    }
+        _ => Fetched::Absent,
+    })
+}
+
+/// Does the channel's newest record give a number no lower than `record`?
+fn newest_reaches(channel: &str, record: u64) -> Result<bool> {
+    let newest = eventlog::newest(channel);
+    passed(newest.map(|r| r.and_then(|r| number(&r)).is_some_and(|n| n >= record)))
 }
 
 /// Does the channel answer apart from the record numbered `record`: the
 /// next number, with a record or with nothing, or else its oldest or newest
 /// record?
 fn answers(channel: &str, record: u64) -> Result<bool> {
-    let next =
-        eventlog::range(channel, record + 1, 1).map(|r| r.is_some_and(|r| r.broken.is_none()));
-    if passed(next)? {
+    let next = eventlog::range(channel, record.saturating_add(1), 1);
+    if passed(next.map(|r| r.broken.is_none()))? {
         return Ok(true);
     }
     Ok(passed(eventlog::oldest(channel).map(|r| r.is_some()))?
         || passed(eventlog::newest(channel).map(|r| r.is_some()))?)
 }
 
-/// An error is no answer, but one that ran out of time ends the asking.
+/// An error is no answer, but one that ran out of time or went stale ends the
+/// asking.
 fn passed(answer: Result<bool>) -> Result<bool> {
     match answer {
-        Err(e) if e.is_timeout() => Err(e),
+        Err(e) if e.is_channels() => Err(e),
         other => Ok(other.unwrap_or(false)),
     }
 }
@@ -157,11 +185,12 @@ fn end_record(channel: &str, newest: bool) -> Result<Option<(u64, String)>> {
     };
     let failed = match found {
         Ok(None) => return Ok(None),
-        Ok(Some(r)) => match r.record_id {
+        Ok(Some(r)) => match number(&r) {
             Some(n) => return Ok(Some((n, record_time(&r)))),
             None => Error::new("a record without a readable number"),
         },
-        Err(e) if e.is_timeout() => return Err(e),
+        // Nor does stale metadata stand in for a stale answer.
+        Err(e) if e.is_channels() => return Err(e),
         Err(e) => e,
     };
     match eventlog::extent(channel) {
@@ -174,21 +203,59 @@ fn end_record(channel: &str, newest: bool) -> Result<Option<(u64, String)>> {
 }
 
 /// A record of a slice, or why there is none under that number.
-struct Item {
-    number: u64,
-    record: Result<Record>,
+enum Item {
+    Read(u64, Record),
+    /// The log has it, but does not give it.
+    Unreadable(u64, Error),
+    /// The first and last of a run of numbers the log goes on after without
+    /// (contract "Missing numbers"). A slice never ends with it.
+    Missing(u64, u64),
 }
 
 impl Item {
-    fn time(&self) -> String {
-        self.record.as_ref().map(record_time).unwrap_or_default()
+    /// Its number, a run's first.
+    const fn number(&self) -> u64 {
+        match self {
+            Self::Read(n, _) | Self::Unreadable(n, _) | Self::Missing(n, _) => *n,
+        }
     }
+
+    /// The last number it stands for.
+    const fn last(&self) -> u64 {
+        match self {
+            Self::Read(n, _) | Self::Unreadable(n, _) | Self::Missing(_, n) => *n,
+        }
+    }
+
+    const fn missing(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Missing(first, last) => Some((*first, *last)),
+            Self::Read(..) | Self::Unreadable(..) => None,
+        }
+    }
+
+    fn time(&self) -> String {
+        match self {
+            Self::Read(_, r) => record_time(r),
+            Self::Unreadable(..) | Self::Missing(..) => String::new(),
+        }
+    }
+}
+
+/// Numbers `first` to `last` missing in a log that has the record after them.
+fn missing(first: u64, last: u64) -> Error {
+    let next = last.saturating_add(1);
+    Error::new(if first == last {
+        format!("record {first} is not in the log, which goes on at record {next}")
+    } else {
+        format!("records {first} to {last} are not in the log, which goes on at record {next}")
+    })
 }
 
 struct Slice {
     items: Vec<Item>,
-    /// Whether the channel ended here. A full slice, or one cut at a record
-    /// that could not be fetched, has more after it.
+    /// Whether the channel ended here. A full slice, or one cut short, has
+    /// more after it.
     end: bool,
 }
 
@@ -197,53 +264,110 @@ enum Step {
     Slice(Slice),
     /// The log wrapped past that record: its oldest one now.
     Wrapped((u64, String)),
-    /// The records do not follow, or are not of one log.
+    /// The log moved: it was cleared, or is not the one it was.
     Moved,
+    /// Nothing that can be kept, and why: a failed read, unless the log turns
+    /// out to have moved.
+    Refused(Error),
 }
 
-/// Records numbered `from` and above, oldest first, if the first is
-/// exactly `from` and each next one follows by one; a record whose number
-/// cannot be read has the one it follows to.
+/// Records numbered `from` and above, oldest first, with the numbers missing
+/// among them.
 fn read_from(channel: &str, from: u64) -> Result<Step> {
-    let Some(read) = eventlog::range(channel, from, SLICE)? else {
-        return Ok(Step::Moved);
+    let read = match eventlog::range(channel, from, SLICE) {
+        Err(e) if e.is_stale() => return Ok(Step::Refused(e)),
+        read => read?,
     };
-    let one = |record| {
-        Step::Slice(Slice {
-            items: vec![Item {
-                number: from,
-                record,
-            }],
-            end: false,
-        })
+    let broken = match read.broken {
+        Some(e) if read.records.is_empty() => e,
+        _ => return follow(channel, from, read),
     };
-    match read.broken {
-        // Broken at its first record: that one by itself.
-        Some(e) if read.records.is_empty() => match fetch(channel, from)? {
-            Fetched::Here(r) => Ok(one(Ok(r))),
-            Fetched::Unreadable(e) => Ok(one(Err(e))),
-            // Overwritten since, or else not to be had: with the anchor the
-            // newest record, the one after it is just not written yet.
-            Fetched::Absent => match end_record(channel, false)? {
-                Some(oldest) if oldest.0 > from => Ok(Step::Wrapped(oldest)),
-                _ => Err(e),
-            },
-        },
-        broken => {
-            let end = broken.is_none() && read.records.len() < SLICE;
-            let mut items = Vec::with_capacity(read.records.len());
-            for (r, number) in read.records.into_iter().zip(from..) {
-                if r.record_id.is_some_and(|n| n != number) {
-                    return Ok(Step::Moved);
-                }
-                items.push(Item {
-                    number,
-                    record: Ok(r),
-                });
+    // Broken at its first record: that one by itself.
+    let item = match fetch(channel, from)? {
+        Fetched::Here(r) => Item::Read(from, r),
+        Fetched::Unreadable(e) => Item::Unreadable(from, e),
+        Fetched::Absent => {
+            // Overwritten since, or missing.
+            if let Some(oldest) = end_record(channel, false)?
+                && oldest.0 > from
+            {
+                return Ok(Step::Wrapped(oldest));
             }
-            Ok(Step::Slice(Slice { items, end }))
+            return match eventlog::range(channel, from.saturating_add(1), SLICE) {
+                Err(e) if e.is_stale() => Ok(Step::Refused(e)),
+                // With the anchor the newest record, the one after it is just
+                // not written yet.
+                Ok(beyond) if beyond.records.is_empty() => Err(broken),
+                beyond => follow(channel, from, beyond?),
+            };
         }
+    };
+    Ok(Step::Slice(Slice {
+        items: vec![item],
+        end: false,
+    }))
+}
+
+/// The records read as a slice that begins at `from`. One that gives no number
+/// of its own has the one it follows to.
+fn follow(channel: &str, from: u64, read: eventlog::Read) -> Result<Step> {
+    let mut end = read.broken.is_none() && read.records.len() < SLICE;
+    let mut items = Vec::with_capacity(read.records.len());
+    let mut next = from;
+    for r in read.records {
+        let n = number(&r).unwrap_or(next);
+        if n < next {
+            return Ok(Step::Refused(Error::new(format!(
+                "the record numbers run backwards: {n} where {next} or a later one was due"
+            ))));
+        }
+        if n > next {
+            // Asked for by itself now that a later one is seen, since it may
+            // only just have been written.
+            if let Fetched::Here(r) = fetch(channel, next)? {
+                items.push(Item::Read(next, r));
+                end = false;
+                break;
+            }
+            items.push(Item::Missing(next, n - 1));
+        }
+        items.push(Item::Read(n, r));
+        next = n.saturating_add(1);
     }
+    Ok(Step::Slice(Slice { items, end }))
+}
+
+/// The records after the anchor's. Where there are none, the anchor's must be
+/// the newest, or numbers that run backwards would hide what came after it.
+fn read_after(channel: &str, record: u64, time: &str) -> Result<Step> {
+    let next = record.saturating_add(1);
+    let nothing = |step: &Step| matches!(step, Step::Slice(s) if s.items.is_empty());
+    let step = read_from(channel, next)?;
+    if !nothing(&step) {
+        return Ok(step);
+    }
+    let is_anchor = match eventlog::newest(channel) {
+        Ok(Some(r)) => number(&r).map_or_else(
+            || time_holds(&record_time(&r), time),
+            |newest| newest == record,
+        ),
+        Ok(None) => false,
+        Err(e) if e.is_channels() => return Err(e),
+        // Cannot be had, as the anchor's could not.
+        Err(_) => time.is_empty(),
+    };
+    if is_anchor {
+        return Ok(step);
+    }
+    // One may just have been written.
+    let step = read_from(channel, next)?;
+    Ok(if nothing(&step) {
+        Step::Refused(Error::new(format!(
+            "nothing follows record {record}, which is not the newest"
+        )))
+    } else {
+        step
+    })
 }
 
 /// Reads a slice from the record `from`, which was in the log a moment ago.
@@ -251,32 +375,36 @@ fn read_from(channel: &str, from: u64) -> Result<Step> {
 /// it, must still be there afterwards: so the log was not cleared meanwhile
 /// and all that was read is of one log, though it may have wrapped past
 /// `from` by then. Where the time of `newest` is not known, its number alone
-/// shows too little, and `from` itself must still be there.
-fn step(ch: &str, from: &(u64, String), newest: &(u64, String)) -> Result<Step> {
-    match read_from(ch, from.0)? {
-        Step::Slice(slice)
-            if slice
-                .items
-                .first()
-                .is_some_and(|first| time_holds(&first.time(), &from.1)) =>
-        {
-            let timed = !newest.1.is_empty();
-            let (record, time) = if timed { newest } else { from };
-            if mark_holds(ch, *record, time)? {
-                return Ok(Step::Slice(slice));
-            }
-            if timed {
-                return Ok(Step::Moved);
-            }
-        }
+/// shows too little, and `from` itself must still be there. A `placed` one
+/// without a time was not sampled but is where a first read goes back to, and
+/// may be a missing number.
+fn step(ch: &str, from: &(u64, String), newest: &(u64, String), placed: bool) -> Result<Step> {
+    let wrapped = || Ok::<_, Error>(end_record(ch, false)?.filter(|oldest| oldest.0 > from.0));
+    let read = read_from(ch, from.0)?;
+    let first = match &read {
         // Not asked for again: it may be all that shows a gap.
-        Step::Wrapped(oldest) => return Ok(Step::Wrapped(oldest)),
-        Step::Slice(_) | Step::Moved => {}
+        Step::Wrapped(_) => return Ok(read),
+        Step::Slice(slice) => slice.items.first(),
+        Step::Moved | Step::Refused(_) => None,
+    };
+    let begins = first.is_some_and(|f| f.missing().is_none() && time_holds(&f.time(), &from.1));
+    let may_miss = placed && from.1.is_empty() && first.is_some();
+    if !begins && let Some(oldest) = wrapped()? {
+        return Ok(Step::Wrapped(oldest));
     }
-    // Wrapped past it: what is left begins at the oldest.
-    Ok(match end_record(ch, false)? {
-        Some(oldest) if oldest.0 > from.0 => Step::Wrapped(oldest),
-        _ => Step::Moved,
+    let timed = !newest.1.is_empty();
+    let (record, time) = if timed { newest } else { from };
+    if !mark_holds(ch, *record, time)? {
+        // Wrapped past it: what is left begins at the oldest.
+        let oldest = if timed { None } else { wrapped()? };
+        return Ok(oldest.map_or(Step::Moved, Step::Wrapped));
+    }
+    Ok(match read {
+        Step::Slice(_) if !begins && !may_miss => Step::Refused(Error::new(format!(
+            "record {} was in the log and cannot be read from",
+            from.0
+        ))),
+        read => read,
     })
 }
 
@@ -289,8 +417,11 @@ enum Chunk {
     Old(Option<u64>),
     /// The run budget was spent before the chunk was gone through.
     Unfinished,
-    /// The log moved.
-    Moved,
+}
+
+/// A read that kept nothing, since the log moved, and reported nothing.
+fn moved(during: &str) -> Error {
+    Error::new(format!("the log moved during {during}"))
 }
 
 struct Capture<'a> {
@@ -308,8 +439,8 @@ enum Turn {
     Through,
     /// A slice committed, with more after it.
     More,
-    /// Nothing more of it in this run: the log moved, or continuity broke
-    /// after progress. Not a read error.
+    /// Nothing more of it in this run: the log moved after a slice was
+    /// committed or a gap reported. Not a read error.
     Stopped,
 }
 
@@ -451,11 +582,16 @@ impl Capture<'_> {
         let Some(Anchor { record, time }) = self.state.anchors.get(ch).cloned() else {
             return self.first_read(ch, ids);
         };
-        if mark_holds(ch, record, &time)?
-            && let Step::Slice(slice) = read_from(ch, record + 1)?
-            && mark_holds(ch, record, &time)?
-        {
-            return self.commit(ch, ids, &slice);
+        if mark_holds(ch, record, &time)? {
+            let read = read_after(ch, record, &time)?;
+            if mark_holds(ch, record, &time)? {
+                match read {
+                    Step::Slice(slice) => return self.commit(ch, ids, slice),
+                    // The log is the one it was, so no gap explains this.
+                    Step::Refused(e) => return Err(e),
+                    Step::Wrapped(_) | Step::Moved => {}
+                }
+            }
         }
         if self.progressed.contains(ch) {
             // Continuity broke after progress: recover from the new anchor
@@ -465,7 +601,21 @@ impl Capture<'_> {
         self.recover(ch, ids, record, &time)
     }
 
-    fn commit(&mut self, ch: &str, ids: &[u32], slice: &Slice) -> Result<Turn> {
+    /// Commits a verified slice up to the first run of missing numbers that may
+    /// not be passed yet. One the slice begins with is a failed read, noted
+    /// for a later run; the caller queues the report before the note is saved.
+    fn commit(&mut self, ch: &str, ids: &[u32], mut slice: Slice) -> Result<Turn> {
+        let now = time::now();
+        let runs = || slice.items.iter().filter_map(Item::missing);
+        if let Some(run) = runs().find(|run| !self.state.passable(ch, *run, now)) {
+            let at = slice.items.iter().position(|i| i.missing() == Some(run));
+            if at == Some(0) {
+                self.state.note_look(ch, runs().collect(), now);
+                return Err(missing(run.0, run.1));
+            }
+            slice.items.truncate(at.unwrap_or_default());
+            slice.end = false;
+        }
         self.complete(ch, ids, &slice.items)?;
         self.progressed.insert(ch.to_owned());
         Ok(if slice.end { Turn::Through } else { Turn::More })
@@ -477,20 +627,22 @@ impl Capture<'_> {
         let Some(newest) = end_record(ch, true)? else {
             return Ok(Turn::Through);
         };
-        let mut next = if self.state.emptied(ch) {
-            end_record(ch, false)?
+        let mut placed = !self.state.emptied(ch);
+        let mut next = if placed {
+            Some(self.walk(ch, newest.0, &newest.1)?)
         } else {
-            self.walk(ch, newest.0, &newest.1)?
+            end_record(ch, false)?
         };
         while let Some(from) = next.filter(|(n, _)| *n <= newest.0) {
-            next = match step(ch, &from, &newest)? {
-                Step::Slice(slice) => return self.commit(ch, ids, &slice),
+            next = match step(ch, &from, &newest, placed)? {
+                Step::Slice(slice) => return self.commit(ch, ids, slice),
                 Step::Wrapped(oldest) if !self.run.capture_over() => Some(oldest),
                 Step::Wrapped(_) | Step::Moved => None,
+                Step::Refused(e) => return Err(e),
             };
+            placed = false;
         }
-        log!("{ch} : log moved during its first read; again next run");
-        Ok(Turn::Stopped)
+        Err(moved("its first read"))
     }
 
     /// Where the first read of a channel never read begins: the first recent
@@ -498,14 +650,14 @@ impl Capture<'_> {
     /// at most [`LOOKBACK`] ago, or the newest one if none is. Times need not
     /// follow the numbers (a clock may be set), so the records are gone through
     /// and not searched: the newest slice, and each slice before one that has a
-    /// recent record. `None` when the log moved.
-    fn walk(&self, ch: &str, newest: u64, t: &str) -> Result<Option<(u64, String)>> {
+    /// recent record.
+    fn walk(&self, ch: &str, newest: u64, t: &str) -> Result<(u64, String)> {
         let limit = time::now() - LOOKBACK;
         let since = self.state.start(ch).map_or(limit, |s| s.min(limit));
         // Compared to the millisecond, as the PowerShell sender does.
         let since = sysmon::millis(&time::format_utc(since)).unwrap_or(i64::MIN);
         let Some((oldest, _)) = end_record(ch, false)? else {
-            return Ok(None);
+            return Err(moved("its first read"));
         };
         let mut found = (newest, t.to_owned());
         let mut high = newest;
@@ -519,28 +671,28 @@ impl Capture<'_> {
                     {
                         found = (n, String::new());
                     }
-                    return Ok(Some(found));
+                    return Ok(found);
                 }
                 Chunk::Unfinished => {
                     log!("{ch} : run budget spent; its first read starts at record {low}");
-                    return Ok(Some((low, String::new())));
+                    return Ok((low, String::new()));
                 }
-                Chunk::Moved => return Ok(None),
             }
             if low <= oldest {
-                return Ok(Some(found));
+                return Ok(found);
             }
             if self.run.capture_over() {
                 let n = found.0;
                 log!("{ch} : run budget spent; its first read starts at record {n}");
-                return Ok(Some(found));
+                return Ok(found);
             }
             high = low - 1;
         }
     }
 
     /// Goes through the records `low` to `high` for the first recent one. A
-    /// record whose time is unknown goes with the one after it.
+    /// record whose time is unknown goes with the one after it, and so does a
+    /// missing number, since a record that only shows late may be recent.
     fn chunk(&self, ch: &str, (low, high): (u64, u64), newest: u64, since: i64) -> Result<Chunk> {
         let mut at = low;
         let mut unknown = None;
@@ -552,32 +704,33 @@ impl Capture<'_> {
                 Step::Slice(slice) if !slice.items.is_empty() => slice,
                 other => {
                     // Wrapped past it, or else the log is changing.
-                    let oldest = match other {
-                        Step::Wrapped(oldest) => Some(oldest),
-                        _ => end_record(ch, false)?,
+                    let (oldest, why) = match other {
+                        Step::Wrapped(oldest) => (Some(oldest), None),
+                        Step::Refused(e) => (end_record(ch, false)?, Some(e)),
+                        _ => (end_record(ch, false)?, None),
                     };
                     match oldest {
                         Some((oldest, _)) if oldest > at => at = oldest,
-                        _ => return Ok(Chunk::Moved),
+                        _ => return Err(why.unwrap_or_else(|| moved("its first read"))),
                     }
                     unknown = None;
                     continue;
                 }
             };
-            for item in slice.items.iter().take_while(|i| i.number <= high) {
-                at = item.number + 1;
+            for item in slice.items.iter().take_while(|i| i.number() <= high) {
+                at = item.last().saturating_add(1);
                 let time = item.time();
                 match sysmon::millis(&time) {
                     None => {
-                        unknown.get_or_insert(item.number);
+                        unknown.get_or_insert(item.number());
                     }
                     Some(t) if t >= since => {
-                        let (n, t) = unknown.map_or((item.number, time), |n| (n, String::new()));
+                        let (n, t) = unknown.map_or((item.number(), time), |n| (n, String::new()));
                         return Ok(Chunk::Recent(n, t));
                     }
                     // The newest is read whatever its time, so those before it
                     // go with it.
-                    Some(_) if item.number == newest => {}
+                    Some(_) if item.number() == newest => {}
                     Some(_) => unknown = None,
                 }
             }
@@ -611,6 +764,8 @@ impl Capture<'_> {
     /// left when it wraps on meanwhile. A gap, unless that is the one after
     /// the anchor's.
     fn recover(&mut self, ch: &str, ids: &[u32], ar: u64, at: &str) -> Result<Turn> {
+        // A look at missing numbers was at the log as it was.
+        self.state.looks.remove(ch);
         // The newest first: a log cleared after that no longer has it.
         let newest = end_record(ch, true)?;
         let mut next = end_record(ch, false)?;
@@ -631,19 +786,23 @@ impl Capture<'_> {
                 // Truly empty only if both samples say so; if they disagree
                 // the log is being refilled right now: keep the anchor.
                 _ => {
-                    log!("{ch} : oldest/newest disagree during recovery; again next run");
-                    return Ok(Turn::Stopped);
+                    log!("{ch} : oldest/newest disagree during recovery");
+                    break;
                 }
             };
             if from.0 > newest.0 || (tried && self.run.capture_over()) {
                 break;
             }
             tried = true;
-            next = match step(ch, &from, newest)? {
-                Step::Slice(slice) => return self.commit(ch, ids, &slice),
+            next = match step(ch, &from, newest, false)? {
+                Step::Slice(slice) => return self.commit(ch, ids, slice),
                 Step::Wrapped(oldest) => Some(oldest),
                 Step::Moved => break,
+                Step::Refused(e) => return Err(e),
             };
+        }
+        if !reported {
+            return Err(moved("recovery"));
         }
         log!("{ch} : log moved during recovery; again next run");
         Ok(Turn::Stopped)
@@ -680,18 +839,23 @@ impl Capture<'_> {
     /// Queues the selected events of a verified slice (and for Sysmon the
     /// file activity reports it reaches), then moves the anchor and the
     /// activity together to its last record. A record the sender would have
-    /// read and cannot is reported instead (sender event 5); one whose event
-    /// ID it does not read is passed over unseen.
+    /// read and cannot is reported instead (sender event 5), and so is a run of
+    /// missing numbers, once; one whose event ID it does not read is passed over
+    /// unseen.
     fn complete(&mut self, ch: &str, ids: &[u32], items: &[Item]) -> Result<()> {
         let sysmon = ch == SYSMON_CHANNEL;
         // A copy, committed only with the anchor.
         let mut activity = self.state.activity_for(&self.run.config.activity);
         let mut out = Vec::new();
         for item in items {
-            let r = match &item.record {
-                Ok(r) => r,
-                Err(e) => {
+            let r = match item {
+                Item::Read(_, r) => r,
+                Item::Unreadable(_, e) => {
                     out.push(unreadable(ch, item, None, e));
+                    continue;
+                }
+                Item::Missing(first, last) => {
+                    out.push(unreadable(ch, item, None, &missing(*first, *last)));
                     continue;
                 }
             };
@@ -739,11 +903,12 @@ impl Capture<'_> {
         if let Some(last) = items.last() {
             // After the posts are durable.
             let anchor = Anchor {
-                record: last.number,
+                record: last.last(),
                 time: last.time(),
             };
             self.state.anchors.insert(ch.to_owned(), anchor);
             self.state.starts.remove(ch);
+            self.state.looks.remove(ch);
             if sysmon {
                 activity.prune();
                 self.state.activity = Some(activity);
@@ -762,7 +927,7 @@ fn unreadable(ch: &str, item: &Item, event_id: Option<u32>, why: &Error) -> Wire
         .chars()
         .take(ERROR_MAX)
         .collect();
-    let number = item.number.to_string();
+    let number = item.number().to_string();
     log!("{ch} : record {number} could not be read, reported: {why}");
     let time = Some(item.time())
         .filter(|t| time::parse_rfc3339(t).is_some())

@@ -21,7 +21,10 @@
 //!   `"system_error": true` (it has no number and event ID to read),
 //!   `"render_error"` (no XML) and `"message_error"` (no message, which in
 //!   `Get-WinEvent` breaks the read); a channel with `"no_metadata": true`
-//!   gives no numbers of its own
+//!   gives no numbers of its own. The records are in the log's order, as
+//!   listed. `"goes_stale": true` on a record: results go stale at it;
+//!   `"stale": {"<kind>": [nth, ...]}` on a channel: those calls of that kind
+//!   (below) go stale before their first record, all of them with `true`
 //! - `calls.log`: one JSON line per call: pid, kind, nth, and log and
 //!   xpath, record, or namespace and class
 //! - `held-<kind>-<nth>-<pid>`: written when a call stops at a hold
@@ -39,7 +42,7 @@ use crate::{
     defender::{Status, Threat},
     error::{Error, Result},
     event::from_units,
-    eventlog::Read,
+    eventlog::{Ended, Results},
     time,
 };
 
@@ -57,7 +60,8 @@ fn scenario() -> Result<Value> {
 }
 
 /// Logs the call, then stops at a matching hold until the test releases it.
-fn step(kind: &str, info: Map<String, Value>) -> Result<()> {
+/// Which call of its kind it is in this process.
+fn step(kind: &str, info: Map<String, Value>) -> Result<u64> {
     let n = {
         let mut counts = COUNTS
             .lock()
@@ -95,7 +99,7 @@ fn step(kind: &str, info: Map<String, Value>) -> Result<()> {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    Ok(())
+    Ok(n)
 }
 
 /// The host's last boot, if the scenario has one.
@@ -169,6 +173,8 @@ impl Stored {
         let readable = r["system_error"].as_bool() != Some(true);
         let fetched = if let Some(e) = r["fetch_timeout"].as_str() {
             Err(Error::timeout(e))
+        } else if r["goes_stale"].as_bool() == Some(true) {
+            Err(Error::stale("stand-in: stale"))
         } else if let Some(e) = r["fetch_error"].as_str() {
             Err(Error::new(e))
         } else {
@@ -188,9 +194,10 @@ impl Stored {
     }
 }
 
-/// The channel's records, after logging the call.
-fn records(channel: &str, kind: &str, xpath: &str) -> Result<Vec<Stored>> {
-    step(
+/// The channel's records in the log's order, after logging the call, and
+/// whether its results are to be stale from the start.
+fn records(channel: &str, kind: &str, xpath: &str) -> Result<(Vec<Stored>, bool)> {
+    let nth = step(
         kind,
         info([("log", channel.into()), ("xpath", xpath.into())]),
     )?;
@@ -203,77 +210,83 @@ fn records(channel: &str, kind: &str, xpath: &str) -> Result<Vec<Stored>> {
     if let Some(e) = ch["error"].as_str().filter(|e| !e.is_empty()) {
         return Err(Error::new(e));
     }
-    ch["records"]
+    let stale = &ch["stale"][kind];
+    let stale = stale.as_bool() == Some(true)
+        || stale
+            .as_array()
+            .is_some_and(|calls| calls.iter().any(|c| c.as_u64() == Some(nth)));
+    let records: Result<Vec<Stored>> = ch["records"]
         .as_array()
         .into_iter()
         .flatten()
         .map(Stored::new)
-        .collect()
-}
-
-pub(crate) fn newest(channel: &str) -> Result<Option<Event>> {
-    records(channel, "newest", "*")?
-        .into_iter()
-        .max_by_key(|e| e.number)
-        .map(|e| e.fetched)
-        .transpose()
-}
-
-pub(crate) fn oldest(channel: &str) -> Result<Option<Event>> {
-    records(channel, "oldest", "*")?
-        .into_iter()
-        .min_by_key(|e| e.number)
-        .map(|e| e.fetched)
-        .transpose()
-}
-
-pub(crate) fn mark(channel: &str, record: u64) -> Result<Option<Event>> {
-    let xpath = format!("*[System[EventRecordID={record}]]");
-    records(channel, "mark", &xpath)?
-        .into_iter()
-        .find(|e| e.number == record)
-        .map(|e| e.fetched)
-        .transpose()
-}
-
-pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Option<Read>> {
-    let xpath = format!("*[System[EventRecordID >= {from}]]");
-    let mut hits: Vec<Stored> = records(channel, "range", &xpath)?
-        .into_iter()
-        .filter(|e| e.number >= from)
         .collect();
-    hits.sort_by_key(|e| e.number);
-    hits.truncate(max);
-    let mut read = Read {
-        records: Vec::new(),
-        broken: None,
-    };
-    for e in hits {
-        match e.fetched {
-            Ok(e) => read.records.push(e),
-            Err(e) if e.is_timeout() => return Err(e),
+    Ok((records?, stale))
+}
+
+/// A query's results over the records it matches, as Windows gives them.
+fn results(hits: impl Iterator<Item = Stored>, stale: bool) -> Result<Results> {
+    let mut records = Vec::new();
+    if stale {
+        let ended = Ended::Stale;
+        return Ok(Results { records, ended });
+    }
+    let mut ended = Ended::Done;
+    for hit in hits {
+        match hit.fetched {
+            Ok(e) => records.push(e),
+            Err(e) if e.is_stale() => {
+                ended = Ended::Stale;
+                break;
+            }
+            Err(e) if e.is_channels() => return Err(e),
             Err(e) => {
-                read.broken = Some(e);
+                ended = Ended::Broken(e);
                 break;
             }
         }
     }
-    Ok(Some(read))
+    Ok(Results { records, ended })
 }
 
+pub(crate) fn newest(channel: &str) -> Result<Results> {
+    let (records, stale) = records(channel, "newest", "*")?;
+    results(records.into_iter().rev().take(1), stale)
+}
+
+pub(crate) fn oldest(channel: &str) -> Result<Results> {
+    let (records, stale) = records(channel, "oldest", "*")?;
+    results(records.into_iter().take(1), stale)
+}
+
+pub(crate) fn mark(channel: &str, record: u64) -> Result<Results> {
+    let xpath = format!("*[System[EventRecordID={record}]]");
+    let (records, stale) = records(channel, "mark", &xpath)?;
+    results(
+        records.into_iter().filter(|e| e.number == record).take(1),
+        stale,
+    )
+}
+
+pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Results> {
+    let xpath = format!("*[System[EventRecordID >= {from}]]");
+    let (records, stale) = records(channel, "range", &xpath)?;
+    results(
+        records.into_iter().filter(|e| e.number >= from).take(max),
+        stale,
+    )
+}
+
+/// As Windows' metadata gives it: the oldest number and a count.
 pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
-    let numbers: Vec<u64> = records(channel, "extent", "")?
-        .iter()
-        .map(|e| e.number)
-        .collect();
+    let (records, _) = records(channel, "extent", "")?;
     if scenario()?["channels"][channel]["no_metadata"].as_bool() == Some(true) {
         return Err(Error::new("the log's metadata has no such number"));
     }
-    Ok(numbers
-        .iter()
-        .min()
-        .copied()
-        .zip(numbers.iter().max().copied()))
+    let count = u64::try_from(records.len()).map_err(|_| Error::new("stand-in: count"))?;
+    Ok(records
+        .first()
+        .map(|r| (r.number, r.number.saturating_add(count - 1))))
 }
 
 /// One WMI class as the stand-in answers it.

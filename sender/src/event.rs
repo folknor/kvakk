@@ -219,6 +219,11 @@ impl Parsed {
         })
     }
 
+    /// The record number, if the XML gives one.
+    pub(crate) fn number(&self) -> Option<u64> {
+        (!self.absent.contains(&"EventRecordID")).then_some(self.record)
+    }
+
     /// The event ID, an error when the XML does not give one.
     pub(crate) fn event_id(&self) -> Result<u32> {
         if self.absent.contains(&"EventID") {

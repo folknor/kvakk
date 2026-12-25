@@ -25,7 +25,12 @@ Driven by the folder in $env:KVAKK_STUB:
                  read), "render_error" (ToXml throws) and "message_error"
                  (its message cannot be formatted, which Get-WinEvent, and
                  only it, reports as an error of the read). A channel with
-                 "no_metadata": true gives nulls for its record numbers
+                 "no_metadata": true gives nulls for its record numbers.
+                 The records are in the log's order, as listed.
+                 "goes_stale": true on a record: results go stale at it;
+                 "stale": {"<kind>": [nth, ...]} on a channel: those calls of
+                 that kind (below) go stale before their first record, all of
+                 them with true
   calls.log      one JSON line per call: pid, kind, log, xpath, class
   held-<kind>-<nth>-<pid>     written when a call stops at a hold
   release-<kind>-<nth>        the call goes on once this exists
@@ -47,10 +52,11 @@ function Get-Scenario {
     (Get-Content -LiteralPath (Join-Path (Get-StubDir) 'scenario.json') -Raw) | ConvertFrom-Json -AsHashtable -DateKind String
 }
 
-# Log the call, then stop at a matching hold until the test releases it.
+# Log the call, then stop at a matching hold until the test releases it. Its
+# number among those of its kind is left in $script:Nth.
 function Step([string]$kind, [hashtable]$info) {
     $n = 1 + [int]$script:Counts[$kind]
-    $script:Counts[$kind] = $n
+    $script:Counts[$kind] = $script:Nth = $n
     $dir = Get-StubDir
     $line = [ordered]@{ pid = $PID; kind = $kind; nth = $n }
     foreach ($k in $info.Keys) { $line[$k] = $info[$k] }
@@ -61,6 +67,13 @@ function Step([string]$kind, [hashtable]$info) {
             while (-not (Test-Path -LiteralPath (Join-Path $dir "release-$kind-$n"))) { Start-Sleep -Milliseconds 20 }
         }
     }
+}
+
+# What .NET throws when a query's results go stale: its message and its code.
+function New-StaleError {
+    $x = [Exception]::new('The query result is stale / invalid and must be recreated.')
+    $x.HResult = 0x80073AA3
+    $x
 }
 
 # A record of the scenario: its place in the log (Number), the event a fetch
@@ -88,7 +101,7 @@ function New-StubRecord([Collections.IDictionary]$r) {
         if ($this.MessageError) { throw [Exception]::new($this.MessageError) }
         $this.Message
     }
-    [pscustomobject]@{ Number = $number; Event = $o; FetchError = $r['fetch_error']; MessageError = $r['message_error'] }
+    [pscustomobject]@{ Number = $number; Event = $o; FetchError = $(if ($r['goes_stale']) { New-StaleError } elseif ($r['fetch_error']) { [Exception]::new($r['fetch_error']) }); MessageError = $r['message_error'] }
 }
 
 # The log's metadata, as .NET's EventLogInformation has it on Windows.
@@ -100,7 +113,7 @@ function Get-StubLogInformation {
     if ($null -eq $ch) { throw "stub: no log $LogName" }
     if ($ch['error']) { throw [Exception]::new($ch['error']) }
     if ($ch['no_metadata']) { return [pscustomobject]@{ RecordCount = $null; OldestRecordNumber = $null } }
-    $numbers = @(foreach ($r in @($ch['records'])) { if ($r) { (New-StubRecord $r).Number } }) | Sort-Object
+    $numbers = @(foreach ($r in @($ch['records'])) { if ($r) { (New-StubRecord $r).Number } })
     [pscustomobject]@{ RecordCount = @($numbers).Count; OldestRecordNumber = @($numbers)[0] }
 }
 
@@ -133,12 +146,14 @@ function Get-WinEvent {
             'NoMatchingLogsFound,Microsoft.PowerShell.Commands.GetWinEventCommand', 'ObjectNotFound', $LogName))
     }
     if ($ch['error']) { throw [Exception]::new($ch['error']) }
+    $stale = if ($ch['stale']) { $ch['stale'][$kind] }
+    if ($stale -eq $true -and $stale -is [bool] -or $script:Nth -in @($stale)) { throw (New-StaleError) }
     $all = @(foreach ($r in @($ch['records'])) { if ($r) { New-StubRecord $r } })
     $hits = switch ($kind) {
-        'newest' { @($all | Sort-Object Number -Descending) }
-        'oldest' { @($all | Sort-Object Number) }
+        'newest' { @($all | Select-Object -Last 1) }
+        'oldest' { $all }
         'mark' { @($all | Where-Object Number -EQ $from) }
-        'range' { @($all | Where-Object Number -GE $from | Sort-Object Number -Descending:(-not $Oldest)) }
+        'range' { @($all | Where-Object Number -GE $from) }
     }
     $hits = @($hits | Select-Object -First $MaxEvents)
     if (-not $hits.Count) {
@@ -149,8 +164,8 @@ function Get-WinEvent {
     # As the real one: an error of one record is not terminating by itself,
     # and the records before it are already out.
     foreach ($h in $hits) {
-        foreach ($e in $h.FetchError, $h.MessageError) {
-            if ($e) { $PSCmdlet.WriteError([Management.Automation.ErrorRecord]::new([Exception]::new($e), $e, 'NotSpecified', $null)) }
+        foreach ($e in $h.FetchError, $(if ($h.MessageError) { [Exception]::new($h.MessageError) })) {
+            if ($e) { $PSCmdlet.WriteError([Management.Automation.ErrorRecord]::new($e, $e.Message, 'NotSpecified', $null)) }
         }
         if (-not $h.FetchError) { $h.Event }
     }

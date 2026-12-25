@@ -5,7 +5,7 @@
 //! - `token`: the bearer token; none means queue only. Never read on the
 //!   tailnet
 //! - `tailnet-host.json`: the automatic tailnet name ([`crate::tailnet`])
-//! - `state.json`: anchors, file activity and read times ([`crate::state`])
+//! - `state.json`: anchors, starts, file activity and read times ([`crate::state`])
 //! - `queue\`: `<counter>-<kind>-<id>.json`, sent oldest first, byte for byte
 //! - `queue.counter`: the last queue number given out
 //! - `rejected\`: posts kvakk refused with its own 400 or 413 refusal body

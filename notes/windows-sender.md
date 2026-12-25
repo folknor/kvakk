@@ -46,4 +46,3 @@ The cutover and rollback instructions are in reference/requirements.md.
 
 - kvakk#48 covers disposable Windows acceptance with Defender enabled.
 - kvakk#49 covers private tooling, rollout, rollback and measuring log volume.
-- kvakk#50 covers the decision on channels without an anchor.

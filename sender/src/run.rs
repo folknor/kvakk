@@ -272,7 +272,7 @@ impl Run {
                 return None;
             }
         };
-        let read = state::read_times(&v["read"]);
+        let read = state::times(&v["read"]);
         let out: BTreeMap<String, String> = self
             .config
             .channels

@@ -45,7 +45,9 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
   state.json     {"anchors": per channel {"record": n, "time": "<SystemTime as
                   in the XML>"}, "activity": the file activity detector
                   (New-Activity), "read": per channel the time (sender
-                  clock) its last capture finished without a read error}:
+                  clock) its last capture finished without a read error,
+                  "starts": per channel without an anchor the time its first
+                  read goes back to (contract "No anchor")}:
                   written in one piece, so anchors and activity move
                   together (contract "File activity reports"). Heartbeats
                   carry "read" (contract "Collection gaps")
@@ -108,7 +110,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.12.0'
+$ReporterVersion = '3.13.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -123,6 +125,8 @@ $RunBudget = [TimeSpan]::FromMinutes(4)          # task limit is 5 min; config m
 $MaxEventsPerPost = 500                          # contract: at most 500
 $MaxPostBytes = 500KB                            # contract: keep posts to 512 KiB (whole body)
 $MaxReadPerChannel = 2000                        # records per read slice; the anchor is saved after each
+$LookbackMinutes = 10                            # how far back the first read of a channel goes: periodic runs come every
+                                                 # 5 minutes, and as much again for a late start
 $CmdletTimeoutSec = 60
 $DefenderRetrySec = 15                           # wait before a failed Defender read is read again; config may set it
 $DefenderRetryTimeoutSec = 30                    # that second read's timeout
@@ -1199,6 +1203,7 @@ function Save-State {
     $s = [ordered]@{ anchors = $script:Anchors }
     if ($script:ActivityState) { $s.activity = $script:ActivityState }
     $s.read = $script:ReadTimes
+    if ($script:Starts.Count) { $s.starts = $script:Starts }
     Write-Durable (Join-Path $Root 'state.json') (ConvertTo-Byte $s)
 }
 
@@ -1209,8 +1214,9 @@ function Read-State {
         $script:Anchors = if ($s['anchors']) { $s['anchors'] } else { [ordered]@{} }
         $script:ActivityState = ConvertFrom-Activity $s['activity']
         $script:ReadTimes = if ($s['read'] -is [Collections.IDictionary]) { $s['read'] } else { [ordered]@{} }
+        $script:Starts = if ($s['starts'] -is [Collections.IDictionary]) { $s['starts'] } else { [ordered]@{} }
     } else {
-        $script:Anchors = [ordered]@{}; $script:ActivityState = $null; $script:ReadTimes = [ordered]@{}
+        $script:Anchors = [ordered]@{}; $script:ActivityState = $null; $script:ReadTimes = [ordered]@{}; $script:Starts = [ordered]@{}
     }
 }
 
@@ -1301,10 +1307,146 @@ function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
     if ($records.Count) {
         $last = $records[-1]
         $script:Anchors[$ch] = [ordered]@{ record = [long]$last.number; time = (Get-RecordTime $last.record) }   # after the posts are durable
+        $script:Starts.Remove($ch)
         if ($count) { Remove-ExpiredActivity $act; $script:ActivityState = $act }
         Save-State
     }
     $paths
+}
+
+# Was this channel's log found empty when it was last read through? Only that
+# leaves a read time without an anchor.
+function Test-Emptied([string]$ch) {
+    -not $script:Anchors[$ch] -and $script:ReadTimes[$ch] -is [string] -and (Test-UtcString $script:ReadTimes[$ch])
+}
+
+# Notes, before any channel is read, where the first read of each one never
+# read goes back to, so that a read which fails, waits for the next run or
+# finds the log moving loses nothing by it.
+function Add-Start {
+    $start = Get-UtcString (Get-Date).AddMinutes(-$LookbackMinutes)
+    $noted = $false
+    foreach ($ch in $script:Cfg.channels.Keys) {
+        if ($script:Anchors[$ch] -or (Test-Emptied $ch)) { continue }
+        if ($script:Starts[$ch] -is [string] -and (Test-UtcString $script:Starts[$ch])) { continue }
+        $script:Starts[$ch] = $start; $noted = $true
+    }
+    if ($noted) { try { Save-State } catch { Write-SenderLog "starts not saved: $($_.Exception.Message)" } }
+}
+
+# Goes through the records $low to $high for the first recent one, at or after
+# $since (milliseconds). A record whose time is unknown goes with the one after
+# it. Returns @{ found } with that record as @{ record; time }; @{ old }, the
+# number that those of an unknown time just before what follows $high begin at,
+# or $null;
+# @{ unfinished } when the run budget was spent first; @{ moved } when the log
+# moved.
+function Find-Recent([string]$ch, [long]$low, [long]$high, [long]$newest, [long]$since) {
+    $at = $low
+    $unknown = $null
+    while ($at -le $high) {
+        if ($at -gt $low -and $Clock.Elapsed -gt $RunBudget) { return @{ unfinished = $true } }
+        $read = Read-From $ch $at
+        if (-not ($read.ok -and $read.records.Count)) {
+            # Wrapped past it, or else the log is changing.
+            $oldest = Get-EndRecord $ch -Oldest
+            if (-not $oldest -or $oldest.record -le $at) { return @{ moved = $true } }
+            $at = $oldest.record; $unknown = $null
+            continue
+        }
+        foreach ($item in $read.records) {
+            if ($item.number -gt $high) { break }
+            $at = $item.number + 1
+            $time = Get-RecordTime $item.record
+            $ms = ConvertTo-Millis $time
+            if ($null -eq $ms) { if ($null -eq $unknown) { $unknown = $item.number } }
+            elseif ($ms -ge $since) {
+                if ($null -ne $unknown) { return @{ found = @{ record = $unknown; time = '' } } }
+                return @{ found = @{ record = $item.number; time = $time } }
+            }
+            # The newest is read whatever its time, so those before it go
+            # with it.
+            elseif ($item.number -ne $newest) { $unknown = $null }
+        }
+    }
+    @{ old = $unknown }
+}
+
+# Where the first read of a channel never read begins, as @{ record; time }: the
+# first recent record, by its own time at or after the start noted for the
+# channel or at most $LookbackMinutes ago, or the newest one if none is. Times
+# need not follow the numbers (a clock may be set), so the records are gone
+# through and not searched: the newest slice, and each slice before one that has
+# a recent record. $null when the log moved.
+function Find-Start([string]$ch, [hashtable]$newest) {
+    $since = ConvertTo-Millis (Get-UtcString (Get-Date).AddMinutes(-$LookbackMinutes))
+    if ($script:Starts[$ch] -is [string] -and (Test-UtcString $script:Starts[$ch])) {
+        $since = [Math]::Min($since, (ConvertTo-Millis $script:Starts[$ch]))
+    }
+    $oldest = Get-EndRecord $ch -Oldest
+    if (-not $oldest) { return $null }
+    $found = $newest
+    $high = $newest.record
+    while ($true) {
+        $low = [Math]::Max($oldest.record, $high + 1 - $MaxReadPerChannel)
+        $chunk = Find-Recent $ch $low $high $newest.record $since
+        if ($chunk.moved) { return $null }
+        if ($chunk.unfinished) {
+            Write-SenderLog "$ch : run budget spent; its first read starts at record $low"
+            return @{ record = $low; time = '' }
+        }
+        if (-not $chunk.found) {
+            if ($null -ne $chunk.old -and ($high -eq $newest.record -or $found.record -eq $high + 1)) { return @{ record = $chunk.old; time = '' } }
+            return $found
+        }
+        $found = $chunk.found
+        if ($low -le $oldest.record) { return $found }
+        if ($Clock.Elapsed -gt $RunBudget) {
+            Write-SenderLog "$ch : run budget spent; its first read starts at record $($found.record)"
+            return $found
+        }
+        $high = $low - 1
+    }
+}
+
+# No anchor (contract "No anchor", kvakk#50): from the oldest record if the log
+# was recorded empty, since all of it is new, else from the first recent one.
+# Not a gap. One slice; the newest record sampled first must still be there
+# after it, so the log was not cleared meanwhile and what was read is of one
+# log. Returns the queue paths; $script:ReadComplete as Invoke-CaptureChannel.
+function Invoke-FirstRead([string]$ch, [int[]]$ids) {
+    $newest = Get-EndRecord $ch
+    if (-not $newest) { $script:ReadComplete = $true; return }   # empty
+    $next = if (Test-Emptied $ch) { Get-EndRecord $ch -Oldest } else { Find-Start $ch $newest }
+    while ($next -and $next.record -le $newest.record) {
+        $read = Read-From $ch $next.record
+        if ($read.ok -and $read.records.Count -and (Test-KeptTime (Get-RecordTime $read.records[0].record) $next.time)) {
+            if (-not (Test-Mark $ch $newest.record $newest.time)) { break }
+            Complete-Read $ch $ids $read.records
+            $script:ReadComplete = $read.end
+            return
+        }
+        # Wrapped past it: what is left begins at the oldest.
+        $oldest = Get-EndRecord $ch -Oldest
+        $next = if ($oldest -and $oldest.record -gt $next.record) { $oldest } else { $null }
+    }
+    Write-SenderLog "$ch : log moved during its first read; again next run"
+}
+
+# The log was found empty where an anchor was: the anchor goes and the read
+# time comes in one save, so the next read knows that all it finds is new.
+# Neither stays in memory if the save fails, so that no other channel's save
+# carries it.
+function Clear-Anchor([string]$ch) {
+    $anchor = $script:Anchors[$ch]
+    $had = $script:ReadTimes.Contains($ch); $prev = $script:ReadTimes[$ch]
+    $script:Anchors.Remove($ch); $script:ReadTimes[$ch] = Get-UtcString (Get-Date)
+    try { Save-State }
+    catch {
+        $script:Anchors[$ch] = $anchor
+        if ($had) { $script:ReadTimes[$ch] = $prev } else { $script:ReadTimes.Remove($ch) }
+        throw
+    }
 }
 
 # Sets $script:ReadComplete: $true only when this pass verified the channel
@@ -1315,24 +1457,17 @@ function Complete-Read([string]$ch, [int[]]$ids, [object[]]$records) {
 function Invoke-CaptureChannel([string]$ch, [int[]]$ids) {
     $paths = @()
     $script:ReadComplete = $false
-    $a = $script:Anchors[$ch]
-    if (-not $a) {
-        # No anchor: from the newest record onward, the newest itself included
-        # (it may be the detection that triggered this run). Not a gap.
-        $newest = Get-EndRecord $ch
-        if (-not $newest) { $script:ReadComplete = $true; return $paths }   # empty
-        $read = Read-From $ch $newest.record
-        if ($read.ok -and $read.records.Count -and (Test-Mark $ch $newest.record $newest.time)) {
-            $paths += Complete-Read $ch $ids $read.records
-            $script:ReadComplete = $read.end
-        }
-        return $paths
+    $sliced = $false
+    if (-not $script:Anchors[$ch]) {
+        $paths += @(Invoke-FirstRead $ch $ids)
+        if ($script:ReadComplete -or -not $script:Anchors[$ch] -or $Clock.Elapsed -gt $RunBudget) { return $paths }
+        $sliced = $true
     }
+    $a = $script:Anchors[$ch]
     $ar = [long]$a.record; $at = [string]$a.time
     # Before, during, after: the anchor is there, the records continue from it,
     # the anchor is still there. In slices, each committed (posts durable, then
     # anchor) before the next, so a run killed at the task limit keeps its progress.
-    $sliced = $false
     while (Test-Mark $ch $ar $at) {
         $read = Read-From $ch ($ar + 1)
         if (-not ($read.ok -and (Test-Mark $ch $ar $at))) { break }
@@ -1355,7 +1490,7 @@ function Invoke-CaptureChannel([string]$ch, [int[]]$ids) {
     if (-not $oldest -or -not $newest) {
         # Truly empty only if both samples say so; if they disagree the log is
         # being refilled right now: keep the anchor and recover next run.
-        if (-not $oldest -and -not $newest) { $script:Anchors.Remove($ch); Save-State; $script:ReadComplete = $true }   # verified empty
+        if (-not $oldest -and -not $newest) { Clear-Anchor $ch; $script:ReadComplete = $true }   # verified empty
         else { Write-SenderLog "$ch : oldest/newest disagree during recovery; again next run" }
         return $paths
     }
@@ -1380,6 +1515,7 @@ function Invoke-Capture([int]$waitSec) {
         # of any channel removes it and settings changed back cannot revive it.
         $a = $script:ActivityState
         if ($a -and -not (Test-SameSettings $a['settings'] $script:FileActivity)) { $script:ActivityState = $null }
+        Add-Start
         foreach ($ch in $script:Cfg.channels.Keys) {
             if ($Clock.Elapsed -gt $RunBudget) { Write-SenderLog 'run budget spent; capture continues next run'; break }
             try {

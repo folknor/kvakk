@@ -12,6 +12,10 @@
 //! queued before the anchor changes, so a crash cannot turn it into a quiet
 //! start.
 //!
+//! With no anchor (contract "No anchor", kvakk#50) a channel is read from
+//! where the sender's duty for it began: from its oldest record if it was
+//! recorded empty, else from its first recent one ([`Capture::walk`]).
+//!
 //! No one record stops its channel (contract "Records that cannot be read",
 //! kvakk#64). One that cannot be parsed, rendered or fetched is reported
 //! (sender event 5) and the anchor moves on, onto it if it is the last. Its
@@ -30,7 +34,7 @@ use crate::{
     run::Run,
     select,
     state::{Anchor, State},
-    time,
+    sysmon, time,
     wire::channels::{SYSMON_CHANNEL, SYSTEM},
 };
 
@@ -41,6 +45,11 @@ pub(crate) const PERIODIC_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const EVENTS_WAIT: Duration = Duration::from_secs(120);
 /// Records per read slice; the anchor is saved after each.
 const SLICE: usize = 2000;
+
+/// How far back the first read of a channel goes: a periodic run comes every
+/// 5 minutes, so this covers what was written between the sender being set up
+/// and its first run, with as much again for a late start.
+const LOOKBACK: i64 = time::minutes(10);
 
 /// Characters of an error an unreadable record's report carries.
 const ERROR_MAX: usize = 300;
@@ -215,6 +224,19 @@ fn read_from(channel: &str, from: u64) -> Result<Option<Slice>> {
     }
 }
 
+/// What a chunk of a first read's walk back shows.
+enum Chunk {
+    /// Its first recent record, as number and time.
+    Recent(u64, String),
+    /// No recent record; the number that those of an unknown time just before
+    /// what follows it begin at, if any.
+    Old(Option<u64>),
+    /// The run budget was spent before the chunk was gone through.
+    Unfinished,
+    /// The log moved.
+    Moved,
+}
+
 struct Capture<'a> {
     run: &'a Run,
     state: State,
@@ -234,6 +256,7 @@ pub(crate) fn capture(run: &Run, wait: Duration) -> Result<Vec<PathBuf>> {
         paths: Vec::new(),
     };
     c.state.settle_activity(&run.config.activity);
+    c.note_starts();
     for (ch, ids) in &run.config.channels {
         if run.over_budget() {
             log!("run budget spent; capture continues next run");
@@ -264,6 +287,20 @@ pub(crate) fn capture(run: &Run, wait: Duration) -> Result<Vec<PathBuf>> {
 impl Capture<'_> {
     fn save(&self) -> Result<()> {
         self.state.save(&self.run.root.state())
+    }
+
+    /// Notes, before any channel is read, where the first read of each one
+    /// never read goes back to, so that a read which fails, waits for the next
+    /// run or finds the log moving loses nothing by it.
+    fn note_starts(&mut self) {
+        let start = time::now() - LOOKBACK;
+        let mut noted = false;
+        for (ch, _) in &self.run.config.channels {
+            noted |= self.state.note_start(ch, start);
+        }
+        if noted && let Err(e) = self.save() {
+            log!("starts not saved: {e}");
+        }
     }
 
     fn queue(&mut self, events: Vec<WireEvent>) -> Result<()> {
@@ -298,11 +335,18 @@ impl Capture<'_> {
     /// broken, the log moving under it) and the rest waits for the next run.
     /// Those are not read errors.
     fn channel(&mut self, ch: &str, ids: &[u32]) -> Result<bool> {
+        let mut sliced = false;
+        if !self.state.anchors.contains_key(ch) {
+            let end = self.first_read(ch, ids)?;
+            if end || self.run.over_budget() {
+                return Ok(end);
+            }
+            sliced = true;
+        }
         let Some(anchor) = self.state.anchors.get(ch).cloned() else {
-            return self.first_read(ch, ids);
+            return Ok(false);
         };
         let (mut ar, mut at) = (anchor.record, anchor.time);
-        let mut sliced = false;
         while mark_holds(ch, ar, &at)? {
             let Some(slice) = read_from(ch, ar + 1)? else {
                 break;
@@ -330,20 +374,143 @@ impl Capture<'_> {
         self.recover(ch, ids, ar, &at)
     }
 
-    /// No anchor: from the newest record onward, the newest itself included
-    /// (it may be the detection that triggered this run). Not a gap.
+    /// No anchor: from the oldest record if the log was recorded empty, since
+    /// all of it is new, else from the first recent one. Not a gap. One slice;
+    /// the newest record sampled first must still be there after it, so the
+    /// log was not cleared meanwhile and what was read is of one log.
     fn first_read(&mut self, ch: &str, ids: &[u32]) -> Result<bool> {
         let Some((newest, t)) = end_record(ch, true)? else {
             return Ok(true);
         };
-        if let Some(slice) = read_from(ch, newest)?
-            && !slice.items.is_empty()
-            && mark_holds(ch, newest, &t)?
-        {
-            self.complete(ch, ids, &slice.items)?;
-            return Ok(slice.end);
+        let from = if self.state.emptied(ch) {
+            end_record(ch, false)?
+        } else {
+            self.walk(ch, newest, &t)?
+        };
+        let mut next = from.filter(|(n, _)| *n <= newest);
+        while let Some((from, since)) = next {
+            if let Some(slice) = read_from(ch, from)?
+                && let Some(first) = slice.items.first()
+                && time_holds(&first.time(), &since)
+            {
+                if !mark_holds(ch, newest, &t)? {
+                    break;
+                }
+                self.complete(ch, ids, &slice.items)?;
+                return Ok(slice.end);
+            }
+            // Wrapped past it: what is left begins at the oldest.
+            next = end_record(ch, false)?.filter(|(n, _)| (from + 1..=newest).contains(n));
         }
+        log!("{ch} : log moved during its first read; again next run");
         Ok(false)
+    }
+
+    /// Where the first read of a channel never read begins: the first recent
+    /// record, by its own time at or after the start noted for the channel or
+    /// at most [`LOOKBACK`] ago, or the newest one if none is. Times need not
+    /// follow the numbers (a clock may be set), so the records are gone through
+    /// and not searched: the newest slice, and each slice before one that has a
+    /// recent record. `None` when the log moved.
+    fn walk(&self, ch: &str, newest: u64, t: &str) -> Result<Option<(u64, String)>> {
+        let limit = time::now() - LOOKBACK;
+        let since = self.state.start(ch).map_or(limit, |s| s.min(limit));
+        // Compared to the millisecond, as the PowerShell sender does.
+        let since = sysmon::millis(&time::format_utc(since)).unwrap_or(i64::MIN);
+        let Some((oldest, _)) = end_record(ch, false)? else {
+            return Ok(None);
+        };
+        let mut found = (newest, t.to_owned());
+        let mut high = newest;
+        loop {
+            let low = oldest.max((high + 1).saturating_sub(SLICE as u64));
+            match self.chunk(ch, (low, high), newest, since)? {
+                Chunk::Recent(n, t) => found = (n, t),
+                Chunk::Old(unknown) => {
+                    if let Some(n) = unknown
+                        && (high == newest || found.0 == high + 1)
+                    {
+                        found = (n, String::new());
+                    }
+                    return Ok(Some(found));
+                }
+                Chunk::Unfinished => {
+                    log!("{ch} : run budget spent; its first read starts at record {low}");
+                    return Ok(Some((low, String::new())));
+                }
+                Chunk::Moved => return Ok(None),
+            }
+            if low <= oldest {
+                return Ok(Some(found));
+            }
+            if self.run.over_budget() {
+                let n = found.0;
+                log!("{ch} : run budget spent; its first read starts at record {n}");
+                return Ok(Some(found));
+            }
+            high = low - 1;
+        }
+    }
+
+    /// Goes through the records `low` to `high` for the first recent one. A
+    /// record whose time is unknown goes with the one after it.
+    fn chunk(&self, ch: &str, (low, high): (u64, u64), newest: u64, since: i64) -> Result<Chunk> {
+        let mut at = low;
+        let mut unknown = None;
+        while at <= high {
+            if at > low && self.run.over_budget() {
+                return Ok(Chunk::Unfinished);
+            }
+            let slice = read_from(ch, at)?.filter(|s| !s.items.is_empty());
+            let Some(slice) = slice else {
+                // Wrapped past it, or else the log is changing.
+                match end_record(ch, false)? {
+                    Some((oldest, _)) if oldest > at => at = oldest,
+                    _ => return Ok(Chunk::Moved),
+                }
+                unknown = None;
+                continue;
+            };
+            for item in slice.items.iter().take_while(|i| i.number <= high) {
+                at = item.number + 1;
+                let time = item.time();
+                match sysmon::millis(&time) {
+                    None => {
+                        unknown.get_or_insert(item.number);
+                    }
+                    Some(t) if t >= since => {
+                        let (n, t) = unknown.map_or((item.number, time), |n| (n, String::new()));
+                        return Ok(Chunk::Recent(n, t));
+                    }
+                    // The newest is read whatever its time, so those before it
+                    // go with it.
+                    Some(_) if item.number == newest => {}
+                    Some(_) => unknown = None,
+                }
+            }
+        }
+        Ok(Chunk::Old(unknown))
+    }
+
+    /// The log was found empty where an anchor was: the anchor goes and the
+    /// read time comes in one save, so the next read knows that all it finds is
+    /// new. Neither stays in memory if the save fails, so that no other
+    /// channel's save carries it.
+    fn empty(&mut self, ch: &str) -> Result<()> {
+        let anchor = self.state.anchors.remove(ch);
+        let now = time::format_utc(time::now());
+        let read = self.state.read.insert(ch.to_owned(), now);
+        let saved = self.save();
+        if saved.is_err() {
+            if let Some(a) = anchor {
+                self.state.anchors.insert(ch.to_owned(), a);
+            }
+            match read {
+                Some(t) => self.state.read.insert(ch.to_owned(), t),
+                None => self.state.read.remove(ch),
+            };
+        }
+        saved
     }
 
     /// Continuity failed: cleared, wrapped past the anchor, or renumbered.
@@ -376,8 +543,7 @@ impl Capture<'_> {
             // Truly empty only if both samples say so; if they disagree the
             // log is being refilled right now: keep the anchor.
             if oldest.is_none() && newest.is_none() {
-                self.state.anchors.remove(ch);
-                self.save()?;
+                self.empty(ch)?;
                 return Ok(true);
             }
             log!("{ch} : oldest/newest disagree during recovery; again next run");
@@ -468,6 +634,7 @@ impl Capture<'_> {
                 time: last.time(),
             };
             self.state.anchors.insert(ch.to_owned(), anchor);
+            self.state.starts.remove(ch);
             if sysmon {
                 activity.prune();
                 self.state.activity = Some(activity);

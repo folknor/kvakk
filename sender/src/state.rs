@@ -2,8 +2,9 @@
 //! "Cursor"), the file activity detector's state (`activity`, contract
 //! "File activity reports"), and per channel the time, by the sender's
 //! clock, its last capture finished without a read error (`read`, contract
-//! "Collection gaps"). One file written in one piece, so anchors, activity
-//! and read times move together. The lifetime `counts` of senders before
+//! "Collection gaps"). For a channel never anchored, `starts` has the time its
+//! first read goes back to (contract "No anchor"). One file written in one
+//! piece, so all of it moves together. The lifetime `counts` of senders before
 //! kvakk#26 are neither read nor written: a cutover between the two forms
 //! starts the detector afresh, keeping the anchors and the queue.
 
@@ -14,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     error::{Error, Result},
-    files,
+    files, time,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -116,6 +117,10 @@ pub(crate) struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) activity: Option<Activity>,
     pub(crate) read: BTreeMap<String, String>,
+    /// Per channel without an anchor, the time its first read goes back to,
+    /// kept until it has one. A sender before kvakk#50 drops it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) starts: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -126,12 +131,14 @@ struct Raw {
     activity: Value,
     #[serde(default)]
     read: Value,
+    #[serde(default)]
+    starts: Value,
 }
 
 impl State {
     /// The state as saved, or empty when there is none. A state file that
-    /// cannot be read fails the capture: starting over would be a silent
-    /// restart from the newest record. Activity that does not read as this
+    /// cannot be read fails the capture: starting over would silently skip
+    /// what lies between the anchors and a first read's start. Activity that does not read as this
     /// sender's shape is dropped instead: it only delays a detection.
     pub(crate) fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -146,8 +153,34 @@ impl State {
                 .ok()
                 .filter(|a| a.version == ACTIVITY_VERSION)
                 .filter(|a| a.watermark.is_some() || a.processes.is_empty()),
-            read: read_times(&raw.read),
+            read: times(&raw.read),
+            starts: times(&raw.starts),
         })
+    }
+
+    /// Whether this channel's log was found empty when it was last read
+    /// through: only that leaves a read time without an anchor.
+    pub(crate) fn emptied(&self, ch: &str) -> bool {
+        !self.anchors.contains_key(ch)
+            && self
+                .read
+                .get(ch)
+                .is_some_and(|t| time::parse_exact(t).is_some())
+    }
+
+    /// Notes `start` for a channel that has never been read, unless it has
+    /// one. Whether it did.
+    pub(crate) fn note_start(&mut self, ch: &str, start: i64) -> bool {
+        if self.anchors.contains_key(ch) || self.emptied(ch) || self.start(ch).is_some() {
+            return false;
+        }
+        self.starts.insert(ch.to_owned(), time::format_utc(start));
+        true
+    }
+
+    /// The start noted for a channel.
+    pub(crate) fn start(&self, ch: &str) -> Option<i64> {
+        self.starts.get(ch).and_then(|t| time::parse_exact(t))
     }
 
     /// Drops activity kept under other settings, so the next save of any
@@ -183,8 +216,9 @@ impl State {
     }
 }
 
-/// The string entries of a `read` object; anything else reads as none.
-pub(crate) fn read_times(v: &Value) -> BTreeMap<String, String> {
+/// The string entries of a `read` or `starts` object; anything else reads as
+/// none.
+pub(crate) fn times(v: &Value) -> BTreeMap<String, String> {
     v.as_object()
         .map(|m| {
             m.iter()

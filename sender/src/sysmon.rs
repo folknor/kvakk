@@ -27,7 +27,7 @@ pub(crate) const TOLERANCE_MS: i64 = 60_000;
 const COUNT_MAX: u64 = (1 << 53) - 1;
 
 /// Milliseconds since 1970 of an RFC 3339 time, truncated.
-fn millis(s: &str) -> Option<i64> {
+pub(crate) fn millis(s: &str) -> Option<i64> {
     time::parse_rfc3339(s).map(|t| t.div_euclid(TICKS_PER_MS))
 }
 

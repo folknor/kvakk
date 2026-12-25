@@ -68,7 +68,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.12.0"
+PS_VERSION = "3.13.0"
 EXE = "--exe" in sys.argv[1:]
 
 
@@ -556,7 +556,7 @@ class Answers(Base):
 class Capture(Base):
     channels = {"Security": [1102, 4624, 4719, 4778], "System": [104, 7036]}
 
-    def test_first_run_starts_at_the_newest_and_includes_it(self):
+    def test_first_run_with_nothing_recent_reads_the_newest(self):
         self.records("Security", [event("Security", 10, 1102), event("Security", 11, 1102)])
         self.run_sender("events")
         self.assertEqual([e["record"] for e in self.rx.events()], [11])
@@ -638,6 +638,219 @@ class Capture(Base):
         recs = [e["record"] for e in self.rx.events() if e["channel"] == "Security"]
         self.assertEqual(recs, [5, 1, 2], "nothing of the discarded read, the new log after id 1")
         self.assertEqual(len(self.gaps(1)), 1)
+
+
+class FirstRead(Base):
+    """kvakk#50: a channel with no anchor is read from where the sender's duty
+    for it began, not from whatever record is the newest by then."""
+
+    channels = {"Security": [1102, 4719]}
+    OLD = 86400
+
+    def at(self, record, ago, number=1102, **extra):
+        """A record written `ago` seconds before now."""
+        t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=ago)
+        e = event("Security", record, number)
+        return {"xml": e["xml"].replace(rtime(record), t.strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z"), **extra}
+
+    def sent(self):
+        return [e["record"] for e in self.rx.events() if e["channel"] == "Security"]
+
+    def unreadable(self):
+        return [int(dict(e["fields"])["record"]) for e in self.gaps(5)]
+
+    def capture(self, recs):
+        self.records("Security", recs)
+        self.run_sender("events")
+
+    def backdate(self, seconds):
+        """The first capture was `seconds` ago."""
+        state = self.read_state()
+        t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds)
+        self.assertEqual(set(state["starts"]), {"Security"})
+        state["starts"]["Security"] = t.strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z"
+        self.write_state(state)
+
+    def swapped(self, recs, new, nth=1):
+        """A capture of `recs` whose log becomes `new` as range read `nth`
+        starts."""
+        self.records("Security", recs)
+        self.scenario["holds"] = [{"kind": "range", "nth": nth}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("range", nth)
+        self.scenario["holds"] = []
+        self.records("Security", new)
+        self.release("range", nth)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+
+    def test_the_last_minutes_are_read_and_nothing_older(self):
+        self.capture([self.at(1, self.OLD), self.at(2, 720), self.at(3, 480), self.at(4, 60), self.at(5, 1, 4688)])
+        self.assertEqual(self.sent(), [3, 4])
+        state = self.read_state()
+        self.assertEqual(state["anchors"]["Security"]["record"], 5)
+        self.assertNotIn("starts", state)
+        self.assertEqual((self.gaps(1), self.gaps(2)), ([], []))
+
+    def test_a_clock_set_back_hides_no_recent_record(self):
+        self.capture([self.at(1, self.OLD), self.at(2, 60), self.at(3, self.OLD), self.at(4, self.OLD), self.at(5, 1)])
+        self.assertEqual(self.sent(), [2, 3, 4, 5])
+
+    def test_a_log_recorded_empty_is_read_from_its_oldest_record(self):
+        self.run_sender("events")
+        self.assertIn("Security", self.read_state()["read"])
+        self.capture([self.at(1, self.OLD), self.at(2, self.OLD), self.at(3, 1)])
+        self.assertEqual(self.sent(), [1, 2, 3])
+        self.assertEqual(self.gaps(1), [])
+
+    def test_a_log_emptied_by_a_clear_is_read_from_its_oldest_record(self):
+        # An anchor from a read that never came to the end: no read time yet.
+        self.write_state({"anchors": {"Security": {"record": 50, "time": rtime(50)}}, "read": {}})
+        self.capture([])
+        self.assertEqual(len(self.gaps(1)), 1)
+        state = self.read_state()
+        self.assertEqual((state["anchors"], "Security" in state["read"]), ({}, True))
+        self.capture([self.at(1, self.OLD), self.at(2, 1)])
+        self.assertEqual(self.sent(), [1, 2])
+        self.assertEqual(len(self.gaps(1)), 1)
+
+    def test_a_read_time_that_is_none_does_not_make_a_log_empty(self):
+        self.write_state({"anchors": {}, "read": {"Security": "yesterday"}})
+        self.capture([self.at(1, self.OLD), self.at(2, 1)])
+        self.assertEqual(self.sent(), [2])
+
+    def test_a_first_read_that_failed_goes_back_to_where_it_first_began(self):
+        self.scenario["channels"]["Security"] = {"error": "The RPC server is unavailable"}
+        self.save()
+        self.run_sender("events")
+        self.backdate(3600)
+        self.run_sender("events")
+        self.capture([self.at(1, 3700), self.at(2, 3500), self.at(3, 1)])
+        self.assertEqual(self.sent(), [2, 3])
+        self.assertEqual(len(self.gaps(2)), 2)
+        self.assertNotIn("starts", self.read_state())
+
+    def test_a_start_noted_by_a_clock_ahead_shortens_no_first_read(self):
+        self.scenario["channels"]["Security"] = {"error": "The RPC server is unavailable"}
+        self.save()
+        self.run_sender("events")
+        self.backdate(-3600)
+        self.capture([self.at(1, self.OLD), self.at(2, 300), self.at(3, 1)])
+        self.assertEqual(self.sent(), [2, 3])
+
+    def test_a_busy_channel_is_read_past_a_slice_and_to_its_end(self):
+        recs = [self.at(1, self.OLD), self.at(2, 500)] + [self.at(r, 400, 4688) for r in range(3, 2500)]
+        self.capture(recs + [self.at(2500, 1)])
+        self.assertEqual(self.sent(), [2, 2500])
+        self.assertIn("Security", self.read_state()["read"])
+
+    def test_the_walk_back_ends_at_a_slice_with_nothing_recent(self):
+        # The newest 2000 begin with a recent one, the 2000 before have none.
+        recs = [self.at(1, 500)] + [self.at(r, self.OLD, 4688) for r in range(2, 2002)]
+        recs += [self.at(2002, 400)] + [self.at(r, 300, 4688) for r in range(2003, 4001)]
+        self.capture(recs + [self.at(4001, 1)])
+        self.assertEqual(self.sent(), [2002, 4001])
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 4001)
+
+    def test_with_nothing_recent_in_the_newest_slice_only_the_newest_is_read(self):
+        recs = [self.at(1, 500)] + [self.at(r, self.OLD, 4688) for r in range(2, 2001)]
+        self.capture(recs + [self.at(2001, self.OLD)])
+        self.assertEqual(self.sent(), [2001])
+
+    def test_a_record_of_unknown_time_before_a_slice_goes_with_its_first(self):
+        lost = {"render_error": "no XML"}
+        recs = [self.at(r, self.OLD, 4688) for r in range(1, 9)] + [self.at(9, self.OLD, **lost), self.at(10, 500, **lost)]
+        self.capture(recs + [self.at(r, 400, 4688) for r in range(11, 2010)] + [self.at(2010, 1)])
+        self.assertEqual((self.sent(), self.unreadable()), ([2010], [9, 10]))
+
+    def test_an_old_record_before_a_slice_parts_it_from_one_of_unknown_time(self):
+        lost = {"render_error": "no XML"}
+        recs = [self.at(r, self.OLD, 4688) for r in range(1, 9)] + [self.at(9, self.OLD, **lost), self.at(10, self.OLD)]
+        self.capture(recs + [self.at(r, 400, 4688) for r in range(11, 2010)] + [self.at(2010, 1)])
+        self.assertEqual((self.sent(), self.unreadable()), ([2010], []))
+
+    def test_times_are_compared_to_the_millisecond(self):
+        def at(record, fraction):
+            return {"xml": event("Security", record, 1102)["xml"].replace(rtime(record), f"2025-01-01T12:00:00.{fraction}Z")}
+        self.write_state({"anchors": {}, "read": {}, "starts": {"Security": "2025-01-01T12:00:00.1239000Z"}})
+        self.capture([at(1, "1229999"), at(2, "1231000"), self.at(3, 1)])
+        self.assertEqual(self.sent(), [2, 3])
+
+    def test_a_record_of_unknown_time_goes_with_the_one_after_it(self):
+        lost = {"render_error": "no XML"}
+        self.capture([self.at(1, self.OLD, **lost), self.at(2, self.OLD), self.at(3, 60, **lost), self.at(4, 60)])
+        self.assertEqual((self.sent(), self.unreadable()), ([4], [3]))
+
+    def test_a_record_that_cannot_be_fetched_does_not_end_the_walk(self):
+        gone = {"fetch_error": "The data is invalid"}
+        # Record 3 stays out: the walk went on past 2 and found 4.
+        self.capture([self.at(1, self.OLD), self.at(2, self.OLD, **gone), self.at(3, self.OLD), self.at(4, 60),
+                      self.at(5, 30, **gone), self.at(6, 1)])
+        self.assertEqual((self.sent(), self.unreadable()), ([4, 6], [5]))
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 6)
+
+    def test_a_log_cleared_during_the_walk_is_read_by_the_next_run(self):
+        # Refilled as far as the newest number before.
+        new = [self.at(r, 30 - r, 4719) for r in (1, 2, 3)]
+        self.swapped([self.at(r, 60 - r) for r in (1, 2, 3)], new)
+        self.assertEqual((self.sent(), self.read_state()["anchors"]), ([], {}))
+        self.assertIn("log moved during its first read", self.log())
+        self.run_sender("events")
+        self.assertEqual([(e["id"], e["record"]) for e in self.rx.events()], [(4719, 1), (4719, 2), (4719, 3)])
+
+    def test_a_log_wrapping_during_the_first_read_is_read_from_what_is_left(self):
+        for nth in (1, 2):    # the walk, then the read itself
+            recs = [self.at(r, 60 - r) for r in range(1, 6)]
+            self.swapped(recs, recs[2:], nth)
+            self.assertEqual(self.sent(), [3, 4, 5])
+            self.assertEqual(self.gaps(1), [])
+            self.tearDown()
+            self.setUp()
+
+    @waits(15)
+    def test_a_walk_cut_by_the_run_budget_leaves_nothing_of_its_slice_out(self):
+        self.config(run_budget_seconds=15)
+        self.records("Security", [self.at(1, self.OLD), self.at(2, self.OLD, fetch_error="The data is invalid"),
+                                  self.at(3, 60), self.at(4, 1)])
+        self.scenario["holds"] = [{"kind": "range", "nth": 1}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("range", 1)
+        time.sleep(15.5)
+        self.scenario["holds"] = []
+        self.save()
+        self.release("range", 1)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        self.assertIn("its first read starts at record 1", self.log())
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 1)
+        self.run_sender("events")
+        self.assertEqual((sorted(self.sent()), self.unreadable()), ([1, 3, 4], [2]))
+
+    def test_either_sender_begins_where_the_other_one_would_have(self):
+        if not EXE:
+            self.skipTest("the compiled sender is built on the --exe pass")
+        ps = [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        exe = [SENDER_EXE, "events"]
+
+        def run(cmd):
+            p = subprocess.run(cmd, env=self.env(), cwd=self.state, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=180, check=False)
+            self.assertEqual(p.returncode, 0, f"{p.stdout!r} {p.stderr!r} {self.log()!r}")
+        for first, second in ((ps, exe), (exe, ps)):
+            self.scenario["channels"]["Security"] = {"error": "The RPC server is unavailable"}
+            self.save()
+            run(first)
+            self.backdate(3600)
+            self.records("Security", [self.at(1, 3700), self.at(2, 3500), self.at(3, 1)])
+            run(second)
+            self.assertEqual(self.sent(), [2, 3])
+            self.records("Security", [])
+            run(first)
+            self.records("Security", [self.at(1, self.OLD), self.at(2, 1)])
+            run(second)
+            self.assertEqual(self.sent(), [2, 3, 1, 2])
+            self.tearDown()
+            self.setUp()
 
 
 class BadRecords(Base):

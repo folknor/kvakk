@@ -9,6 +9,11 @@ pub(crate) const TICKS_PER_SECOND: i64 = 10_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
 const TICKS_PER_DAY: i64 = SECONDS_PER_DAY * TICKS_PER_SECOND;
 
+/// Ticks in `n` minutes.
+pub(crate) const fn minutes(n: i64) -> i64 {
+    n * 60 * TICKS_PER_SECOND
+}
+
 /// The wall clock in ticks since the Unix epoch. A clock before 1970 reads
 /// as the epoch itself.
 pub(crate) fn now() -> i64 {

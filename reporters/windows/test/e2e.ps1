@@ -8,8 +8,8 @@ tasks against the host's real Application channel and Defender, posting to
 e2e_receiver.py. It checks that:
 - a periodic run's heartbeat names the host and this sender's version, has
   nothing queued or rejected, and carries Defender's state or its error;
-- the first capture, with no anchor, starts at the newest record and posts
-  nothing older;
+- the first capture, with no anchor, posts an event written just before it
+  though another record follows it;
 - an event written to Application after that (eventcreate, ID 999) reaches
   the receiver from the next event run, with its fields and its message;
 - the next heartbeat carries the Application channel's read time;
@@ -59,6 +59,12 @@ function Invoke-Task([string]$mode) {
     "ran $mode in $([int]$sw.Elapsed.TotalSeconds) s"
 }
 
+# An event in the Application channel.
+function Write-Marker([int]$id, [string]$text) {
+    & "$env:SystemRoot\System32\eventcreate.exe" /L APPLICATION /T ERROR /SO kvakk-e2e /ID $id /D $text | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "eventcreate exited $LASTEXITCODE" }
+}
+
 function Get-Post([string]$endpoint) {
     @(Get-ChildItem -LiteralPath $Received -Filter "*-$endpoint.json" | Sort-Object Name |
         ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json -AsHashtable -DateKind String })
@@ -94,6 +100,9 @@ try {
         $null = Register-ScheduledTask -TaskName "kvakk-e2e-$mode" -Action $action -Principal $principal -Settings $settings -Force
     }
 
+    $before = [guid]::NewGuid().ToString()
+    Write-Marker 999 "kvakk e2e $before"
+    Write-Marker 998 'kvakk e2e, not selected'
     Invoke-Task 'periodic'
     $hb = @(Get-Post 'heartbeat')
     if ($hb.Count -ne 1) { throw "expected one heartbeat, got $($hb.Count)" }
@@ -108,14 +117,15 @@ try {
     Invoke-Task 'events'
     $saved = [IO.File]::ReadAllText((Join-Path $State 'state.json')) | ConvertFrom-Json -AsHashtable -DateKind String
     if (-not $saved['anchors'].Contains('Application')) { throw 'no Application anchor after the first captures' }
-    if (@(Get-Post 'events').Count -ne 0) { throw 'the first captures posted older records' }
+    $early = @(Get-Post 'events' | ForEach-Object { $_['events'] } | Where-Object { $_['provider'] -ceq 'kvakk-e2e' })
+    if ($early.Count -ne 1) { throw "expected the one event written before the first capture, got $($early.Count)" }
+    if (-not @($early[0]['fields'] | Where-Object { $_[1].Contains($before) })) { throw 'the first event lacks its marker' }
 
     $marker = [guid]::NewGuid().ToString()
-    & "$env:SystemRoot\System32\eventcreate.exe" /L APPLICATION /T ERROR /SO kvakk-e2e /ID 999 /D "kvakk e2e $marker" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "eventcreate exited $LASTEXITCODE" }
+    Write-Marker 999 "kvakk e2e $marker"
     Invoke-Task 'events'
     $events = @(Get-Post 'events' | ForEach-Object { $_['events'] })
-    $mine = @($events | Where-Object { $_['id'] -eq 999 -and $_['provider'] -ceq 'kvakk-e2e' })
+    $mine = @($events | Where-Object { $_['id'] -eq 999 -and $_['provider'] -ceq 'kvakk-e2e' -and $_['record'] -ne $early[0]['record'] })
     if ($mine.Count -ne 1) { throw "expected the one event written, got $($mine.Count) of $($events.Count)" }
     $e = $mine[0]
     if ($e['channel'] -cne 'Application') { throw "channel $($e['channel'])" }

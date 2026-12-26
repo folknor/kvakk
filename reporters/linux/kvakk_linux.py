@@ -18,7 +18,18 @@ The config is TOML, at $KVAKK_LINUX_CONFIG or /etc/kvakk/linux.toml, mode
   token = "..."                        # this host's token
   state = "/var/lib/kvakk-linux"       # the default: queue/, rejected/, locks
   filesystems = ["/", "/srv"]          # mount points whose fill is reported
-  zpool = ["zpool"]                    # the default; the zpool command to run
+  zpool = ["zpool"]                    # the zpool command to run; see below
+
+A reading that cannot be taken is reported and pages. So list only mount
+points that are always mounted, and set zpool on a host whose pools must be
+watched: every failure is then reported, a missing command included. Without
+the key the reporter runs "zpool" and takes a host with neither that command
+nor the zfs module loaded for one without ZFS. zpool = [] watches no pools,
+for a host that has the tool and no use for it. A zpool command that is a
+wrapper must write nothing of its own to stdout, fail where a write is
+refused (output is limited to OUTPUT_MAX), and end by exec of zpool with
+inherited file descriptors left open, or a hung listing can be started again
+by every run.
 
 For the tailnet listener, set tailnet = true and use an http receiver base
 URL (without /v1/). The reporter connects directly and sends no token. Set
@@ -44,15 +55,26 @@ Until an automatic name is confirmed, the heartbeat goes into the queue
 before sending. Otherwise it goes there only if unacknowledged. After a
 403, retries under that name wait for the next run.
 
+Storage. zpool, and each mount point's measurement (this script again, as
+"measure MOUNT"), runs as a process of its own, all at once and for at most
+READ_TIMEOUT seconds, since a hung pool or mount can block one beyond any
+kill. The heartbeat then says so and goes out all the same. Such a process
+keeps the lock it inherited (probes/), and later runs start no second one
+beside it. The Python interpreter, this script, the zpool command, every
+directory of PATH and the state directory must not be on storage that can
+hang.
+
 What a host needs, besides the config:
   zed.d:   zed.d/all-kvakk.sh linked into zed's zedlet directory.
   smartd:  DEVICESCAN ... -m <nomailer> -M exec /path/to/kvakk-smartd
   timer:   kvakk-linux-heartbeat.service and .timer, every 5 minutes.
 """
 
+import contextlib
 import datetime
 import errno
 import fcntl
+import hashlib
 import http.client
 import json
 import math
@@ -69,7 +91,7 @@ import urllib.parse
 import uuid
 
 NAME = "kvakk-linux"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SENDER = f"{NAME} {VERSION}"
 
 CONFIG = "/etc/kvakk/linux.toml"
@@ -81,10 +103,19 @@ REQUEST_MAX = 10.0  # seconds for one request, the whole of it
 HOOK_BUDGET = 20.0
 RUN_BUDGET = 120.0
 LOCK_WAIT = 60.0
-ZPOOL_TIMEOUT = 30.0
+READ_TIMEOUT = 30.0  # seconds for all storage readings together
+READ_RETRY = 15.0  # seconds before what failed is read once more
+REAP_WAIT = 2.0
+OUTPUT_MAX = 1024 * 1024  # bytes
 TAILSCALE_TIMEOUT = 5.0
 STALE_TEMP = 3600.0
 RESOURCES_MAX = 100
+# Encoded bytes for the pools, and for the configured mount points. With 100
+# errors of at most 1,200 bytes each beside the mounts, a heartbeat always
+# fits in POST_MAX.
+RESOURCES_BYTES = 128 * 1024
+ERROR_MAX = 200  # characters
+ZFS_MODULE = "/sys/module/zfs"
 
 # The ZED classes kvakk recognises (protocol.md "POST linux"); kvakk alerts
 # on any other at critical as unrecognised, so they are never sent.
@@ -132,6 +163,7 @@ class Config:
         self.state = raw.get("state", STATE)
         self.filesystems = raw.get("filesystems", [])
         self.zpool = raw.get("zpool", ["zpool"])
+        self.pools_expected = "zpool" in raw
         for key, value in (("url", self.url), ("state", self.state)):
             if not isinstance(value, str) or not value:
                 raise ConfigError(f"{key} must be a non-empty string")
@@ -164,9 +196,11 @@ class Config:
             raise ConfigError("filesystems names a mount point twice")
         if len(self.filesystems) > RESOURCES_MAX:
             raise ConfigError(f"filesystems lists more than {RESOURCES_MAX}")
-        if (not isinstance(self.zpool, list) or not self.zpool
+        if sum(len(encode({"mount": m})) for m in self.filesystems) > RESOURCES_BYTES:
+            raise ConfigError("filesystems is too long to send")
+        if (not isinstance(self.zpool, list)
                 or not all(isinstance(a, str) and a for a in self.zpool)):
-            raise ConfigError("zpool must be a non-empty list of strings")
+            raise ConfigError("zpool must be a list of non-empty strings")
 
 
 def load_config(path=None):
@@ -313,7 +347,8 @@ class _deadline:
 
 
 class Spool:
-    """queue/ and rejected/ under the state directory.
+    """queue/ and rejected/ under the state directory, beside probes/ (see
+    _start).
 
     A queued post is a file named <sequence>.<endpoint>.<new|tried>, holding
     the post's bytes as first written. The sequence is taken under the short
@@ -332,10 +367,10 @@ class Spool:
         self.queue = os.path.join(state, "queue")
         self.rejected = os.path.join(state, "rejected")
         # The state directory's parent must exist; the reporter creates only
-        # the state directory and its two below. Their entries are synced on
+        # the state directory and those below it. Their entries are synced on
         # every start, not only by the process that made them, since a post
         # is durable only once the directories holding it are.
-        for d in (state, self.queue, self.rejected):
+        for d in (state, self.queue, self.rejected, os.path.join(state, "probes")):
             try:
                 os.mkdir(d, 0o700)
             except FileExistsError:
@@ -820,44 +855,180 @@ def hook(cfg, event):
 # ---------------------------------------------------------------- heartbeat
 
 
-def pools(cfg):
-    """The pools as zpool lists them, or None when it could not be asked."""
+class ReadError(Exception):
+    """Why a storage reading could not be taken."""
+
+
+STUCK = "an earlier reading is still stuck"
+
+
+def reason(e):
+    """An error's text for the wire: the failure first, one line, bounded.
+    Without the path an OSError adds; the entry names its resource itself."""
+    text = getattr(e, "strerror", None) or str(e)
+    return " ".join(text.split())[:ERROR_MAX] or "failed without saying why"
+
+
+def _start(cfg, target, argv, out, err):
+    """Start a reading's process, writing to the files `out` and `err`. It
+    alone inherits the lock on its target, named by the configured spelling
+    so nothing here touches a path that may hang, and the kernel frees that
+    only once the process is gone. One that no kill can end thus stays the
+    only one for its target."""
+    name = hashlib.sha256(target.encode()).hexdigest()
+    lock = os.open(os.path.join(cfg.state, "probes", name),
+                   os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
-        r = subprocess.run(cfg.zpool + ["list", "-Hp", "-o", "name,guid,health,capacity"],
-                           capture_output=True, text=True, errors="replace",
-                           timeout=ZPOOL_TIMEOUT, check=False)
-    except FileNotFoundError:
-        return None
-    except OSError as e:
-        warn(f"zpool could not run: {e}; pools left out")
-        return None
-    except subprocess.TimeoutExpired:
-        warn("zpool list timed out; pools left out")
-        return None
-    if r.returncode != 0:
-        warn(f"zpool list failed ({r.returncode}): {r.stderr.strip()}; pools left out")
-        return None
-    out, seen = [], set()
-    for line in r.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 4 or not all(parts[:3]):
-            warn(f"zpool list line not understood: {line!r}")
-            continue
-        name, guid, health, cap = parts
         try:
-            used = int(cap.rstrip("%"))
-        except ValueError:
-            warn(f"pool {name}: capacity {cap!r} not understood")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ReadError(STUCK) from None
+        return subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, pass_fds=(lock,),
+            # An alarm outlives exec: it ends the process if this one dies
+            # before it can.
+            preexec_fn=lambda: signal.alarm(math.ceil(READ_TIMEOUT + REAP_WAIT) + 5))
+    finally:
+        os.close(lock)
+
+
+def _output():
+    """A file in memory for a reading's output. The kernel refuses a write
+    past OUTPUT_MAX, so nothing can fill the memory; and unlike a pipe, none
+    has to be drained while waiting, whoever still holds it open."""
+    f = open(os.memfd_create("reading", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING), "w+b")
+    try:
+        os.ftruncate(f.fileno(), OUTPUT_MAX)
+        fcntl.fcntl(f, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW)
+    except OSError:
+        f.close()
+        raise
+    return f
+
+
+def _written(f):
+    """A reading's output, and whether some of it may have been refused: a
+    write that does not fit is refused whole, so half full is taken as full."""
+    # The process wrote through this same open file, so its place is ours.
+    size = os.lseek(f.fileno(), 0, os.SEEK_CUR)
+    return os.pread(f.fileno(), size, 0).decode("utf-8", "replace"), size > OUTPUT_MAX // 2
+
+
+def _wait(processes, deadline):
+    """The processes still running at the deadline."""
+    while running := [p for p in processes if p.poll() is None]:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(0.02, left))
+    return running
+
+
+def _run(cfg, wanted):
+    """Run each target's command, all at once under one deadline. By target,
+    the exception that kept it from starting, or (what went wrong or None,
+    its output, only whole lines where it was cut off)."""
+    with contextlib.ExitStack() as files:
+        deadline = time.monotonic() + READ_TIMEOUT
+        results, started = {}, {}
+        for target, argv in wanted.items():
+            try:
+                if time.monotonic() >= deadline:
+                    raise ReadError("no time was left to read it")
+                out = files.enter_context(_output())
+                err = files.enter_context(_output())
+                started[target] = _start(cfg, target, argv, out, err), out, err
+            except (OSError, ValueError, ReadError, subprocess.SubprocessError) as e:
+                results[target] = e
+        processes = [process for process, _, _ in started.values()]
+        overdue = _wait(processes, deadline)
+        for process in overdue:
+            process.kill()
+        # One still there after this is abandoned, with its lock.
+        _wait(overdue, time.monotonic() + REAP_WAIT)
+        for target, (process, out, err) in started.items():
+            (out, out_full), (err, err_full) = _written(out), _written(err)
+            full = out_full or err_full
+            error = None
+            if full:
+                error = "wrote too much"
+            elif process in overdue:
+                error = f"timed out after {READ_TIMEOUT:g} seconds"
+            elif process.returncode != 0:
+                error = f"exited {process.returncode}: {err.strip()}".removesuffix(": ")
+            if full or process in overdue:
+                out = out[:out.rfind("\n") + 1]
+            results[target] = error, out
+        return results
+
+
+def _pool(line):
+    """One line of the listing as an entry. A pool whose capacity cannot be
+    read keeps its health: zpool prints "-" for the capacity of a pool it
+    cannot open, beside FAULTED."""
+    parts = line.split("\t")
+    if len(parts) != 4:
+        return None
+    name, guid, health, cap = parts
+    # Where a pool's properties cannot be fetched, "-" stands for these too.
+    if not name or not (guid.isascii() and guid.isdigit()) or health in ("", "-"):
+        return None
+    pool = {"name": name, "guid": guid, "health": health}
+    digits = cap.removesuffix("%")
+    if digits.isascii() and digits.isdigit() and len(digits) <= 3 and int(digits) <= 100:
+        pool["used"] = int(digits)
+    else:
+        pool["error"] = reason(ReadError(f"zpool gives the capacity as {cap!r}"))
+    return pool
+
+
+def _select(pools):
+    """The pools one heartbeat can carry, each name and guid once, and how
+    many were left out. Those not ONLINE are taken first."""
+    kept, names, guids, size = [], set(), set(), 0
+    for i in sorted(range(len(pools)), key=lambda i: pools[i]["health"] == "ONLINE"):
+        pool = pools[i]
+        cost = len(encode(pool)) + 1
+        if (pool["name"] in names or pool["guid"] in guids
+                or len(kept) == RESOURCES_MAX or size + cost > RESOURCES_BYTES):
             continue
-        if not 0 <= used <= 100 or name in seen or guid in seen:
-            warn(f"pool {name}: left out ({cap!r})")
-            continue
-        seen.update((name, guid))
-        out.append({"name": name, "guid": guid, "health": health, "used": used})
-    if len(out) > RESOURCES_MAX:
-        warn(f"more than {RESOURCES_MAX} pools; the rest left out")
-        out = out[:RESOURCES_MAX]
-    return out
+        kept.append(i)
+        names.add(pool["name"])
+        guids.add(pool["guid"])
+        size += cost
+    return [pools[i] for i in sorted(kept)], len(pools) - len(kept)
+
+
+def read_pools(cfg, result):
+    """The pools in what zpool answered, and why the list is not whole. Both
+    None on a host without ZFS; no pools but an error when none was read."""
+    if isinstance(result, Exception):
+        if (isinstance(result, FileNotFoundError) and not cfg.pools_expected
+                and not os.path.isdir(ZFS_MODULE)):
+            return None, None
+        if isinstance(result, ReadError):
+            return None, reason(result)
+        return None, reason(ReadError(f"zpool could not run: {reason(result)}"))
+    error, out = result
+    problems = []
+    pools = []
+    lines = out.splitlines()
+    for line in lines:
+        pool = _pool(line)
+        if pool is None:
+            warn(f"zpool list line not understood: {line!r}")
+        else:
+            pools.append(pool)
+    if len(pools) < len(lines):
+        problems.append(f"lines of zpool list not understood: {len(lines) - len(pools)}")
+    pools, left = _select(pools)
+    if left:
+        problems.append(f"pools left out (a name or guid twice, or too many): {left}")
+    if error is not None:
+        problems.append(f"zpool {error}")  # last, since it can be long
+    if not problems:
+        return pools, None
+    return pools or None, reason(ReadError("; ".join(problems)))
 
 
 def _mount_id(fd):
@@ -894,33 +1065,83 @@ def _mounted_stats(mount):
         os.close(fd)
 
 
-def filesystems(cfg):
-    """Fill of each watched mount point that is mounted now, as df counts it:
-    used over used plus what an unprivileged user may still write, rounded
-    up. A mount point not mounted is left out, never measured: statvfs would
-    read the filesystem underneath."""
-    out = []
-    for mount in cfg.filesystems:
-        try:
-            st = _mounted_stats(mount)
-        except (OSError, ValueError) as e:
-            warn(f"{mount}: {e}; left out")
-            continue
-        used = st.f_blocks - st.f_bfree
-        total = used + st.f_bavail
-        if total <= 0:
-            continue
-        out.append({"mount": mount, "used": min(100, math.ceil(100 * used / total))})
-    return out
+def measure(mount):
+    """The fill of a mount point that is mounted now, as df counts it: used
+    over used plus what an unprivileged user may still write, rounded up. Or
+    why there is none. One not mounted is never measured: statvfs would read
+    the filesystem underneath."""
+    try:
+        st = _mounted_stats(mount)
+    except (OSError, ValueError) as e:
+        return {"error": reason(e)}
+    used = st.f_blocks - st.f_bfree
+    total = used + st.f_bavail
+    if used < 0 or total <= 0:
+        return {"error": "it reports no size"}
+    return {"used": min(100, math.ceil(100 * used / total))}
+
+
+def read_fill(result):
+    """What a measure process answered."""
+    if isinstance(result, Exception):
+        return {"error": reason(result)}
+    error, out = result
+    try:
+        if error is None:
+            return json.loads(out)
+    except ValueError:
+        error = "gave no answer"
+    return {"error": reason(ReadError(f"measuring it {error}"))}
+
+
+def storage(cfg):
+    """The heartbeat's storage members. What could not be read is tried once
+    more, since a mount can still be coming up after a boot and a loaded host
+    can be slow; a listing that gave any pool is kept as it is."""
+    zpool = "zpool"
+    wanted = {}
+    if cfg.zpool:
+        wanted[zpool] = cfg.zpool + ["list", "-Hp", "-o", "name,guid,health,capacity"]
+    for m in cfg.filesystems:
+        wanted[f"mount {m}"] = [sys.executable, os.path.abspath(__file__), "measure", m]
+
+    def read(targets):
+        return {t: read_pools(cfg, r) if t == zpool else read_fill(r)
+                for t, r in _run(cfg, targets).items()}
+
+    def failed(target):
+        if target == zpool:
+            pools, error = got[target]
+            return error is not None and pools is None
+        return "error" in got[target]
+
+    got = read(wanted)
+    again = {t: argv for t, argv in wanted.items() if failed(t)}
+    if again:
+        time.sleep(READ_RETRY)
+        # A first try still running keeps its own reason: that says more.
+        stuck = {zpool: (None, STUCK)}
+        got.update({t: r for t, r in read(again).items()
+                    if r != stuck.get(t, {"error": STUCK})})
+    content = {}
+    if cfg.zpool:
+        pools, error = got[zpool]
+        if pools is not None:
+            content["pools"] = pools
+        if error is not None:
+            warn(f"pools: {error}")
+            content["pools_error"] = error
+    if cfg.filesystems:
+        content["filesystems"] = [
+            {"mount": m, **got[f"mount {m}"]} for m in cfg.filesystems]
+    for entry in content.get("pools", []) + content.get("filesystems", []):
+        if "error" in entry:
+            warn(f"{entry.get('mount') or entry.get('name')}: {entry['error']}")
+    return content
 
 
 def heartbeat_body(cfg, spool):
-    content = {}
-    p = pools(cfg)
-    if p is not None:
-        content["pools"] = p
-    if cfg.filesystems:
-        content["filesystems"] = filesystems(cfg)
+    content = storage(cfg)
     queue, rejected = spool.counts()
     content["queue"] = queue
     content["rejected"] = rejected
@@ -950,10 +1171,6 @@ def encode_post(endpoint, body):
         # A single event cannot be split.
         event = body["events"][0]
         body["events"] = [{k: v[:4096] if isinstance(v, str) else v for k, v in event.items()}]
-    else:
-        warn("heartbeat over the post size; pools and filesystems left out")
-        body.pop("pools", None)
-        body.pop("filesystems", None)
     return encode(body)
 
 
@@ -981,6 +1198,9 @@ def _periodic(cfg, spool):
 
 
 def main(argv):
+    if len(argv) == 3 and argv[1] == "measure":
+        print(json.dumps(measure(argv[2])))
+        return 0
     if len(argv) != 2 or argv[1] not in ("zed", "smartd", "heartbeat"):
         warn("usage: kvakk_linux.py zed|smartd|heartbeat")
         return 2

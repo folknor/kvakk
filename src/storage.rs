@@ -5,6 +5,7 @@
 //!
 //! Pool health is one state rule per pool, keyed by its `guid`; fill is one
 //! rule per pool or filesystem with two levels, keyed by `guid` or `mount`.
+//! A reading the reporter could not take is a finding too, never a guess.
 //! The findings and their keys are [`crate::rules`]'; the level an episode
 //! has reached is the ledger's, which holds the open episodes.
 
@@ -88,6 +89,13 @@ impl RawStorage {
     }
 }
 
+/// A resource's fill in percent, or why the reporter could not read it.
+pub(crate) type Fill = Result<u8, String>;
+
+/// How many characters of a reporter's reason are kept with a finding; the
+/// stored body has it whole.
+const ERROR_MAX: usize = 200;
+
 /// A ZFS pool as a heartbeat reports it. Strings are bounded as event
 /// threats are, so a key built from one compares with the stored key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,14 +103,14 @@ pub(crate) struct Pool {
     pub(crate) name: String,
     pub(crate) guid: String,
     pub(crate) health: String,
-    pub(crate) used: u8,
+    pub(crate) fill: Fill,
 }
 
 /// A watched filesystem as a heartbeat reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Filesystem {
     pub(crate) mount: String,
-    pub(crate) used: u8,
+    pub(crate) fill: Fill,
 }
 
 /// The health a pool must report to be healthy.
@@ -113,9 +121,21 @@ fn text(entry: &serde_json::Map<String, Value>, name: &str) -> Option<String> {
     (!s.is_empty()).then(|| bounded_threat(s.to_owned()))
 }
 
-fn used(entry: &serde_json::Map<String, Value>) -> Option<u8> {
-    let n = entry.get("used")?.as_u64()?;
-    u8::try_from(n).ok().filter(|n| *n <= 100)
+/// A reporter's reason for a reading it could not take: a non-empty string.
+pub(crate) fn error(v: &Value) -> Option<String> {
+    let s = v.as_str().filter(|s| !s.is_empty())?;
+    Some(s.chars().take(ERROR_MAX).collect())
+}
+
+/// `used`, or `error` where `used` is absent. An `error` beside a `used` is
+/// ignored like any unknown member: stored bodies were judged so before
+/// `error` had a meaning, and [`pool_name`] reads them again.
+fn fill(entry: &serde_json::Map<String, Value>) -> Option<Fill> {
+    let Some(used) = entry.get("used") else {
+        return error(entry.get("error")?).map(Err);
+    };
+    let n = u8::try_from(used.as_u64()?).ok()?;
+    (n <= 100).then_some(Ok(n))
 }
 
 fn entries(v: &Value) -> Option<&Vec<Value>> {
@@ -123,7 +143,8 @@ fn entries(v: &Value) -> Option<&Vec<Value>> {
 }
 
 /// `pools`: at most [`RESOURCES_MAX`] objects with a non-empty `name`,
-/// `guid` and `health`, and `used` 0 to 100, no `name` or `guid` twice.
+/// `guid` and `health`, and `used` 0 to 100 or an `error`, no `name` or
+/// `guid` twice.
 /// Anything else is malformed as a whole.
 pub(crate) fn pools(v: &Value) -> Option<Vec<Pool>> {
     let mut names = HashSet::new();
@@ -136,7 +157,7 @@ pub(crate) fn pools(v: &Value) -> Option<Vec<Pool>> {
                 name: text(e, "name")?,
                 guid: text(e, "guid")?,
                 health: text(e, "health")?,
-                used: used(e)?,
+                fill: fill(e)?,
             };
             (names.insert(pool.name.clone()) && guids.insert(pool.guid.clone())).then_some(pool)
         })
@@ -144,8 +165,8 @@ pub(crate) fn pools(v: &Value) -> Option<Vec<Pool>> {
 }
 
 /// `filesystems`: at most [`RESOURCES_MAX`] objects with a non-empty
-/// `mount` and `used` 0 to 100, no `mount` twice. Anything else is
-/// malformed as a whole.
+/// `mount` and `used` 0 to 100 or an `error`, no `mount` twice. Anything
+/// else is malformed as a whole.
 pub(crate) fn filesystems(v: &Value) -> Option<Vec<Filesystem>> {
     let mut mounts = HashSet::new();
     entries(v)?
@@ -154,7 +175,7 @@ pub(crate) fn filesystems(v: &Value) -> Option<Vec<Filesystem>> {
             let e = e.as_object()?;
             let fs = Filesystem {
                 mount: text(e, "mount")?,
-                used: used(e)?,
+                fill: fill(e)?,
             };
             mounts.insert(fs.mount.clone()).then_some(fs)
         })
@@ -233,6 +254,28 @@ mod tests {
         assert!(pools(&v(r#"[{"name":"","guid":"1","health":"ONLINE","used":1}]"#)).is_none());
         assert!(filesystems(&v(r#"[{"mount":"/","used":1},{"mount":"/","used":2}]"#)).is_none());
         assert_eq!(filesystems(&v("[]")), Some(Vec::new()));
+        // Why there is no reading stands in for one, and only for one.
+        let fill = |member: &str| {
+            filesystems(&v(&format!(r#"[{{"mount":"/"{member}}}]"#)))
+                .map(|f| f.into_iter().map(|f| f.fill).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            fill(r#","error":"not mounted""#),
+            Some(vec![Err("not mounted".to_owned())])
+        );
+        assert_eq!(fill(r#","used":7,"error":3"#), Some(vec![Ok(7)]));
+        assert_eq!(
+            fill(&format!(r#","error":"{}""#, "\u{e9}".repeat(ERROR_MAX + 1))),
+            Some(vec![Err("\u{e9}".repeat(ERROR_MAX))])
+        );
+        for bad in [
+            "",
+            r#","error":"""#,
+            r#","error":3"#,
+            r#","used":null,"error":"x""#,
+        ] {
+            assert_eq!(fill(bad), None, "{bad}");
+        }
         let list = |n: usize| {
             let entries: Vec<String> = (0..n)
                 .map(|i| format!(r#"{{"mount":"/m{i}","used":1}}"#))

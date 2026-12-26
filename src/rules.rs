@@ -793,8 +793,10 @@ pub(crate) struct Sample {
     /// has yet acknowledged storing; none of either when absent or
     /// malformed.
     pub(crate) mail_failed: MailFailed,
-    /// A Linux reporter's ZFS pools; empty when absent or malformed.
-    pub(crate) pools: Vec<Pool>,
+    /// A Linux reporter's ZFS pools; none when absent or malformed.
+    pub(crate) pools: Option<Vec<Pool>>,
+    /// Why `pools` is absent or not whole, where the reporter says so.
+    pub(crate) pools_error: Option<String>,
     /// A Linux reporter's watched filesystems; empty when absent or
     /// malformed.
     pub(crate) filesystems: Vec<Filesystem>,
@@ -871,6 +873,21 @@ pub(crate) enum StateFinding {
         level: Level,
         used: u8,
     },
+    /// The reporter could not list the host's pools, or not all of them.
+    PoolsUnread(String),
+    /// A pool listed without its fill, keyed by its `guid`. Its health is
+    /// judged all the same.
+    PoolFillUnread {
+        guid: String,
+        name: String,
+        error: String,
+    },
+    /// A watched filesystem that could not be read, one not mounted
+    /// included, keyed by its `mount`.
+    FilesystemUnread {
+        mount: String,
+        error: String,
+    },
 }
 
 crate::record::stored_codes! {
@@ -897,6 +914,9 @@ crate::record::stored_codes! {
         FilesystemFillWarning = 18,
         FilesystemFillCritical = 19,
         QueueBacklog = 20,
+        PoolsUnread = 21,
+        PoolFillUnread = 22,
+        FilesystemUnread = 23,
     }
 }
 
@@ -919,13 +939,22 @@ impl StateRule {
     /// A rule held once per pool or filesystem: its key names the
     /// resource ([`What::Resource`]).
     pub(crate) const fn per_resource(self) -> bool {
+        self.of_filesystem()
+            || matches!(
+                self,
+                Self::PoolUnhealthy
+                    | Self::PoolFillWarning
+                    | Self::PoolFillCritical
+                    | Self::PoolFillUnread
+            )
+    }
+
+    /// A per-resource rule whose resource is a filesystem's `mount` rather
+    /// than a pool's `guid`.
+    pub(crate) const fn of_filesystem(self) -> bool {
         matches!(
             self,
-            Self::PoolUnhealthy
-                | Self::PoolFillWarning
-                | Self::PoolFillCritical
-                | Self::FilesystemFillWarning
-                | Self::FilesystemFillCritical
+            Self::FilesystemFillWarning | Self::FilesystemFillCritical | Self::FilesystemUnread
         )
     }
 
@@ -953,7 +982,11 @@ impl StateRule {
             | Self::MailSendReported
             | Self::PoolUnhealthy
             | Self::PoolFillCritical
-            | Self::FilesystemFillCritical => Severity::Critical,
+            | Self::FilesystemFillCritical
+            // Each may hide one of the critical ones above.
+            | Self::PoolsUnread
+            | Self::PoolFillUnread
+            | Self::FilesystemUnread => Severity::Critical,
         }
     }
 
@@ -984,6 +1017,7 @@ impl StateRule {
                 baseline.is_some_and(|from| sample.queue.is_some_and(|to| to <= from))
             }
             Self::QueueBacklog => sample.queue == Some(0),
+            Self::PoolsUnread => sample.pools.is_some() && sample.pools_error.is_none(),
             // Positive evidence of the kind that failed: a passing check
             // ends a failed check, only a send ends a failed send. A send
             // failing says nothing of the check, so it ends neither.
@@ -998,8 +1032,10 @@ impl StateRule {
             | Self::PoolUnhealthy
             | Self::PoolFillWarning
             | Self::PoolFillCritical
+            | Self::PoolFillUnread
             | Self::FilesystemFillWarning
-            | Self::FilesystemFillCritical => false,
+            | Self::FilesystemFillCritical
+            | Self::FilesystemUnread => false,
         }
     }
 }
@@ -1039,6 +1075,9 @@ impl StateFinding {
                 level: Level::Critical,
                 ..
             } => StateRule::FilesystemFillCritical,
+            Self::PoolsUnread(_) => StateRule::PoolsUnread,
+            Self::PoolFillUnread { .. } => StateRule::PoolFillUnread,
+            Self::FilesystemUnread { .. } => StateRule::FilesystemUnread,
         }
     }
 
@@ -1046,8 +1085,12 @@ impl StateFinding {
     /// finding is about.
     pub(crate) fn resource(&self) -> Option<&str> {
         match self {
-            Self::PoolUnhealthy { guid, .. } | Self::PoolFill { guid, .. } => Some(guid),
-            Self::FilesystemFill { mount, .. } => Some(mount),
+            Self::PoolUnhealthy { guid, .. }
+            | Self::PoolFill { guid, .. }
+            | Self::PoolFillUnread { guid, .. } => Some(guid),
+            Self::FilesystemFill { mount, .. } | Self::FilesystemUnread { mount, .. } => {
+                Some(mount)
+            }
             _ => None,
         }
     }
@@ -1159,7 +1202,10 @@ pub(crate) fn state(
     if sample.mail_failed.send && sample.mail != Some(contract::Mail::SendFailed) {
         out.push(StateFinding::MailSendReported);
     }
-    for p in &sample.pools {
+    if let Some(error) = &sample.pools_error {
+        out.push(StateFinding::PoolsUnread(error.clone()));
+    }
+    for p in sample.pools.iter().flatten() {
         if p.health != ONLINE {
             out.push(StateFinding::PoolUnhealthy {
                 guid: p.guid.clone(),
@@ -1167,23 +1213,35 @@ pub(crate) fn state(
                 health: p.health.clone(),
             });
         }
-        if let Some(level) = storage.level(p.used) {
-            out.push(StateFinding::PoolFill {
+        out.extend(match &p.fill {
+            Ok(used) => storage.level(*used).map(|level| StateFinding::PoolFill {
                 guid: p.guid.clone(),
                 name: p.name.clone(),
                 level,
-                used: p.used,
-            });
-        }
+                used: *used,
+            }),
+            Err(error) => Some(StateFinding::PoolFillUnread {
+                guid: p.guid.clone(),
+                name: p.name.clone(),
+                error: error.clone(),
+            }),
+        });
     }
     for f in &sample.filesystems {
-        if let Some(level) = storage.level(f.used) {
-            out.push(StateFinding::FilesystemFill {
-                mount: f.mount.clone(),
-                level,
-                used: f.used,
-            });
-        }
+        let mount = f.mount.clone();
+        out.extend(match &f.fill {
+            Ok(used) => storage
+                .level(*used)
+                .map(|level| StateFinding::FilesystemFill {
+                    mount,
+                    level,
+                    used: *used,
+                }),
+            Err(error) => Some(StateFinding::FilesystemUnread {
+                mount,
+                error: error.clone(),
+            }),
+        });
     }
     out
 }
@@ -1537,8 +1595,10 @@ fn key_severity(what: &What) -> Severity {
 ///
 /// A pool or filesystem is over only where this heartbeat's conforming
 /// array lists it with no finding of that family: health `ONLINE` ends its
-/// health rule, fill below `warn_percent` both fill levels. One the array
-/// leaves out ends nothing.
+/// health rule, fill below `warn_percent` both fill levels, any fill the
+/// want of one. One listed without its fill ends no fill level, and one the
+/// array leaves out ends nothing. A conforming `pools` without a
+/// `pools_error` is whole, even empty, and ends the failure to list them.
 pub(crate) fn recovered(
     sample: &Sample,
     findings: &[StateFinding],
@@ -1566,21 +1626,27 @@ pub(crate) fn recovered(
             }));
         }
     };
-    for p in &sample.pools {
+    for p in sample.pools.iter().flatten() {
         over(&p.guid, &[StateRule::PoolUnhealthy]);
-        over(
-            &p.guid,
-            &[StateRule::PoolFillWarning, StateRule::PoolFillCritical],
-        );
+        if p.fill.is_ok() {
+            over(
+                &p.guid,
+                &[StateRule::PoolFillWarning, StateRule::PoolFillCritical],
+            );
+            over(&p.guid, &[StateRule::PoolFillUnread]);
+        }
     }
     for f in &sample.filesystems {
-        over(
-            &f.mount,
-            &[
-                StateRule::FilesystemFillWarning,
-                StateRule::FilesystemFillCritical,
-            ],
-        );
+        if f.fill.is_ok() {
+            over(
+                &f.mount,
+                &[
+                    StateRule::FilesystemFillWarning,
+                    StateRule::FilesystemFillCritical,
+                ],
+            );
+            over(&f.mount, &[StateRule::FilesystemUnread]);
+        }
     }
     out
 }
@@ -2916,7 +2982,8 @@ mod tests {
             },
             mail: None,
             mail_failed: MailFailed::default(),
-            pools: Vec::new(),
+            pools: None,
+            pools_error: None,
             filesystems: Vec::new(),
         }
     }
@@ -2929,7 +2996,8 @@ mod tests {
             defender: Reading::Absent,
             mail,
             mail_failed: MailFailed::default(),
-            pools: Vec::new(),
+            pools: None,
+            pools_error: None,
             filesystems: Vec::new(),
         };
         let none = Defender::Absent;
@@ -2976,7 +3044,8 @@ mod tests {
             defender: Reading::Absent,
             mail,
             mail_failed: MailFailed { check, send },
-            pools: Vec::new(),
+            pools: None,
+            pools_error: None,
             filesystems: Vec::new(),
         };
         let none = Defender::Absent;
@@ -3036,6 +3105,98 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_not_taken_alerts_and_ends_no_fill() {
+        let pool = |health: &str, fill| Pool {
+            name: "tank".to_owned(),
+            guid: "7".to_owned(),
+            health: health.to_owned(),
+            fill,
+        };
+        let filesystem = |fill| Filesystem {
+            mount: "/srv".to_owned(),
+            fill,
+        };
+        let why = || "why".to_owned();
+        let with = |pools, pools_error, filesystems| Sample {
+            pools,
+            pools_error,
+            filesystems,
+            ..sample(true, 0)
+        };
+        let judge = |s: &Sample| {
+            let found = state(s, Defender::Absent, 0);
+            let ended = recovered(s, &found, None);
+            let rules: Vec<StateRule> = found.iter().map(StateFinding::rule).collect();
+            let ends = |rule: StateRule, resource: Option<&str>| {
+                ended.contains(&resource.map_or(live(rule), |r| What::Resource {
+                    rule,
+                    resource: r.to_owned(),
+                    live: true,
+                }))
+            };
+            let storage = [
+                (StateRule::PoolsUnread, None),
+                (StateRule::PoolUnhealthy, Some("7")),
+                (StateRule::PoolFillCritical, Some("7")),
+                (StateRule::PoolFillUnread, Some("7")),
+                (StateRule::FilesystemFillWarning, Some("/srv")),
+                (StateRule::FilesystemUnread, Some("/srv")),
+            ];
+            (rules, storage.map(|(rule, resource)| ends(rule, resource)))
+        };
+        // A pool that cannot be opened: the health it has is judged.
+        let s = with(
+            Some(vec![pool("FAULTED", Err(why()))]),
+            None,
+            vec![filesystem(Err(why()))],
+        );
+        assert_eq!(
+            judge(&s),
+            (
+                vec![
+                    StateRule::PoolUnhealthy,
+                    StateRule::PoolFillUnread,
+                    StateRule::FilesystemUnread
+                ],
+                [true, false, false, false, false, false]
+            )
+        );
+        // Health back without a fill ends the health alert alone.
+        let s = with(
+            Some(vec![pool(ONLINE, Err(why()))]),
+            Some(why()),
+            Vec::new(),
+        );
+        assert_eq!(
+            judge(&s),
+            (
+                vec![StateRule::PoolsUnread, StateRule::PoolFillUnread],
+                [false, true, false, false, false, false]
+            )
+        );
+        let s = with(
+            Some(vec![pool(ONLINE, Ok(5))]),
+            None,
+            vec![filesystem(Ok(5))],
+        );
+        assert_eq!(judge(&s), (Vec::new(), [true; 6]));
+        // No listing is no evidence; an empty one is whole.
+        assert_eq!(
+            judge(&with(None, None, Vec::new())),
+            (Vec::new(), [false; 6])
+        );
+        assert!(judge(&with(Some(Vec::new()), None, Vec::new())).1[0]);
+        for rule in [
+            StateRule::PoolsUnread,
+            StateRule::PoolFillUnread,
+            StateRule::FilesystemUnread,
+        ] {
+            assert_eq!(rule.severity(), Severity::Critical);
+            assert!(rule.recovers());
+        }
+    }
+
+    #[test]
     fn tamper_alerts_only_where_required() {
         let required = Defender::Present { tamper: true };
         let ignored = Defender::Present { tamper: false };
@@ -3069,7 +3230,8 @@ mod tests {
             defender: Reading::Absent,
             mail: None,
             mail_failed: MailFailed::default(),
-            pools: Vec::new(),
+            pools: None,
+            pools_error: None,
             filesystems: Vec::new(),
         };
         assert_eq!(

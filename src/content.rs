@@ -72,6 +72,7 @@ enum Problem: u16, inventory ALL {
     MailFailed = 34,
     Pools = 35,
     Filesystems = 36,
+    PoolsError = 37,
 }
 }
 
@@ -105,11 +106,12 @@ impl Problem {
                 "mail_failed is not an array of check-failed and send-failed, each at most once"
             }
             Self::Pools => {
-                "pools is not an array of at most 100 pools, each with its own name and guid, a health and used 0 to 100"
+                "pools is not an array of at most 100 pools, each with its own name and guid, a health, and used 0 to 100 or an error"
             }
             Self::Filesystems => {
-                "filesystems is not an array of at most 100 filesystems, each with its own mount and used 0 to 100"
+                "filesystems is not an array of at most 100 filesystems, each with its own mount, and used 0 to 100 or an error"
             }
+            Self::PoolsError => "pools_error is not a non-empty string",
         }
     }
 }
@@ -353,16 +355,20 @@ fn heartbeat(body: &Map<String, Value>, findings: &mut Vec<Finding>) -> Sample {
         }
     };
     // A nonconforming array is a finding and is judged as absent.
-    let pools = body
-        .get("pools")
-        .map(|v| {
-            let got = storage::pools(v);
-            if got.is_none() {
-                post_level(findings, Problem::Pools);
-            }
-            got.unwrap_or_default()
-        })
-        .unwrap_or_default();
+    let pools = body.get("pools").and_then(|v| {
+        let got = storage::pools(v);
+        if got.is_none() {
+            post_level(findings, Problem::Pools);
+        }
+        got
+    });
+    let pools_error = body.get("pools_error").and_then(|v| {
+        let got = storage::error(v);
+        if got.is_none() {
+            post_level(findings, Problem::PoolsError);
+        }
+        got
+    });
     let filesystems = body
         .get("filesystems")
         .map(|v| {
@@ -380,6 +386,7 @@ fn heartbeat(body: &Map<String, Value>, findings: &mut Vec<Finding>) -> Sample {
         mail: mail.flatten(),
         mail_failed,
         pools,
+        pools_error,
         filesystems,
     }
 }
@@ -625,6 +632,27 @@ mod tests {
         assert!(hb(full).is_empty());
         assert_eq!(hb(r#","defender":{"error":"x","threats":0}"#).len(), 1);
         assert_eq!(hb(r#","defender":{"realtime":true}"#).len(), 1);
+    }
+
+    #[test]
+    fn a_pools_error_is_a_non_empty_string() {
+        let read = |value: &str| {
+            let body = format!(
+                r#"{{"id":"h","host":"qa","sent":"2026-12-10T20:15:00Z","sender":"s","queue":0,"rejected":0,"pools_error":{value}}}"#
+            );
+            let Prepared::Accepted(a) = prep(Endpoint::Heartbeat, &body) else {
+                panic!("accepted expected");
+            };
+            let problems: Vec<Problem> = a.findings.iter().map(|f| f.problem).collect();
+            (a.sample.expect("sample").pools_error, problems)
+        };
+        assert_eq!(
+            read(r#""zpool exited 1""#),
+            (Some("zpool exited 1".to_owned()), Vec::new())
+        );
+        for bad in [r#""""#, "null", "true"] {
+            assert_eq!(read(bad), (None, vec![Problem::PoolsError]), "{bad}");
+        }
     }
 
     #[test]

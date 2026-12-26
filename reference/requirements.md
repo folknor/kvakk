@@ -648,7 +648,8 @@ that report to it.
     default 90, each 1 to 100, warning below critical; read at start and
     applied to heartbeats committed from then on). Fill is state rather
     than an event, so one full disk is one alert per level reached, and
-    clears (`protocol.md`, "`POST heartbeat`" and "`POST linux`"). A Linux server is configured with `defender =
+    clears. A pool or a watched filesystem the reporter could not read is
+    state too, at critical, since it may hide either (`protocol.md`, "`POST heartbeat`" and "`POST linux`"). A Linux server is configured with `defender =
     false`. The reference reporter, the two hooks and the heartbeat with
     its pools and filesystems, is `reporters/linux/kvakk_linux.py`; its
     client side is `protocol.md` "Linux reporters". A Linux server is class

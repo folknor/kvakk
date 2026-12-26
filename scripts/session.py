@@ -1095,6 +1095,25 @@ def linux_reporter_cases(k, r):
     msgs = k.expect_messages(1, 3, "white_check_mark", contains=["tank"])
     r.check(msgs and msgs[0]["message"].count("tank") >= 2, "both rules reported cleared")
 
+    r.start("linux reporter: a pool that cannot be opened pages at critical")
+    pools("tank\t1111\tFAULTED\t-\n")
+    p = run("heartbeat")
+    r.check(p.returncode == 0, "heartbeat run acknowledged")
+    k.expect_messages(1, 5, "rotating_light", contains=["tank", "FAULTED", "no fill reading"])
+
+    r.start("linux reporter: a listing that fails pages at critical")
+    os.rename(zpool, zpool + ".gone")
+    p = run("heartbeat")
+    r.check(p.returncode == 0, "heartbeat run acknowledged")
+    k.expect_messages(1, 5, "rotating_light", contains=["not every ZFS pool could be read"])
+
+    r.start("linux reporter: a whole listing clears all of it")
+    os.rename(zpool + ".gone", zpool)
+    pools("tank\t1111\tONLINE\t40\n")
+    p = run("heartbeat")
+    r.check(p.returncode == 0, "heartbeat run acknowledged")
+    k.expect_messages(1, 3, "white_check_mark", contains=["tank", "not every ZFS pool"])
+
     r.start("linux reporter: a post queued while kvakk was unreachable is sent by the next run")
     wrong = os.path.join(k.root, "linux-wrong.toml")
     with open(config) as f, open(wrong, "w") as g:

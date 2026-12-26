@@ -12,6 +12,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -105,8 +106,11 @@ class Base(unittest.TestCase):
             "host": "server-01",
             "token": TOKEN,
             "state": os.path.join(self.root, "state"),
-            "zpool": [os.path.join(self.root, "no-zpool")],
+            "zpool": [],
         })
+        retry = patch.object(kl, "READ_RETRY", 0)
+        retry.start()
+        self.addCleanup(retry.stop)
         self.spool = kl.Spool(self.cfg.state)
 
     def tearDown(self):
@@ -163,6 +167,20 @@ class Config(unittest.TestCase):
             kl.Config(dict(base, filesystems=["/", "/"]))
         with self.assertRaises(kl.ConfigError):
             kl.Config(dict(base, filesystems=[f"/m{i}" for i in range(101)]))
+        # Bounded as sent: a control character takes six bytes there.
+        long = ["/" + "\x01" * 1000 + str(i) for i in range(30)]
+        with self.assertRaises(kl.ConfigError):
+            kl.Config(dict(base, filesystems=long))
+        kl.Config(dict(base, filesystems=long[:20]))
+
+    def test_zpool_checked(self):
+        base = {"host": "h", "token": TOKEN, "url": "https://kvakk.example.org"}
+        self.assertFalse(kl.Config(base).pools_expected)
+        self.assertTrue(kl.Config(dict(base, zpool=["zpool"])).pools_expected)
+        kl.Config(dict(base, zpool=[]))
+        for bad in ("zpool", [""], [1]):
+            with self.assertRaises(kl.ConfigError, msg=bad):
+                kl.Config(dict(base, zpool=bad))
 
 
 class Tailnet(Base):
@@ -662,7 +680,6 @@ class Heartbeat(Base):
     def test_bind_mount_and_remount_on_the_same_device(self):
         # Real directories on one device. Only the kernel mount IDs and
         # the capacity reading are stood in for.
-        self.cfg.filesystems = [self.root]
         stats = os.statvfs_result((4096, 4096, 100, 5, 5, 0, 0, 0, 0, 0))
 
         def measure(fd):
@@ -671,10 +688,16 @@ class Heartbeat(Base):
 
         with patch.object(os, "fstatvfs", side_effect=measure) as read:
             with patch.object(kl, "_mount_id", side_effect=[12, 7, 12]):
-                self.assertEqual(kl.filesystems(self.cfg), [{"mount": self.root, "used": 95}])
+                self.assertEqual(kl.measure(self.root), {"used": 95})
             with patch.object(kl, "_mount_id", side_effect=[12, 7, 13]):
-                self.assertEqual(kl.filesystems(self.cfg), [])
+                self.assertEqual(kl.measure(self.root),
+                                 {"error": "mount changed while measured"})
             self.assertEqual(read.call_count, 2)
+
+    def test_a_filesystem_without_a_size_is_an_error(self):
+        stats = os.statvfs_result((4096, 4096, 0, 0, 0, 0, 0, 0, 0, 0))
+        with patch.object(kl, "_mounted_stats", return_value=stats):
+            self.assertEqual(kl.measure("/x"), {"error": "it reports no size"})
 
     def test_fresh_first_then_queue(self):
         old = kl.envelope(self.cfg, events=[{"source": "zed"}])
@@ -702,27 +725,156 @@ class Heartbeat(Base):
         self.assertEqual(self.rx.requests[2][1], first)
         self.assertEqual(self.queued(), [])
 
-    def test_zpool_failure_or_absence_leaves_pools_out(self):
-        self.fake_zpool("", code=1)
-        self.assertNotIn("pools", kl.heartbeat_body(self.cfg, self.spool))
-        self.cfg.zpool = [os.path.join(self.root, "no-such-zpool")]
-        self.assertNotIn("pools", kl.heartbeat_body(self.cfg, self.spool))
-        self.fake_zpool("")
-        self.assertEqual(kl.heartbeat_body(self.cfg, self.spool)["pools"], [])
+    def storage(self):
+        body = kl.heartbeat_body(self.cfg, self.spool)
+        return {k: body[k] for k in ("pools", "pools_error", "filesystems") if k in body}
 
-    def test_bad_pool_lines_left_out(self):
-        self.fake_zpool("a\t1\tONLINE\t50\nb\t2\tONLINE\tx\nc\t3\tONLINE\t101\na\t4\tONLINE\t1\n"
-                        "short\tline\n")
-        names = [p["name"] for p in kl.heartbeat_body(self.cfg, self.spool)["pools"]]
-        self.assertEqual(names, ["a"])
+    def test_zpool_failure_is_reported(self):
+        self.fake_zpool("", code=1)
+        self.assertEqual(self.storage(), {"pools_error": "zpool exited 1"})
+        self.cfg.zpool = [os.path.join(self.root, "no-such-zpool")]
+        self.cfg.pools_expected = True
+        self.assertEqual(self.storage(),
+                         {"pools_error": "zpool could not run: No such file or directory"})
+        self.fake_zpool("")
+        self.assertEqual(self.storage(), {"pools": []})
+
+    def test_a_host_without_zfs_says_nothing_unless_the_config_expects_pools(self):
+        self.cfg.zpool = [os.path.join(self.root, "no-such-zpool")]
+        self.cfg.pools_expected = False
+        with patch.object(kl, "ZFS_MODULE", os.path.join(self.root, "no-module")):
+            self.assertEqual(self.storage(), {})
+        with patch.object(kl, "ZFS_MODULE", self.root):
+            self.assertIn("pools_error", self.storage())
+        self.cfg.zpool = []
+        self.assertEqual(self.storage(), {})
+
+    def test_a_pool_that_cannot_be_opened_keeps_its_health(self):
+        # What zpool list prints for one: "-" for all but name, guid, health.
+        self.fake_zpool("tank\t123\tFAULTED\t-\nbackup\t456\tONLINE\t50\n")
+        self.assertEqual(self.storage(), {"pools": [
+            {"name": "tank", "guid": "123", "health": "FAULTED",
+             "error": "zpool gives the capacity as '-'"},
+            {"name": "backup", "guid": "456", "health": "ONLINE", "used": 50}]})
+
+    def test_rows_read_go_out_beside_what_was_not(self):
+        self.fake_zpool("a\t1\tONLINE\t50\nb\t2\tONLINE\t101\na\t4\tDEGRADED\t1\n"
+                        "5\t5\tONLINE\t5\nshort\tline\nc\t-\t-\t-\n", code=1)
+        got = self.storage()
+        self.assertEqual([(p["name"], p["guid"], p.get("used")) for p in got["pools"]],
+                         [("b", "2", None), ("a", "4", 1), ("5", "5", 5)])
+        self.assertEqual(got["pools_error"], "lines of zpool list not understood: 2; "
+                         "pools left out (a name or guid twice, or too many): 1; zpool exited 1")
+
+    def test_pools_not_online_go_first_where_not_all_fit(self):
+        rows = [f"p{i}\t{i}\tONLINE\t1\n" for i in range(100)] + ["bad\t100\tDEGRADED\t1\n"]
+        self.fake_zpool("".join(rows))
+        got = self.storage()
+        self.assertEqual((len(got["pools"]), got["pools"][-1]["name"]), (100, "bad"))
+        self.assertIn("too many): 1", got["pools_error"])
+        with patch.object(kl, "RESOURCES_BYTES", 100):
+            self.assertEqual([p["name"] for p in self.storage()["pools"]], ["bad"])
 
     def test_filesystems_only_when_mounted(self):
         not_mounted = os.path.join(self.root, "not-a-mount")
         os.makedirs(not_mounted)
-        self.cfg.filesystems = ["/", not_mounted]
-        fs = kl.heartbeat_body(self.cfg, self.spool)["filesystems"]
-        self.assertEqual([f["mount"] for f in fs], ["/"])
-        self.assertTrue(0 <= fs[0]["used"] <= 100)
+        gone = os.path.join(self.root, "gone")
+        self.cfg.filesystems = ["/", not_mounted, gone, "nul\0"]
+        root, *rest = self.storage()["filesystems"]
+        self.assertEqual(root["mount"], "/")
+        self.assertTrue(0 <= root["used"] <= 100)
+        self.assertEqual(rest, [
+            {"mount": not_mounted, "error": "not mounted"},
+            {"mount": gone, "error": "No such file or directory"},
+            {"mount": "nul\0", "error": "embedded null byte"}])
+
+    def test_a_failed_listing_is_read_once_more(self):
+        marker = os.path.join(self.root, "second")
+        script = os.path.join(self.root, "zpool.py")
+        with open(script, "w") as f:
+            f.write(f"import os, sys\nif not os.path.exists({marker!r}):\n"
+                    f"    open({marker!r}, 'w').close()\n    sys.exit('busy')\n"
+                    "print('tank\\t1\\tONLINE\\t9')\n")
+        self.cfg.zpool = [sys.executable, script]
+        self.assertEqual(self.storage(), {"pools": [
+            {"name": "tank", "guid": "1", "health": "ONLINE", "used": 9}]})
+
+    def test_a_reading_stuck_for_good_costs_no_heartbeat_and_no_second_process(self):
+        # A process no kill ends is stood in for by one that is not killed.
+        starts = os.path.join(self.root, "starts")
+        script = os.path.join(self.root, "zpool.py")
+        with open(script, "w") as f:
+            f.write(f"import os, time\nwith open({starts!r}, 'a') as f:\n"
+                    "    f.write(f'{os.getpid()}\\n')\ntime.sleep(60)\n")
+        self.cfg.zpool = [sys.executable, script]
+        self.cfg.filesystems = ["/"]
+        # Room for a Python to start in, on a busy host too.
+        with patch.object(kl, "READ_TIMEOUT", 3.0), patch.object(kl, "REAP_WAIT", 0.05), \
+                patch.object(subprocess.Popen, "kill"):
+            self.assertEqual(kl.periodic(self.cfg), kl.DONE)
+            self.assertEqual(kl.periodic(self.cfg), kl.DONE)
+        with open(starts) as f:
+            pid, = f.read().split()
+        os.kill(int(pid), 9)
+        beats = self.rx.bodies("heartbeat")
+        self.assertEqual([b["pools_error"] for b in beats],
+                         ["zpool timed out after 3 seconds", "an earlier reading is still stuck"])
+        for b in beats:
+            self.assertNotIn("pools", b)
+            self.assertIn("used", b["filesystems"][0])
+
+    def test_a_reading_ends_itself_when_the_reporter_died(self):
+        argv = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with patch.object(kl, "READ_TIMEOUT", -6.0), patch.object(kl, "REAP_WAIT", 2.0):
+            process = kl._start(self.cfg, "t", argv, subprocess.DEVNULL, subprocess.DEVNULL)
+        with self.assertRaisesRegex(kl.ReadError, "still stuck"):
+            kl._start(self.cfg, "t", argv, subprocess.DEVNULL, subprocess.DEVNULL)
+        self.assertEqual(process.wait(timeout=30), -signal.SIGALRM)
+
+    def test_whole_rows_of_a_listing_that_hangs_are_kept(self):
+        script = os.path.join(self.root, "zpool.py")
+        with open(script, "w") as f:
+            f.write("import time\nprint('tank\\t1\\tFAULTED\\t-\\nb\\t2\\tONLI', end='', "
+                    "flush=True)\ntime.sleep(60)\n")
+        self.cfg.zpool = [sys.executable, script]
+        with patch.object(kl, "READ_TIMEOUT", 2.0):
+            got = self.storage()
+        self.assertEqual([(p["name"], p["health"]) for p in got["pools"]], [("tank", "FAULTED")])
+        self.assertEqual(got["pools_error"], "zpool timed out after 2 seconds")
+        # An output that may have been cut: its last line may lack a digit.
+        self.fake_zpool("a\t1\tONLINE\t95\n" + "b" * 3000 + "\t2\tONLINE\t9")
+        with patch.object(kl, "OUTPUT_MAX", 4096):
+            got = self.storage()
+        self.assertEqual(got["pools_error"], "zpool wrote too much")
+        self.assertEqual(got["pools"], [{"name": "a", "guid": "1", "health": "ONLINE", "used": 95}])
+
+    def test_readings_share_one_deadline_and_none_waits_on_anothers_output(self):
+        flood = [sys.executable, "-c", "import sys; sys.stdout.write('x' * 500_000)"]
+        hang = [sys.executable, "-c", "import time; time.sleep(60)"]
+        wanted = {f"hang {i}": hang for i in range(10)} | {"flood": flood}
+        wanted["noisy"] = [sys.executable, "-c", "import sys\nprint('row')\n"
+                           "sys.stderr.write('x' * 600_000)"]
+        # Goes on writing whatever the answer, as a loop in a shell would.
+        wanted["endless"] = [sys.executable, "-c", "import os\nwhile True:\n"
+                             "    try: os.write(1, b'x' * 1000)\n    except OSError: pass"]
+        started = time.monotonic()
+        with patch.object(kl, "READ_TIMEOUT", 3.0):
+            got = kl._run(self.cfg, wanted)
+        self.assertEqual(got.pop("endless"), ("wrote too much", ""))
+        self.assertLess(time.monotonic() - started, 3.0 + kl.REAP_WAIT)
+        self.assertEqual(got.pop("flood"), (None, "x" * 500_000))
+        self.assertEqual(got.pop("noisy"), ("wrote too much", "row\n"))
+        self.assertEqual(set(got.values()), {("timed out after 3 seconds", "")})
+
+    def test_the_largest_heartbeat_fits(self):
+        worst = "\x01" * 300
+        entries = [{"mount": "m" * 1290, "error": kl.reason(kl.ReadError(worst))}] * 100
+        self.assertLessEqual(sum(len(kl.encode({"mount": e["mount"]})) for e in entries),
+                             kl.RESOURCES_BYTES)
+        pools, _ = kl._select([{"name": f"{i}" + "p" * 2000, "guid": str(i), "health": "X",
+                                "error": worst[:200]} for i in range(100)])
+        body = kl.envelope(self.cfg, pools=pools, pools_error=worst[:200], filesystems=entries)
+        self.assertLess(len(kl.encode(body)), kl.POST_MAX - 64 * 1024)
 
 
 if __name__ == "__main__":

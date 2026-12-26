@@ -5,4 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# A reading stuck on a hung pool or mount survives any kill. Waiting for it
+# would keep the unit stopping past the next timer run; the reporter ends
+# its own processes.
+KillMode=process
 ExecStart=/usr/local/lib/kvakk-linux/kvakk_linux.py heartbeat

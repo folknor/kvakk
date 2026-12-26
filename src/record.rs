@@ -1869,6 +1869,16 @@ fn encode_state(e: &mut Enc, f: &StateFinding) {
             e.str(mount);
             e.u8(*used);
         }
+        StateFinding::PoolsUnread(error) => e.str(error),
+        StateFinding::PoolFillUnread { guid, name, error } => {
+            e.str(guid);
+            e.str(name);
+            e.str(error);
+        }
+        StateFinding::FilesystemUnread { mount, error } => {
+            e.str(mount);
+            e.str(error);
+        }
         StateFinding::RealtimeOff
         | StateFinding::BehaviorOff
         | StateFinding::TamperOff
@@ -1913,6 +1923,16 @@ fn decode_state(d: &mut Dec<'_>) -> Option<StateFinding> {
         StateRule::PoolFillCritical => pool_fill(d, Level::Critical)?,
         StateRule::FilesystemFillWarning => filesystem_fill(d, Level::Warning)?,
         StateRule::FilesystemFillCritical => filesystem_fill(d, Level::Critical)?,
+        StateRule::PoolsUnread => StateFinding::PoolsUnread(d.str()?),
+        StateRule::PoolFillUnread => StateFinding::PoolFillUnread {
+            guid: d.str()?,
+            name: d.str()?,
+            error: d.str()?,
+        },
+        StateRule::FilesystemUnread => StateFinding::FilesystemUnread {
+            mount: d.str()?,
+            error: d.str()?,
+        },
     })
 }
 
@@ -4540,9 +4560,12 @@ mod tests {
                 StateRule::FilesystemFillWarning.code(),
                 StateRule::FilesystemFillCritical.code(),
                 StateRule::QueueBacklog.code(),
+                StateRule::PoolsUnread.code(),
+                StateRule::PoolFillUnread.code(),
+                StateRule::FilesystemUnread.code(),
             ],
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
             ]
         );
     }
@@ -4576,12 +4599,13 @@ mod tests {
             Problem::EventSourceFields,
             Problem::Pools,
             Problem::Filesystems,
+            Problem::PoolsError,
         ];
         assert_eq!(
             problems.map(Problem::code),
             [
                 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 22,
-                23, 35, 36
+                23, 35, 36, 37
             ]
         );
     }
@@ -4686,6 +4710,7 @@ mod tests {
             Problem::EventSourceFields,
             Problem::Pools,
             Problem::Filesystems,
+            Problem::PoolsError,
         ];
         let refusal = Frame {
             seq: 1,
@@ -4706,10 +4731,11 @@ mod tests {
         assert_eq!(bytes[24], 1); // events endpoint
         assert_eq!(bytes[57], 1); // refused outcome
         assert_eq!(
-            &bytes[62..110],
+            &bytes[62..112],
             &[
                 1, 0, 2, 0, 3, 0, 10, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16, 0, 17, 0, 18, 0,
                 19, 0, 20, 0, 21, 0, 30, 0, 31, 0, 32, 0, 33, 0, 34, 0, 22, 0, 23, 0, 35, 0, 36, 0,
+                37, 0,
             ]
         );
     }
@@ -4739,7 +4765,8 @@ mod tests {
 
     #[test]
     fn state_code_bytes_are_golden() {
-        let findings: [(StateFinding, u8); 20] = [
+        let error = || "why".to_owned();
+        let findings: [(StateFinding, u8); 23] = [
             (StateFinding::MailSendReported, 14),
             (StateFinding::MailCheckReported, 13),
             (StateFinding::MailCheckFailed, 11),
@@ -4760,11 +4787,29 @@ mod tests {
             (filesystem_fill(Level::Warning), 18),
             (filesystem_fill(Level::Critical), 19),
             (StateFinding::QueueBacklog { from: 1, to: 2 }, 20),
+            (StateFinding::PoolsUnread(error()), 21),
+            (
+                StateFinding::PoolFillUnread {
+                    guid: "1234".to_owned(),
+                    name: "tank".to_owned(),
+                    error: error(),
+                },
+                22,
+            ),
+            (
+                StateFinding::FilesystemUnread {
+                    mount: "/srv".to_owned(),
+                    error: error(),
+                },
+                23,
+            ),
         ];
         for (finding, code) in findings {
             let mut encoded = Enc::new(usize::MAX);
             encode_state(&mut encoded, &finding);
-            assert_eq!(encoded.finish().expect("encode")[0], code);
+            let bytes = encoded.finish().expect("encode");
+            assert_eq!(bytes[0], code);
+            assert_eq!(decode_state(&mut Dec(&bytes)), Some(finding));
         }
     }
 

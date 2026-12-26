@@ -532,16 +532,18 @@ const fn headline(rule: StateRule) -> &'static str {
         StateRule::PoolFillCritical | StateRule::FilesystemFillCritical => {
             "reached the critical fill level"
         }
+        StateRule::PoolsUnread => "not every ZFS pool could be read",
+        StateRule::PoolFillUnread => "gives no fill reading",
+        StateRule::FilesystemUnread => "could not be read",
     }
 }
 
 /// A pool or filesystem as a line names it.
 fn resource_text(rule: StateRule, resource: &str) -> String {
-    match rule {
-        StateRule::FilesystemFillWarning | StateRule::FilesystemFillCritical => {
-            format!("filesystem {}", plain(resource))
-        }
-        _ => format!("pool {}", named(resource)),
+    if rule.of_filesystem() {
+        format!("filesystem {}", plain(resource))
+    } else {
+        format!("pool {}", named(resource))
     }
 }
 
@@ -566,6 +568,13 @@ fn finding_text(f: &StateFinding, arrival: Ticks) -> String {
         } => fill_text(&format!("pool {}", named(name)), *level, *used),
         StateFinding::FilesystemFill { mount, level, used } => {
             fill_text(&format!("filesystem {}", plain(mount)), *level, *used)
+        }
+        StateFinding::PoolsUnread(error) => format!("{headline}: {}", shown(error)),
+        StateFinding::PoolFillUnread { name, error, .. } => {
+            format!("pool {} {headline}: {}", named(name), shown(error))
+        }
+        StateFinding::FilesystemUnread { mount, error } => {
+            format!("filesystem {} {headline}: {}", plain(mount), shown(error))
         }
         StateFinding::Threats(n) => format!("{n} {headline}"),
         StateFinding::Rejected(n) => format!("{headline}: {n}"),
@@ -661,10 +670,8 @@ fn cleared_text(c: &Clearing, post: Option<&Post>) -> String {
         // A pool is keyed by its guid; the heartbeat that cleared it names
         // it as it is called now.
         (None, What::Resource { rule, resource, .. })
-            if !matches!(
-                rule,
-                StateRule::FilesystemFillWarning | StateRule::FilesystemFillCritical
-            ) && let Some(name) = post.and_then(|p| storage::pool_name(&p.body, resource)) =>
+            if !rule.of_filesystem()
+                && let Some(name) = post.and_then(|p| storage::pool_name(&p.body, resource)) =>
         {
             format!(
                 "cleared in current state: pool {} {}",
@@ -2101,6 +2108,8 @@ const fn opening_text(rule: StateRule) -> &'static str {
         StateRule::PoolUnhealthy => "a pool not ONLINE",
         StateRule::PoolFillCritical => "a pool at the critical fill level",
         StateRule::FilesystemFillCritical => "a filesystem at the critical fill level",
+        StateRule::PoolFillUnread => "a pool without a fill reading",
+        StateRule::FilesystemUnread => "a filesystem that could not be read",
         _ => headline(rule),
     }
 }

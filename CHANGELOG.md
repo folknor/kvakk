@@ -186,6 +186,26 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- A ZFS pool that cannot be opened pages. `zpool` lists it as `FAULTED`
+  with no capacity, and kvakk-linux dropped the whole line. And a storage
+  reading the reporter could not take is no longer known to its journal
+  only: a `zpool` that fails or hangs, a pool without a capacity and a
+  watched filesystem that is not mounted or cannot be read each alert at
+  critical, on a client too, until they are read again. A fill warning open
+  meanwhile stays open. New state rules 21 to 23 and problem 37; an older
+  kvakk cannot read a store holding them.
+  This needs kvakk-linux 1.3.0. Upgrade the receiver first, since an older
+  one takes such an entry for malformed and the host for silent. Before
+  upgrading a reporter, take filesystems that are not always mounted out of
+  its `filesystems`, and set `zpool = []` on a host that has the `zpool`
+  command and no pools, which was refused before. On a host whose pools must
+  be watched set `zpool = ["zpool"]`, so that a missing command is reported
+  as well.
+- kvakk-linux 1.3.0 sends its heartbeat also when `zpool` or a mount hangs
+  beyond any kill. Install the changed `kvakk-linux-heartbeat.service` with
+  it: without `KillMode=process` systemd waits for the hung process and can
+  run the next heartbeat late.
+
 - Defender's in-box engine rewriting its firewall rules as SYSTEM now
   counts in the digest like the engine in a versioned platform folder.
   An add or change still needs the WinDefend service. No sender change.

@@ -6026,6 +6026,115 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_not_taken_pages_once_and_keeps_the_fill_it_hides() {
+        let d = dir("ledger-storage-unread");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut frame = 0;
+        // The heartbeat's storage members to what its frame alerts, each on
+        // a writer that replayed the ones before.
+        let mut beat = |members: &str| {
+            frame += 1;
+            let body = format!(
+                r#"{{"id":"u{frame}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,{members}}}"#,
+                now_text(0)
+            );
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            send(&mut w, Endpoint::Heartbeat, &body);
+            drop(w);
+            let f = frames(&d);
+            crate::text::alerts(f.last().expect("a frame"))
+                .iter()
+                .map(crate::text::Alert::line)
+                // The fixture's host is one with Defender.
+                .filter(|l| !l.contains("Defender"))
+                .collect::<Vec<_>>()
+        };
+        let pool = |health: &str, fill: &str| {
+            format!(r#""pools":[{{"name":"tank","guid":"77","health":"{health}",{fill}}}]"#)
+        };
+        let none = Vec::<String>::new();
+        assert_eq!(
+            beat(&pool("ONLINE", r#""used":95"#)),
+            ["critical: pool tank is 95% full, critical level reached in this episode"]
+        );
+        // What zpool tells of a pool it cannot open.
+        let faulted = pool("FAULTED", r#""error":"no capacity""#);
+        assert_eq!(
+            beat(&faulted),
+            [
+                "critical: pool tank is FAULTED",
+                r#"critical: pool tank gives no fill reading: "no capacity""#
+            ]
+        );
+        assert_eq!(beat(&faulted), none);
+        assert_eq!(
+            beat(r#""pools_error":"timed out""#),
+            [r#"critical: not every ZFS pool could be read: "timed out""#]
+        );
+        // The health is back, and the fill not: only the health clears.
+        assert_eq!(
+            beat(&pool("ONLINE", r#""error":"no capacity""#)),
+            [
+                "info: cleared in current state: not every ZFS pool could be read",
+                "info: cleared in current state: pool tank is not ONLINE",
+            ]
+        );
+        // The critical fill outlived it all: neither 85 nor 95 pages again.
+        assert_eq!(
+            beat(&pool("ONLINE", r#""used":85"#)),
+            ["info: cleared in current state: pool tank gives no fill reading"]
+        );
+        assert_eq!(beat(&pool("ONLINE", r#""used":95"#)), none);
+        assert_eq!(
+            beat(&pool("ONLINE", r#""used":10"#)),
+            ["info: cleared in current state: pool tank reached the critical fill level"]
+        );
+        let gone = r#""filesystems":[{"mount":"/srv","error":"not mounted"}]"#;
+        assert_eq!(
+            beat(gone),
+            [r#"critical: filesystem /srv could not be read: "not mounted""#]
+        );
+        assert_eq!(beat(gone), none);
+        assert_eq!(
+            beat(r#""filesystems":[{"mount":"/srv","used":1}]"#),
+            ["info: cleared in current state: filesystem /srv could not be read"]
+        );
+    }
+
+    #[test]
+    fn a_client_is_paged_for_a_reading_not_taken_and_its_warning_counts_once() {
+        let d = dir("ledger-storage-client");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pinned(&d, Class::Client, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        let fills = [r#""used":85"#, r#""error":"not mounted""#, r#""used":85"#];
+        for (i, fill) in fills.into_iter().enumerate() {
+            let body = format!(
+                r#"{{"id":"c{i}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"filesystems":[{{"mount":"/srv",{fill}}}]}}"#,
+                now_text(0)
+            );
+            send(&mut w, Endpoint::Heartbeat, &body);
+        }
+        drop(w);
+        let shown: Vec<String> = frames(&d).iter().flat_map(|f| lines(f, "/srv")).collect();
+        assert_eq!(
+            shown,
+            [
+                r#"critical: filesystem /srv could not be read: "not mounted""#,
+                "info: cleared in current state: filesystem /srv could not be read",
+            ]
+        );
+        let opened: usize = frames(&d)
+            .iter()
+            .filter_map(|f| match &f.record {
+                Record::Post(p) => p.client.as_ref().map(|q| q.opened.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(opened, 1);
+    }
+
+    #[test]
     fn a_malformed_storage_array_is_content_and_never_current() {
         let (mut w, d) = writer("ledger-storage-malformed");
         let body = format!(

@@ -186,6 +186,23 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- A tailnet node pinned to another class and unpinned again before it made a
+  request kept that class while its tags or owner gave the same one as before
+  the pin: a server stayed on a client's rules, without a server's silence
+  alert, and a client left as a server gave no warning. Its next request is
+  now judged against the class the pin left, and raises it or warns, also for
+  a host already stuck before the upgrade. No sender change.
+- A post queued on a tailnet host before a pin renamed it, and stored already,
+  is answered as a retry under the new name, where it was stored again and
+  alerted again. This ends if a pin gives the old name to another node. No
+  sender change.
+
+- kvakk-linux 1.2.0 keeps its automatic tailnet name across lost answers
+  and renames. Only a 403 can change an unconfirmed name. Until confirmation
+  the heartbeat is queued before sending. On either route a refused name
+  no longer blocks retries for other hosts, and the reporter refuses an
+  invalid configured host name before capture.
+
 - Pool and filesystem warnings say "at or above" the warning level.
   The digest makes clear that the critical level can belong to an earlier
   reading in the same episode.
@@ -229,6 +246,17 @@ All notable changes to kvakk are recorded here. The format follows
   Upgrade the receiver first, since an older one alerts at critical on 2082;
   then add 2082 to the firewall channel in the `channels` of each sender's
   config, as in the updated example. This needs no sender upgrade.
+- Deleting all rules of a Windows Firewall store at once (2033, on newer
+  builds 2059), resetting the firewall (2032, 2060) and changing a global
+  setting such as stateful FTP or the IPsec exemptions (2002, 2083) warn. No
+  sender selected these events, so they went unreported. The Windows
+  Firewall service emptying a store of its own at every start, as Windows 11
+  does, is counted in the digest, and the profile switching with the network is
+  stored only, as the new kind 58; an older kvakk cannot read a store holding
+  it. Upgrade the receiver first, since an older one alerts at critical on
+  each of them; then add 2002, 2032, 2033, 2059, 2060 and 2083 to the firewall
+  channel in the `channels` of each sender's config, as in the updated
+  example. This needs no sender upgrade.
 - A Defender change that sets the network sensor flag over the value of
   another setting warns at once when no set of Defender's own waits beside
   it. Such a change could wait 7 minutes by itself, and a platform update

@@ -87,9 +87,9 @@ A host name is a configured kvakk identifier, a DNS label: 1 to 63 ASCII
 letters, digits and hyphens, not starting or ending with a hyphen. The
 receiver and the watcher refuse a config naming anything else, and so do the
 Windows senders before they capture anything (kvakk-sender 3.20.0, PowerShell,
-and 4.16.0, compiled). The sender takes it from its own config, or on the
-tailnet, where the config leaves `host` out, as under "A sender on the
-tailnet". kvakk compares the envelope's `host` with the token's
+and 4.16.0, compiled) and kvakk-linux 1.2.0 on both routes. The sender
+takes it from its own config or, if `host` is absent on the tailnet,
+as under "A sender on the tailnet". kvakk compares the envelope's `host` with the token's
 configured name, case-insensitively for ASCII letters (`SERVER-01` and
 `server-01` are the same host). Windows computer names and event metadata
 such as `System/Computer` play no part in that comparison. kvakk reports
@@ -1527,7 +1527,9 @@ runs alike, with its fields as for any event:
   provider `Microsoft-Windows-Windows Firewall With Advanced Security`:
   2003 and 2082 (a profile setting changed), 2004, 2071 and 2097 (a rule
   added), 2005, 2073 and 2099 (a rule changed), 2006 and 2052 (a rule
-  deleted). Windows builds differ in which of these numbers they write for
+  deleted), 2033 and 2059 (all rules of one store deleted), 2032 and 2060
+  (the firewall reset to its defaults), 2002 and 2083 (a global setting
+  changed). Windows builds differ in which of these numbers they write for
   one operation, and a sender sends only those the `channels` of its host's
   config list, so the config must list all of them. A number it leaves out
   is passed over without a word. Server 2022 has
@@ -1535,11 +1537,15 @@ runs alike, with its fields as for any event:
   and Server 2019 2004, 2005 and 2006, one number per operation; other
   builds can write the others. Windows 11 defines 2082 from 22H2 on, with
   the fields of 2003 and an `ErrorCode`, which kvakk stores but neither
-  judges nor shows. This channel is new to the
+  judges nor shows; the later number of each of the last three operations
+  has one too. A receiver that does not know a number alerts on it at
+  critical, so it is upgraded before a config lists a new one. This channel is new to the
   sender: it starts with no anchor (see "What the sender owes", under **No
   anchor**) and is then read like any other.
 
-Sysmon registry events are not part of this.
+Sysmon registry events are not part of this. Nor is the firewall's
+`ConnectionSecurity` channel: kvakk warns of a changed global IPsec setting,
+but a connection security (IPsec) rule added, changed or deleted goes unseen.
 
 A registry number is unsigned and fits in 64 bits. It has one or more
 ASCII decimal digits or a `0x` or `0X` prefix followed by one or more
@@ -1595,6 +1601,11 @@ kvakk decides:
 | 4719, only adding auditing (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing; the digest lists it (below) |
 | 4719, other | critical | `SubcategoryGuid` lowercased without braces, a space, then the `AuditPolicyChanges` tokens trimmed, sorted, deduplicated and joined by `,`; `defect: SubcategoryGuid invalid` if it is not one GUID, with or without braces, or is all zeros | `SubjectUserName`, `SubjectDomainName`, `SubcategoryGuid`, `AuditPolicyChanges` (its `%%8448` to `%%8451` also in words) |
 | Firewall 2003, 2082 | warning | `profile ` and the JSON array of the value lists of `Profiles`, `SettingType`, `SettingValue`, `SettingValueString` | the setting's fields, `ModifyingUser`, `ModifyingApplication` |
+| Firewall 2002, 2083, the profile in use (below) | stored only | none (no R5 key) | nothing |
+| Firewall 2002, 2083, other | warning | `global ` and the JSON array of the value lists of `SettingType`, `SettingValue`, `SettingValueDisplay`, `ModifyingUser`, `ModifyingApplication` | those fields, `SettingType` also in words |
+| Firewall 2033, 2059, the Windows Firewall service's own store (below) | counted, not alerted | none (no R5 key) | nothing |
+| Firewall 2033, 2059, other | warning | `store ` and the JSON array of the value lists of `Store Type`, `ModifyingUser`, `ModifyingApplication` | those fields, `Store Type` also in words |
+| Firewall 2032, 2060 | warning | `reset ` and the JSON array of the value lists of `ModifyingUser`, `ModifyingApplication` | those fields |
 | Firewall rule events, Defender's engine rewriting its rules (below) | counted, not alerted | none (no R5 key) | nothing; the digest puts the count with the platform update |
 | Firewall rule events, an IPBan block rule (below) | counted, not alerted | none (no R5 key) | nothing |
 | Firewall rule events, a Windows Firewall service rule (below) | counted, not alerted | none (no R5 key) | nothing |
@@ -1614,8 +1625,8 @@ writes it: no quotes, backslashes single, deceptive characters escaped
 properties it leaves out are still hashed, so a change to any of them is
 still a new threat, and the store keeps them all. In an R5 summary a rule
 threat of that form shows as `rule <RuleId>`, without its hash, so two
-windows of one rule with different properties read alike; a profile
-threat, a `defect:` threat and one replaced by its SHA-256 show as they
+windows of one rule with different properties read alike; a profile,
+global, store or reset threat, a `defect:` threat and one replaced by its SHA-256 show as they
 are. For example: `firewall rule added, Example (TCP-In), enabled, inbound,
 allow, program C:\Program Files\x\x.exe, ports 443, by
 C:\Windows\System32\netsh.exe, as S-1-5-18`.
@@ -1630,6 +1641,37 @@ Another value shows as it is after the field's name (an empty one as
 another missing field not at all. The event does not hold what the rule was
 before, so the line does not claim it: `left disabled` can also be a rule
 that was disabled already. A delete reports none of these fields.
+
+**All rules deleted, a reset, a global setting.** A 2033 or 2059 names the
+store whose rules were deleted, and no rule. The provider's list of stores is
+1 the result of Group Policy, 2 local, 3 and 4 service hardening (static and
+configurable), 5 dynamic, 6 Group Policy and 11 MDM. The Windows Firewall
+service also empties a store 12, which that list does not have. The published
+Windows 11 logs read for this rule hold no other such event: one at every start
+of the service and one at every Group Policy refresh, each directly before a
+Tenant Restrictions update. An event whose `Store Type` is exactly `12`, whose
+`ModifyingApplication` is exactly `C:\Windows\System32\svchost.exe` and whose
+`ModifyingUser` is exactly the service's SID (below, "A Windows Firewall
+service rule"), each present once, is therefore counted with that service's
+rule events. Another store emptied by the service, or store 12 by anyone else,
+Defender's engine included, warns. So does every 2032 and 2060. kvakk assumes
+that emptying store 12 leaves the rules it remembers (below) alone, since rules
+reported before one are changed and deleted one by one after it in those logs.
+If one were gone after all, that relies on Windows reporting an add before the
+rule's next change or delete. None of the
+logs holds a reset or another store emptied, so whether Windows then also
+writes a delete for each rule is not known.
+
+The provider's list of global settings is 2 the profile in use, 3 stateful FTP
+disabled, 4 stateful PPTP disabled (ignored), 5 to 9 IPsec (idle time, preshared
+key encoding, exemptions, CRL check, NAT), 10 and 11 the policy and binary
+versions, 12 and 13 the machines and users IPsec authorizes. The first is no
+setting anyone made: the service writes it whenever a network comes or goes.
+Such an event, with `SettingType` exactly `2` and `ModifyingUser` exactly the
+service's SID, each present once, is stored only, as kind 58.
+`ModifyingApplication` is empty in every one in those logs and is not checked,
+so a switch by hand that is reported with those two fields is stored only as
+well. Any other global setting warns, in either direction.
 
 **Counted, not alerted** (each of these is routine and would page many
 times a day): such an event is stored and deduplicated
@@ -1830,7 +1872,8 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   `WinDefend` or a `RuleName` starting with `IPBan_EmergingThreats_`, though
   it meets the package rule: those are judged by their own rules alone,
   above. A delete under such a `RuleName` warns as that rule says, whatever
-  its ID, and leaves the ID what it was. Any other delete that would
+  its ID, and leaves the ID what it was. So does a deletion of all rules or
+  a reset, which names no ID. Any other delete that would
   otherwise warn, whose
   `ModifyingApplication` is exactly `C:\Windows\System32\svchost.exe` and
   `ModifyingUser` exactly `S-1-5-18`, each present once, is counted when
@@ -1889,7 +1932,8 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   or 5 or a System 104 about this channel or about none it names, an event
   of the post kvakk could not read, a post whose `events` is missing or no
   list, an event of this channel it does not
-  know, a rule event without exactly one `RuleId`, a record number not above
+  know, a reset, all rules of a store deleted (which of the rules were in it no
+  event says) unless it is the service's own store above, a rule event without exactly one `RuleId`, a record number not above
   the last or an event time more than a second before the latest (the
   numbers begin again after a clear), or a time over 2 minutes after its
   arrival. From then on a rule event tells what a rule is only if it is dated
@@ -2388,7 +2432,8 @@ rightly: it was built by a running sender within those two minutes.
   events, Defender 1121 (an ASR block), a SQL Server stop (see
   "Sysmon and services"), a firewall change and a 5007 that weakens nothing
   (see "Security settings") are warnings and a logon or session reconnect
-  a notice (see "Logons"); an excluded logon and an IPBan rule event whose
+  a notice (see "Logons"); an excluded logon, a firewall profile switched with
+  the network and an IPBan rule event whose
   hash was stored before are stored only, and a staff logon or reconnect
   (see "Logons"), a known process (see "Sysmon and services"), an IPBan
   block rule event, a Windows Firewall service rule event, Edge's
@@ -2406,8 +2451,9 @@ rightly: it was built by a running sender within those two minutes.
   every other event is critical.
 
 **Order on the wire.** On its periodic run the sender sends the fresh
-heartbeat first, outside the queue, and only if that fails does the
-heartbeat go into the queue; then it reads the channels and drains the queue.
+heartbeat first, queuing it only on failure unless its automatic name still
+awaits confirmation ("A sender on the tailnet"). Then it reads the channels
+and drains the queue.
 If the heartbeat got kvakk's answer it also drains the queue before reading,
 for at most a quarter of the run budget, so that
 what earlier runs queued goes out whatever becomes of the reading
@@ -2677,21 +2723,25 @@ Linux reporter owes, beyond "The answers" and "Resending":
 - **Triggering events first.** As for the Windows sender ("Order on the
   wire"), a post never yet attempted is tried before
   older queued posts are retried oldest first; a queued post that stays
-  unacknowledged ends that replay until the next run. One sender at a
-  time sends queued posts, so a post is never deliberately sent twice at
+  unacknowledged ends that replay until the next run, with the same
+  exceptions for a refused name or failed confirmation. One sender at a
+  time drains the queue, so a post is never deliberately sent twice at
   once; with the fresh heartbeat, a reporter has at most two requests in
   flight, within kvakk's two per host. A hook gives up sending after a
   short budget, so `zed` and `smartd` are not held up, and leaves the
   rest to the next run.
 - **The periodic run** comes every 5 minutes and is the one that builds a
-  heartbeat: it sends it first, outside the queue, queues it only if the
-  answer leaves it unacknowledged (a refusal of kvakk's goes to
-  `rejected`), then sends the queue. A heartbeat lost to a crash while in
-  flight is not resent; the next one replaces it. `queue` and `rejected`
+  heartbeat. It sends it first, then drains the queue. While an automatic
+  name awaits confirmation, the reporter queues the heartbeat before
+  sending and locks its file through the first try so a hook cannot send
+  it too. Otherwise it queues it only if unacknowledged and the next
+  heartbeat replaces one lost in flight. In either case kvakk's own 400
+  or 413 moves it to `rejected`. The fields `queue` and `rejected`
   count posts in each, this heartbeat not counted. The reference reporter
   holds `periodic.lock` in the state directory for the run. A second run
-  exits successfully without waiting or sending. Hooks still use only
-  `send.lock` for delivery. Under `spool.lock`, the periodic run removes
+  exits successfully without waiting or sending. Hooks take `send.lock`
+  to drain and stop at a heartbeat still locked for its first try.
+  Under `spool.lock`, the periodic run removes
   only stale temporary files matching the reporter's write names.
 - **Storage readings** are left out rather than guessed: a filesystem not
   mounted at its mount point now is left out of `filesystems` (its
@@ -2740,8 +2790,7 @@ Only a readable one can be split. A 200 must echo the exact id.
 The queue is resent in order, oldest first, after
 the posts not tried yet ("Order on the wire"); it stops at the first post that
 kvakk does not acknowledge or that another run is sending, until the next run,
-but for posts under a name kvakk refuses with 403, which the Windows senders
-pass over.
+except for names deferred under "Order on the wire" on either route.
 
 ## Tailnet and classes
 
@@ -2832,9 +2881,19 @@ error. A pin added for an enrolled node takes its binding over; a pin
 with a different name renames the host as a config rename does today
 (its history stays under the old name), and the node's earlier names
 stay accepted in `host` for that node on the tailnet listener, so its
-queued posts still drain; the token route keeps its own check. A pin
-removed from an enrolled-or-pinned node's `[[host]]` leaves the host
-enrolled under its name, at the class and Defender expectation it had;
+queued posts still drain; the token route keeps its own check and refuses
+a body naming the old name. Posts are recognised across such a rename:
+"Retries" holds over the host's name and the earlier names its node still
+owns, so a post stored under an old name is a retry when it comes again,
+and its `id` stays in use. (A body an older kvakk stored under two names is
+answered as under the current one, else as under the oldest.) Events are
+not: "the same host" of "Duplicate events" is the name, since a known event
+is one that name's history has taken in, and each name keeps a history of its
+own. So an event stored only under the old name that comes in a post not
+stored yet, as from a sender that reads its log again, is judged as new and
+can alert again. Removing the whole `[[host]]` entry that pins a node
+leaves the host enrolled under its name, at the class and Defender
+expectation it had;
 forgetting it is what drops it. A node renamed in the tailnet keeps its
 kvakk name. Episodes, retries and history continue only across one
 stable ID: a pin that gives a name to another node starts that host
@@ -2863,11 +2922,9 @@ checked against the host-name grammar. They retain a candidate in
 so a rename in the tailnet then changes neither side. Before it ever learns a
 name it captures nothing.
 
-The Linux reporter derives the candidate afresh until one is confirmed, and
-uses the retained one when the CLI supplies no usable name. The Windows
-senders (kvakk-sender 3.20.0, PowerShell, and 4.16.0, compiled) keep to these
-rules, so that a lost answer, a rename and overlapping runs do not part the
-sender from the name kvakk has bound:
+The Windows senders (kvakk-sender 3.20.0, PowerShell, and 4.16.0, compiled)
+and kvakk-linux 1.2.0 keep to these rules, so that a lost answer, a rename
+and overlapping runs do not part the sender from the name kvakk has bound:
 
 - **One name until it is refused.** The first post published under a name
   retains it, and from then on it is used and none derived, since kvakk may
@@ -2885,12 +2942,13 @@ sender from the name kvakk has bound:
 - **Confirmed on disk before the post goes.** A stored post whose confirmation
   could not be written stays queued and is sent again, a retry for kvakk, until
   it can, or until another name is confirmed. The write is tried once a run for
-  each name, three times over, and meanwhile new events are sent once each and
-  stay too, so the heartbeat's `queue` grows.
+  each name (three attempts on Windows, one on Linux). New events still
+  get their first try and stay too, so the heartbeat's `queue` grows.
 - **A file that cannot be used** is not taken for an absent one, since a
-  confirmed name could then be replaced: after three tries the run ends with
-  exit code 1 and captures nothing, which the owner sees as a silent host. The
-  owner repairs `tailnet-host.json`, or deletes it to have the name derived anew.
+  confirmed name could then be replaced. After three tries on Windows or
+  one on Linux the run ends with exit code 1 and captures nothing, which
+  the owner sees as a silent host. The owner repairs `tailnet-host.json`,
+  or deletes it to have the name derived anew.
 
 What is left, accepted: posts queued under a name the node was renamed away
 from before any post was stored are refused here (the name was never bound).
@@ -2908,10 +2966,18 @@ node, before anything else is decided for the request: on a retry, and on
 a request later refused for its path, body or host, too. A pinned node
 whose tags give another class than its pin alerts once, at warning,
 whatever else it carries, and again only after its tags agreed or its
-pin changed. The effective class is the highest held since enrollment
+pin changed class. When the watch kvakk stores at start judges a node by
+another class than it had, or watches it anew, its last observation no
+longer counts: its next request is stored and judged against the new class
+even if it shows what was seen before. So a node seen as a server, pinned as
+a client and unpinned while it was away rises when its first request shows a
+server again, and one seen as a client and pinned as a server in between
+alerts once as a drop when it shows a client. A watch that
+leaves the node's class as it was, a rename included, changes nothing here.
+The effective class is the highest held since enrollment
 until the owner pins lower or forgets it: a drop to client alerts once at
 warning, and once more only after a class at least as high was seen
-again; a drop to no class alerts at critical under the node's own key,
+again or the owner changed the class in between; a drop to no class alerts at critical under the node's own key,
 opens the episode its refusals then count in, and a class seen again
 ends that episode; a rise takes effect at once, as a promotion does, its
 due silence or escalation stored before any later heartbeat, and is

@@ -23,10 +23,6 @@ Contract gap: the Linux reporter leaves `pools` out when `zpool` fails or times 
 
 Verification: checked on a ZFS 2.4.5 host (kvakk#30): `zpool list -Hp` output, a pool_import and scrub_finish in `zpool events -v`, and the smartd test message end to end. The GUID spelling difference (ZED hex, zpool decimal) is handled; the time and eid fields are decimal as read. Still unchecked: a zedlet environment for a vdev statechange (to DEGRADED and back to ONLINE) and for an ereport, i.e. `ZEVENT_VDEV_PATH` and `ZEVENT_VDEV_STATE_STR` as ZED fills them, and a heartbeat with a pool not ONLINE. Producing them means faulting a disk in a pool, e.g. a file-backed test pool.
 
-## HYGIENE-282 - A pin that renames an enrolled host lets an old queued body be stored again
-
-Identity: after a pin gives an enrolled node's host a different name, the node's earlier names stay accepted in `host` on the tailnet listener so its queued posts drain, but retries, event identities and R5 windows are keyed by the new host key. A body queued under the old name that was already stored there is therefore stored again as new under the new name, and its events alert again. A config rename of a token host does the same today (history stays under the old name). protocol.md "The tailnet listener" says the history stays under the old name but not that an old queued body is stored again. Either state it where the rename is described, or answer such a post as a retry of the stored one by consulting the earlier name's identities.
-
 ## HYGIENE-291 - An events post judges the SQL and firewall history more than once
 
 Source scope: timeline, settings.
@@ -60,3 +56,11 @@ depends on distinct events, independent of fleet size. If profiling shows
 pressure, index both time boundaries and preserve inclusive equality,
 rollback behavior, commit-only expiry and deterministic batch ordering.
 I found no separate range or default mismatch in src/timing.rs.
+
+## HYGIENE-299 - No ledger test mixes a program's type 2 and cached logons
+
+A 4624 of type 11 that a program asked for is judged as its type 2 logon, with
+one threat, window and digest row. The tests of this are in `src/logins.rs` and
+`src/text.rs`. No test in `src/ledger.rs` stores both types for one program,
+so neither the shared window nor the shared digest row is tested across a
+restart.

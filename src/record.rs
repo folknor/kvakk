@@ -554,7 +554,8 @@ pub(crate) struct Digest {
     /// that could not be written, a clock step).
     pub(crate) skipped: u32,
     /// Requests without a known token, counted in memory by this process
-    /// from `unauthorized_since` until commit.
+    /// from `unauthorized_since` until this digest was decided. A restart
+    /// starts the count again ([`crate::auth::Unauthorized`]).
     pub(crate) unauthorized: u64,
     pub(crate) unauthorized_since: Ticks,
     /// Every watched host, in the order [`crate::digest`] allocated log

@@ -183,6 +183,10 @@ All notable changes to kvakk are recorded here. The format follows
   MSI install writing that many files still alerts at critical. The file
   activity count starts afresh once at the upgrade; the queue and the
   anchors are kept.
+- The daily digest says that a restart of kvakk starts its count of requests
+  without a known token again, and `reference/` that those counted since the
+  last digest are then in none. The log has them, but for
+  those not yet logged at an abrupt stop. How it counts is unchanged.
 
 ### Fixed
 

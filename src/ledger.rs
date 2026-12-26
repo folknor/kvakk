@@ -1679,8 +1679,10 @@ pub(crate) struct Writer {
     started: Ticks,
     outbox: Arc<Outbox>,
     unauthorized: Arc<Unauthorized>,
-    /// The 401 total at the last digest and when that was. It is process-local:
-    /// startup resets the baseline to zero at `started`, and each digest's
+    /// The 401 total at the last digest this process stored and when that was.
+    /// Process-local like the total itself, by choice ([`Unauthorized`]):
+    /// startup resets the baseline to zero at `started`, what the run before
+    /// counted after its last digest is in none, and each digest's
     /// `unauthorized_since` names the interval it covers.
     reported: (u64, Ticks),
     /// Slots whose digest was refused as oversized, skipped for the rest of
@@ -8036,6 +8038,131 @@ AAAAAAAAAAAAAAAA";
         assert_eq!(digests[1].skipped, 1);
         assert_eq!(digests[1].unauthorized_since, first);
         assert_eq!(digests[1].unauthorized, 2);
+    }
+
+    fn refuse(w: &Writer, times: usize) {
+        for _ in 0..times {
+            w.unauthorized
+                .note(&http::Method::GET, "/", &http::HeaderMap::new());
+        }
+    }
+
+    /// Each stored digest's slot, missed slots, 401 count and its start.
+    fn counted(d: &std::path::Path) -> Vec<(Ticks, u32, u64, Ticks)> {
+        frames(d)
+            .into_iter()
+            .filter_map(|f| match f.record {
+                Record::Digest(g) => {
+                    Some((g.slot, g.skipped, g.unauthorized, g.unauthorized_since))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The contract (`reference/protocol.md`, "The answers"): the count is
+    /// the process's own, and the digest says from when.
+    #[test]
+    fn a_restart_between_slots_starts_the_401_count_again() {
+        use std::sync::atomic::AtomicI64;
+
+        let d = dir("ledger-401-restart");
+        let first = crate::time::parse("2026-12-14T06:00:00Z").expect("time");
+        let started = first - TICKS_PER_DAY / 2;
+        let clock = Arc::new(AtomicI64::new(started));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        refuse(&w, 1);
+        clock.store(first, Ordering::Relaxed);
+        w.settle();
+        refuse(&w, 2);
+        drop(w);
+
+        let restarted = first + TICKS_PER_DAY / 2;
+        clock.store(restarted, Ordering::Relaxed);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.start(|| Ok([2; 16])).expect("start");
+        refuse(&w, 3);
+        let second = first + TICKS_PER_DAY;
+        clock.store(second, Ordering::Relaxed);
+        w.settle();
+        refuse(&w, 4);
+        drop(w);
+
+        // Down over a slot: the first settlement, in kvakk the ticker's,
+        // stores its digest, which has counted none.
+        let late = second + TICKS_PER_DAY + TICKS_PER_MINUTE;
+        clock.store(late, Ordering::Relaxed);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.start(|| Ok([3; 16])).expect("start");
+        w.settle();
+        drop(w);
+        assert_eq!(
+            counted(&d),
+            [
+                (first, 0, 1, started),
+                (second, 0, 3, restarted),
+                (second + TICKS_PER_DAY, 0, 0, late),
+            ]
+        );
+        let shown = frames(&d).into_iter().find_map(|f| match f.record {
+            Record::Digest(g) if g.slot == second => {
+                crate::text::digest(&g, f.arrival, &str::to_owned).pop()
+            }
+            _ => None,
+        });
+        assert_eq!(
+            shown.expect("digest").2[1],
+            "3 requests without a known token on the public listener since \
+             2026-12-14 18:00 UTC (a restart of kvakk starts this count again)"
+        );
+    }
+
+    /// The slot missed slots are counted from is durable; the 401 count and
+    /// the skip of the refused slot are the run's own. The writer alone, with
+    /// a synthetic watch, for the case that the digest fits after the
+    /// restart: how a fleet comes to fit is not shown here.
+    #[test]
+    fn a_restart_after_an_oversized_digest_retries_its_slot_or_counts_it_missed() {
+        use std::sync::atomic::AtomicI64;
+
+        let first = crate::time::parse("2026-12-14T06:00:00Z").expect("time");
+        let refused = first + TICKS_PER_DAY;
+        let next = refused + TICKS_PER_DAY;
+        for (name, restarted, due, expected) in [
+            ("same", refused + TICKS_PER_MINUTE, refused, 0),
+            ("next", next + TICKS_PER_MINUTE, next, 1),
+        ] {
+            let d = dir(&format!("ledger-401-oversized-{name}"));
+            let clock = Arc::new(AtomicI64::new(first - TICKS_PER_DAY / 2));
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            w.start(|| Ok([1; 16])).expect("start");
+            clock.store(first, Ordering::Relaxed);
+            w.settle();
+            // Leaves less space in a frame than the digest's fixed fields
+            // need.
+            let key = "x".repeat(crate::journal::MAX_PAYLOAD as usize - 64);
+            let watch = |hosts| Record::Watch(hosts);
+            let wide = vec![Watched::legacy(&key, Class::Server)];
+            assert!(w.commit(watch(wide), refused - 1, &[]).is_ok());
+            refuse(&w, 2);
+            clock.store(refused, Ordering::Relaxed);
+            w.settle();
+            assert!(w.oversized_digest_slots.contains(&refused));
+            assert!(w.commit(watch(Vec::new()), refused, &[]).is_ok());
+            drop(w);
+
+            clock.store(restarted, Ordering::Relaxed);
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            w.start(|| Ok([2; 16])).expect("start");
+            assert!(w.health.problems().is_empty());
+            refuse(&w, 3);
+            w.settle();
+            drop(w);
+            let stored = counted(&d);
+            assert_eq!(stored.len(), 2, "{name}");
+            assert_eq!(stored[1], (due, expected, 3, restarted), "{name}");
+        }
     }
 
     #[test]

@@ -16,7 +16,8 @@
 //!
 //! The count of requests without a known token lives in memory
 //! ([`crate::auth::Unauthorized`]); a digest reports it over the interval
-//! this process actually counted, stated in the digest.
+//! this process actually counted, stated in the digest. A restart starts it
+//! again, and what the run before had not yet reported is in no digest.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

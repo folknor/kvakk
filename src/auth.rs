@@ -101,8 +101,15 @@ fn equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// pending batch logged at shutdown. Each line describes one batch: how
 /// many, from which addresses, with what `Authorization`, the latest
 /// request and the latest on a sender or machine path, so a scanner's
-/// probing cannot hide a misconfigured sender. The digest's total counts
-/// them all and starts at zero with each process.
+/// probing cannot hide a misconfigured sender.
+///
+/// The digest's total starts at zero with each process, so refusals after a
+/// run's last stored digest are in no digest. That is the contract
+/// (`reference/protocol.md`, "The answers"), not an oversight. A count
+/// kept in the store or a file would give callers without a token a durable
+/// write path, or lose a crashed run's part and have to say so in the
+/// digest, for a number that cannot say who was refused. The clues to that,
+/// the lines above, are in the log, which a restart does not clear.
 ///
 /// The address is the last element of the last `X-Forwarded-For` value:
 /// the peer Caddy saw when it is the edge, a proxy's address behind one.
@@ -164,7 +171,7 @@ impl Unauthorized {
         }
     }
 
-    /// Since start; for the daily digest.
+    /// Since this process started; for the daily digest.
     pub(crate) fn total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
     }

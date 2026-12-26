@@ -1849,7 +1849,7 @@ pub(crate) fn digest(
         time::show(d.slot)
     )];
     own.push(format!(
-        "{} without a known token on the public listener since {}",
+        "{} without a known token on the public listener since {} (a restart of kvakk starts this count again)",
         counted(d.unauthorized, "request", "requests"),
         time::show(d.unauthorized_since)
     ));

@@ -552,7 +552,11 @@ wording; `--history` shows every stored digest in this form.
   counted kind, they do not break "all quiet"; a digest listing one, or
   counting one beyond the rows, is stored in a layout of its own;
 - for kvakk: the window, the requests without a known token on the
-  public listener over the interval this process counted them (the count lives in memory), and how
+  public listener since the last digest this run of kvakk stored, or since
+  its start before the first (the count lives in memory, so a restart
+  starts it again and what was counted since the last digest is in none;
+  `protocol.md`, "The answers"), with that time by kvakk's clock, shown to
+  the minute, and how
   many earlier slots have no digest recorded (kvakk not running, a store
   it could not write, a clock step). After such a gap only the latest due
   slot gets a digest.
@@ -581,8 +585,12 @@ schedule that fell before the change.
 A digest whose stored record would exceed the store's frame limit is not
 stored or sent. kvakk logs it, does not try that slot again in this run
 (not even when a clock set back makes it due again), and reports "the daily digest was too large to store" in its health until
-a later digest is stored; the 401 count keeps running from the last stored
-digest, and the next slot's digest counts the refused one as missed. The
+a later digest is stored. Within the run the 401 count keeps running from
+the last digest the run stored, or from its start. A restart starts the
+count again and lets kvakk try the slot again while it is still the latest
+one due. Missed slots are counted from the last stored digest's slot, which
+a restart keeps, so under an unchanged schedule and a steady clock the next
+slot's digest counts the refused one. The
 clear lists are capped, but nothing caps the number of hosts, so only a
 very large fleet, configured or enrolled, could reach this.
 

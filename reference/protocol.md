@@ -146,6 +146,12 @@ A request is handled in this order, and the first failing step answers:
    address is the last element of the last `X-Forwarded-For` value: the
    peer Caddy saw when Caddy is the edge, a clue and never an identity.
    No 401 is written to the store one by one; only the digest's count is.
+   That count is kept in memory and each start of kvakk begins it at zero.
+   A digest takes it when it is decided, just before it is stored; what a run
+   refuses after its last stored digest took the count, or at all if it
+   stores none, is in no digest. A clean
+   shutdown logs the batch still pending; an abrupt stop can lose the
+   refusals not yet logged.
 2. **Path.** A known token on a path it may not use (the ntfy token on
    any path here, a host token on a path that does not exist, or with a
    method other than `POST`): 403, alerts. kvakk stores the URI path

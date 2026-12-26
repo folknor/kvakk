@@ -50,7 +50,8 @@ receiver: missing heartbeats, which alert.
   a new node with a class from tags or the owner's devices is enrolled by
   its first accepted post, which alerts once.
   Requests without a known token get a 401 and count toward the aggregated
-  refusal totals in the log and digest; each log line also names the
+  refusal totals in the log and digest (the digest count starts at zero
+  whenever kvakk starts); each log line also names the
   listener, the forwarded addresses, the authorization scheme and the
   latest requests. Unknown fields are stored
   and otherwise ignored, so newer senders can add fields.

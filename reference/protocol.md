@@ -1556,6 +1556,14 @@ Sysmon registry events are not part of this. Nor is the firewall's
 `ConnectionSecurity` channel: kvakk warns of a changed global IPsec setting,
 but a connection security (IPsec) rule added, changed or deleted goes unseen.
 
+The sender also skips 2008 (Group Policy applied, with no fields saying
+what changed) and the separate Hyper-V firewall's settings and rules
+(2088 to 2092, 2101 and 2102). It does not watch MDM rule rollbacks
+(2108 to 2110). Undoing a delete restores a rule but gives only its name,
+without the ID kvakk uses to follow it. On an MDM-managed host a rollback
+can therefore go unreported and leave kvakk judging later changes against
+stale rule history.
+
 A registry number is unsigned and fits in 64 bits. It has one or more
 ASCII decimal digits or a `0x` or `0X` prefix followed by one or more
 ASCII hex digits. Leading zeroes are allowed in either spelling.
@@ -1691,7 +1699,8 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   Defender deletes its WinDefend rules and adds them again with the new
   platform path, under rule names Windows localizes. A rule event (never a
   profile setting change) whose `ModifyingUser`, present once, is exactly `S-1-5-18` and
-  whose `ModifyingApplication`, present once, is
+  whose `ModifyingApplication`, present once, is either the in-box engine
+  `C:\Program Files\Windows Defender\MsMpEng.exe` or
   `<drive>:\ProgramData\Microsoft\Windows Defender\Platform\<version>\MsMpEng.exe`
   (each component compared ASCII case-insensitively, the version at
   least two dot-separated decimal groups with an optional `-` and decimal
@@ -2276,8 +2285,9 @@ mail rules below.
 | `defender.signatures` | time | `AntivirusSignatureLastUpdated` |
 | `defender.threats` | integer | The number of `Get-MpThreat` results with `IsActive` true; `Get-MpThreat` also returns past, resolved threats |
 | `defender.error` | string | Set when reading Defender's state failed, timed out, or found a value missing or malformed, in which case none of the other `defender` fields is present. Windows senders read a failed read once more, after config.json `defender_retry_seconds` (1 to 30, default 15) and with a 30 second deadline instead of 60, and report what that second read finds: a retry that succeeds replaces the first error, so Defender still starting after boot or a resume from sleep pages only if it is not answering by the retry, and a retry that fails is the `defender.error` (kvakk-sender 3.9.0, PowerShell, and 4.4.0, compiled). They read Defender and the Tailscale version before taking `sent`, so those reads do not age the heartbeat |
-| `pools` | array, optional | Linux reporters: one `{"name", "guid", "health", "used"}` per ZFS pool, strings non-empty: `health` as `zpool` reports it, `used` an integer 0 to 100 (percent of capacity); see "Linux storage" |
-| `filesystems` | array, optional | Linux reporters: one `{"mount", "used"}` per watched filesystem, `mount` non-empty, `used` as above |
+| `pools` | array, optional | Linux reporters: one `{"name", "guid", "health", "used"}` per ZFS pool, strings non-empty: `health` as `zpool` reports it, `used` an integer 0 to 100 (percent of capacity). Where the capacity could not be read, `error` in place of `used`: a non-empty string saying why. See "Linux storage" |
+| `pools_error` | string, optional | Linux reporters: why the pools could not be listed, or `pools` is not the whole list; non-empty, absent when all were read |
+| `filesystems` | array, optional | Linux reporters: one `{"mount", "used"}` per watched filesystem, `mount` non-empty, `used` as above, or `error` in its place where the filesystem could not be read, one not mounted included |
 | `version` | object, optional | `reporter`: `{"name": <string>, "version": <string>}`; `tailscale`: string, the host's Tailscale version. Never a content problem; what kvakk compares is under "Heartbeat additions" |
 
 **Fresh.** A heartbeat is fresh when its content conforms, it is the first
@@ -2422,7 +2432,19 @@ rightly: it was built by a running sender within those two minutes.
   `warn_percent` clears it, each alerted level reported cleared; one
   showing the pool `ONLINE` clears its health. A resource the array
   leaves out, or an absent array, ends nothing; a fresh heartbeat
-  without one simply shows none in current state. An array of more than
+  without one simply shows none in current state.
+  A reading that could not be taken alerts too, since it may hide any of
+  the above, by three rules of their own: `pools_error`, one per host; a
+  pool listed with `error` for its fill, by its `guid`; and a filesystem
+  listed with `error`, by its `mount`. Such an entry ends no fill episode
+  and opens none, whatever the level was, and a pool's `health` is judged
+  as always. So a pool that cannot be opened, for which `zpool` gives
+  `FAULTED` and no capacity, alerts for its health and for its fill. A
+  current heartbeat with the resource's `used` ends the last two; one with
+  a conforming `pools`, an empty one too, and no `pools_error` ends the
+  first. An `error` beside a `used` is ignored. kvakk keeps the first 200
+  characters of an error with its finding. A `pools_error` that is not a
+  non-empty string is a content alert and judged as absent. An array of more than
   100 entries, one with a repeated `guid`, `name` or `mount`, or an entry
   that does not conform, is a content alert and the array is judged as
   absent (and, as for any content alert, the heartbeat is not fresh). A
@@ -2430,7 +2452,8 @@ rightly: it was built by a running sender within those two minutes.
   fault: one says it happened, the other that it is still so.
 - **Severity.** Real-time protection or behaviour monitoring off, Tamper
   Protection off where required, active threats, `defender` absent where
-  expected, a pool not `ONLINE`, fill at the critical level,
+  expected, a pool not `ONLINE`, fill at the critical level, a storage
+  reading that could not be taken,
   `defender.error` and either `mail` failure, current or in
   `mail_failed` (the watcher's mail is the only path that reports the
   receiver itself failing, and a short failure may have hidden an outage), alert at
@@ -2752,14 +2775,38 @@ Linux reporter owes, beyond "The answers" and "Resending":
   to drain and stop at a heartbeat still locked for its first try.
   Under `spool.lock`, the periodic run removes
   only stale temporary files matching the reporter's write names.
-- **Storage readings** are left out rather than guessed: a filesystem not
-  mounted at its mount point now is left out of `filesystems` (its
-  directory would report the filesystem beneath), and `pools` is left out
-  when `zpool` could not be asked. Either ends nothing at kvakk. The
-  reference reporter reads fill through an open directory descriptor.
+- **Storage readings** are never guessed, and one that could not be taken
+  is reported: a filesystem not mounted at its mount point now has an
+  `error` (its directory would report the filesystem beneath), a pool
+  without a readable capacity keeps its name, guid and health and has an
+  `error` for its fill, and `pools_error` says that `zpool` could not be
+  asked, failed or listed something the reporter could not read or carry,
+  beside the pools it did read. Pools not `ONLINE` go first where not all
+  fit. An older kvakk takes an entry without `used` for a content alert,
+  and its heartbeat is then not fresh, so the receiver is upgraded first.
+  Only a filesystem that is always mounted belongs in the config.
+- **What the reference reporter expects.** With `zpool` in its config, any
+  failure to list the pools is an error, a missing command included.
+  Without it, a host with neither the `zpool` command nor the `zfs` kernel
+  module loaded is one without ZFS and sends neither member. An empty
+  `zpool` list watches no pools and also sends neither. A pool missing from
+  a listing that worked is not noticed.
+- **A reading that hangs** holds up no heartbeat. The reference reporter
+  takes each reading in a process of its own, all at once and within 30
+  seconds, tries once more after 15 seconds those that failed (the pools
+  only if none was listed), and abandons one that cannot be killed. That
+  one holds a lock under `probes/` in the state directory, and until it
+  ends later runs report its resource as stuck and start no other for it,
+  provided a `zpool` command that is a wrapper ends by `exec` of `zpool`
+  with inherited descriptors open. The timer's unit has `KillMode=process`,
+  since systemd would otherwise wait for the abandoned process past the
+  next run. The
+  interpreter, the reporter, the `zpool` command, every directory of `PATH`
+  and the state directory must not be on storage that can hang.
+- **Fill.** The reference reporter reads it through an open directory descriptor.
   It uses Linux mount IDs from `/proc/self/fdinfo` to distinguish a mount
   from its parent (including a same-device bind mount), accepts the root
-  directory itself, and omits a reading if it cannot verify that the path
+  directory itself, and reports an error if it cannot verify that the path
   still names the same directory on the same mount after measurement.
 - **Transport.** The token route uses HTTPS, with plain HTTP allowed
   to a numeric loopback address. For the tailnet route, set

@@ -1351,10 +1351,22 @@ class BadRecords(Base):
         first = event(SYSMON, 1, 5)
         self.anchored(SYSMON, [first])
         self.records(SYSMON, [first] + [self.process(r, "\x07" * 32000) for r in range(2, 102)])
+        # Keep every post queued. A second pass can legitimately resend a
+        # post whose answer was lost, but it must capture nothing new.
+        self.rx.answer = lambda e, b: (503, b"")
         started = time.monotonic()
         self.run_sender("events")
-        self.assertLess(time.monotonic() - started, 60)
-        self.settled(SYSMON, 101)
+        self.assertLess(time.monotonic() - started, 60, self.log())
+        self.assertEqual(self.read_state()["anchors"][SYSMON]["record"], 101, self.log())
+        queued = self.queued()
+        records = []
+        for name in queued:
+            with open(os.path.join(self.state, "queue", name), "rb") as f:
+                records.extend((e["channel"], e["record"]) for e in json.load(f)["events"])
+        self.assertEqual(records, [(SYSMON, r) for r in range(2, 102)], self.log())
+        self.run_sender("events")
+        self.assertEqual(self.queued(), queued, self.log())
+        self.assertIn(SYSMON, self.read_state()["read"])
 
     def test_either_sender_carries_on_from_the_other_ones_unreadable_anchor(self):
         if not EXE:

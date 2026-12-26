@@ -2055,16 +2055,26 @@ class MissingNumbers(Anchored):
             self.assertEqual((self.sent(), self.looks()), ([], [[3, 3]]))
 
     def test_a_cleared_log_is_looked_at_afresh(self):
+        def diagnostics():
+            # A missing report may still be queued, or the sender may never
+            # have taken the next look. Tear-down removes the state folder.
+            queue = {}
+            for name in self.queued():
+                with open(os.path.join(self.state, "queue", name), "rb") as post:
+                    queue[name] = post.read()
+            return f"sender.log: {self.log()!r}\nqueue: {queue!r}\nstate.json: {self.read_state()!r}"
+
         self.run_on(2, 4)
         self.later()
         self.records("Security", [event("Security", r, 1102, shift=500) for r in (1, 2, 4)])
         self.run_sender("events")
-        self.assertEqual((self.sent(), self.oldest(), self.passed(), len(self.failed())), ([1, 2], ["1"], [], 2))
+        self.assertEqual((self.sent(), self.oldest(), self.passed(), len(self.failed())),
+                         ([1, 2], ["1"], [], 2), diagnostics())
         # The same after a clear that a run finds the log empty by.
         self.later()
         self.run_on()
         self.run_on(1, 2, 4)
-        self.assertEqual((self.sent(), self.passed(), len(self.failed())), ([1, 2] * 2, [], 3))
+        self.assertEqual((self.sent(), self.passed(), len(self.failed())), ([1, 2] * 2, [], 3), diagnostics())
 
     def test_a_log_that_wrapped_to_the_record_after_the_anchor_is_read_past_a_missing_one(self):
         self.write_state({"anchors": {"Security": {"record": 1, "time": rtime(1)}}, "read": {}})

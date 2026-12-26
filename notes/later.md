@@ -22,6 +22,22 @@ type-12 RDP logon is never sent, and if a sender did send it kvakk would
 call it a sender defect at critical. Widening the selection changes R11 and
 the protocol's "Logons" section on both sides of the wire.
 
+## Alert when an expected ZFS pool is not there
+
+`zpool list` shows imported pools only. A pool that did not import at boot, or
+was exported and forgotten, is left out of a listing that succeeds, and
+nothing alerts; the protocol's "Linux reporters" says it is not noticed.
+Noticing it takes a list of the pools a host should have, stated by the owner
+in the reporter's config, and a report for each one that is not listed. The
+reporter remembering which pools it once saw was declined.
+
+## Watch IPsec rules
+
+The Windows Firewall writes changes of connection security rules to a channel
+of its own, `ConnectionSecurity`, which no sender reads, and the protocol says
+they go unseen. Requirement 13 names firewall rules and profile settings only,
+so watching these would widen it.
+
 ## Bound a flood of distinct alert keys
 
 R5 groups alerts per key, so many distinct threat names, event IDs or

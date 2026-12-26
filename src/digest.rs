@@ -478,7 +478,6 @@ impl Recent {
             }
             Detail::Events(verdicts) => {
                 let start = latest_slot(at, self.at);
-                let mut listed = None;
                 for (i, v) in verdicts.iter().enumerate() {
                     let Verdict::New(e) = v else { continue };
                     if let Some(what) = What::held_warning(e) {
@@ -517,16 +516,10 @@ impl Recent {
                         window.lsass(threat);
                     }
                     if e.kind == Kind::LogCleared {
-                        window.keep_clear(at, || {
-                            let list = listed.get_or_insert_with(|| rules::event_list(&p.body));
-                            clear(at, e.id, list.get(i))
-                        });
+                        window.keep_clear(at, || clear(at, e.id, p.body.events().get(i)));
                     }
                     if e.kind == Kind::AuditPolicyAdded {
-                        window.keep_audit(at, || {
-                            let list = listed.get_or_insert_with(|| rules::event_list(&p.body));
-                            audit(at, list.get(i))
-                        });
+                        window.keep_audit(at, || audit(at, p.body.events().get(i)));
                     }
                 }
             }
@@ -1009,7 +1002,7 @@ mod tests {
                     findings: Vec::new(),
                     detail: Box::new(Detail::Events(verdicts)),
                 },
-                body: b"{}".to_vec(),
+                body: b"{}".to_vec().into(),
                 client: None,
                 enrolled: None,
             }),
@@ -1091,7 +1084,7 @@ mod tests {
                         fact(2, Kind::AuditPolicyAdded),
                     ])),
                 },
-                body: body.to_string().into_bytes(),
+                body: body.to_string().into_bytes().into(),
                 client: None,
                 enrolled: None,
             }),
@@ -1169,7 +1162,7 @@ mod tests {
                         update(7, "4.18.1.2-0"),
                     ])),
                 },
-                body: b"{}".to_vec(),
+                body: b"{}".to_vec().into(),
                 client: None,
                 enrolled: None,
             }),
@@ -1252,7 +1245,7 @@ mod tests {
                     findings: Vec::new(),
                     detail: Box::new(Detail::Events(verdicts)),
                 },
-                body: b"{}".to_vec(),
+                body: b"{}".to_vec().into(),
                 client: None,
                 enrolled: None,
             }),
@@ -1367,7 +1360,7 @@ mod tests {
                     findings: Vec::new(),
                     detail: Box::new(Detail::Events(new.clone())),
                 },
-                body: body.to_vec(),
+                body: body.to_vec().into(),
                 client: None,
                 enrolled: None,
             }),

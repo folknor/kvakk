@@ -18,11 +18,12 @@
 //! after a verdict cannot change it (`reference/protocol.md`, "Security
 //! settings").
 
-use std::{cell::LazyCell, collections::HashMap};
+use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
 
 use crate::{
+    body::Body,
     content::EventFacts,
     contract::channels::{EVENTLOG_PROVIDER, FIREWALL_CHANNEL, FIREWALL_PROVIDER, SENDER, SYSTEM},
     record::Verdict,
@@ -167,61 +168,114 @@ fn state(fields: Fields<'_>) -> Option<State> {
     })
 }
 
+/// One event of a post that means something here.
+struct Report<'a> {
+    /// Its place in the post.
+    at: usize,
+    step: Step,
+    /// Its time, if usable.
+    time: Option<Ticks>,
+    record: Option<u64>,
+    fields: Vec<(&'a str, &'a str)>,
+}
+
+/// What a post holds of this.
+struct Read<'a> {
+    reports: Vec<Report<'a>>,
+    /// Whether an event may be missing that no report tells of.
+    missing: bool,
+    /// When a loss was that has no usable time of its own ([`loss::bound`]),
+    /// worked out only where there may be one.
+    undated: Option<Ticks>,
+}
+
+/// Reads what each event is and says, never the kind it was given, so a post
+/// reads the same before it is decided and once it is stored. None if it moves
+/// nothing here.
+fn read<'a>(verdicts: &[Verdict], body: &'a Body, arrival: Ticks) -> Option<Read<'a>> {
+    let relevant = |v: &Verdict| match v {
+        // An event that could not be judged may have been any.
+        Verdict::Malformed => true,
+        Verdict::New(f) => matches!(f.channel.as_str(), FIREWALL_CHANNEL | SENDER | SYSTEM),
+        Verdict::Known => false,
+    };
+    // A post without a verdict may hold no list to give one.
+    if !verdicts.is_empty() && !verdicts.iter().any(relevant) {
+        return None;
+    }
+    let events = body.events();
+    let reports: Vec<Report<'_>> = verdicts
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| relevant(v))
+        .filter_map(|(at, v)| {
+            let (Verdict::New(f), Some(event)) = (v, events.get(at)) else {
+                return None;
+            };
+            let fields: Vec<_> = crate::rules::event_fields(event).collect();
+            Some(Report {
+                at,
+                step: step(f, Fields(&fields))?,
+                time: loss::usable(crate::dedup::event_time(events, at), arrival),
+                record: event.get("record").and_then(serde_json::Value::as_u64),
+                fields,
+            })
+        })
+        .collect();
+    let malformed = verdicts.iter().any(|v| matches!(v, Verdict::Malformed));
+    let missing = malformed || loss::unlisted(body.object());
+    if !missing && reports.is_empty() {
+        return None;
+    }
+    let undated = (missing || reports.iter().any(|r| r.time.is_none()))
+        .then(|| loss::bound(body.object(), arrival));
+    Some(Read {
+        reports,
+        missing,
+        undated,
+    })
+}
+
 impl Firewall {
-    /// Takes in an events post's new events that arrived at `arrival`, in
-    /// the order listed, and answers which are routine by what the host's
-    /// rules were, each with its index and kind. Run on a copy to decide and
-    /// on the index once committed, it moves the same.
-    pub(crate) fn take(
-        &mut self,
+    /// Which events of a post that arrives at `arrival` are routine by what
+    /// the host's rules were, each with its index and kind.
+    pub(crate) fn judge(
+        &self,
         verdicts: &[Verdict],
-        body: &[u8],
+        body: &Body,
         arrival: Ticks,
     ) -> Vec<(usize, Kind)> {
-        // An event that could not be judged may have been any.
-        let malformed = verdicts.iter().any(|v| matches!(v, Verdict::Malformed));
-        let relevant = |v: &Verdict| {
-            matches!(v, Verdict::New(f)
-                if matches!(f.channel.as_str(), FIREWALL_CHANNEL | SENDER | SYSTEM))
-        };
-        // A post without a verdict may hold no list to give one.
-        if !malformed && !verdicts.is_empty() && !verdicts.iter().any(relevant) {
-            return Vec::new();
+        read(verdicts, body, arrival).map_or_else(Vec::new, |post| self.clone().advance(post))
+    }
+
+    /// Takes in a stored events post that arrived at `arrival`. It moves the
+    /// memory as [`Self::judge`] did a copy, whose answer is stored.
+    pub(crate) fn take(&mut self, verdicts: &[Verdict], body: &Body, arrival: Ticks) {
+        if let Some(post) = read(verdicts, body, arrival) {
+            self.advance(post);
         }
-        let doc = crate::json::parse_object(body).unwrap_or_default();
-        let events = doc
-            .get("events")
-            .and_then(serde_json::Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
+    }
+
+    /// Takes in a post's reports in the order listed.
+    fn advance(&mut self, post: Read<'_>) -> Vec<(usize, Kind)> {
         let mut routine = Vec::new();
         // When the latest event that may be missing was, if one may be.
-        let mut hole: Option<Ticks> = None;
-        let undated = LazyCell::new(|| loss::bound(&doc, arrival));
+        let mut hole = post.undated.filter(|_| post.missing);
         let mut lose = |time: Option<Ticks>| {
-            let at = time.unwrap_or_else(|| *undated);
-            hole = hole.max(Some(at));
+            hole = hole.max(time.or(post.undated));
         };
-        if malformed || loss::unlisted(&doc) {
-            lose(None);
-        }
         let mut marked: Vec<String> = Vec::new();
-        for (i, v) in verdicts.iter().enumerate().filter(|(_, v)| relevant(v)) {
-            let (Verdict::New(f), Some(event)) = (v, events.get(i)) else {
-                continue;
-            };
-            let pairs: Vec<_> = crate::rules::event_fields(event).collect();
-            let time = loss::usable(crate::dedup::event_time(events, i), arrival);
-            let fields = Fields(&pairs);
-            match step(f, fields) {
-                None => {}
-                Some(Step::Lost { restarted }) => {
-                    lose(time);
+        for r in post.reports {
+            let fields = Fields(&r.fields);
+            match r.step {
+                Step::Lost { restarted } => {
+                    lose(r.time);
                     if restarted {
                         self.record = None;
                     }
-                    self.time = self.time.max(time);
+                    self.time = self.time.max(r.time);
                 }
-                Some(Step::Rule(operation)) => {
+                Step::Rule(operation) => {
                     // Seen protected by any of the post's events, whatever its
                     // place: a delete of it ends that only if nothing is lost.
                     // An event with several IDs marks each.
@@ -231,13 +285,12 @@ impl Firewall {
                         ids.filter(|&id| named || self.rules.get(id).is_some_and(|r| r.protected))
                             .map(str::to_owned),
                     );
-                    let record = event.get("record").and_then(serde_json::Value::as_u64);
-                    let (true, Some(time)) = (self.follows(time, record), time) else {
-                        lose(time);
+                    let (true, Some(time)) = (self.follows(r.time, r.record), r.time) else {
+                        lose(r.time);
                         continue;
                     };
                     match self.rule(operation, fields, time) {
-                        Ok(kind) => routine.extend(kind.map(|k| (i, k))),
+                        Ok(kind) => routine.extend(kind.map(|k| (r.at, k))),
                         Err(()) => lose(Some(time)),
                     }
                 }
@@ -444,12 +497,15 @@ mod tests {
                 "time": crate::time::rfc3339(NOON + at),
             }));
         }
-        let body = serde_json::json!({ "events": list }).to_string();
-        memory.take(
-            &verdicts,
-            body.as_bytes(),
-            NOON + crate::time::TICKS_PER_HOUR,
-        )
+        let body = Body::from(
+            serde_json::json!({ "events": list })
+                .to_string()
+                .into_bytes(),
+        );
+        let arrival = NOON + crate::time::TICKS_PER_HOUR;
+        let judged = memory.judge(&verdicts, &body, arrival);
+        memory.take(&verdicts, &body, arrival);
+        judged
     }
 
     /// Each event in a post of its own: what each was judged.
@@ -883,7 +939,7 @@ mod tests {
         // An event of the post that content refused could have been any.
         let mut memory = Firewall::default();
         post(&mut memory, vec![fw(ADD, 1, 0, rule("a", &[]))]);
-        memory.take(&[Verdict::Malformed], b"{}", NOON);
+        memory.take(&[Verdict::Malformed], &b"{}".to_vec().into(), NOON);
         assert_eq!(post(&mut memory, vec![fw(DELETE, 2, 1, gone("a"))]), vec![]);
     }
 
@@ -903,7 +959,8 @@ mod tests {
                 (1, NARROWED),
             ] {
                 let mut memory = Firewall::default();
-                memory.take(&verdicts, body.to_string().as_bytes(), NOON + SECOND);
+                let body = body.to_string().into_bytes().into();
+                memory.take(&verdicts, &body, NOON + SECOND);
                 let add = fw_ticks(ADD, 3, at, rule("a", &[]));
                 assert_eq!(post(&mut memory, vec![add]), vec![]);
                 let judged = post(&mut memory, vec![fw(DELETE, 5, 2, gone("a"))]);

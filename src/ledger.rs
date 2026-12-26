@@ -25,6 +25,8 @@
 //! The rules' decisions ([`crate::rules`]) are made here too, before the
 //! append, from the index and the host's config at that moment, and written
 //! into the record; the index takes them in only once the append succeeded.
+//! What the host's earlier posts say of an events post is asked of each
+//! history once, without moving it, and only the stored frame moves it.
 //!
 //! The dead-man's ([`crate::deadman`]) silences are committed here as well,
 //! before each command is decided, so they take their place in store order
@@ -56,6 +58,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use crate::{
     auth::Unauthorized,
+    body::Body,
     config::Defender,
     content::{self, Accepted, Endpoint, EventFacts, Identity, Prepared},
     contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER},
@@ -533,7 +536,7 @@ impl Index {
 
     /// Checks a frame's stored decisions against the index, changing
     /// nothing. The writer runs it before appending, replay before folding,
-    /// so the one check decides both. Only the dedup decisions can fail it.
+    /// so the one check decides both.
     fn check(&self, frame: &Frame) -> Result<Delta, ReplayError> {
         self.check_class(frame)
             .and_then(|()| self.check_note(frame))
@@ -749,7 +752,7 @@ impl Index {
         self.sql
             .entry(p.host.clone())
             .or_default()
-            .take(Vec::new(), verdicts, &p.body, arrival);
+            .take(verdicts, &p.body, arrival);
         let times = crate::dedup::update_times(verdicts, &p.body);
         if !times.is_empty() {
             self.updates
@@ -918,6 +921,7 @@ impl Index {
         enroll: Option<Box<Enrollment>>,
     ) -> Decision {
         let (arrival, defender) = at;
+        let body = Body::from(body);
         // An enrolling post is judged by the class it enrolls at.
         let class = enroll
             .as_ref()
@@ -930,46 +934,18 @@ impl Index {
                 let a = *a;
                 let first = !self.reused(&host, endpoint, &a.id);
                 let server = class.unwrap_or(Class::Server) == Class::Server;
-                let detail = self.detail(&host, &a, &body, first, (arrival, defender), server);
-                let mut gaps = Gaps::default();
-                let principal = || Principal::Host(host.clone());
-                let closing = match (&detail, &a.sample) {
-                    (
-                        Detail::Heartbeat {
-                            current: true,
-                            findings,
-                            ..
-                        },
-                        Some(sample),
-                    ) => {
-                        let baseline = self.current_at(&host, arrival).map(|c| c.queue);
-                        let mut closing: Vec<Key> = rules::recovered(sample, findings, baseline)
-                            .into_iter()
-                            .map(|what| Key::new(principal(), what))
-                            .collect();
-                        for (key, at) in self.read_again(&host, &a.read) {
-                            if self.windows.pending(&key).is_some() {
-                                gaps.reads.push((key, at));
-                            } else {
-                                closing.push(key);
-                            }
-                        }
-                        closing
+                let (detail, closing, gaps) = match &a.sample {
+                    Some(sample) => {
+                        let detail = self.heartbeat(&host, &a, sample, first, (arrival, defender));
+                        let (closing, gaps) =
+                            self.shown_over(&host, &detail, sample, &a.read, arrival);
+                        (detail, closing, gaps)
                     }
-                    _ => Vec::new(),
+                    None => {
+                        let (verdicts, gaps) = self.events(&host, &a, &body, arrival, server);
+                        (Detail::Events(verdicts), Vec::new(), gaps)
+                    }
                 };
-                if let Detail::Events(verdicts) = &detail {
-                    gaps.held = held_reports(&host, verdicts, &body);
-                    gaps.reads = self.flag_resolutions(&host, verdicts, &body);
-                    let sql = self.sql_stops(&host, verdicts, &body, arrival);
-                    let key = |name| Some(Key::new(principal(), What::sql_stop(name)?));
-                    gaps.reads.extend(
-                        sql.recovered
-                            .into_iter()
-                            .filter_map(|(name, at)| Some((key(name)?, at))),
-                    );
-                    gaps.ended.extend(sql.ended.into_iter().filter_map(key));
-                }
                 let client = (class == Some(Class::Client))
                     .then(|| self.quiet(&host, &detail, a.sample.as_ref(), arrival));
                 let id = a.id;
@@ -1010,6 +986,40 @@ impl Index {
             closing: Vec::new(),
             gaps: Box::default(),
         }
+    }
+
+    /// What a heartbeat that became current shows to be over: the keys whose
+    /// episode it ends, and the holds it resolves.
+    fn shown_over(
+        &self,
+        host: &str,
+        detail: &Detail,
+        sample: &rules::Sample,
+        read: &[(String, Ticks)],
+        arrival: Ticks,
+    ) -> (Vec<Key>, Gaps) {
+        let mut gaps = Gaps::default();
+        let Detail::Heartbeat {
+            current: true,
+            findings,
+            ..
+        } = detail
+        else {
+            return (Vec::new(), gaps);
+        };
+        let baseline = self.current_at(host, arrival).map(|c| c.queue);
+        let mut closing: Vec<Key> = rules::recovered(sample, findings, baseline)
+            .into_iter()
+            .map(|what| Key::new(Principal::Host(host.to_owned()), what))
+            .collect();
+        for (key, at) in self.read_again(host, read) {
+            if self.windows.pending(&key).is_some() {
+                gaps.reads.push((key, at));
+            } else {
+                closing.push(key);
+            }
+        }
+        (closing, gaps)
     }
 
     /// The unreadable-channel keys of `host` that the channels `read` show
@@ -1080,20 +1090,15 @@ impl Index {
 
     /// A heartbeat's freshness (only the first copy under an id,
     /// conforming, with `sent` within [`FRESH`] of arrival) and state
-    /// findings, or each event's verdict.
-    fn detail(
+    /// findings.
+    fn heartbeat(
         &self,
         host: &str,
         a: &Accepted,
-        body: &[u8],
+        sample: &rules::Sample,
         first: bool,
-        at: (Ticks, Defender),
-        server: bool,
+        (arrival, defender): (Ticks, Defender),
     ) -> Detail {
-        let (arrival, defender) = at;
-        let Some(sample) = &a.sample else {
-            return self.verdicts(host, a, body, arrival, server);
-        };
         let fresh =
             first && a.findings.is_empty() && a.sent.abs_diff(arrival) <= FRESH.unsigned_abs();
         // A fresh heartbeat conforms, so its `queue` is there and it is
@@ -1163,15 +1168,52 @@ impl Index {
             })
     }
 
-    /// Each event's verdict.
-    fn verdicts(
+    /// Decides an events post: each event's verdict, and what the post brings
+    /// to the holds. What the host's histories say of it is asked of each
+    /// once, before the append, and none moves for it: the index takes in the
+    /// stored frame alone ([`Self::fold_events`]), live and on replay alike.
+    fn events(
         &self,
         host: &str,
         a: &Accepted,
-        body: &[u8],
+        body: &Body,
         arrival: Ticks,
         server: bool,
-    ) -> Detail {
+    ) -> (Vec<Verdict>, Gaps) {
+        let mut verdicts = self.recognised(host, a, arrival);
+        self.firewall_history(host, a, &mut verdicts, body, arrival);
+        let mut reads = self.flag_resolutions(host, &verdicts, body);
+        self.sensor_flags(host, a, &mut verdicts, body, (arrival, server), &reads);
+        // Of a client too: a stop held while it was a server still waits, and
+        // what its services do is known when it is one again.
+        let none = crate::sqlstop::SqlServers::default();
+        let sql = self.sql.get(host).unwrap_or(&none).judge(
+            self.windows.stopped(host),
+            &verdicts,
+            body,
+            arrival,
+        );
+        if server {
+            self.hold_sql_stops(host, &mut verdicts, &sql, arrival);
+        }
+        self.logon_history(host, &mut verdicts, body);
+        let key = |name| {
+            let what = What::sql_stop(name)?;
+            Some(Key::new(Principal::Host(host.to_owned()), what))
+        };
+        let recovered = sql.recovered.into_iter();
+        reads.extend(recovered.filter_map(|(name, at)| Some((key(name)?, at))));
+        let gaps = Gaps {
+            held: held_reports(host, &verdicts, body),
+            reads,
+            ended: sql.ended.into_iter().filter_map(key).collect(),
+        };
+        (verdicts, gaps)
+    }
+
+    /// Each event's verdict by itself, and by whether it, its IPBan rule's
+    /// threat or its channel's failure is known already.
+    fn recognised(&self, host: &str, a: &Accepted, arrival: Ticks) -> Vec<Verdict> {
         let stored = self.events.get(host);
         let seen = self.ipban.get(host);
         let mut here = HashSet::new();
@@ -1179,8 +1221,7 @@ impl Index {
         // A channel's unreadable reports in one post are all held or all
         // alerted: the first decides, from the index as it stands.
         let mut gaps_here: HashMap<String, bool> = HashMap::new();
-        let verdicts = a
-            .events
+        a.events
             .iter()
             .map(|e| match e {
                 None => Verdict::Malformed,
@@ -1212,25 +1253,43 @@ impl Index {
                     Verdict::New(f)
                 }
             })
-            .collect();
-        let mut verdicts = self.package_deletes(host, verdicts, body);
-        self.sensor_flags(host, a, &mut verdicts, body, (arrival, server));
-        // On a copy, as the unlocks and linked tokens below; what another
-        // rule counts, or warns of for itself, stays so.
-        let mut firewall = self.firewall.get(host).cloned().unwrap_or_default();
-        for (i, kind) in firewall.take(&verdicts, body, arrival) {
-            if let Verdict::New(f) = &mut verdicts[i]
+            .collect()
+    }
+
+    /// Counts the firewall rule events that the host's history of its rules
+    /// shows to be routine: only of those no rule matched, whose warning is
+    /// not the last word. That bounds what is counted, never what the
+    /// histories learn from. A package's delete is one also where the other
+    /// would count it.
+    fn firewall_history(
+        &self,
+        host: &str,
+        a: &Accepted,
+        verdicts: &mut [Verdict],
+        body: &Body,
+        arrival: Ticks,
+    ) {
+        let deleted = self.package_deletes(host, verdicts, body);
+        let none = crate::firewall::Firewall::default();
+        let firewall = self.firewall.get(host).unwrap_or(&none);
+        let routine = firewall.judge(verdicts, body, arrival);
+        let packages = deleted.into_iter().map(|i| (i, Kind::PackageRuleDeleted));
+        for (i, kind) in packages.chain(routine) {
+            if a.unmatched.contains(&i)
+                && let Some(Verdict::New(f)) = verdicts.get_mut(i)
                 && f.kind == Kind::FirewallChanged
             {
                 f.kind = kind;
             }
         }
-        if server {
-            self.hold_sql_stops(host, &mut verdicts, body, arrival);
-        }
-        // Speculated on a copy, as the linked tokens below.
-        let mut unlocks = self.unlocks.get(host).cloned().unwrap_or_default();
-        for (i, counted) in unlocks.take(&verdicts, body) {
+    }
+
+    /// Counts the reconnects a known logon's unlock backs, and the second
+    /// half of each logon.
+    fn logon_history(&self, host: &str, verdicts: &mut [Verdict], body: &Body) {
+        let none = crate::unlocks::Unlocks::default();
+        let unlocks = self.unlocks.get(host).unwrap_or(&none);
+        for (i, counted) in unlocks.judge(verdicts, body) {
             if let Verdict::New(f) = &mut verdicts[i] {
                 if counted {
                     f.kind = Kind::KnownLogon;
@@ -1239,7 +1298,7 @@ impl Index {
                 }
             }
         }
-        let tokens = crate::logins::tokens(&verdicts, body);
+        let tokens = crate::logins::tokens(verdicts, body);
         if !tokens.is_empty() {
             // Speculate on a copy. Only the committed frame advances the index.
             let mut links = self.links.get(host).cloned().unwrap_or_default();
@@ -1256,28 +1315,19 @@ impl Index {
                 }
             }
         }
-        Detail::Events(verdicts)
-    }
-
-    /// What a post tells of the host's SQL Server stops, on a copy: only the
-    /// committed frame moves the index.
-    fn sql_stops(
-        &self,
-        host: &str,
-        verdicts: &[Verdict],
-        body: &[u8],
-        arrival: Ticks,
-    ) -> crate::sqlstop::Judged {
-        let mut sql = self.sql.get(host).cloned().unwrap_or_default();
-        sql.take(self.windows.stopped(host), verdicts, body, arrival)
     }
 
     /// Counts the stops whose service is back in the same post, and holds
     /// those that wait for it (kvakk#62): none whose warning's key has a
     /// window open, or another stop in this post that warns, or a hold this
     /// post ends, since a key either warns or waits.
-    fn hold_sql_stops(&self, host: &str, verdicts: &mut [Verdict], body: &[u8], arrival: Ticks) {
-        let judged = self.sql_stops(host, verdicts, body, arrival);
+    fn hold_sql_stops(
+        &self,
+        host: &str,
+        verdicts: &mut [Verdict],
+        judged: &crate::sqlstop::Judged,
+        arrival: Ticks,
+    ) {
         for &(i, kind) in &judged.kinds {
             if let Some(Verdict::New(f)) = verdicts.get_mut(i) {
                 f.kind = kind;
@@ -1289,7 +1339,7 @@ impl Index {
                 Verdict::New(f) if f.kind == Kind::SqlServerStopped => f.threat.clone(),
                 _ => None,
             })
-            .chain(judged.ended)
+            .chain(judged.ended.iter().cloned())
             .collect();
         for v in verdicts {
             let Verdict::New(f) = v else { continue };
@@ -1307,21 +1357,15 @@ impl Index {
         }
     }
 
-    /// Counts the deletes of a package's own rules (kvakk#27): a new delete
-    /// stored as [`Kind::FirewallChanged`], by `svchost.exe` as SYSTEM,
-    /// becomes [`Kind::PackageRuleDeleted`] when its `RuleId` is the
-    /// package's, by the stored evidence or a package add in this post
+    /// Which events delete a package's own rule (kvakk#27): a new delete by
+    /// `svchost.exe` as SYSTEM whose `RuleId` is the package's, by the stored evidence or a package add in this post
     /// with a lower event log `record` (the same channel, so the add came
     /// first), and no add or change in this post names that ID otherwise.
     /// A delete carries no program path, so the rule ID is the only link to
-    /// the package. One of a [`settings::FirewallFamily`] warns for good.
-    /// Evidence that arrives after the delete cannot reach back: a later
+    /// the package. Evidence that arrives after the delete cannot reach back: a later
     /// retarget warns on its own.
-    fn package_deletes(&self, host: &str, mut verdicts: Vec<Verdict>, body: &[u8]) -> Vec<Verdict> {
-        let evidence = rule_evidence(&verdicts, body);
-        if !evidence.iter().any(|e| e.evidence == RuleEvidence::Delete) {
-            return verdicts;
-        }
+    fn package_deletes(&self, host: &str, verdicts: &[Verdict], body: &Body) -> Vec<usize> {
+        let evidence = rule_evidence(verdicts, body);
         let tainted: HashSet<&str> = evidence
             .iter()
             .filter(|e| e.evidence == RuleEvidence::Taint)
@@ -1333,7 +1377,7 @@ impl Index {
                 .iter()
                 .any(|e| e.evidence == RuleEvidence::Package && e.rule == rule && e.record < record)
         };
-        let counted: Vec<usize> = evidence
+        evidence
             .iter()
             .filter(|e| e.evidence == RuleEvidence::Delete)
             .filter(|e| {
@@ -1343,23 +1387,14 @@ impl Index {
                     && (known == Some(true) || added_before(&e.rule, e.record))
             })
             .map(|e| e.at)
-            .collect();
-        for i in counted {
-            if let Some(Verdict::New(f)) = verdicts.get_mut(i)
-                && f.kind == Kind::FirewallChanged
-            {
-                f.kind = Kind::PackageRuleDeleted;
-            }
-        }
-        verdicts
+            .collect()
     }
 }
 
 /// Each new firewall rule event's evidence about which rule IDs a package
-/// owns (kvakk#27), read from the post's body. The body is parsed only
-/// when the post holds a new firewall rule event.
-fn rule_evidence(verdicts: &[Verdict], body: &[u8]) -> Vec<Evidence> {
-    let at: Vec<(usize, FirewallOperation)> = verdicts
+/// owns (kvakk#27), read from the post's body.
+fn rule_evidence(verdicts: &[Verdict], body: &Body) -> Vec<Evidence> {
+    verdicts
         .iter()
         .enumerate()
         .filter_map(|(i, v)| match v {
@@ -1368,14 +1403,8 @@ fn rule_evidence(verdicts: &[Verdict], body: &[u8]) -> Vec<Evidence> {
             }
             _ => None,
         })
-        .collect();
-    if at.is_empty() {
-        return Vec::new();
-    }
-    let events = crate::rules::event_list(body);
-    at.into_iter()
         .filter_map(|(i, operation)| {
-            let event = events.get(i)?;
+            let event = body.events().get(i)?;
             let pairs: Vec<(&str, &str)> = crate::rules::event_fields(event).collect();
             let fields = Fields(&pairs);
             let (rule, evidence) = settings::package_evidence(operation, fields)?;
@@ -1418,7 +1447,7 @@ impl Index {
     /// The pending flag holds of `host` an events post resolves: a new
     /// platform update in it within [`FLAG_NEAR`] of every flag a hold took
     /// in, the earliest such update being the evidence stored.
-    fn flag_resolutions(&self, host: &str, verdicts: &[Verdict], body: &[u8]) -> Vec<(Key, Ticks)> {
+    fn flag_resolutions(&self, host: &str, verdicts: &[Verdict], body: &Body) -> Vec<(Key, Ticks)> {
         let updates = crate::dedup::update_times(verdicts, body);
         if updates.is_empty() {
             return Vec::new();
@@ -1455,15 +1484,16 @@ impl Index {
     /// set in this post opens, whatever their order in it. It opens none.
     ///
     /// Settling has paged every hold past its grace at this arrival, so
-    /// [`Self::flag_resolutions`] names here just what the frame resolves.
-    /// The body is parsed only when the post holds such a change.
+    /// `resolutions` ([`Self::flag_resolutions`]) are just what the frame
+    /// resolves.
     fn sensor_flags(
         &self,
         host: &str,
         a: &Accepted,
         verdicts: &mut [Verdict],
-        body: &[u8],
+        body: &Body,
         (arrival, server): (Ticks, bool),
+        resolutions: &[(Key, Ticks)],
     ) {
         let mut waiting: Vec<(usize, Key)> = verdicts
             .iter()
@@ -1481,8 +1511,8 @@ impl Index {
         if waiting.is_empty() {
             return;
         }
-        let events = rules::event_list(body);
-        let updates = self.update_evidence(host, a, &events, arrival);
+        let events = body.events();
+        let updates = self.update_evidence(host, a, events, arrival);
         let mut judge = |i: usize, kind: Kind| {
             if let Some(Verdict::New(f)) = verdicts.get_mut(i) {
                 f.kind = kind;
@@ -1492,7 +1522,7 @@ impl Index {
         // pending.
         let mut opening: HashSet<Vec<u8>> = HashSet::new();
         waiting.retain(|(i, key)| {
-            let Some(at) = own_flag_time(&events, *i) else {
+            let Some(at) = own_flag_time(events, *i) else {
                 return true;
             };
             if near_any(&updates, at) {
@@ -1507,11 +1537,7 @@ impl Index {
         if !server || waiting.is_empty() {
             return;
         }
-        let resolved: HashSet<Vec<u8>> = self
-            .flag_resolutions(host, verdicts, body)
-            .iter()
-            .map(|(key, _)| key_bytes(key).to_vec())
-            .collect();
+        let resolved: HashSet<&[u8]> = resolutions.iter().map(|(key, _)| key_bytes(key)).collect();
         for (i, key) in waiting {
             let bytes = key_bytes(&key);
             let joins = self.windows.pending(&key).is_some() && !resolved.contains(bytes);
@@ -1586,29 +1612,17 @@ fn ipban_threat(f: &EventFacts) -> Option<&str> {
 
 /// Each new `kvakk-sender` 2 naming a channel, as (its stored threat, its
 /// `time` from the stored body). Content checked the `time` at commit, so
-/// a stored body always has it; the body is parsed only when a post holds
-/// such a report.
-fn unreadable_reports(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)> {
-    let reports: Vec<(usize, &str)> = verdicts
+/// a stored body always has it.
+fn unreadable_reports(verdicts: &[Verdict], body: &Body) -> Vec<(String, Ticks)> {
+    verdicts
         .iter()
         .enumerate()
         .filter_map(|(i, v)| match v {
             Verdict::New(f) => Some((i, unreadable_report(f)?)),
             _ => None,
         })
-        .collect();
-    if reports.is_empty() {
-        return Vec::new();
-    }
-    let events = rules::event_list(body);
-    reports
-        .into_iter()
         .filter_map(|(i, channel)| {
-            let at = events
-                .get(i)?
-                .get("time")
-                .and_then(serde_json::Value::as_str)
-                .and_then(crate::time::parse)?;
+            let at = crate::dedup::event_time(body.events(), i)?;
             Some((channel.to_owned(), at))
         })
         .collect()
@@ -1619,8 +1633,8 @@ fn unreadable_reports(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)>
 /// sender `time`, in record order. Content checked the `time` at commit;
 /// a report's that would not read again counts from the epoch, and a flag
 /// is held only with a readable one.
-fn held_reports(host: &str, verdicts: &[Verdict], body: &[u8]) -> Vec<(Key, Ticks)> {
-    let held: Vec<(usize, What)> = verdicts
+fn held_reports(host: &str, verdicts: &[Verdict], body: &Body) -> Vec<(Key, Ticks)> {
+    verdicts
         .iter()
         .enumerate()
         .filter_map(|(i, v)| match v {
@@ -1630,14 +1644,8 @@ fn held_reports(host: &str, verdicts: &[Verdict], body: &[u8]) -> Vec<(Key, Tick
             Verdict::New(f) => Some((i, What::held_warning(f)?)),
             _ => None,
         })
-        .collect();
-    if held.is_empty() {
-        return Vec::new();
-    }
-    let events = rules::event_list(body);
-    held.into_iter()
         .map(|(i, what)| {
-            let at = crate::dedup::event_time(&events, i).unwrap_or(0);
+            let at = crate::dedup::event_time(body.events(), i).unwrap_or(0);
             (Key::new(Principal::Host(host.to_owned()), what), at)
         })
         .collect()
@@ -2750,6 +2758,8 @@ impl Writer {
 }
 
 #[cfg(test)]
+mod cost;
+#[cfg(test)]
 mod generate;
 
 #[cfg(test)]
@@ -3330,6 +3340,7 @@ mod tests {
             sent: 0,
             findings: Vec::new(),
             events: Vec::new(),
+            unmatched: BTreeSet::new(),
             sample: None,
             read: Vec::new(),
         }));
@@ -4053,6 +4064,41 @@ mod tests {
         for kind in [narrowed, Kind::FirewallRestored] {
             assert_eq!(kind.disposition(), rules::Disposition::Count);
         }
+    }
+
+    /// A host with nothing stored of it yet: its first events post is its own
+    /// history, for its firewall rules as for its services.
+    #[test]
+    fn a_hosts_first_post_is_judged_by_what_it_holds() {
+        use crate::contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER};
+        let rule = [
+            ("RuleId", "{A}"),
+            ("Direction", "1"),
+            ("Action", "3"),
+            ("Active", "1"),
+            ("Flags", "1"),
+        ];
+        let events: Vec<_> = [(2097, 1, &rule[..]), (2006, 2, &rule[..1])]
+            .into_iter()
+            .map(|(id, record, fields)| {
+                serde_json::json!({
+                    "channel": FIREWALL_CHANNEL, "provider": FIREWALL_PROVIDER,
+                    "id": id, "record": record, "time": "2026-12-14T11:59:50Z",
+                    "level": 4, "fields": fields,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "id": "a", "host": "qa", "sent": "2026-12-14T11:59:55Z", "sender": "s",
+            "events": events,
+        });
+        let (mut w, d) = writer("ledger-first-post");
+        send(&mut w, Endpoint::Events, &body.to_string());
+        drop(w);
+        assert_eq!(
+            new_kinds(&frames(&d)[0]),
+            vec![Kind::FirewallChanged, Kind::FirewallNarrowed]
+        );
     }
 
     #[test]
@@ -8609,7 +8655,7 @@ AAAAAAAAAAAAAAAA";
             .into_iter()
             .rev()
             .find_map(|f| match f.record {
-                Record::Post(p) => Some(p.body),
+                Record::Post(p) => Some(p.body.to_vec()),
                 _ => None,
             })
             .expect("a post")

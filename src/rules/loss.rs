@@ -39,8 +39,10 @@ pub(crate) fn may_be(fields: Fields<'_>, field: &str, logs: &[&str]) -> bool {
 
 /// Whether an events post holds no list of events. It gives no verdict that
 /// would show a loss, though it may have held any event.
-pub(crate) fn unlisted(body: &Map<String, Value>) -> bool {
-    !body.get("events").is_some_and(Value::is_array)
+pub(crate) fn unlisted(body: Option<&Map<String, Value>>) -> bool {
+    !body
+        .and_then(|b| b.get("events"))
+        .is_some_and(Value::is_array)
 }
 
 /// When a loss may have been that has no usable time of its own: up to
@@ -50,10 +52,11 @@ pub(crate) fn unlisted(body: &Map<String, Value>) -> bool {
 /// entry, one kvakk could not read included, shows that the clock was set back
 /// in between, and counts instead. No time counts past [`limit`], or one post
 /// from a clock years ahead would end the history for good.
-pub(crate) fn bound(body: &Map<String, Value>, arrival: Ticks) -> Ticks {
-    let entries = body.get("events").and_then(Value::as_array);
+pub(crate) fn bound(body: Option<&Map<String, Value>>, arrival: Ticks) -> Ticks {
+    let member = |name: &str| body.and_then(|b| b.get(name));
+    let entries = member("events").and_then(Value::as_array);
     let times = entries.into_iter().flatten().map(|e| e.get("time"));
-    std::iter::once(body.get("sent"))
+    std::iter::once(member("sent"))
         .chain(times)
         .filter_map(|t| crate::time::parse(t?.as_str()?))
         .max()
@@ -111,8 +114,9 @@ mod tests {
             ),
             (serde_json::json!({"sent": "9999-12-31T00:00:00Z"}), latest),
             (serde_json::json!({}), latest),
+            (serde_json::json!([]), latest),
         ] {
-            let body = body.as_object().expect("an object");
+            let body = body.as_object();
             assert_eq!(bound(body, arrival), expected, "{body:?}");
         }
         assert_eq!(usable(Some(latest), arrival), Some(latest));
@@ -124,10 +128,11 @@ mod tests {
     fn only_a_post_without_a_list_is_unlisted() {
         for (body, expected) in [
             (serde_json::json!({}), true),
+            (serde_json::json!([]), true),
             (serde_json::json!({"events": {}}), true),
             (serde_json::json!({"events": []}), false),
         ] {
-            assert_eq!(unlisted(body.as_object().expect("an object")), expected);
+            assert_eq!(unlisted(body.as_object()), expected);
         }
     }
 }

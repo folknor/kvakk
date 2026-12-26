@@ -221,11 +221,10 @@ pub(crate) fn alerts(frame: &Frame) -> Vec<Alert> {
         Record::Post(p) => Some(p),
         _ => None,
     };
-    let mut listed: Option<Vec<Value>> = None;
     rules::shown(frame)
         .into_iter()
         .map(|o| {
-            let text = render(&o, frame.arrival, post, &mut listed);
+            let text = render(&o, frame.arrival, post);
             let summary = matches!(o.fact, Fact::Window(_));
             Alert {
                 summary,
@@ -241,12 +240,7 @@ pub(crate) fn alerts(frame: &Frame) -> Vec<Alert> {
         .collect()
 }
 
-fn render(
-    o: &Occurrence<'_>,
-    arrival: Ticks,
-    post: Option<&Post>,
-    listed: &mut Option<Vec<Value>>,
-) -> String {
+fn render(o: &Occurrence<'_>, arrival: Ticks, post: Option<&Post>) -> String {
     // A post's facts only come from a post record, so the empty fallbacks
     // are unreachable; they would only drop the route from the text.
     let path = post.map(|p| p.endpoint.path()).unwrap_or_default();
@@ -281,13 +275,10 @@ fn render(
         Fact::Back => "back, fresh heartbeats arrive again".to_owned(),
         Fact::State(f) => finding_text(f, arrival),
         Fact::Event(facts) => {
-            let list = listed.get_or_insert_with(|| {
-                post.map(|p| rules::event_list(&p.body)).unwrap_or_default()
-            });
             let event = o
                 .event
                 .and_then(|i| usize::try_from(i).ok())
-                .and_then(|i| list.get(i));
+                .and_then(|i| post?.body.events().get(i));
             event_text(facts, event)
         }
         Fact::Silence(s) => silence_text(s, arrival),
@@ -2228,7 +2219,7 @@ mod tests {
                 }],
                 detail: Box::new(Detail::Events(vec![Verdict::Malformed])),
             },
-            body: Vec::new(),
+            body: Vec::new().into(),
             client: None,
             enrolled: None,
         };
@@ -2241,7 +2232,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            render(o, 0, Some(p), &mut None),
+            render(o, 0, Some(p)),
             "/v1/events: event 0: an event is not an object"
         );
         let Some(key) = &o.key else {
@@ -2264,7 +2255,7 @@ mod tests {
             panic!("expected one path refusal");
         };
         assert_eq!(
-            render(o, 0, None, &mut None),
+            render(o, 0, None),
             "the ntfy token was used on a path it may not use: \"/other\""
         );
         assert_eq!(o.key, Some(Key::new(Principal::Ntfy, What::PathRefused)));
@@ -2285,7 +2276,7 @@ mod tests {
             panic!("expected one host refusal");
         };
         assert_eq!(
-            render(o, 0, None, &mut None),
+            render(o, 0, None),
             "/v1/heartbeat: it posted for host \"web\""
         );
         let Some(key) = &o.key else {
@@ -2313,7 +2304,7 @@ mod tests {
         };
         assert_eq!(o.severity, Severity::Critical);
         assert_eq!(o.key, Some(Key::new(node.clone(), What::PeerRefused)));
-        let text = render(o, 0, None, &mut None);
+        let text = render(o, 0, None);
         assert!(
             text.starts_with("refused on the tailnet listener: a node no configured host pins"),
             "{text}"

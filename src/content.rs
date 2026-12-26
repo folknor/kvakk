@@ -8,6 +8,8 @@
 //! into the store with the post (see [`crate::record`]) and must mean the
 //! same thing to every later kvakk that reads it.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -157,6 +159,9 @@ pub(crate) struct Accepted {
     /// For `events` and `linux`: each entry in order, its facts if it
     /// conforms.
     pub(crate) events: Vec<Option<EventFacts>>,
+    /// The entries, by place, whose verdict the history of the host's firewall
+    /// rules may still change ([`rules::Recognised::unmatched`]).
+    pub(crate) unmatched: BTreeSet<usize>,
     /// For `heartbeat`: its values, each read on its own.
     pub(crate) sample: Option<Sample>,
     /// For `heartbeat`: its `read`, each channel (bounded as a collection
@@ -200,16 +205,19 @@ pub(crate) fn prepare(
         sent,
         findings: Vec::new(),
         events: Vec::new(),
+        unmatched: BTreeSet::new(),
         sample: None,
         read: Vec::new(),
     };
     match endpoint {
         Endpoint::Events => {
             // Up to `sent`: a later event would be from a clock that is ahead.
-            let boot = crate::sqlstop::boot(body);
+            let boot = crate::sqlstop::boot(Some(body));
             events(body, &mut accepted, |e| facts(e, rules, boot, sent));
         }
-        Endpoint::Linux => events(body, &mut accepted, crate::linux::facts),
+        Endpoint::Linux => events(body, &mut accepted, |e| {
+            crate::linux::facts(e).map(|f| (f, false))
+        }),
         Endpoint::Heartbeat => {
             accepted.sample = Some(heartbeat(body, &mut accepted.findings));
             accepted.read = body.get("read").and_then(read).unwrap_or_default();
@@ -241,7 +249,7 @@ fn post_level(findings: &mut Vec<Finding>, problem: Problem) {
 fn events(
     body: &Map<String, Value>,
     out: &mut Accepted,
-    facts: impl Fn(&Value) -> Result<EventFacts, Problem>,
+    facts: impl Fn(&Value) -> Result<(EventFacts, bool), Problem>,
 ) {
     let Some(list) = body.get("events").and_then(Value::as_array) else {
         post_level(&mut out.findings, Problem::Events);
@@ -255,7 +263,12 @@ fn events(
     }
     for (i, entry) in list.iter().enumerate() {
         match facts(entry) {
-            Ok(id) => out.events.push(Some(id)),
+            Ok((facts, unmatched)) => {
+                out.events.push(Some(facts));
+                if unmatched {
+                    out.unmatched.insert(i);
+                }
+            }
             Err(problem) => {
                 out.events.push(None);
                 out.findings.push(Finding {
@@ -267,12 +280,13 @@ fn events(
     }
 }
 
+/// An entry's facts, and whether it is one of [`Accepted::unmatched`].
 fn facts(
     entry: &Value,
-    rules: &HostRules,
+    host: &HostRules,
     boot: Option<Ticks>,
     sent: Ticks,
-) -> Result<EventFacts, Problem> {
+) -> Result<(EventFacts, bool), Problem> {
     let e = entry.as_object().ok_or(Problem::EventNotObject)?;
     let text = |name, p| e.get(name).and_then(Value::as_str).ok_or(p);
     let int = |name, p| e.get(name).and_then(Value::as_u64).ok_or(p);
@@ -300,20 +314,25 @@ fn facts(
         put(&mut h, name);
         put(&mut h, value);
     }
-    let (mut kind, threat) = crate::rules::classify(channel, provider, id, &fields, rules);
+    let rules::Recognised {
+        mut kind,
+        threat,
+        unmatched,
+    } = rules::recognise(channel, provider, id, &fields, host);
     if let Some(since) = boot.and_then(|b| time.checked_sub(b))
         && time <= sent
     {
-        kind = crate::rules::after_boot(kind, threat.as_deref(), since, rules);
+        kind = rules::after_boot(kind, threat.as_deref(), since, host);
     }
-    Ok(EventFacts {
+    let facts = EventFacts {
         identity: h.finalize().into(),
         kind,
         threat,
         channel: channel.to_owned(),
         provider: provider.to_owned(),
         id,
-    })
+    };
+    Ok((facts, unmatched))
 }
 
 fn put(h: &mut Sha256, s: &str) {

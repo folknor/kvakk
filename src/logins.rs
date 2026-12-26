@@ -106,8 +106,10 @@ impl Links {
 
 /// Rebuild the same evidence from stored decisions, including second halves.
 /// Exact retransmissions never open or consume a pair.
-pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(usize, Token)> {
-    let mut events = None;
+pub(crate) fn tokens(
+    verdicts: &[crate::record::Verdict],
+    body: &crate::body::Body,
+) -> Vec<(usize, Token)> {
     verdicts
         .iter()
         .enumerate()
@@ -127,9 +129,7 @@ pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(u
             {
                 return None;
             }
-            let event = events
-                .get_or_insert_with(|| crate::rules::event_list(body))
-                .get(i)?;
+            let event = body.events().get(i)?;
             let pairs: Vec<_> = crate::rules::event_fields(event).collect();
             let time = crate::time::parse(event.get("time")?.as_str()?)?;
             // A program logon's threat is its R5 key, not a label: its half

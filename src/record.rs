@@ -780,7 +780,7 @@ pub(crate) struct Post {
     /// collision resistance.
     pub(crate) digest: [u8; 32],
     pub(crate) outcome: Outcome,
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: crate::body::Body,
     /// Some for a post from a host the committed watch held as a client:
     /// its warnings and notices are counted, not alerted
     /// ([`crate::rules::quieted`]). None for a server, and for every post
@@ -1973,7 +1973,7 @@ fn decode_post(d: &mut Dec<'_>) -> Option<Post> {
         },
     };
     let n = d.u32()?;
-    let body = d.take(usize::try_from(n).ok()?)?.to_vec();
+    let body = d.take(usize::try_from(n).ok()?)?.to_vec().into();
     Some(Post {
         host,
         endpoint,
@@ -3689,7 +3689,7 @@ mod tests {
                     Verdict::Malformed,
                 ])),
             },
-            body: b"{}".to_vec(),
+            body: b"{}".to_vec().into(),
             client: None,
             enrolled: None,
         }));
@@ -3698,7 +3698,7 @@ mod tests {
             endpoint: Endpoint::Heartbeat,
             digest: [0; 32],
             outcome: Outcome::Refused(vec![Problem::Id, Problem::Sender]),
-            body: Vec::new(),
+            body: Vec::new().into(),
             client: None,
             enrolled: None,
         }));
@@ -3741,7 +3741,7 @@ mod tests {
                     drained: None,
                 }),
             },
-            body: b"{}".to_vec(),
+            body: b"{}".to_vec().into(),
             client: None,
             enrolled: None,
         }));
@@ -4150,7 +4150,7 @@ mod tests {
             endpoint: Endpoint::Heartbeat,
             digest: [0; 32],
             outcome: Outcome::Refused(vec![Problem::Id]),
-            body: Vec::new(),
+            body: Vec::new().into(),
             client: Some(Quiet {
                 ended: vec![What::State {
                     rule: StateRule::SignaturesStale,
@@ -4191,7 +4191,7 @@ mod tests {
                     id: 0,
                 })])),
             },
-            body: b"{}".to_vec(),
+            body: b"{}".to_vec().into(),
             client: None,
             enrolled: None,
         }));
@@ -4294,7 +4294,7 @@ mod tests {
                         drained: Some(1),
                     }),
                 },
-                body: b"{}".to_vec(),
+                body: b"{}".to_vec().into(),
                 client,
                 enrolled: Some(Box::new(Enrollment {
                     node: "nAb1CNTRL".to_owned(),
@@ -4339,7 +4339,7 @@ mod tests {
                 endpoint: Endpoint::Heartbeat,
                 digest: [0; 32],
                 outcome: Outcome::Refused(vec![Problem::Id]),
-                body: Vec::new(),
+                body: Vec::new().into(),
                 client: Some(Quiet {
                     ended: Vec::new(),
                     opened: vec![what],
@@ -4720,7 +4720,7 @@ mod tests {
                 endpoint: Endpoint::Events,
                 digest: [0; 32],
                 outcome: Outcome::Refused(problems.to_vec()),
-                body: Vec::new(),
+                body: Vec::new().into(),
                 client: None,
                 enrolled: None,
             }),

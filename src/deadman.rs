@@ -279,7 +279,8 @@ impl Deadman {
     /// threshold away from `at`, a client once more than the absence
     /// threshold. A server with an absence open is due at once: the
     /// promotion escalates it to a silence, critical, and the episode
-    /// still ends with one "back".
+    /// still ends with one "back". Every host is looked at: they are as many
+    /// as the owner watches.
     pub(crate) fn due_with(
         &self,
         at: Ticks,

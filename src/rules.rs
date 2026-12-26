@@ -490,10 +490,63 @@ fn named_values<'a>(
     pairs.filter_map(move |(n, v)| (n == name).then_some(v))
 }
 
+/// What an event is recognised as, by itself.
+pub(crate) struct Recognised {
+    pub(crate) kind: Kind,
+    pub(crate) threat: Option<String>,
+    /// It is about one firewall rule and no rule here matched it. It warns
+    /// ([`Kind::FirewallChanged`]) for want of anything else, and the history
+    /// of the host's firewall rules ([`crate::firewall`], and which rules are
+    /// a package's) may still count it. Every other verdict on a firewall
+    /// event is the last word, a warning of the same kind too: the kind alone
+    /// does not tell them apart.
+    pub(crate) unmatched: bool,
+}
+
 /// Recognises an event (R2, the contract's "Log-cleared events" and
 /// "Logons") and decides its R5 threat, from the event itself and `rules`,
 /// what the config says of the host that sent it ([`crate::site`]). An
 /// LSASS access known only after a boot is [`after_boot`]'s.
+pub(crate) fn recognise(
+    channel: &str,
+    provider: &str,
+    id: u64,
+    fields: &[(&str, &str)],
+    rules: &HostRules,
+) -> Recognised {
+    let fields = Fields(fields);
+    let (kind, threat, unmatched) = match FirewallOperation::from_id(id) {
+        Some(operation) if (channel, provider) == (FIREWALL_CHANNEL, FIREWALL_PROVIDER) => {
+            let matched = firewall_event(operation, fields, rules.ipban());
+            let kind = matched.unwrap_or(Kind::FirewallChanged);
+            (kind, Some(operation.threat(fields)), matched.is_none())
+        }
+        _ => {
+            let (kind, threat) = classify_fields(channel, provider, id, fields, rules);
+            (kind, threat, false)
+        }
+    };
+    // A logon's stored value is a label from the config, bounded at load,
+    // and the digest's row label: never shortened to a hash.
+    if matches!(
+        kind,
+        Kind::StaffLogon | Kind::KnownLogon | Kind::KnownUnlock | Kind::Logon
+    ) {
+        return Recognised {
+            kind,
+            threat,
+            unmatched,
+        };
+    }
+    Recognised {
+        kind,
+        threat: threat.map(bounded_threat),
+        unmatched,
+    }
+}
+
+/// [`recognise`], for what a test asks of it: what is stored.
+#[cfg(test)]
 pub(crate) fn classify(
     channel: &str,
     provider: &str,
@@ -501,19 +554,11 @@ pub(crate) fn classify(
     fields: &[(&str, &str)],
     rules: &HostRules,
 ) -> (Kind, Option<String>) {
-    let (kind, threat) = classify_fields(channel, provider, id, Fields(fields), rules);
-    // A logon's stored value is a label from the config, bounded at load,
-    // and the digest's row label: never shortened to a hash.
-    if matches!(
-        kind,
-        Kind::StaffLogon | Kind::KnownLogon | Kind::KnownUnlock | Kind::Logon
-    ) {
-        return (kind, threat);
-    }
-    (kind, threat.map(bounded_threat))
+    let r = recognise(channel, provider, id, fields, rules);
+    (r.kind, r.threat)
 }
 
-/// What [`classify`] made of an event, now that it is known how long after
+/// What [`recognise`] made of an event, now that it is known how long after
 /// the host's boot it was: a block the config knows only then is
 /// [`Kind::KnownLsassAccess`] (kvakk#61).
 pub(crate) fn after_boot(
@@ -568,24 +613,6 @@ fn classify_fields(
             Change::PlatformUpdate(v) => (Kind::DefenderPlatformUpdate, Some(v)),
         };
     }
-    if (channel, provider) == (FIREWALL_CHANNEL, FIREWALL_PROVIDER)
-        && let Some(operation) = FirewallOperation::from_id(id)
-    {
-        let kind = match operation {
-            FirewallOperation::Rule(operation) => firewall_rule(operation, fields, rules.ipban()),
-            FirewallOperation::AllDeleted if settings::service_store_cleared(fields) => {
-                Kind::WindowsSessionRule
-            }
-            FirewallOperation::Global if settings::network_profile(fields) => {
-                Kind::FirewallNetworkProfile
-            }
-            FirewallOperation::Profile
-            | FirewallOperation::Global
-            | FirewallOperation::AllDeleted
-            | FirewallOperation::Reset => Kind::FirewallChanged,
-        };
-        return (kind, Some(operation.threat(fields)));
-    }
     if (channel, provider, id) == (SECURITY, AUDITING_PROVIDER, RECONNECT) {
         return logins.judge_reconnect(fields);
     }
@@ -611,11 +638,38 @@ fn classify_fields(
     (kind, threat)
 }
 
-/// What becomes of an event about one firewall rule; `ipban` is where the
-/// host's config says IPBan is.
-fn firewall_rule(operation: RuleOperation, fields: Fields<'_>, ipban: Option<&str>) -> Kind {
+/// What a firewall event is, none for a rule event that nothing here matches.
+/// `ipban` is where the host's config says IPBan is.
+fn firewall_event(
+    operation: FirewallOperation,
+    fields: Fields<'_>,
+    ipban: Option<&str>,
+) -> Option<Kind> {
+    Some(match operation {
+        FirewallOperation::Rule(operation) => return firewall_rule(operation, fields, ipban),
+        FirewallOperation::AllDeleted if settings::service_store_cleared(fields) => {
+            Kind::WindowsSessionRule
+        }
+        FirewallOperation::Global if settings::network_profile(fields) => {
+            Kind::FirewallNetworkProfile
+        }
+        FirewallOperation::Profile
+        | FirewallOperation::Global
+        | FirewallOperation::AllDeleted
+        | FirewallOperation::Reset => Kind::FirewallChanged,
+    })
+}
+
+/// What becomes of an event about one firewall rule. One of a family with a
+/// rule of its own is matched even where that rule does not count it: it
+/// warns, whatever the rule's history.
+fn firewall_rule(
+    operation: RuleOperation,
+    fields: Fields<'_>,
+    ipban: Option<&str>,
+) -> Option<Kind> {
     let family = FirewallFamily::of(operation, fields);
-    if settings::defender_firewall_rule(operation, fields) {
+    Some(if settings::defender_firewall_rule(operation, fields) {
         Kind::DefenderFirewallRule
     } else if family == Some(FirewallFamily::EmergingThreats)
         && ipban.is_some_and(|a| settings::ipban_emerging_threats_rule(operation, fields, a))
@@ -638,8 +692,8 @@ fn firewall_rule(operation: RuleOperation, fields: Fields<'_>, ipban: Option<&st
     } else if ipban.is_some_and(|a| settings::ipban_rule(fields, a)) {
         Kind::IpBanRuleChanged
     } else {
-        Kind::FirewallChanged
-    }
+        return None;
+    })
 }
 
 /// Events whose kind and description are both fixed by their source and ID.
@@ -724,7 +778,7 @@ pub(crate) fn fixed_event(channel: &str, provider: &str, id: u64) -> Option<(Kin
 /// file-activity reports and SQL Server stops take [`crate::sysmon`]'s; a
 /// failed stop check has none; an ASR block's is [`crate::asr`]'s;
 /// security settings changes [`crate::settings`]', a 5007's decided in
-/// [`classify`].
+/// [`recognise`].
 fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
     let named = |name: &str| {
         fields
@@ -1656,18 +1710,6 @@ pub(crate) fn field<'a>(event: &'a Value, name: &str) -> Option<&'a str> {
     named_values(event_fields(event), name).next()
 }
 
-/// The stored body's `events`. Only display values and the digest's clear
-/// details are read from it; every decision was stored at commit.
-pub(crate) fn event_list(body: &[u8]) -> Vec<Value> {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(Value::Object(mut m)) => match m.remove("events") {
-            Some(Value::Array(v)) => v,
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
-}
-
 /// A stored event's `fields` pairs, in order, skipping any that are not
 /// a pair of strings.
 pub(crate) fn event_fields(event: &Value) -> impl Iterator<Item = (&str, &str)> {
@@ -1934,6 +1976,47 @@ mod tests {
             let none = ("Store Type", "12");
             assert_eq!(kind(id, none, SERVICE, svchost), fw);
         }
+    }
+
+    /// The kind of a warning does not say whether the rule's history may
+    /// still count the event: the classification does.
+    #[test]
+    fn only_a_rule_event_nothing_matches_is_left_to_the_history() {
+        let teams = r"C:\Program Files\WindowsApps\MSTeams_25290.205.3863.3390_x64__8wekyb3d8bbwe\ms-teams.exe";
+        let named = |name| vec![("RuleId", "{r}"), ("RuleName", name)];
+        let mut defender = named("x");
+        defender.push(("ServiceName", "WinDefend"));
+        let mut package = named("x");
+        package.extend([
+            ("ApplicationPath", teams),
+            ("ModifyingUser", settings::SYSTEM_SID),
+            ("ModifyingApplication", settings::SVCHOST),
+        ]);
+        let fw = Kind::FirewallChanged;
+        for (id, fields, kind, unmatched) in [
+            (2097, named("x"), fw, true),
+            (2099, named("x"), fw, true),
+            (2052, named("x"), fw, true),
+            // One of IPBan's others has no rule of its own here.
+            (2052, named("IPBan_Block_0"), fw, true),
+            (2097, defender.clone(), fw, false),
+            (2099, defender.clone(), fw, false),
+            // A delete says nothing of the service.
+            (2052, defender, fw, true),
+            (2099, named("IPBan_EmergingThreats_0"), fw, false),
+            (2052, named("IPBan_EmergingThreats_0"), fw, false),
+            (2097, package, Kind::PackageRule, false),
+            (2003, Vec::new(), fw, false),
+            (2002, Vec::new(), fw, false),
+            (2033, Vec::new(), fw, false),
+            (2032, Vec::new(), fw, false),
+        ] {
+            let site = HostRules::default();
+            let r = recognise(FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, &fields, &site);
+            assert_eq!((r.kind, r.unmatched), (kind, unmatched), "{id} {fields:?}");
+        }
+        let site = HostRules::default();
+        assert!(!recognise("Other", FIREWALL_PROVIDER, 2097, &[], &site).unmatched);
     }
 
     #[test]

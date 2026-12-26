@@ -21,6 +21,7 @@
 use std::{cell::LazyCell, collections::HashMap};
 
 use crate::{
+    body::Body,
     content::EventFacts,
     contract::channels::{APPLICATION, EVENTLOG_PROVIDER, SCM_PROVIDER, SENDER, SYSTEM},
     record::Verdict,
@@ -174,8 +175,9 @@ fn step(f: &EventFacts, fields: Fields<'_>) -> Option<Step> {
 }
 
 /// The boot an events post states, by the sender's clock.
-pub(crate) fn boot(body: &serde_json::Map<String, serde_json::Value>) -> Option<Ticks> {
-    body.get("boot")
+pub(crate) fn boot(body: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<Ticks> {
+    body?
+        .get("boot")
         .and_then(serde_json::Value::as_str)
         .and_then(crate::time::parse)
 }
@@ -207,22 +209,20 @@ impl Read {
     }
 }
 
-fn read(verdicts: &[Verdict], body: &[u8], arrival: Ticks) -> Read {
-    let doc = crate::json::parse_object(body).unwrap_or_default();
+/// Reads what each event is and says, never the kind it was given, so a post
+/// reads the same before it is decided and once it is stored.
+fn read(verdicts: &[Verdict], body: &Body, arrival: Ticks) -> Read {
     let mut out = Read {
-        boot: boot(&doc),
+        boot: boot(body.object()),
         ..Read::default()
     };
-    let undated = LazyCell::new(|| loss::bound(&doc, arrival));
+    let undated = LazyCell::new(|| loss::bound(body.object(), arrival));
     // An event that could not be judged may have been any.
     let malformed = verdicts.iter().any(|v| matches!(v, Verdict::Malformed));
-    if malformed || loss::unlisted(&doc) {
+    if malformed || loss::unlisted(body.object()) {
         out.lose(*undated);
     }
-    let events = doc
-        .get("events")
-        .and_then(serde_json::Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
+    let events = body.events();
     for (at, v) in verdicts.iter().enumerate() {
         let (Verdict::New(f), Some(event)) = (v, events.get(at)) else {
             continue;
@@ -267,30 +267,46 @@ fn read(verdicts: &[Verdict], body: &[u8], arrival: Ticks) -> Read {
     out
 }
 
-impl SqlServers {
-    /// Takes in an events post's new events that arrived at `arrival`, with
-    /// the host's stops held until then. Run on a copy to decide and on the
-    /// index once committed, it moves the same: `open` bears on the answer
-    /// alone, which the index, its decision stored, has no use for.
-    pub(crate) fn take(
-        &mut self,
-        mut open: Vec<Open>,
-        verdicts: &[Verdict],
-        body: &[u8],
-        arrival: Ticks,
-    ) -> Judged {
-        let relevant = |v: &Verdict| match v {
+/// Whether a post may move the history, by its verdicts. One without any may
+/// have held no list to give one.
+fn concerns(verdicts: &[Verdict]) -> bool {
+    verdicts.is_empty()
+        || verdicts.iter().any(|v| match v {
             Verdict::New(f) => matches!(f.channel.as_str(), SYSTEM | APPLICATION | SENDER),
             Verdict::Malformed => true,
             Verdict::Known => false,
-        };
-        // A post without any may still state a boot, and one without a
-        // verdict may hold no list to give one: read whether a stop is held
-        // or not, so that the index sees what the decision saw.
-        if open.is_empty() && !verdicts.is_empty() && !verdicts.iter().any(relevant) {
+        })
+}
+
+impl SqlServers {
+    /// What an events post that arrives at `arrival` tells of the stops: its
+    /// own, and those `open`, held until then. All that a decision takes from
+    /// it comes of this one answer.
+    pub(crate) fn judge(
+        &self,
+        open: Vec<Open>,
+        verdicts: &[Verdict],
+        body: &Body,
+        arrival: Ticks,
+    ) -> Judged {
+        // A post that concerns no service may still state the boot that ends
+        // a held stop.
+        if open.is_empty() && !concerns(verdicts) {
             return Judged::default();
         }
-        let post = read(verdicts, body, arrival);
+        self.clone().advance(read(verdicts, body, arrival), open)
+    }
+
+    /// Takes in a stored events post that arrived at `arrival`. It moves the
+    /// history as [`Self::judge`] did a copy: the held stops bear on the
+    /// answer alone, which is stored.
+    pub(crate) fn take(&mut self, verdicts: &[Verdict], body: &Body, arrival: Ticks) {
+        if concerns(verdicts) {
+            self.advance(read(verdicts, body, arrival), Vec::new());
+        }
+    }
+
+    fn advance(&mut self, post: Read, mut open: Vec<Open>) -> Judged {
         let mut out = Judged::default();
         self.time = self.time.max(post.latest);
         if post.hole.is_some() {
@@ -441,6 +457,20 @@ mod tests {
         (SYSTEM, provider, 104, STOP + 5 * S, fields)
     }
 
+    /// Judges a post and then takes it in, as the ledger does.
+    fn step(
+        sql: &mut SqlServers,
+        open: Vec<Open>,
+        verdicts: &[Verdict],
+        body: &serde_json::Value,
+        arrival: Ticks,
+    ) -> Judged {
+        let body = Body::from(body.to_string().into_bytes());
+        let judged = sql.judge(open, verdicts, &body, arrival);
+        sql.take(verdicts, &body, arrival);
+        judged
+    }
+
     /// A post of `events`: its verdicts and its body.
     fn post(boot: Option<Ticks>, events: Vec<Event>) -> (Vec<Verdict>, serde_json::Value) {
         let mut verdicts = Vec::new();
@@ -480,8 +510,7 @@ mod tests {
                     .iter()
                     .map(|(n, t, w)| Open::held(n.clone(), *t, w.clone()))
                     .collect();
-                let text = body.to_string();
-                let judged = sql.take(open, &verdicts, text.as_bytes(), STOP + TICKS_PER_HOUR);
+                let judged = step(&mut sql, open, &verdicts, &body, STOP + TICKS_PER_HOUR);
                 holds.retain(|(n, ..)| {
                     !judged.ended.contains(n) && judged.recovered.iter().all(|r| r.0 != *n)
                 });
@@ -692,8 +721,8 @@ mod tests {
             assert_eq!(wait.boot, Some(BOOT));
             let open = vec![Open::held(NAME.to_owned(), STOP, wait)];
             let (verdicts, body) = post(boot, event.into_iter().collect());
-            let body = body.to_string();
-            SqlServers::default().take(open, &verdicts, body.as_bytes(), STOP + TICKS_PER_HOUR)
+            let mut sql = SqlServers::default();
+            step(&mut sql, open, &verdicts, &body, STOP + TICKS_PER_HOUR)
         };
         assert_eq!(take(Some(BOOT), Some(runs(RUN))), Judged::default());
         assert_eq!(take(Some(BOOT), Some(stop(RUN))), ended());
@@ -750,16 +779,12 @@ mod tests {
             (ahead(vec![stop(late)]), STOP + 3 * M),
             (ahead(vec![shutdown(EXPRESS, late)]), STOP + 3 * M),
         ] {
-            let body = body.to_string();
             let mut sql = SqlServers::default();
             let mut open = sql.clone();
-            let judged = sql.take(vec![], &verdicts, body.as_bytes(), STOP + M);
+            let judged = step(&mut sql, vec![], &verdicts, &body, STOP + M);
             assert_eq!(judged, Judged::default(), "{body}");
             let wait = vec![Open::held(NAME.to_owned(), STOP - M, Wait::of(None))];
-            assert_eq!(
-                open.take(wait, &verdicts, body.as_bytes(), STOP + M),
-                ended()
-            );
+            assert_eq!(step(&mut open, wait, &verdicts, &body, STOP + M), ended());
             for (down, expected) in [
                 (cutoff - S, Judged::default()),
                 (cutoff, Judged::default()),
@@ -767,9 +792,8 @@ mod tests {
             ] {
                 let events = vec![shutdown(EXPRESS, down), stop(down + S)];
                 let (verdicts, after) = post(None, events);
-                let after = after.to_string();
                 for sql in [&sql, &open] {
-                    let judged = sql.clone().take(vec![], &verdicts, after.as_bytes(), late);
+                    let judged = step(&mut sql.clone(), vec![], &verdicts, &after, late);
                     assert_eq!(judged, expected, "{body}");
                 }
             }
@@ -781,11 +805,11 @@ mod tests {
     fn a_post_with_an_empty_list_is_no_hole() {
         let mut sql = SqlServers::default();
         let (verdicts, before) = post(None, vec![shutdown(EXPRESS, STOP - S)]);
-        let _ = sql.take(vec![], &verdicts, before.to_string().as_bytes(), STOP);
+        step(&mut sql, vec![], &verdicts, &before, STOP);
         let empty = serde_json::json!({"sent": crate::time::rfc3339(STOP), "events": []});
-        let _ = sql.take(vec![], &[], empty.to_string().as_bytes(), STOP);
+        step(&mut sql, vec![], &[], &empty, STOP);
         let (verdicts, after) = post(None, vec![stop(STOP)]);
-        let judged = sql.take(vec![], &verdicts, after.to_string().as_bytes(), STOP);
+        let judged = step(&mut sql, vec![], &verdicts, &after, STOP);
         assert_eq!(judged, held(0));
     }
 }

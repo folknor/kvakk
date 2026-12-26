@@ -109,6 +109,12 @@ over a request waits, for up to 13 s, and a command sends it four times. The
 receiver's own replay takes twice as long and has to end within 30 s, so nothing was
 done about it: an index kept for claims would be one more thing to fit to the store.
 
+### What the generated stores do not hold
+
+They are heartbeats and Defender events alone. The histories of firewall
+rules, SQL Server stops and logons take nothing from them and no alert is
+held, so the replay times above say nothing of those.
+
 ### What it means for the receiver host
 
 The receiver host has 7.9 GB RAM, about 7 GB of it available, and no swap.
@@ -140,3 +146,70 @@ entry, and storing the retry answer compactly. Neither shortens replay,
 which reads every record whatever the index holds; a start bounded by
 the deadline at any store size needs an index persisted beside the
 journal at a verified position, so startup replays only the tail.
+
+If the store came through a storm of alerts, look first at the scan of the
+open windows (next section).
+
+## The cost of a post
+
+One thread decides every post, so what a post costs there is what every
+other post waits for. `KVAKK_COST=1 brokkr test post_cost --release
+--timeout 280` (`src/ledger/cost.rs`) times the index's part: deciding the
+post, checking its frame as replay would and folding it in, and what a settling
+looks through when nothing is due. The append, its sync and rendering the
+alerts are not in it. Replay decodes each frame and then does the check and the
+fold.
+
+### Results, 2026-12-26
+
+The machine above, release build, one run, means over 20 to 200 posts.
+
+By the firewall rules remembered of the host. Before is the same test at
+commit `3afca69`, where each history that needed the body parsed it for itself
+and the whole memory of the rules was copied for every events post:
+
+| Rules | Post | Decide, before | Decide | Fold, before | Fold |
+|---|---|---|---|---|---|
+| 0 | 1 System event | 8.9 us | 3.2 us | 6.1 us | 1.3 us |
+| 0 | 500 System events | 3.2 ms | 0.79 ms | 2.0 ms | 0.07 ms |
+| 10,000 | 1 Defender event | 370 us | 1.5 us | 1.2 us | 0.8 us |
+| 10,000 | 1 System event | 380 us | 2.6 us | 6.8 us | 1.0 us |
+| 10,000 | 1 rule added | 381 us | 359 us | 13.5 us | 5.0 us |
+
+A post with a rule event still copies the memory to judge it, 0.35 ms at
+10,000 rules, so that the code that judges it is the very code that takes in the
+stored post.
+
+By the open R5 windows, a heartbeat of any host: each frame looks at every
+window, and so does each settling.
+
+| Windows open | Fold | Settling |
+|---|---|---|
+| 0 | 1.1 us | 0.1 us |
+| 1,000 | 3.9 us | 2.0 us |
+| 10,000 | 49 us | 36 us |
+| 100,000 | 0.53 ms | 0.42 ms |
+| 500,000 | 11 ms | 7.6 ms |
+
+A sender that posts 500 new alerts at once, again and again, so that as many
+windows end with each post as it opens:
+
+| Every | Windows open | Check | Fold | Settling |
+|---|---|---|---|---|
+| 100 s | 18,000 | 0.33 ms | 0.31 ms | 0.07 ms |
+| 10 s | 180,000 | 0.37 ms | 2.9 ms | 1.6 ms |
+
+100,000 windows that each counted a repeat and end together take four batches
+of summaries: 48 ms to find them, 85 ms to check and fold the four.
+
+### Why the windows are not kept by when they end
+
+A window opens with an alert, or follows one that counted repeats, and lasts an
+hour unless configured. A thousand of them, about as many different alerts as
+an owner has had in an hour or two, cost 4 us a frame and 2 us a settling. The
+scan becomes most of what a frame costs the index at the last storm above:
+4.3 million alerts a day, which add about 24 s of folding to every later start,
+an estimated 22 s of it the scan. That takes an owner who lets the storm go on
+for the day. An order by when windows end has to cover both ends of each,
+because the clock can be set back; in the plainest form that is two more sets
+holding every window's key.

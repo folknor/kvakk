@@ -143,6 +143,7 @@ use std::{
 };
 
 use crate::{
+    body::Body,
     content::Endpoint,
     record::{
         Clearing, Dedup, Detail, Frame, Held, Hold, Key, Mark, Page, Principal, Record, Resolved,
@@ -346,20 +347,16 @@ pub(crate) const FLAG_NEAR: Ticks = 2 * crate::time::TICKS_PER_MINUTE;
 /// The sender `time` of each new platform update
 /// ([`Kind::DefenderPlatformUpdate`]) in a stored post, from its body.
 /// Content checked every event's `time` at commit; one that would not read
-/// again is left out. The body is parsed only when the post holds one.
-pub(crate) fn update_times(verdicts: &[Verdict], body: &[u8]) -> Vec<Ticks> {
+/// again is left out.
+pub(crate) fn update_times(verdicts: &[Verdict], body: &Body) -> Vec<Ticks> {
     let at: Vec<usize> = verdicts
         .iter()
         .enumerate()
         .filter(|(_, v)| matches!(v, Verdict::New(f) if f.kind == Kind::DefenderPlatformUpdate))
         .map(|(i, _)| i)
         .collect();
-    if at.is_empty() {
-        return Vec::new();
-    }
-    let events = crate::rules::event_list(body);
     at.into_iter()
-        .filter_map(|i| event_time(&events, i))
+        .filter_map(|i| event_time(body.events(), i))
         .collect()
 }
 
@@ -381,7 +378,7 @@ fn holdable(key: &Key) -> bool {
 
 /// The sender `time` of each new report in a stored post that SQL Server
 /// runs, with the service's stored threat.
-fn running_times(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)> {
+fn running_times(verdicts: &[Verdict], body: &Body) -> Vec<(String, Ticks)> {
     let at: Vec<(usize, &String)> = verdicts
         .iter()
         .enumerate()
@@ -390,12 +387,8 @@ fn running_times(verdicts: &[Verdict], body: &[u8]) -> Vec<(String, Ticks)> {
             _ => None,
         })
         .collect();
-    if at.is_empty() {
-        return Vec::new();
-    }
-    let events = crate::rules::event_list(body);
     at.into_iter()
-        .filter_map(|(i, name)| Some((name.clone(), event_time(&events, i)?)))
+        .filter_map(|(i, name)| Some((name.clone(), event_time(body.events(), i)?)))
         .collect()
 }
 
@@ -668,6 +661,11 @@ impl Windows {
                 None => self.holds.remove(&bytes),
             };
         }
+        // A scan of every window for each frame, and one for each settling
+        // ([`Self::due`]), on purpose. Keeping the windows by when they end
+        // too would need both ends of each, since the clock can go back, and
+        // starts to pay at more alerts an hour than an owner would let go on
+        // (`reference/performance.md`, "The cost of a post").
         self.open
             .retain(|_, (_, open)| open.count > 0 || open.holds(delta.arrival));
     }
@@ -898,8 +896,7 @@ impl Windows {
         let Record::Post(post) = &frame.record else {
             return;
         };
-        let doc = crate::json::parse_object(&post.body).unwrap_or_default();
-        let Some(boot) = crate::sqlstop::boot(&doc) else {
+        let Some(boot) = crate::sqlstop::boot(post.body.object()) else {
             return;
         };
         for key in pending {
@@ -1028,16 +1025,14 @@ impl Windows {
     ) -> Result<(), ReplayError> {
         // A held flag's sender `time`, which it must have: the hold and
         // its resolution are judged by it.
-        let flagged = match &frame.record {
-            Record::Post(post) if reports.iter().any(|(_, k)| k.what().is_held_warning()) => {
-                crate::rules::event_list(&post.body)
-            }
-            _ => Vec::new(),
+        let events = || match &frame.record {
+            Record::Post(post) => post.body.events(),
+            _ => &[],
         };
         let mut times = BTreeMap::new();
         for (i, key) in reports {
             if key.what().is_held_warning() {
-                let Some(t) = event_time(&flagged, *i) else {
+                let Some(t) = event_time(events(), *i) else {
                     return Err(ReplayError::for_frame(
                         frame,
                         None,
@@ -1051,7 +1046,6 @@ impl Windows {
         for (i, key) in reports {
             reported.entry(key_bytes(key)).or_insert(*i);
         }
-        let mut events = None;
         for (i, h) in frame.dedup.holds.iter().enumerate() {
             let bytes = key_bytes(&h.key);
             let event = reported.get(bytes);
@@ -1072,15 +1066,11 @@ impl Windows {
                     "invalid gap hold",
                 ));
             }
-            let error = match (&frame.record, event) {
-                (Record::Post(post), Some(&i)) => events
-                    .get_or_insert_with(|| crate::rules::event_list(&post.body))
-                    .get(i)
-                    .and_then(|event| crate::rules::field(event, "error"))
-                    .filter(|error| !error.is_empty())
-                    .map(|error| error.chars().take(crate::text::SHOWN + 1).collect()),
-                _ => None,
-            };
+            let posted = event.and_then(|&i| events().get(i));
+            let error = posted
+                .and_then(|event| crate::rules::field(event, "error"))
+                .filter(|error| !error.is_empty())
+                .map(|error| error.chars().take(crate::text::SHOWN + 1).collect());
             let pending = Pending {
                 start: at,
                 deadline: h.deadline,
@@ -1089,11 +1079,7 @@ impl Windows {
                 error,
                 first: h.since,
                 last: h.since,
-                wait: h
-                    .key
-                    .what()
-                    .is_sql_stop()
-                    .then(|| Wait::of(event.and_then(|&i| flagged.get(i)))),
+                wait: h.key.what().is_sql_stop().then(|| Wait::of(posted)),
             };
             delta
                 .holds
@@ -1430,7 +1416,8 @@ impl Windows {
 
     /// The pending holds whose grace has ended at `at`, and the SQL Server
     /// stops beyond the first [`SQL_HOLDS`] of a host, earliest deadline
-    /// first, at most one batch.
+    /// first, at most one batch. A scan: a pending hold is a rarer thing than
+    /// a window ([`Self::fold`]).
     pub(crate) fn pages_due(&self, at: Ticks) -> Vec<Page> {
         let excess = self.excess(at);
         let mut size = 0;
@@ -1501,7 +1488,8 @@ impl Windows {
 
     /// The windows whose deadline has passed at `at` with repeats counted,
     /// earliest deadline first, at most one batch. Each rolls into the next
-    /// window, unless that one too has passed.
+    /// window, unless that one too has passed. Found by a scan, as in
+    /// [`Self::fold`].
     pub(crate) fn due(&self, at: Ticks) -> Vec<Window> {
         let mut due: Vec<(&Vec<u8>, &Key, &Open)> = self
             .open
@@ -1635,7 +1623,7 @@ mod tests {
                     drained: None,
                 }),
             },
-            body: vec![],
+            body: Vec::new().into(),
             client: None,
             enrolled: None,
         })

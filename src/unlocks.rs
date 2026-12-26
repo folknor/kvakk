@@ -11,6 +11,7 @@
 use std::{collections::VecDeque, net::IpAddr};
 
 use crate::{
+    body::Body,
     logins::{self, Token},
     record::Verdict,
     rules::{Fields, Kind, RECONNECT},
@@ -62,7 +63,27 @@ pub(crate) struct Unlocks {
     lost: Option<Ticks>,
 }
 
+/// Whether a new event is an unlock or a reconnect, as decided or as stored.
+fn relevant(v: &Verdict) -> bool {
+    matches!(v, Verdict::New(f) if matches!(f.id, 4624 | RECONNECT) && matches!(
+        f.kind,
+        Kind::Logon
+            | Kind::LinkedLogon
+            | Kind::KnownLogon
+            | Kind::KnownUnlock
+            | Kind::Unlock
+    ))
+}
+
 impl Unlocks {
+    /// What [`Self::take`] answers for a post not stored yet.
+    pub(crate) fn judge(&self, verdicts: &[Verdict], body: &Body) -> Vec<(usize, bool)> {
+        if !verdicts.iter().any(relevant) {
+            return Vec::new();
+        }
+        self.clone().take(verdicts, body)
+    }
+
     /// Takes in an events post's new unlocks, then judges its reconnects in
     /// order: each candidate's index, and whether it is counted. A candidate
     /// is a 4778 whose own fields match a known logon, its label as threat.
@@ -75,21 +96,11 @@ impl Unlocks {
     /// kvakk. Which unlock it used is not stored, so none kept by then, its
     /// whole post's included, backs another reconnect; each still stands
     /// against one.
-    pub(crate) fn take(&mut self, verdicts: &[Verdict], body: &[u8]) -> Vec<(usize, bool)> {
-        let relevant = |v: &Verdict| {
-            matches!(v, Verdict::New(f) if matches!(f.id, 4624 | RECONNECT) && matches!(
-                f.kind,
-                Kind::Logon
-                    | Kind::LinkedLogon
-                    | Kind::KnownLogon
-                    | Kind::KnownUnlock
-                    | Kind::Unlock
-            ))
-        };
+    pub(crate) fn take(&mut self, verdicts: &[Verdict], body: &Body) -> Vec<(usize, bool)> {
         if !verdicts.iter().any(relevant) {
             return Vec::new();
         }
-        let events = crate::rules::event_list(body);
+        let events = body.events();
         let mut candidates = Vec::new();
         for (i, v) in verdicts.iter().enumerate().filter(|(_, v)| relevant(v)) {
             let (Verdict::New(f), Some(event)) = (v, events.get(i)) else {
@@ -286,7 +297,7 @@ mod tests {
     /// The events post these events make, and each event's verdict as the
     /// rules of an account listed at two addresses give it. An event is its
     /// ID, its address and its second.
-    fn post(events: &[(u64, &str, u32)]) -> (Vec<Verdict>, Vec<u8>) {
+    fn post(events: &[(u64, &str, u32)]) -> (Vec<Verdict>, Body) {
         let logins = logins::tests::two_sources();
         let (verdicts, events): (Vec<_>, Vec<_>) = events
             .iter()
@@ -323,7 +334,7 @@ mod tests {
             })
             .unzip();
         let body = json!({ "events": events }).to_string().into_bytes();
-        (verdicts, body)
+        (verdicts, body.into())
     }
 
     #[test]

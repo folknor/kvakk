@@ -42,6 +42,7 @@ src/
   contract.rs                                        # API constants and response types
   wire.rs                                            # wire values the compiled sender shares, by path
   auth.rs, ingest.rs, json.rs, content.rs            # ingress: token, path, body, envelope
+  body.rs                                            # a stored post's body, parsed once for all who read it
   tailnet.rs                                         # WhoIs of tailnet peers over tailscaled's socket
   note.rs                                            # a pinned machine's note: its body, bounds and budget
   client.rs                                          # what the commands that ask a receiver share

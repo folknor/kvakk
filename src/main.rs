@@ -33,6 +33,7 @@ compile_error!("kvakk runs only on Linux");
 
 mod asr;
 mod auth;
+mod body;
 mod claims;
 mod client;
 mod commands;

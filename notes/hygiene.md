@@ -18,37 +18,3 @@ Store: Index::bodies, ids and per-host event identities grow with the store and 
 ## HYGIENE-232 - The Linux hooks' daemon interfaces are unverified on a real host
 
 Verification: checked on a ZFS 2.4.5 host (kvakk#30): `zpool list -Hp` output, a pool_import and scrub_finish in `zpool events -v`, and the smartd test message end to end. The GUID spelling difference (ZED hex, zpool decimal) is handled; the time and eid fields are decimal as read. Still unchecked: a zedlet environment for a vdev statechange (to DEGRADED and back to ONLINE) and for an ereport, i.e. `ZEVENT_VDEV_PATH` and `ZEVENT_VDEV_STATE_STR` as ZED fills them, and a heartbeat with a pool not ONLINE (from the OpenZFS 2.4.0 source, one that cannot be opened is listed as FAULTED with "-" for its capacity; not seen on a host). Producing them means faulting a disk in a pool, e.g. a file-backed test pool.
-
-## HYGIENE-291 - An events post judges the SQL and firewall history more than once
-
-Source scope: timeline, settings.
-
-A server events post can run SqlServers::take three times, twice on
-clones and once in the committed fold. Each relevant pass parses the
-body again. The two speculative judgments split responsibility for
-kinds and endings. Produce one proposed transition, reconcile it with
-R5, then fold the committed result.
-
-The settings report's account of the same:
-
-Parse the stored event list once into borrowed facts for the history
-folds. The ledger currently clones the whole firewall map even for an
-unrelated events post, computes SQL decisions twice on copies for a
-server, then parses and folds again after commit. A per-post set of
-changes to the touched rules and services could supply both the proposed
-verdicts and the state installed after sync. Rebuild that state from the
-stored decisions and evidence on replay. In particular, make the
-firewall classification explicitly say whether a later history rule may change the verdict. These changes can
-stay internal to the receiver.
-
-## HYGIENE-292 - Every frame and settlement scans all windows and hosts
-
-Source scope: timeline.
-
-Windows::fold scans every open window on every frame. Deadman::due_with,
-pages_due and Windows::due also scan their collections during settlement.
-The small fleet makes the host scan unsurprising. The event window count
-depends on distinct events, independent of fleet size. If profiling shows
-pressure, index both time boundaries and preserve inclusive equality,
-rollback behavior, commit-only expiry and deterministic batch ordering.
-I found no separate range or default mismatch in src/timing.rs.

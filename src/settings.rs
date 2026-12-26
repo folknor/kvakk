@@ -1025,10 +1025,9 @@ fn names_emerging_threats(fields: Fields<'_>) -> bool {
 
 /// The families of firewall rules whose events their own rule alone judges:
 /// it counts one or the event warns, whatever a later rule or the rule's
-/// history says ([`package_evidence`]). An ordinary
-/// [`crate::rules::Kind::FirewallChanged`] looks the same once stored, so the
-/// history asks here, of the stored body too. The memory of what a rule was
-/// guards more than these ([`protected_rule`]).
+/// history says ([`crate::rules::Recognised::unmatched`]). Nor does an add of
+/// one make a rule a package's ([`package_evidence`]). The memory of what a
+/// rule was guards more than these ([`protected_rule`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FirewallFamily {
     /// Defender's own, by [`names_windefend`]: never a delete, which names
@@ -1434,19 +1433,17 @@ pub(crate) enum RuleEvidence {
     Package,
     /// Any other add, and any change: the ID is never the package's again.
     Taint,
-    /// A delete by `svchost.exe` as SYSTEM, of no [`FirewallFamily`]:
-    /// counted when the ID is the package's.
+    /// A delete by `svchost.exe` as SYSTEM: counted when the ID is the
+    /// package's, if the history may count the event at all.
     Delete,
 }
 
 /// A rule event's [`RuleEvidence`] and the `RuleId` it is about, which must
-/// be present once and non-empty. A delete by any other writer or user, one
-/// of a [`FirewallFamily`], an event about no one rule, and one without one
-/// `RuleId` give none.
+/// be present once and non-empty. A delete by any other writer or user, an
+/// event about no one rule, and one without one `RuleId` give none.
 ///
 /// In the order the rules judge in: an add of a family is no package's even
-/// where [`package_rule`] matches it, and nothing may count a family's delete
-/// by its history.
+/// where [`package_rule`] matches it.
 pub(crate) fn package_evidence(
     operation: FirewallOperation,
     fields: Fields<'_>,
@@ -1455,15 +1452,18 @@ pub(crate) fn package_evidence(
         return None;
     };
     let rule = fields.one("RuleId").ok().filter(|r| !r.is_empty())?;
-    let family = FirewallFamily::of(operation, fields).is_some();
     let evidence = match operation {
-        RuleOperation::Added if !family && package_rule(operation, fields) => RuleEvidence::Package,
+        RuleOperation::Added
+            if FirewallFamily::of(operation, fields).is_none()
+                && package_rule(operation, fields) =>
+        {
+            RuleEvidence::Package
+        }
         RuleOperation::Added | RuleOperation::Changed => RuleEvidence::Taint,
         RuleOperation::Deleted
-            if !family
-                && fields
-                    .one("ModifyingApplication")
-                    .is_ok_and(|a| a == SVCHOST)
+            if fields
+                .one("ModifyingApplication")
+                .is_ok_and(|a| a == SVCHOST)
                 && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID) =>
         {
             RuleEvidence::Delete
@@ -2628,7 +2628,8 @@ mod tests {
             (Rule(Changed), plain, taint),
             (Rule(Changed), threats, taint),
             (Rule(Deleted), plain, delete),
-            (Rule(Deleted), threats, None),
+            // Whether a delete may be counted is the classification's to say.
+            (Rule(Deleted), threats, delete),
             // Only an add or a change is a WinDefend rule by its service.
             (Rule(Deleted), defender, delete),
             (Profile, plain, None),

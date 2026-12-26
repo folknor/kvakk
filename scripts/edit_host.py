@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -53,7 +54,33 @@ def render(source: str, name: str, field: str, value) -> str:
     return result
 
 
-def replace(path: Path, result: str, mode: int) -> None:
+class Refused(Exception):
+    pass
+
+
+def check_names(kvakk: str, candidate: Path, directory: Path) -> None:
+    """Ask the store, where it is beside the config, whether kvakk would start."""
+    try:
+        # The entry itself: a link to nowhere is a store that cannot be read.
+        os.lstat(directory / "data")
+    except FileNotFoundError:
+        print(
+            f"warning: no data directory in {directory}, so the new name was not checked"
+            " against the receiver's store; run kvakk --check there before the restart",
+            file=sys.stderr,
+        )
+        return
+    # The candidate has loaded, and neither output quotes a config.
+    checked = subprocess.run(
+        [kvakk, "--check", candidate], cwd=directory,
+        capture_output=True, encoding="utf-8", errors="replace",
+    )
+    if checked.returncode != 0:
+        raise Refused(checked.stderr.strip())
+    print(checked.stdout.strip())
+
+
+def replace(path: Path, result: str, mode: int, renamed: bool) -> None:
     # Isolate --status from the live data directory. The candidate stays
     # on the same filesystem for atomic replacement.
     with tempfile.TemporaryDirectory(dir=path.parent) as directory:
@@ -61,10 +88,17 @@ def replace(path: Path, result: str, mode: int) -> None:
         (root / "data").mkdir()
         candidate = root / "config.toml"
         candidate.write_bytes(result.encode())
+        # One binary for both, wherever each runs: PATH may have relative entries.
+        found = shutil.which("kvakk")
+        if found is None:
+            raise FileNotFoundError("kvakk is not on PATH")
+        kvakk = os.path.abspath(found)
         subprocess.run(
-            ["kvakk", "--status"], cwd=root, check=True,
+            [kvakk, "--status"], cwd=root, check=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        if renamed:
+            check_names(kvakk, candidate, path.parent)
         candidate.chmod(mode)
         os.replace(candidate, path)
 
@@ -81,13 +115,16 @@ def edit(filename: str, name: str, field: str, value, message: str) -> int:
                 source = current.read()
             result = render(source, name, field, value)
             if result != source:
-                replace(path, result, mode)
+                replace(path, result, mode, field == "name")
             elif field == "known_process":
                 message = f"{name}: known process already present, nothing changed"
         finally:
             os.close(directory)
     except subprocess.CalledProcessError:
         print("refusing: kvakk rejected the edited config", file=sys.stderr)
+        return 1
+    except Refused as error:
+        print(f"refusing: {error}", file=sys.stderr)
         return 1
     except OSError as error:
         print(f"cannot edit config: {error}", file=sys.stderr)

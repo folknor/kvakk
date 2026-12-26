@@ -12,7 +12,8 @@
 //! `kvakk --status` is deploy's `status_command` ([`status`]), and
 //! `kvakk --history` prints every publication the store renders, beyond
 //! what the phone's replay keeps ([`history`]), and `kvakk --hosts` the
-//! hosts and nodes the store watches and has bound ([`hosts`]), and
+//! hosts and nodes the store watches and has bound ([`hosts`]),
+//! `kvakk --check` whether those let it start with a config ([`check`]), and
 //! `kvakk --verdicts` how the claimed alerts were resolved
 //! ([`claims::verdicts`]).
 //!
@@ -34,6 +35,7 @@ compile_error!("kvakk runs only on Linux");
 mod asr;
 mod auth;
 mod body;
+mod check;
 mod claims;
 mod client;
 mod commands;
@@ -116,6 +118,12 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => cli_error(&format!("kvakk --hosts: {e}"), ExitCode::FAILURE),
         },
+        [a, rest @ ..] if a == "--check" && rest.len() <= 1 => {
+            match check::run(rest.first().map(String::as_str)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => cli_error(&format!("kvakk --check: {e}"), ExitCode::FAILURE),
+            }
+        }
         [a] if a == "deploy" => match deploy::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => cli_error(&format!("kvakk deploy: {e}"), ExitCode::FAILURE),
@@ -223,6 +231,7 @@ On the receiver, in its directory:
   kvakk --status                        its config, and whether it runs
   kvakk --history [SINCE]               every message to the phone so far
   kvakk --hosts                         the hosts it watches
+  kvakk --check [CONFIG]                whether a config fits its store
   kvakk --verdicts [SINCE] [--json]     how alerts were resolved
 On the watcher's host:
   kvakk --watcher                       runs the watcher

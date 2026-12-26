@@ -36,6 +36,7 @@ src/
   main.rs, config.rs, data.rs, status.rs, deploy.rs   # startup, config, data dir, --status, kvakk deploy
   history.rs                                         # stored publications for kvakk --history
   hosts.rs, roster.rs                                # kvakk --hosts, and the watch and bindings fold it shares
+  check.rs                                           # kvakk --check: a config's names and pins against the store
   server.rs, conn.rs, shutdown.rs                    # HTTP listener, a connection's permits, stopping
   exchange.rs                                        # one connection's request and answer, driven by straumr-server
   log.rs                                             # the daemon's one stderr owner

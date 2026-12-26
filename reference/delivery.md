@@ -453,6 +453,29 @@ from the start of its watch, which the listing does not give. A failure
 to probe the lock or read the store prints nothing on stdout and exits
 nonzero; the document is printed only after a complete read.
 
+## Checking a config against the store
+
+`kvakk --check [CONFIG]`, run in the receiver's directory as its user, says
+whether the store lets kvakk start with a config: the one in place, or the file
+named, such as an edit not yet in place (`/dev/stdin` for one sent over ssh).
+It asks what kvakk asks at start (`protocol.md`, "The tailnet listener" and
+"Machines and notes"): that no `[[host]]` without `node` has a name that belongs to a tailnet
+node, an earlier name or a forgotten node's included, and that no
+`[[machine]]` pins a node bound to a host and not forgotten. `kvakk --hosts`
+cannot tell the first, since it lists no earlier names. A config that kvakk
+could not load, or a watcher's, is refused too.
+
+Like `--hosts` it serves nothing, and reads the store without
+writing to it, alongside a running kvakk or without one. It exits 0 and names the
+store and the last record it read, or says that there is no store yet, whose
+names are all free. Otherwise it exits nonzero, naming the host and the node,
+or the file it could not use. It never prints a token.
+
+It is no promise that kvakk starts: the start also checks the stored decisions
+and needs its port, lock and disk. And a running receiver does not know the
+new config, so a node can still enroll under a name of it after the store was
+read.
+
 ## The daily digest
 
 A digest is due every day at its slot, a time of day in UTC that kvakk's
@@ -474,8 +497,8 @@ hosts. A host added back starts with empty digest history.
 The digest is never pushed to the phone (kvakk#34): it takes no place in
 the retained log, live or after a restart, and no subscription or poll
 is ever served it. `kvakk --history` renders it, as one or more messages
-per watched host (the host's summary,
-then its log clears, then its audit policy additions, then its
+per watched host (the host's summary, then its alerts not cleared, then its staff, known logon,
+brief gap and version lines, then its log clears, then its audit policy additions, then its
 strengthened Defender settings, then its known LSASS accesses, eight lines to a
 message, the host's summary counting as one) and one for kvakk itself,
 all at priority 3 with `calendar`. Digest lines read like alert lines: one
@@ -491,7 +514,8 @@ wording; `--history` shows every stored digest in this form.
   `protocol.md` "Security settings" counts without alerting; repeats,
   excluded logons, second halves of linked logons and events kvakk
   could not judge not counted). A host
-  that is not silent, has a current state with nothing wrong and no such
+  that is not silent, has a current state with nothing wrong, no alert not
+  cleared (below) and no such
   events of an alerting kind reads "all quiet": counted kinds are routine
   and still show their counts after it, while any alerting kind's event,
   a notice-level logon or one R5 held back included, breaks it (on a
@@ -560,6 +584,30 @@ wording; `--history` shows every stored digest in this form.
   many earlier slots have no digest recorded (kvakk not running, a store
   it could not write, a clock step). After such a gap only the latest due
   slot gets a digest.
+
+An alert can be owed a clearing while current state shows nothing of it, since
+what a heartbeat leaves out ends nothing (`protocol.md`, "`POST heartbeat`"): a
+pool alerted as DEGRADED and then exported, a filesystem taken out of the
+reporter's config, a channel the sender stopped reading, a mail failure no
+longer reported, any state alert of a host that has no current state, or the
+lost class of a node whose posts are refused since. The digest names each such
+alert of the host on a line, "alerted" when "and not cleared", in the words a
+summary has for it, and the host does not read "all quiet". The time is that of
+the record that alerted, for a held collection gap its page. A pool has the
+name the alert gave it, and its `guid`, since another pool can have the name by
+now. An alert is left out where a finding of the current heartbeat is about the
+same rule and resource, or about the other fill level of the same resource. So is
+one on a rule the host's Defender expectation has taken back, no Defender state
+or Tamper Protection off: it stays open, but the host is judged without it, and
+on a host without Defender nothing could clear the first. What the client filter only
+counted never alerted and is not listed; an alert from when the host was a
+server is. Critical alerts come first, then the order of
+their keys, at most 16 per host and 256 across all hosts, allocated as log
+clears are, with a count of the rest. It goes on until a heartbeat shows the
+condition gone: for a pool destroyed or a filesystem removed for good, whose
+alert was open, that is in every digest as long as the host is watched under
+that name. A digest that names or counts one is stored in a layout of its own;
+one stored before says nothing of them.
 
 A clock set back past the slot of the last digest makes a digest due at
 once, for the slot the clock now reads, with no slot counted as missed:

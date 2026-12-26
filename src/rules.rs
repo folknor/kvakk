@@ -1012,6 +1012,18 @@ impl StateRule {
         )
     }
 
+    /// Whether a host expected to have `defender` can alert on this rule.
+    /// Only two depend on it: no Defender at all, and Tamper Protection off.
+    /// Whatever else a `defender` that is there or gives an error shows is
+    /// judged on every host ([`state`]).
+    pub(crate) const fn applies(self, defender: Defender) -> bool {
+        match self {
+            Self::DefenderAbsent => matches!(defender, Defender::Present { .. }),
+            Self::TamperOff => matches!(defender, Defender::Present { tamper: true }),
+            _ => true,
+        }
+    }
+
     pub(crate) const fn severity(self) -> Severity {
         match self {
             Self::SignaturesStale
@@ -1146,6 +1158,41 @@ impl StateFinding {
                 Some(mount)
             }
             _ => None,
+        }
+    }
+
+    /// What a finding about a pool calls it.
+    pub(crate) fn pool_name(&self) -> Option<&str> {
+        match self {
+            Self::PoolUnhealthy { name, .. }
+            | Self::PoolFill { name, .. }
+            | Self::PoolFillUnread { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Whether this finding of a current heartbeat shows how it stands with
+    /// what a live alert was about: the same rule on the same resource, or
+    /// the other fill level, since a resource has one fill. Nothing else
+    /// does: a fill that could not be read says nothing of the fill.
+    pub(crate) fn shows(&self, what: &What) -> bool {
+        const fn level(rule: StateRule) -> StateRule {
+            match rule {
+                StateRule::PoolFillWarning => StateRule::PoolFillCritical,
+                StateRule::FilesystemFillWarning => StateRule::FilesystemFillCritical,
+                rule => rule,
+            }
+        }
+        match (self.what(true), what) {
+            (
+                What::Resource { rule, resource, .. },
+                What::Resource {
+                    rule: of,
+                    resource: about,
+                    live: true,
+                },
+            ) => resource == *about && level(rule) == level(*of),
+            (own, what) => own == *what,
         }
     }
 
@@ -1620,7 +1667,7 @@ pub(crate) fn event_what(e: &EventFacts, kind: AlertKind) -> What {
 }
 
 /// A key's severity: fixed by its kind or code, as its alerts' are.
-fn key_severity(what: &What) -> Severity {
+pub(crate) const fn key_severity(what: &What) -> Severity {
     match what {
         What::Event { kind, .. } => kind.severity(),
         What::State { rule, .. } | What::Resource { rule, .. } => rule.severity(),

@@ -353,13 +353,15 @@ Requirements, not design; how it's built is this project's business.
    once, when it begins, and again only when a current heartbeat shows it
    cleared and it then returns: in between its repeats, including those
    from heartbeats that did not become current, are neither paged nor
-   summarised, and the digest's current state carries it (kvakk#28).
+   summarised, and the digest's current state carries it (kvakk#28), or, once
+   heartbeats no longer say how it stands, the digest names it as not cleared.
 6. **Delivery** to the owner's phone for alerts, and a **daily digest**
    (per host: last fresh heartbeat, current state, and counts of new events
    with an alerting or counted kind by arrival in the 24 h before the
    digest slot, a configured time of day, 06:00 UTC by default).
-   A non-silent host with healthy current state and no such events of an
-   alerting kind shows "all quiet"; routine counted events keep their
+   A non-silent host with healthy current state, no alert not cleared that
+   this state does not show (`delivery.md`, "The daily digest") and no such
+   events of an alerting kind shows "all quiet"; routine counted events keep their
    counts beside it. The digest is stored and read with `kvakk --history`;
    it is never pushed to the phone (kvakk#34), so nothing the phone
    receives on a quiet day proves the whole chain works. kvakk is its own

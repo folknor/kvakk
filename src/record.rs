@@ -285,6 +285,26 @@ impl What {
         )
     }
 
+    /// Whether alerting on this begins an episode ([`crate::dedup`]): a live
+    /// state rule that a heartbeat can show to be over, a sender's report
+    /// that it could not read a named channel, which a heartbeat's `read`
+    /// evidence shows to be over, or a node's lost class.
+    pub(crate) fn episodic(&self) -> bool {
+        match self {
+            Self::State { rule, live } | Self::Resource { rule, live, .. } => {
+                *live && rule.recovers()
+            }
+            Self::Unclassed => true,
+            _ => self.unreadable_channel().is_some(),
+        }
+    }
+
+    /// Whether this is a rule about a ZFS pool, whose key holds the pool's
+    /// `guid`.
+    pub(crate) const fn of_pool(&self) -> bool {
+        matches!(self, Self::Resource { rule, .. } if !rule.of_filesystem())
+    }
+
     /// Whether this is a warning's key that a hold may stand on, judged by
     /// the held events' own times.
     pub(crate) fn is_held_warning(&self) -> bool {
@@ -643,6 +663,27 @@ pub(crate) struct HostDigest {
     pub(crate) lsass: Vec<LsassRow>,
     /// Such blocks in the window beyond the rows listed.
     pub(crate) more_lsass: u32,
+    /// Alerts about the host not reported cleared when the digest was
+    /// decided, that its current heartbeat shows no finding for: critical
+    /// ones first, then in key order, as many as [`crate::digest`]'s caps
+    /// allowed. A digest with any, or any beyond them, is stored under
+    /// [`RecordTag::DigestUncleared`].
+    pub(crate) uncleared: Vec<Uncleared>,
+    /// Such alerts beyond the rows listed.
+    pub(crate) more_uncleared: u32,
+}
+
+/// An alert whose episode is open ([`crate::dedup`]).
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Uncleared {
+    /// What it is about: only what has an episode ([`What::episodic`]).
+    pub(crate) what: What,
+    /// The arrival of the record that alerted. For a held collection gap that
+    /// is its page.
+    pub(crate) since: Ticks,
+    /// For a pool, the name that alert gave it: its key holds the `guid`
+    /// alone.
+    pub(crate) pool: Option<String>,
 }
 
 /// One known LSASS access in a digest window.
@@ -988,7 +1029,8 @@ impl Detail {
 /// Every stored code namespace is declared through it: the payload's own
 /// tags below and those other modules own ([`crate::rules::Kind`],
 /// [`crate::rules::StateRule`], [`crate::content::Problem`],
-/// [`crate::content::Endpoint`]). This module's tests pin every code.
+/// [`crate::content::Endpoint`]). This module's tests pin every code, each
+/// inventory whole, so a new variant fails them until its code is pinned.
 macro_rules! stored_codes {
     (
         $(#[$enum_meta:meta])*
@@ -1008,7 +1050,7 @@ macro_rules! stored_codes {
         };
 
         #[cfg(any(test $(, $inventory_cfg)?))]
-        const $all: &[$name] = &[$($name::$variant),+];
+        pub(crate) const $all: &[$name] = &[$($name::$variant),+];
 
         impl $name {
             pub(crate) const fn code(self) -> $repr {
@@ -1124,6 +1166,11 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// [`RecordTag::DigestKnownLogons`] layout, each host followed by its
     /// rows (threat, count) and the count beyond them.
     DigestLsass = 29,
+    /// A digest naming alerts not cleared that current state does not show:
+    /// the [`RecordTag::DigestLsass`] layout, each host followed by its rows
+    /// (what, as a key holds it after its subject, when it alerted, the
+    /// optional pool name) and the count beyond them.
+    DigestUncleared = 30,
 }
 }
 
@@ -1140,15 +1187,20 @@ struct DigestLayout {
     strengthened: bool,
     known: bool,
     lsass: bool,
+    uncleared: bool,
 }
 
 impl DigestLayout {
     /// The one layout `hosts` is stored under. A decoded digest must have
     /// been stored under exactly this, so every digest has one encoding.
     fn needed_for(hosts: &[HostDigest]) -> Self {
-        let lsass = hosts
+        let uncleared = hosts
             .iter()
-            .any(|h| !h.lsass.is_empty() || h.more_lsass > 0);
+            .any(|h| !h.uncleared.is_empty() || h.more_uncleared > 0);
+        let lsass = uncleared
+            || hosts
+                .iter()
+                .any(|h| !h.lsass.is_empty() || h.more_lsass > 0);
         let known = lsass || hosts.iter().any(|h| !h.known.is_empty());
         let strengthened = known
             || hosts
@@ -1178,6 +1230,7 @@ impl DigestLayout {
             strengthened,
             known,
             lsass,
+            uncleared,
         }
     }
 
@@ -1196,6 +1249,7 @@ impl DigestLayout {
             RecordTag::DigestStrengthened => 8,
             RecordTag::DigestKnownLogons => 9,
             RecordTag::DigestLsass => 10,
+            RecordTag::DigestUncleared => 11,
             _ => return None,
         };
         Some(Self {
@@ -1209,11 +1263,14 @@ impl DigestLayout {
             strengthened: depth >= 8,
             known: depth >= 9,
             lsass: depth >= 10,
+            uncleared: depth >= 11,
         })
     }
 
     const fn tag(self) -> RecordTag {
-        if self.lsass {
+        if self.uncleared {
+            RecordTag::DigestUncleared
+        } else if self.lsass {
             RecordTag::DigestLsass
         } else if self.known {
             RecordTag::DigestKnownLogons
@@ -1682,7 +1739,8 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         | RecordTag::DigestDrains
         | RecordTag::DigestStrengthened
         | RecordTag::DigestKnownLogons
-        | RecordTag::DigestLsass => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
+        | RecordTag::DigestLsass
+        | RecordTag::DigestUncleared => Record::Digest(d.digest(DigestLayout::of(tag)?)?),
         RecordTag::GapPages | RecordTag::GapPagesWithErrors => {
             let n = d.u32()?;
             let pages: Vec<Page> = (0..n)
@@ -2295,6 +2353,7 @@ impl Enc {
             strengthened,
             known,
             lsass,
+            uncleared,
         } = layout;
         self.i64(d.slot);
         self.u32(d.skipped);
@@ -2379,7 +2438,20 @@ impl Enc {
             if lsass {
                 self.lsass_rows(h);
             }
+            if uncleared {
+                self.uncleared_rows(h);
+            }
         }
+    }
+    /// A host's alerts not cleared and the count beyond them.
+    fn uncleared_rows(&mut self, h: &HostDigest) {
+        self.len(h.uncleared.len());
+        for row in &h.uncleared {
+            self.what(&row.what);
+            self.i64(row.since);
+            self.opt_str(row.pool.as_deref());
+        }
+        self.u32(h.more_uncleared);
     }
     /// A host's strengthened Defender settings and the count beyond them.
     fn strength_rows(&mut self, h: &HostDigest) {
@@ -2597,7 +2669,24 @@ impl<'a> Dec<'a> {
     }
     fn key(&mut self) -> Option<Key> {
         let subject = self.principal()?;
-        let what = match KeyTag::from_code(self.u8()?)? {
+        let what = self.what()?;
+        // A peer subject carries only a peer refusal or a lost class, and
+        // those only a peer subject; a lost class only a node's.
+        let peer_what = matches!(what, What::PeerRefused | What::Unclassed);
+        if subject.is_peer() != peer_what
+            || (what == What::Unclassed && !matches!(subject, Principal::Node(_)))
+        {
+            return None;
+        }
+        // A machine's only alert is a path refusal.
+        if matches!(subject, Principal::Machine(_)) && what != What::PathRefused {
+            return None;
+        }
+        Some(Key::new(subject, what))
+    }
+    /// What a key is about, without its subject.
+    fn what(&mut self) -> Option<What> {
+        Some(match KeyTag::from_code(self.u8()?)? {
             // A key naming a kind that never alerts, or a logon, is not one
             // kvakk writes: a corrupt store, refused like any bad code.
             KeyTag::Event => What::Event {
@@ -2633,20 +2722,30 @@ impl<'a> Dec<'a> {
             },
             KeyTag::Peer => What::PeerRefused,
             KeyTag::Unclassed => What::Unclassed,
-        };
-        // A peer subject carries only a peer refusal or a lost class, and
-        // those only a peer subject; a lost class only a node's.
-        let peer_what = matches!(what, What::PeerRefused | What::Unclassed);
-        if subject.is_peer() != peer_what
-            || (what == What::Unclassed && !matches!(subject, Principal::Node(_)))
-        {
-            return None;
+        })
+    }
+    /// A host's alerts not cleared and the count beyond them: each about
+    /// something that has an episode, none twice, a name on a pool's alone.
+    /// How long their values are is not checked, as nowhere in a digest:
+    /// refusing a row an earlier kvakk stored would refuse every start.
+    fn uncleared_rows(&mut self) -> Option<(Vec<Uncleared>, u32)> {
+        let n = self.u32()?;
+        let mut rows: Vec<Uncleared> = Vec::new();
+        for _ in 0..n {
+            let row = Uncleared {
+                what: self.what()?,
+                since: self.i64()?,
+                pool: self.opt_str()?,
+            };
+            if !row.what.episodic()
+                || (row.pool.is_some() && !row.what.of_pool())
+                || rows.iter().any(|r| r.what == row.what)
+            {
+                return None;
+            }
+            rows.push(row);
         }
-        // A machine's only alert is a path refusal.
-        if matches!(subject, Principal::Machine(_)) && what != What::PathRefused {
-            return None;
-        }
-        Some(Key::new(subject, what))
+        Some((rows, self.u32()?))
     }
     /// A class observation's tag bits and resolved class.
     fn seen(&mut self) -> Option<Seen> {
@@ -2773,6 +2872,9 @@ impl<'a> Dec<'a> {
                         })
                         .collect::<Option<_>>()?;
                     h.more_lsass = self.u32()?;
+                }
+                if layout.uncleared {
+                    (h.uncleared, h.more_uncleared) = self.uncleared_rows()?;
                 }
                 Some(h)
             })
@@ -2910,6 +3012,8 @@ impl<'a> Dec<'a> {
             more_strengthened: 0,
             lsass: Vec::new(),
             more_lsass: 0,
+            uncleared: Vec::new(),
+            more_uncleared: 0,
             class,
             quieted,
             openings,
@@ -3062,6 +3166,10 @@ mod tests {
             Principal::Machine("ops".to_owned()),
             What::PathRefused,
         ));
+        keys.push(Key::new(
+            Principal::Node("nAbC123CNTRL".to_owned()),
+            What::Unclassed,
+        ));
         keys
     }
 
@@ -3094,6 +3202,13 @@ mod tests {
             }
             Record::Watch(hosts) if hosts.iter().any(|h| h.class == Class::Client) => 14,
             Record::Watch(_) => 4,
+            Record::Digest(d)
+                if d.hosts
+                    .iter()
+                    .any(|h| !h.uncleared.is_empty() || h.more_uncleared > 0) =>
+            {
+                30
+            }
             Record::Digest(d)
                 if d.hosts
                     .iter()
@@ -3391,6 +3506,8 @@ mod tests {
             more_strengthened: 0,
             lsass: Vec::new(),
             more_lsass: 0,
+            uncleared: Vec::new(),
+            more_uncleared: 0,
         };
         let row = GapRow {
             channel: "Microsoft-Windows-Windows Defender/Operational".to_owned(),
@@ -3573,10 +3690,7 @@ mod tests {
             unauthorized_since: -1,
             hosts: vec![
                 HostDigest {
-                    host: "qa".to_owned(),
                     class: Class::Server,
-                    quieted: Vec::new(),
-                    openings: Vec::new(),
                     last_fresh: Some(3),
                     silent: true,
                     state: Some(vec![
@@ -3594,20 +3708,7 @@ mod tests {
                         backup: Some("C:\\b".to_owned()),
                     }],
                     more_clears: 1,
-                    staff: Vec::new(),
-                    known: Vec::new(),
-                    updates: Vec::new(),
-                    gaps: Vec::new(),
-                    more_gaps: 0,
-                    lag: Lag::default(),
-                    rises: 0,
-                    audits: Vec::new(),
-                    more_audits: 0,
-                    drains: 0,
-                    strengthened: Vec::new(),
-                    more_strengthened: 0,
-                    lsass: Vec::new(),
-                    more_lsass: 0,
+                    ..quiet_host("qa")
                 },
                 HostDigest {
                     class: Class::Server,
@@ -3807,6 +3908,8 @@ mod tests {
             more_strengthened: 0,
             lsass: Vec::new(),
             more_lsass: 0,
+            uncleared: Vec::new(),
+            more_uncleared: 0,
         };
         // A client, or client counts on a host now a server: the class
         // layout, with empty updates and gaps.
@@ -3873,6 +3976,7 @@ mod tests {
             strengthened: false,
             known: false,
             lsass: false,
+            uncleared: false,
         };
         let mut e = Enc::new(usize::MAX);
         e.digest(&digest(0), all);
@@ -3891,7 +3995,7 @@ mod tests {
             .filter_map(|&t| DigestLayout::of(t).map(|l| (t, l)))
             .inspect(|(t, l)| assert_eq!(l.tag(), *t))
             .count();
-        assert_eq!(digests, 11);
+        assert_eq!(digests, 12);
     }
 
     #[test]
@@ -4024,6 +4128,77 @@ mod tests {
     }
 
     #[test]
+    fn alerts_not_cleared_take_their_own_layout_with_one_encoding() {
+        let digest = |uncleared: Vec<Uncleared>, more_uncleared| Digest {
+            slot: 1,
+            skipped: 0,
+            unauthorized: 0,
+            unauthorized_since: 0,
+            hosts: vec![
+                // Another section on another host, which this layout has too.
+                HostDigest {
+                    drains: 2,
+                    ..quiet_host("a")
+                },
+                HostDigest {
+                    uncleared,
+                    more_uncleared,
+                    ..quiet_host("b")
+                },
+            ],
+        };
+        let row = |what| Uncleared {
+            what,
+            since: -4,
+            pool: None,
+        };
+        let state = |rule, live| What::State { rule, live };
+        let on = |rule| What::Resource {
+            rule,
+            resource: "77".to_owned(),
+            live: true,
+        };
+        let rows = vec![
+            Uncleared {
+                pool: Some("tank".to_owned()),
+                ..row(on(StateRule::PoolUnhealthy))
+            },
+            row(on(StateRule::PoolFillCritical)),
+            row(on(StateRule::FilesystemUnread)),
+            row(state(StateRule::RealtimeOff, true)),
+            row(What::unreadable("Security".to_owned()).expect("a gap")),
+            row(What::Unclassed),
+        ];
+        round_trip(Record::Digest(digest(rows.clone(), 0)));
+        round_trip(Record::Digest(digest(rows.clone(), 7)));
+        round_trip(Record::Digest(digest(Vec::new(), 2)));
+        let all = DigestLayout::of(RecordTag::DigestUncleared).expect("a digest");
+        let decoded = |d: &Digest| {
+            let mut e = Enc::new(usize::MAX);
+            e.digest(d, all);
+            Dec(&e.finish().expect("encodes")).digest(all)
+        };
+        assert!(decoded(&digest(rows.clone(), 0)).is_some());
+        // Naming none is refused for its layout, not for running short.
+        assert_eq!(decoded(&digest(Vec::new(), 0)), None);
+        // Only what has an episode, once, and a name on a pool's alone.
+        let named = |what| Uncleared {
+            pool: Some("tank".to_owned()),
+            ..row(what)
+        };
+        for bad in [
+            vec![row(state(StateRule::RealtimeOff, false))],
+            vec![row(state(StateRule::MailCheckReported, true))],
+            vec![row(What::PathRefused)],
+            vec![named(on(StateRule::FilesystemUnread))],
+            vec![named(What::Unclassed)],
+            vec![rows[1].clone(), rows[1].clone()],
+        ] {
+            assert_eq!(decoded(&digest(bad.clone(), 0)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn audit_rows_take_their_own_layout_with_one_encoding() {
         let digest = |audits: Vec<AuditRow>, more_audits| Digest {
             slot: 1,
@@ -4082,6 +4257,7 @@ mod tests {
             strengthened: false,
             known: false,
             lsass: false,
+            uncleared: false,
         };
         let empty = digest(Vec::new(), 0);
         let mut e = Enc::new(usize::MAX);
@@ -4200,53 +4376,91 @@ mod tests {
         }));
     }
 
+    /// A stored code is fixed for good, so every one is spelled out here, its
+    /// whole inventory compared: a new variant fails until it has its line.
+    fn pinned<T, C>(all: &[T], code: fn(T) -> C, from: fn(C) -> Option<T>, pins: &[(C, T)])
+    where
+        T: Copy + PartialEq + std::fmt::Debug,
+        C: Copy + Ord + Default + std::fmt::Debug,
+    {
+        let mut have: Vec<(C, T)> = all.iter().map(|&t| (code(t), t)).collect();
+        have.sort_by_key(|&(c, _)| c);
+        assert_eq!(have, pins);
+        for &(c, t) in pins {
+            assert_eq!(from(c), Some(t));
+        }
+        // Reserved in every namespace.
+        assert_eq!(from(C::default()), None);
+    }
+
     #[test]
     fn record_tag_codes_are_pinned() {
         assert_eq!((VERSION_ENDED, VERSION, VERSION_NO_HOLDS), (12, 11, 10));
-        assert_eq!(
-            [
-                RecordTag::Post.code(),
-                RecordTag::PathRefused.code(),
-                RecordTag::HostRefused.code(),
-                RecordTag::Watch.code(),
-                RecordTag::Silence.code(),
-                RecordTag::Summaries.code(),
-                RecordTag::Identity.code(),
-                RecordTag::Digest.code(),
-                RecordTag::DigestUpdates.code(),
-                RecordTag::PathRefusedWithPath.code(),
-                RecordTag::GapPages.code(),
-                RecordTag::DigestGaps.code(),
-                RecordTag::GapPagesWithErrors.code(),
-                RecordTag::WatchClasses.code(),
-                RecordTag::Absence.code(),
-                RecordTag::ClientPost.code(),
-                RecordTag::DigestClasses.code(),
-                RecordTag::DigestVersions.code(),
-                RecordTag::PeerRefused.code(),
-                RecordTag::WatchNodes.code(),
-                RecordTag::Observed.code(),
-                RecordTag::EnrollingPost.code(),
-                RecordTag::DigestRises.code(),
-                RecordTag::DigestAudits.code(),
-                RecordTag::DigestDrains.code(),
-                RecordTag::Note.code(),
-                RecordTag::DigestStrengthened.code(),
-                RecordTag::DigestKnownLogons.code(),
-                RecordTag::DigestLsass.code(),
+        pinned(
+            RECORD_TAGS,
+            RecordTag::code,
+            RecordTag::from_code,
+            &[
+                (1, RecordTag::Post),
+                (2, RecordTag::PathRefused),
+                (3, RecordTag::HostRefused),
+                (4, RecordTag::Watch),
+                (5, RecordTag::Silence),
+                (6, RecordTag::Summaries),
+                (7, RecordTag::Identity),
+                (8, RecordTag::Digest),
+                (9, RecordTag::DigestUpdates),
+                (10, RecordTag::PathRefusedWithPath),
+                (11, RecordTag::GapPages),
+                (12, RecordTag::DigestGaps),
+                (13, RecordTag::GapPagesWithErrors),
+                (14, RecordTag::WatchClasses),
+                (15, RecordTag::Absence),
+                (16, RecordTag::ClientPost),
+                (17, RecordTag::DigestClasses),
+                (18, RecordTag::DigestVersions),
+                (19, RecordTag::PeerRefused),
+                (20, RecordTag::WatchNodes),
+                (21, RecordTag::Observed),
+                (22, RecordTag::EnrollingPost),
+                (23, RecordTag::DigestRises),
+                (24, RecordTag::DigestAudits),
+                (25, RecordTag::DigestDrains),
+                (26, RecordTag::Note),
+                (27, RecordTag::DigestStrengthened),
+                (28, RecordTag::DigestKnownLogons),
+                (29, RecordTag::DigestLsass),
+                (30, RecordTag::DigestUncleared),
             ],
-            [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29
-            ]
         );
-        assert_eq!(
-            EFFECTS.iter().map(|e| e.code()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5]
+        pinned(
+            EFFECTS,
+            Effect::code,
+            Effect::from_code,
+            &[
+                (1, Effect::Nothing),
+                (2, Effect::Rise),
+                (3, Effect::Drop),
+                (4, Effect::DropNone),
+                (5, Effect::Disagree),
+            ],
         );
-        assert_eq!(
-            PEER_REFUSALS.iter().map(|r| r.code()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        pinned(
+            PEER_REFUSALS,
+            PeerRefusal::code,
+            PeerRefusal::from_code,
+            &[
+                (1, PeerRefusal::NotNode),
+                (2, PeerRefusal::Unpinned),
+                (3, PeerRefusal::Authorization),
+                (4, PeerRefusal::Forgotten),
+                (5, PeerRefusal::NoClass),
+                (6, PeerRefusal::Unclassed),
+                (7, PeerRefusal::NameTaken),
+                (8, PeerRefusal::OtherName),
+                (9, PeerRefusal::Unnamed),
+                (10, PeerRefusal::Path),
+            ],
         );
     }
 
@@ -4398,6 +4612,8 @@ mod tests {
             more_strengthened: 0,
             lsass: Vec::new(),
             more_lsass: 0,
+            uncleared: Vec::new(),
+            more_uncleared: 0,
         }
     }
 
@@ -4465,225 +4681,237 @@ mod tests {
 
     #[test]
     fn key_and_decision_tag_codes_are_pinned() {
-        assert_eq!(
-            [
-                KeyTag::Event.code(),
-                KeyTag::State.code(),
-                KeyTag::Content.code(),
-                KeyTag::Path.code(),
-                KeyTag::Host.code(),
-                KeyTag::Resource.code(),
-                KeyTag::Peer.code(),
+        pinned(
+            KEY_TAGS,
+            KeyTag::code,
+            KeyTag::from_code,
+            &[
+                (1, KeyTag::Event),
+                (2, KeyTag::State),
+                (3, KeyTag::Content),
+                (4, KeyTag::Path),
+                (5, KeyTag::Host),
+                (6, KeyTag::Resource),
+                (7, KeyTag::Peer),
+                (8, KeyTag::Unclassed),
             ],
-            [1, 2, 3, 4, 5, 6, 7]
         );
-        assert_eq!(
-            [OutcomeTag::Refused.code(), OutcomeTag::Accepted.code()],
-            [1, 2]
+        pinned(
+            OUTCOME_TAGS,
+            OutcomeTag::code,
+            OutcomeTag::from_code,
+            &[(1, OutcomeTag::Refused), (2, OutcomeTag::Accepted)],
         );
-        assert_eq!(
-            [
-                DetailTag::Events.code(),
-                DetailTag::Heartbeat.code(),
-                DetailTag::HeartbeatDrained.code()
+        pinned(
+            DETAIL_TAGS,
+            DetailTag::code,
+            DetailTag::from_code,
+            &[
+                (1, DetailTag::Events),
+                (2, DetailTag::Heartbeat),
+                (3, DetailTag::HeartbeatDrained),
             ],
-            [1, 2, 3]
         );
-        assert_eq!(
-            [
-                VerdictTag::New.code(),
-                VerdictTag::Known.code(),
-                VerdictTag::Malformed.code(),
+        pinned(
+            VERDICT_TAGS,
+            VerdictTag::code,
+            VerdictTag::from_code,
+            &[
+                (1, VerdictTag::New),
+                (2, VerdictTag::Known),
+                (3, VerdictTag::Malformed),
             ],
-            [1, 2, 3]
         );
-        assert_eq!(
-            [
-                PrincipalTag::Host.code(),
-                PrincipalTag::Ntfy.code(),
-                PrincipalTag::Node.code(),
-                PrincipalTag::Ipv4.code(),
-                PrincipalTag::Ipv6.code(),
+        pinned(
+            PRINCIPAL_TAGS,
+            PrincipalTag::code,
+            PrincipalTag::from_code,
+            &[
+                (1, PrincipalTag::Host),
+                (2, PrincipalTag::Ntfy),
+                (3, PrincipalTag::Node),
+                (4, PrincipalTag::Ipv4),
+                (5, PrincipalTag::Ipv6),
+                (6, PrincipalTag::Machine),
             ],
-            [1, 2, 3, 4, 5]
-        );
-        assert_eq!(
-            [
-                PeerRefusal::NotNode.code(),
-                PeerRefusal::Unpinned.code(),
-                PeerRefusal::Authorization.code(),
-            ],
-            [1, 2, 3]
         );
     }
 
+    /// Stored in every watch and enrolling post. A host of a watch stored
+    /// before expectations has 0 there, which is none.
     #[test]
-    fn every_payload_tag_decodes_its_own_code_and_never_zero() {
-        fn check<T: Copy + PartialEq + std::fmt::Debug>(
-            all: &[T],
-            code: fn(T) -> u8,
-            from: fn(u8) -> Option<T>,
-        ) {
-            for &t in all {
-                assert_ne!(code(t), 0);
-                assert_eq!(from(code(t)), Some(t));
-            }
-            assert_eq!(from(0), None);
+    fn defender_codes_are_pinned() {
+        for (code, defender) in [
+            (1, Defender::Absent),
+            (2, Defender::Present { tamper: false }),
+            (3, Defender::Present { tamper: true }),
+        ] {
+            assert_eq!(defender_code(defender), code);
+            assert_eq!(defender_from_code(code), Some(defender));
         }
-        check(RECORD_TAGS, RecordTag::code, RecordTag::from_code);
-        check(KEY_TAGS, KeyTag::code, KeyTag::from_code);
-        check(OUTCOME_TAGS, OutcomeTag::code, OutcomeTag::from_code);
-        check(DETAIL_TAGS, DetailTag::code, DetailTag::from_code);
-        check(VERDICT_TAGS, VerdictTag::code, VerdictTag::from_code);
-        check(PRINCIPAL_TAGS, PrincipalTag::code, PrincipalTag::from_code);
-        check(PEER_REFUSALS, PeerRefusal::code, PeerRefusal::from_code);
+        assert_eq!(defender_from_code(0), None);
+        assert_eq!(defender_from_code(4), None);
+        let mut e = Enc::new(usize::MAX);
+        e.watch(&[
+            Watched::legacy("a", Class::Server),
+            Watched {
+                defender: Some(Defender::Absent),
+                ..Watched::legacy("b", Class::Server)
+            },
+        ]);
+        let bytes = e.finish().expect("encode");
+        // The tag and the count, then per host its key, class, node and
+        // expectation.
+        assert_eq!((bytes[12], bytes[20]), (0, 1));
     }
 
     #[test]
     fn state_tag_codes_are_pinned() {
-        assert_eq!(
-            [
-                StateRule::RealtimeOff.code(),
-                StateRule::BehaviorOff.code(),
-                StateRule::TamperOff.code(),
-                StateRule::Threats.code(),
-                StateRule::DefenderAbsent.code(),
-                StateRule::DefenderError.code(),
-                StateRule::SignaturesStale.code(),
-                StateRule::SignaturesFuture.code(),
-                StateRule::Rejected.code(),
-                StateRule::QueueGrowing.code(),
-                StateRule::MailCheckFailed.code(),
-                StateRule::MailSendFailed.code(),
-                StateRule::MailCheckReported.code(),
-                StateRule::MailSendReported.code(),
-                StateRule::PoolUnhealthy.code(),
-                StateRule::PoolFillWarning.code(),
-                StateRule::PoolFillCritical.code(),
-                StateRule::FilesystemFillWarning.code(),
-                StateRule::FilesystemFillCritical.code(),
-                StateRule::QueueBacklog.code(),
-                StateRule::PoolsUnread.code(),
-                StateRule::PoolFillUnread.code(),
-                StateRule::FilesystemUnread.code(),
+        pinned(
+            crate::rules::STATE_RULES,
+            StateRule::code,
+            StateRule::from_code,
+            &[
+                (1, StateRule::RealtimeOff),
+                (2, StateRule::BehaviorOff),
+                (3, StateRule::TamperOff),
+                (4, StateRule::Threats),
+                (5, StateRule::DefenderAbsent),
+                (6, StateRule::DefenderError),
+                (7, StateRule::SignaturesStale),
+                (8, StateRule::SignaturesFuture),
+                (9, StateRule::Rejected),
+                (10, StateRule::QueueGrowing),
+                (11, StateRule::MailCheckFailed),
+                (12, StateRule::MailSendFailed),
+                (13, StateRule::MailCheckReported),
+                (14, StateRule::MailSendReported),
+                (15, StateRule::PoolUnhealthy),
+                (16, StateRule::PoolFillWarning),
+                (17, StateRule::PoolFillCritical),
+                (18, StateRule::FilesystemFillWarning),
+                (19, StateRule::FilesystemFillCritical),
+                (20, StateRule::QueueBacklog),
+                (21, StateRule::PoolsUnread),
+                (22, StateRule::PoolFillUnread),
+                (23, StateRule::FilesystemUnread),
             ],
-            [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
-            ]
         );
     }
 
     #[test]
-    fn endpoint_problem_and_kind_codes_are_pinned() {
-        let endpoints = [Endpoint::Events, Endpoint::Heartbeat, Endpoint::Linux];
-        assert_eq!(endpoints.map(Endpoint::code), [1, 2, 3]);
-        let problems = [
-            Problem::Id,
-            Problem::Sent,
-            Problem::Sender,
-            Problem::Events,
-            Problem::EventsEmpty,
-            Problem::TooManyEvents,
-            Problem::EventNotObject,
-            Problem::EventChannel,
-            Problem::EventProvider,
-            Problem::EventId,
-            Problem::EventRecord,
-            Problem::EventTime,
-            Problem::EventLevel,
-            Problem::EventMessage,
-            Problem::EventFields,
-            Problem::Queue,
-            Problem::Rejected,
-            Problem::Defender,
-            Problem::Mail,
-            Problem::MailFailed,
-            Problem::EventSource,
-            Problem::EventSourceFields,
-            Problem::Pools,
-            Problem::Filesystems,
-            Problem::PoolsError,
-        ];
-        assert_eq!(
-            problems.map(Problem::code),
-            [
-                1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 22,
-                23, 35, 36, 37
-            ]
+    fn endpoint_and_problem_codes_are_pinned() {
+        pinned(
+            crate::content::ENDPOINTS,
+            Endpoint::code,
+            Endpoint::from_code,
+            &[
+                (1, Endpoint::Events),
+                (2, Endpoint::Heartbeat),
+                (3, Endpoint::Linux),
+            ],
+        );
+        pinned(
+            crate::content::PROBLEMS,
+            Problem::code,
+            Problem::from_code,
+            &[
+                (1, Problem::Id),
+                (2, Problem::Sent),
+                (3, Problem::Sender),
+                (10, Problem::Events),
+                (11, Problem::EventsEmpty),
+                (12, Problem::TooManyEvents),
+                (13, Problem::EventNotObject),
+                (14, Problem::EventChannel),
+                (15, Problem::EventProvider),
+                (16, Problem::EventId),
+                (17, Problem::EventRecord),
+                (18, Problem::EventTime),
+                (19, Problem::EventLevel),
+                (20, Problem::EventMessage),
+                (21, Problem::EventFields),
+                (22, Problem::EventSource),
+                (23, Problem::EventSourceFields),
+                (30, Problem::Queue),
+                (31, Problem::Rejected),
+                (32, Problem::Defender),
+                (33, Problem::Mail),
+                (34, Problem::MailFailed),
+                (35, Problem::Pools),
+                (36, Problem::Filesystems),
+                (37, Problem::PoolsError),
+            ],
         );
     }
 
     #[test]
     fn event_kind_codes_are_pinned() {
-        let kinds = [
-            Kind::DefenderThreat,
-            Kind::ProtectionDisabled,
-            Kind::LogCleared,
-            Kind::CollectionGap,
-            Kind::AsrBlock,
-            Kind::Unrecognised,
-            Kind::Logon,
-            Kind::LogonExcluded,
-            Kind::LogonUnexpected,
-            Kind::ProcessStart,
-            Kind::FileDrop,
-            Kind::FileBurst,
-            Kind::SqlServerStopped,
-            Kind::DefenderWeakened,
-            Kind::DefenderChanged,
-            Kind::TamperBlocked,
-            Kind::AuditPolicyChanged,
-            Kind::FirewallChanged,
-            Kind::DefenderChangeUnreadable,
-            Kind::SqlStopCheckFailed,
-            Kind::IpBanBlockRule,
-            Kind::DefenderBookkeeping,
-            Kind::IpBanRuleChanged,
-            Kind::IpBanRewrite,
-            Kind::WindowsSessionRule,
-            Kind::StaffLogon,
-            Kind::KnownProcess,
-            Kind::DefenderPlatformUpdate,
-            Kind::EdgeMdnsRule,
-            Kind::ZfsFault,
-            Kind::ZfsRoutine,
-            Kind::SmartFailing,
-            Kind::SmartWarning,
-            Kind::SmartTest,
-            Kind::LinuxUnrecognised,
-            Kind::DefenderFirewallRule,
-            Kind::CollectionGapHeld,
-            Kind::DefenderUpdateFlag,
-            Kind::DefenderUpdateFlagHeld,
-            Kind::BrowserUpdaterRule,
-            Kind::AuditPolicyAdded,
-            Kind::PackageRule,
-            Kind::OfficeRule,
-            Kind::PackageRuleDeleted,
-            Kind::DefenderStrengthened,
-            Kind::LinkedLogon,
-            Kind::KnownLogon,
-            Kind::KnownUnlock,
-            Kind::Unlock,
-            Kind::ProgramLogon,
-            Kind::KnownLsassAccess,
-            Kind::FirewallNarrowed,
-            Kind::FirewallRestored,
-            Kind::SqlServerStopHeld,
-            Kind::SqlServerRestarted,
-            Kind::SqlServerShutdown,
-            Kind::SqlServerRunning,
-            Kind::FirewallNetworkProfile,
-        ];
-        assert_eq!(
-            kinds.map(Kind::code),
-            [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-                45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58
-            ]
+        pinned(
+            crate::rules::KINDS,
+            Kind::code,
+            Kind::from_code,
+            &[
+                (1, Kind::DefenderThreat),
+                (2, Kind::ProtectionDisabled),
+                (3, Kind::LogCleared),
+                (4, Kind::CollectionGap),
+                (5, Kind::AsrBlock),
+                (6, Kind::Unrecognised),
+                (7, Kind::Logon),
+                (8, Kind::LogonExcluded),
+                (9, Kind::LogonUnexpected),
+                (10, Kind::ProcessStart),
+                (11, Kind::FileDrop),
+                (12, Kind::FileBurst),
+                (13, Kind::SqlServerStopped),
+                (14, Kind::DefenderWeakened),
+                (15, Kind::DefenderChanged),
+                (16, Kind::TamperBlocked),
+                (17, Kind::AuditPolicyChanged),
+                (18, Kind::FirewallChanged),
+                (19, Kind::DefenderChangeUnreadable),
+                (20, Kind::SqlStopCheckFailed),
+                (21, Kind::IpBanBlockRule),
+                (22, Kind::DefenderBookkeeping),
+                (23, Kind::IpBanRuleChanged),
+                (24, Kind::IpBanRewrite),
+                (25, Kind::WindowsSessionRule),
+                (26, Kind::StaffLogon),
+                (27, Kind::KnownProcess),
+                (28, Kind::DefenderPlatformUpdate),
+                (29, Kind::EdgeMdnsRule),
+                (30, Kind::ZfsFault),
+                (31, Kind::ZfsRoutine),
+                (32, Kind::SmartFailing),
+                (33, Kind::SmartWarning),
+                (34, Kind::SmartTest),
+                (35, Kind::LinuxUnrecognised),
+                (36, Kind::DefenderFirewallRule),
+                (37, Kind::CollectionGapHeld),
+                (38, Kind::DefenderUpdateFlag),
+                (39, Kind::DefenderUpdateFlagHeld),
+                (40, Kind::BrowserUpdaterRule),
+                (41, Kind::AuditPolicyAdded),
+                (42, Kind::PackageRule),
+                (43, Kind::OfficeRule),
+                (44, Kind::PackageRuleDeleted),
+                (45, Kind::DefenderStrengthened),
+                (46, Kind::LinkedLogon),
+                (47, Kind::KnownLogon),
+                (48, Kind::KnownUnlock),
+                (49, Kind::Unlock),
+                (50, Kind::ProgramLogon),
+                (51, Kind::KnownLsassAccess),
+                (52, Kind::FirewallNarrowed),
+                (53, Kind::FirewallRestored),
+                (54, Kind::SqlServerStopHeld),
+                (55, Kind::SqlServerRestarted),
+                (56, Kind::SqlServerShutdown),
+                (57, Kind::SqlServerRunning),
+                (58, Kind::FirewallNetworkProfile),
+            ],
         );
-        assert_eq!(Kind::FileDrop.code(), 11);
     }
 
     #[test]
@@ -4834,11 +5062,14 @@ mod tests {
                 bytes[at]
             })
             .collect();
-        assert_eq!(key_tags.as_slice(), &[1, 2, 3, 4, 5, 5, 6, 4, 7, 7, 7, 4]);
+        assert_eq!(
+            key_tags.as_slice(),
+            &[1, 2, 3, 4, 5, 5, 6, 4, 7, 7, 7, 4, 8]
+        );
         let principal_tags: Vec<u8> = keys.iter().map(|key| key_bytes(key)[0]).collect();
         assert_eq!(
             principal_tags.as_slice(),
-            &[1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5, 6]
+            &[1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5, 6, 3]
         );
     }
 

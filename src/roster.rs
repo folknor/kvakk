@@ -125,17 +125,12 @@ impl Roster {
     /// name, sorted by host key and then node.
     pub(crate) fn rows(&self) -> Vec<Row> {
         let ids = &self.nodes;
-        // The node a key is bound to: its owner, if that node's name is it.
-        let bound = |key: &str| {
-            ids.owner(key)
-                .filter(|id| ids.node(id).is_some_and(|n| n.key == key))
-        };
         let mut rows: Vec<Row> = self
             .deadman
             .hosts()
             .map(|(key, l)| Row {
                 host: key.to_owned(),
-                node: bound(key).map(str::to_owned),
+                node: ids.bound(key).map(str::to_owned),
                 class: Some(l.class),
                 state: match l.silent {
                     None => State::Watched,

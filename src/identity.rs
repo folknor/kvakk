@@ -180,6 +180,50 @@ impl Identities {
         self.owners.get(key).map(String::as_str)
     }
 
+    /// The node bound to `key` now, if any: its owner, unless that goes by
+    /// another name since.
+    pub(crate) fn bound(&self, key: &str) -> Option<&str> {
+        self.owner(key)
+            .filter(|id| self.nodes.get(*id).is_some_and(|n| n.key == key))
+    }
+
+    /// Whether kvakk can start with a config that has `hosts`, each its name
+    /// as written, its key and the node it pins, and pins `machines`, with
+    /// `forget` its `[tailnet] forget`; if not, why, naming the host and the
+    /// node alone. The names in the store decide: a host without a node must
+    /// not have one that a node owns, an earlier name or a forgotten node's
+    /// included, since only an explicit pin gives a node's name to another. And
+    /// a node is one principal: a machine pin on a node bound to a host needs
+    /// that host forgotten first. The writer asks it at start, `kvakk --check`
+    /// before that ([`crate::check`]).
+    pub(crate) fn admits<'a>(
+        &self,
+        hosts: impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+        machines: impl Iterator<Item = &'a str>,
+        forget: &HashSet<String>,
+    ) -> Result<(), String> {
+        for id in machines {
+            if let Some(n) = self.node(id)
+                && !forget.contains(id)
+            {
+                return Err(format!(
+                    "node {id}, pinned as a machine, is bound to host {}; list it in [tailnet] forget or remove the pin",
+                    n.key
+                ));
+            }
+        }
+        for (name, key, node) in hosts {
+            if node.is_none()
+                && let Some(owner) = self.owner(key)
+            {
+                return Err(format!(
+                    "host {name}: its name belongs to tailnet node {owner}; pin it with node, remove the entry or rename it"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `key` has a past: watched or bound at some time.
     pub(crate) fn known(&self, key: &str) -> bool {
         self.ever.contains(key)

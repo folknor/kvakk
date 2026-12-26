@@ -4,12 +4,14 @@ import contextlib
 import importlib
 import io
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import tomllib
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -45,6 +47,24 @@ token = '{"b"*64}'
 [ntfy]
 token = '{"c"*64}'
 """
+
+
+def watches(*hosts):
+    """A store of one watch record each, of servers with their nodes."""
+    def text(value):
+        return struct.pack("<I", len(value)) + value
+
+    store = b""
+    for seq, watched in enumerate(hosts, 1):
+        # Format 11, sequence, arrival, the tag of a watch with nodes.
+        payload = struct.pack("<BQqBI", 11, seq, 1, 20, len(watched))
+        for key, node in watched:
+            # A server, its node, and no Defender expected.
+            payload += text(key.encode()) + b"\x01\x01" + text(node) + b"\x01"
+        payload += bytes(16)
+        length = struct.pack("<I", len(payload))
+        store += length + struct.pack("<II", zlib.crc32(length), zlib.crc32(payload)) + payload
+    return store
 
 
 class Operations(unittest.TestCase):
@@ -90,6 +110,51 @@ class Operations(unittest.TestCase):
         self.assertIn("# keep this", self.path.read_text())
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
         self.command("rename-host", "qa", "new", code=1)
+
+    def test_rename_asks_the_store(self):
+        def rename(new, code=0):
+            result = subprocess.run(
+                [sys.executable, "-B", HERE / "rename-host.py", self.path, "nas", new],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, code, result.stderr)
+            for token in "abc":
+                self.assertNotIn(token * 64, result.stdout + result.stderr)
+            return result
+
+        self.assertIn("not checked", rename("nas1").stderr)
+        self.path.write_text(CONFIG)
+        # A link to nowhere is no missing directory.
+        data = self.root / "data"
+        data.symlink_to(self.root / "nowhere")
+        self.assertIn("data", rename("nas1", 1).stderr)
+        data.unlink()
+        data.mkdir()
+        self.assertIn("no store", rename("nas1").stdout)
+        self.path.write_text(CONFIG)
+        store = watches(
+            [("box", b"nBox"), ("lap", b"nLap")],
+            [("tower", b"nBox")],
+        )
+        (data / "store").write_bytes(store)
+        # Its name now, an earlier one, and a forgotten node's.
+        for name, node in [("tower", "nBox"), ("Box", "nBox"), ("lap", "nLap")]:
+            refused = rename(name, 1)
+            self.assertIn(f"host {name}: its name belongs to tailnet node {node}", refused.stderr)
+            self.assertEqual(refused.stdout, "")
+            self.assertEqual(self.path.read_text(), CONFIG)
+        # Only a name is asked about: a store that cannot be read stops the
+        # rename and no other edit.
+        (data / "store").write_bytes(store[:20] + b"x" + store[21:])
+        rename("nas1", 1)
+        self.assertEqual(self.path.read_text(), CONFIG)
+        self.command("set-staff", "nas", "D\\user")
+        (data / "store").write_bytes(store)
+        done = rename("nas1")
+        self.assertIn("read up to record 2", done.stdout)
+        self.assertEqual(done.stderr, "")
+        self.assertEqual(tomllib.loads(self.path.read_text())["host"][1]["name"], "nas1")
+        self.assertEqual((data / "store").read_bytes(), store)
 
     def test_second_writer_waits_before_reading(self):
         locked = threading.Event()

@@ -20,7 +20,3 @@ Verification: checked on a ZFS 2.4.5 host (kvakk#30): `zpool list -Hp` output, a
 In the PowerShell pass of `windows-senders`, the first assertion after the clear in `MissingNumbers.test_a_cleared_log_is_looked_at_afresh` (`reporters/windows/test_kvakk_sender.py`) once saw only one of two expected `kvakk-sender` 2 reports. Records 1 and 2 and the gap arrived, and no missing number was passed. The next run and 24 repeats passed. A dropped post can give the same result, but the original run left no evidence to distinguish it from a second turn skipped or ended silently.
 
 On recurrence, check the assertion output for the report about record 3 in the queue and its send attempt in `sender.log`. If neither is there, check `looks` and the Security anchor in `state.json` to see how far the second turn got. There is no evidence yet of permanent loss.
-
-## HYGIENE-301 - Two stored codes are missing from the pinned lists
-
-`key_and_decision_tag_codes_are_pinned` in `src/record.rs` lists the key tags up to the peer tag and the principal tags up to the IPv6 one, so neither the key tag of a lost class (`KeyTag::Unclassed`) nor the principal tag of a machine (`PrincipalTag::Machine`) has its number pinned there. The golden key bytes exercise the machine's; no test was found that would notice the lost class's number changing, as the round trips pass under any number.

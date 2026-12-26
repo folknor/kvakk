@@ -49,7 +49,7 @@ impl Endpoint {
 
 crate::record::stored_codes! {
 /// A stored content violation. Codes are stable.
-enum Problem: u16, inventory ALL {
+enum Problem: u16, inventory PROBLEMS {
     Id = 1,
     Sent = 2,
     Sender = 3,
@@ -672,17 +672,5 @@ mod tests {
         for bad in [r#""""#, "null", "true"] {
             assert_eq!(read(bad), (None, vec![Problem::PoolsError]), "{bad}");
         }
-    }
-
-    #[test]
-    fn problem_codes_round_trip() {
-        for &p in ALL {
-            assert_eq!(Problem::from_code(p.code()), Some(p));
-        }
-        assert_eq!(Problem::from_code(0), None);
-        for &e in ENDPOINTS {
-            assert_eq!(Endpoint::from_code(e.code()), Some(e));
-        }
-        assert_eq!(Endpoint::from_code(0), None);
     }
 }

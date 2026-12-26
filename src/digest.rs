@@ -26,7 +26,7 @@ use crate::{
     record::What,
     record::{
         AuditRow, Clear, Dedup, Detail, Effect, Frame, GapRow, HostDigest, Key, LsassRow, Outcome,
-        Page, Principal, Record, StaffRow, StrengthRow, Verdict, key_bytes,
+        Page, Principal, Record, StaffRow, StrengthRow, Uncleared, Verdict, key_bytes,
     },
     rules::{self, Class, Disposition, Kind, StateFinding, StateRule},
     settings,
@@ -64,10 +64,18 @@ const AUDITS_MAX: usize = 50;
 /// allocated like log clears.
 const AUDITS_TOTAL: usize = 200;
 
-// The clear and audit lists together always fit one frame. Host summaries
-// also take space, so the append guard still checks the full digest.
+/// How many alerts not cleared a digest lists per host, and across every
+/// host, allocated like log clears. The rest are counted.
+const UNCLEARED_MAX: usize = 16;
+const UNCLEARED_TOTAL: usize = 256;
+
+// The clear, audit and uncleared lists together always fit one frame. Host
+// summaries also take space, so the append guard still checks the full
+// digest.
 const _: () = assert!(
-    CLEARS_TOTAL * CLEAR_MAX_BYTES + AUDITS_TOTAL * AUDIT_MAX_BYTES
+    CLEARS_TOTAL * CLEAR_MAX_BYTES
+        + AUDITS_TOTAL * AUDIT_MAX_BYTES
+        + UNCLEARED_TOTAL * UNCLEARED_MAX_BYTES
         < crate::journal::MAX_PAYLOAD as usize
 );
 
@@ -83,6 +91,23 @@ pub(crate) struct Look {
     pub(crate) state: Option<Vec<StateFinding>>,
     /// Current heartbeat versions, omitted on a retry without lag.
     pub(crate) versions: Option<Versions>,
+    /// The alerts about it not cleared that `state` does not show, in key
+    /// order.
+    pub(crate) uncleared: Vec<Uncleared>,
+}
+
+impl Look {
+    /// The alerts not cleared that are listed, the critical ones first, at
+    /// most `room`, and how many are beyond them.
+    fn uncleared(&self, room: usize) -> (Vec<Uncleared>, u32) {
+        let mut rows = self.uncleared.clone();
+        // Stable, so key order holds within each severity.
+        rows.sort_by_key(|u| rules::key_severity(&u.what));
+        let room = room.min(UNCLEARED_MAX);
+        let more = rows.len().saturating_sub(room);
+        rows.truncate(room);
+        (rows, u32::try_from(more).unwrap_or(u32::MAX))
+    }
 }
 
 /// The due slot's window starts at most two days before an arrival.
@@ -312,6 +337,18 @@ impl Window {
             .copied()
             .unwrap_or(0);
         (rows, n(total.saturating_sub(listed)))
+    }
+
+    /// The log clears listed, at most `room`, and how many are beyond them.
+    fn clear_rows(&self, room: usize) -> (Vec<Clear>, u32) {
+        let rows: Vec<Clear> = self.clears.iter().take(room).cloned().collect();
+        let total = self
+            .counts
+            .get(&Kind::LogCleared.code())
+            .copied()
+            .unwrap_or(0);
+        let more = total.saturating_sub(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+        (rows, u32::try_from(more).unwrap_or(u32::MAX))
     }
 
     // Keep the earliest details, with commit order breaking arrival ties.
@@ -601,6 +638,7 @@ impl Recent {
         let mut audit_room = AUDITS_TOTAL;
         let mut strength_room = STRENGTHENED_TOTAL;
         let mut lsass_room = crate::asr::KNOWN_TOTAL;
+        let mut uncleared_room = UNCLEARED_TOTAL;
         watched
             .iter()
             .map(|(l, k)| {
@@ -609,12 +647,14 @@ impl Recent {
                     audits: audit_room,
                     strengthened: strength_room,
                     lsass: lsass_room,
+                    uncleared: uncleared_room,
                 };
                 let mut host = self.host(k, slot, l, rooms);
                 room -= host.clears.len();
                 audit_room -= host.audits.len();
                 strength_room -= host.strengthened.len();
                 lsass_room -= host.lsass.len();
+                uncleared_room -= host.uncleared.len();
                 if let Some(v) = eligible(l) {
                     host.lag = fleet.lag(v);
                 }
@@ -631,6 +671,7 @@ impl Recent {
             audits: audit_room,
             strengthened: strength_room,
             lsass: lsass_room,
+            uncleared: uncleared_room,
         } = rooms;
         let h = self.hosts.get(host);
         let window = h.and_then(|h| h.windows.get(&previous_slot(slot)));
@@ -641,17 +682,7 @@ impl Recent {
                 Some((Kind::from_code(code)?, u32::try_from(n).unwrap_or(u32::MAX)))
             })
             .collect();
-        let clears: Vec<Clear> = window
-            .into_iter()
-            .flat_map(|w| &w.clears)
-            .take(clear_room)
-            .cloned()
-            .collect();
-        let total = window
-            .and_then(|w| w.counts.get(&Kind::LogCleared.code()))
-            .copied()
-            .unwrap_or(0);
-        let more = total.saturating_sub(u64::try_from(clears.len()).unwrap_or(u64::MAX));
+        let (clears, more_clears) = window.map_or((Vec::new(), 0), |w| w.clear_rows(clear_room));
         let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
         let audits: Vec<AuditRow> = window
             .into_iter()
@@ -667,6 +698,7 @@ impl Recent {
         let (strengthened, more_strengthened) =
             window.map_or((Vec::new(), 0), |w| w.strengthened(strength_room));
         let (lsass, more_lsass) = window.map_or((Vec::new(), 0), |w| w.lsass_rows(lsass_room));
+        let (uncleared, more_uncleared) = look.uncleared(uncleared_room);
         let rows = |of: fn(&Window) -> &BTreeMap<String, (u64, u64)>| {
             window
                 .into_iter()
@@ -696,7 +728,7 @@ impl Recent {
             state: look.state.clone(),
             events: counts,
             clears,
-            more_clears: n(more),
+            more_clears,
             staff: rows(|w| &w.staff),
             known: rows(|w| &w.known),
             updates: window
@@ -723,6 +755,8 @@ impl Recent {
             more_strengthened,
             lsass,
             more_lsass,
+            uncleared,
+            more_uncleared,
         }
     }
 }
@@ -734,6 +768,7 @@ struct Rooms {
     audits: usize,
     strengthened: usize,
     lsass: usize,
+    uncleared: usize,
 }
 
 /// The characters of a field a digest keeps. Bounds the digest record.
@@ -765,6 +800,14 @@ fn clear(arrival: Ticks, id: u64, event: Option<&serde_json::Value>) -> Clear {
 /// u32 byte length and up to four UTF-8 bytes per char). Tested against
 /// [`Frame::encode`].
 const AUDIT_MAX_BYTES: usize = 8 + 4 * (4 + 4 * KEPT);
+
+/// Journal bytes per alert not cleared at the most: a pool's, with its key
+/// and rule codes, its bounded `guid`, the live flag, the time and its bounded
+/// name (a tag and a u32 byte length each where a string or an optional is).
+/// An unreadable channel's has one bounded value and less than this beside
+/// it. Tested against [`Frame::encode`].
+const UNCLEARED_MAX_BYTES: usize =
+    (1 + 1 + 4 + rules::THREAT_MAX_BYTES + 1) + 8 + (1 + 4 + rules::THREAT_MAX_BYTES);
 
 /// An addition's row from its stored event. The classifier required each
 /// field once, so a missing one only reads empty on a record that broke
@@ -798,6 +841,7 @@ mod tests {
             silent: false,
             state: None,
             versions: None,
+            uncleared: Vec::new(),
         }
     }
 
@@ -901,6 +945,7 @@ mod tests {
             audits,
             strengthened: STRENGTHENED_TOTAL,
             lsass: crate::asr::KNOWN_TOTAL,
+            uncleared: UNCLEARED_TOTAL,
         }
     }
 
@@ -1496,6 +1541,8 @@ mod tests {
                         more_strengthened: 0,
                         lsass: Vec::new(),
                         more_lsass: 0,
+                        uncleared: Vec::new(),
+                        more_uncleared: 0,
                     }],
                 }),
                 dedup: Dedup::default(),
@@ -1556,6 +1603,8 @@ mod tests {
                         more_strengthened: 0,
                         lsass: Vec::new(),
                         more_lsass: 0,
+                        uncleared: Vec::new(),
+                        more_uncleared: 0,
                     }],
                 }),
                 dedup: Dedup::default(),
@@ -1563,6 +1612,90 @@ mod tests {
             frame.encode(usize::MAX).expect("encodes").len()
         };
         assert_eq!(encoded(vec![cut]) - encoded(Vec::new()), AUDIT_MAX_BYTES);
+    }
+
+    fn uncleared(rule: StateRule, resource: &str, pool: Option<&str>) -> Uncleared {
+        Uncleared {
+            what: What::Resource {
+                rule,
+                resource: resource.to_owned(),
+                live: true,
+            },
+            since: 1,
+            pool: pool.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn alerts_not_cleared_are_listed_critical_first_up_to_the_caps() {
+        let mut r = Recent::default();
+        let hosts = UNCLEARED_TOTAL / UNCLEARED_MAX + 1;
+        for h in 0..hosts {
+            r.hosts.entry(format!("h{h:02}")).or_default();
+        }
+        let warning =
+            |i: usize| uncleared(StateRule::FilesystemFillWarning, &format!("/m{i:02}"), None);
+        let critical = uncleared(StateRule::FilesystemUnread, "/z", None);
+        let look = || Look {
+            uncleared: (0..UNCLEARED_MAX)
+                .map(warning)
+                .chain([critical.clone()])
+                .collect(),
+            ..look()
+        };
+        let mut out = r.hosts(AT, |_| look());
+        out.sort_by(|a, b| a.host.cmp(&b.host));
+        let last = out.pop().expect("a host beyond the room");
+        for h in &out {
+            assert_eq!(h.uncleared.len(), UNCLEARED_MAX);
+            assert_eq!(h.uncleared[..2], [critical.clone(), warning(0)]);
+            assert_eq!(h.more_uncleared, 1);
+        }
+        assert!(last.uncleared.is_empty());
+        assert_eq!(
+            last.more_uncleared,
+            u32::try_from(UNCLEARED_MAX + 1).expect("small")
+        );
+    }
+
+    #[test]
+    fn the_largest_alert_not_cleared_encodes_to_exactly_its_byte_bound() {
+        use crate::record::{Dedup, Digest};
+
+        let long = "x".repeat(rules::THREAT_MAX_BYTES);
+        let mut r = Recent::default();
+        r.hosts.entry("qa".to_owned()).or_default();
+        let encoded = |rows: Vec<Uncleared>| {
+            // One more than fits, so that the layout is the same without.
+            let mut hosts = r.hosts(AT, |_| look());
+            hosts[0].uncleared = rows;
+            hosts[0].more_uncleared = 1;
+            let digest = Digest {
+                slot: AT,
+                skipped: 0,
+                unauthorized: 0,
+                unauthorized_since: 0,
+                hosts,
+            };
+            Frame {
+                seq: 1,
+                arrival: 1,
+                record: Record::Digest(digest),
+                dedup: Dedup::default(),
+            }
+            .encode(usize::MAX)
+            .expect("encodes")
+            .len()
+        };
+        let none = encoded(Vec::new());
+        let pool = uncleared(StateRule::PoolUnhealthy, &long, Some(&long));
+        assert_eq!(encoded(vec![pool]) - none, UNCLEARED_MAX_BYTES);
+        let gap = Uncleared {
+            what: What::unreadable(long).expect("a gap"),
+            since: 1,
+            pool: None,
+        };
+        assert!(encoded(vec![gap]) - none < UNCLEARED_MAX_BYTES);
     }
 
     #[test]

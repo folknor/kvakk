@@ -42,9 +42,15 @@ pub(crate) fn run() -> Result<(), String> {
     crate::commands::print(&format!("{:#}\n", document(lock, last_seq, &rows)))
 }
 
+/// The rows of the store at `path` ([`roster`]).
+pub(crate) fn read(path: &std::path::Path) -> Result<(Option<u64>, Vec<Row>), String> {
+    let (last_seq, roster) = roster(path)?;
+    Ok((last_seq, roster.rows()))
+}
+
 /// The roster of the store at `path`, folded from one complete read, with
 /// the sequence number of the last frame read.
-pub(crate) fn read(path: &std::path::Path) -> Result<(Option<u64>, Vec<Row>), String> {
+pub(crate) fn roster(path: &std::path::Path) -> Result<(Option<u64>, Roster), String> {
     // The first read can see frames more than once, if the store shrinks
     // under it; the roster is folded from the checked second one alone.
     let snapshot = Snapshot::open(path, |_: &crate::record::Frame| {})?;
@@ -54,7 +60,7 @@ pub(crate) fn read(path: &std::path::Path) -> Result<(Option<u64>, Vec<Row>), St
         last_seq = Some(frame.seq);
         roster.fold(&frame);
     })?;
-    Ok((last_seq, roster.rows()))
+    Ok((last_seq, roster))
 }
 
 /// The document `kvakk --hosts` prints.

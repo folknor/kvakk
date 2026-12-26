@@ -1866,8 +1866,11 @@ pub(crate) fn digest(
 fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     // Counted kinds are routine: they keep their counts but do not break
     // all quiet (kvakk#11). The stored kind's disposition decides, so an
-    // alerting event held back by R5 still does.
+    // alerting event held back by R5 still does. So does an alert not
+    // cleared that current state does not show.
+    let owed = !h.uncleared.is_empty() || h.more_uncleared > 0;
     let quiet = !h.silent
+        && !owed
         && h.state.as_ref().is_some_and(Vec::is_empty)
         && h.events
             .iter()
@@ -1895,7 +1898,9 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     match &h.state {
         None => head.push("no current state".to_owned()),
         Some(f) if f.is_empty() => {
-            if !quiet {
+            if owed {
+                head.push("no findings in the current heartbeat".to_owned());
+            } else if !quiet {
                 head.push("state ok".to_owned());
             }
         }
@@ -1947,6 +1952,7 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     head.extend(client_counts(h));
     head.extend(routine_counts(h));
     let mut lines = vec![head.join("\n")];
+    lines.extend(uncleared_lines(h));
     lines.extend(staff_line(h));
     // A line each, whole: a label can be long and its end tells it from
     // another, and a line is cut at the publication's byte bound.
@@ -1957,6 +1963,16 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
     );
     lines.extend(gaps_line(h));
     lines.extend(lag_line(&h.lag));
+    lines.extend(clear_lines(h));
+    lines.extend(audit_lines(h));
+    lines.extend(strengthened_lines(h));
+    lines.extend(lsass_lines(h));
+    lines
+}
+
+/// Each log clear the digest lists, then the count beyond them.
+fn clear_lines(h: &HostDigest) -> Vec<String> {
+    let mut lines = Vec::new();
     for c in &h.clears {
         let mut line = format!("log cleared ({}) received {}", c.id, time::show(c.arrival));
         for (label, v) in [
@@ -1974,9 +1990,35 @@ fn host_lines(h: &HostDigest, at: Ticks) -> Vec<String> {
         let more = counted(u64::from(h.more_clears), "more log", "more logs");
         lines.push(format!("and {more} cleared"));
     }
-    lines.extend(audit_lines(h));
-    lines.extend(strengthened_lines(h));
-    lines.extend(lsass_lines(h));
+    lines
+}
+
+/// Each alert not cleared that the host's current state does not show, in the
+/// words a summary or a clearing has for it, then the count beyond them. A
+/// pool has its `guid` beside the name the alert gave it, since another pool
+/// can have that name by now.
+fn uncleared_lines(h: &HostDigest) -> Vec<String> {
+    let subject = Principal::Host(h.host.clone());
+    let mut lines: Vec<String> = h
+        .uncleared
+        .iter()
+        .map(|u| {
+            let what = match (&u.what, &u.pool) {
+                (What::Resource { rule, resource, .. }, Some(name)) => format!(
+                    "pool {} (guid {}) {}",
+                    named(name),
+                    named(resource),
+                    headline(*rule)
+                ),
+                (what, _) => key_text(&subject, what),
+            };
+            format!("alerted {} and not cleared: {what}", time::show(u.since))
+        })
+        .collect();
+    if h.more_uncleared > 0 {
+        let more = counted(u64::from(h.more_uncleared), "more alert", "more alerts");
+        lines.push(format!("and {more} not cleared"));
+    }
     lines
 }
 
@@ -3308,6 +3350,8 @@ mod tests {
             more_strengthened: 0,
             lsass: Vec::new(),
             more_lsass: 0,
+            uncleared: Vec::new(),
+            more_uncleared: 0,
         };
         // Defender's own firewall rule rewrites go with the update line.
         let lines = host_lines(&h, 0);
@@ -3377,9 +3421,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn quiet_hosts_say_so() {
-        let h = HostDigest {
+    /// A server heard from with nothing to report.
+    fn quiet_host() -> HostDigest {
+        HostDigest {
             host: "qa".to_owned(),
             class: Class::Server,
             quieted: Vec::new(),
@@ -3404,7 +3448,14 @@ mod tests {
             more_strengthened: 0,
             lsass: Vec::new(),
             more_lsass: 0,
-        };
+            uncleared: Vec::new(),
+            more_uncleared: 0,
+        }
+    }
+
+    #[test]
+    fn quiet_hosts_say_so() {
+        let h = quiet_host();
         let lines = host_lines(&h, 0);
         assert!(lines[0].starts_with("all quiet\n"), "{lines:?}");
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -3469,6 +3520,60 @@ mod tests {
         let lines = host_lines(&absent, 0);
         assert!(!lines[0].contains("all quiet"), "{lines:?}");
         assert!(lines[0].contains("\nABSENT\n"), "{lines:?}");
+    }
+
+    #[test]
+    fn an_alert_not_cleared_is_named_and_breaks_all_quiet() {
+        let row = |what, pool: Option<&str>| crate::record::Uncleared {
+            what,
+            since: 0,
+            pool: pool.map(str::to_owned),
+        };
+        let on = |rule, resource: &str| What::Resource {
+            rule,
+            resource: resource.to_owned(),
+            live: true,
+        };
+        let h = HostDigest {
+            uncleared: vec![
+                row(on(StateRule::PoolUnhealthy, "77"), Some("tank")),
+                row(on(StateRule::FilesystemFillCritical, "/srv"), None),
+                row(What::unreadable("Security".to_owned()).expect("gap"), None),
+                row(What::Unclassed, None),
+            ],
+            more_uncleared: 2,
+            ..quiet_host()
+        };
+        let lines = host_lines(&h, 0);
+        let at = time::show(0);
+        assert_eq!(
+            lines,
+            [
+                format!("last fresh heartbeat {at}\nno findings in the current heartbeat"),
+                format!("alerted {at} and not cleared: pool tank (guid 77) is not ONLINE"),
+                format!(
+                    "alerted {at} and not cleared: filesystem /srv reached the critical fill level"
+                ),
+                format!(
+                    "alerted {at} and not cleared: {}",
+                    key_text(&Principal::Ntfy, &h.uncleared[2].what)
+                ),
+                format!("alerted {at} and not cleared: no class from its tailnet tags or owner"),
+                "and 2 more alerts not cleared".to_owned(),
+            ]
+        );
+        assert!(lines[3].contains("Security"), "{lines:?}");
+        // The count alone breaks it as well, and so on a host that has no
+        // current state.
+        let counted = HostDigest {
+            uncleared: Vec::new(),
+            more_uncleared: 1,
+            state: None,
+            ..h
+        };
+        let lines = host_lines(&counted, 0);
+        assert!(lines[0].ends_with("\nno current state"), "{lines:?}");
+        assert_eq!(lines[1..], ["and 1 more alert not cleared"]);
     }
 
     fn known_logons_are_listed_and_quiet(h: &HostDigest) {
@@ -3724,6 +3829,8 @@ mod tests {
             more_strengthened: 0,
             lsass: Vec::new(),
             more_lsass: 0,
+            uncleared: Vec::new(),
+            more_uncleared: 0,
         };
         assert_eq!(
             host_lines(&h, 0),

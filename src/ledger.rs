@@ -71,7 +71,8 @@ use crate::{
     record::Quiet,
     record::{
         Dedup, Detail, Digest, Effect, Enrollment, Frame, Key, Observation, Outcome, PeerRefusal,
-        Post, Principal, Record, Seen, Verdict, Watched, What, key_bytes, unreadable_report,
+        Post, Principal, Record, Seen, Uncleared, Verdict, Watched, What, key_bytes,
+        unreadable_report,
     },
     roster::Roster,
     rules::{self, Class, Fields, Kind, StateFinding, StateRule},
@@ -1971,35 +1972,20 @@ impl Writer {
     /// configured host with its pin, then every enrolled node still bound
     /// to its own name, watched and not forgotten, at the class it is
     /// watched at. A host removed from the config whose node is bound stays
-    /// as an enrolled host: unpinning makes it one, forgetting drops it. A
-    /// configured host without `node` whose name a node owns is an error:
-    /// only an explicit pin gives a node's name to another.
+    /// as an enrolled host: unpinning makes it one, forgetting drops it. An
+    /// error if the names in the store rule the config out
+    /// ([`identity::Identities::admits`]).
     fn watch_entries(&self) -> Result<Vec<Watched>, String> {
         let ids = &self.index.roster.nodes;
-        // A node is one principal: a machine pin on a node the store holds
-        // as a host needs that host forgotten first.
-        let mut machines: Vec<&String> = self.machines.iter().collect();
-        machines.sort();
-        for id in machines {
-            if let Some(n) = ids.node(id)
-                && !self.forget.contains(id)
-            {
-                return Err(format!(
-                    "node {id}, pinned as a machine, is bound to host {}; list it in [tailnet] forget or remove the pin",
-                    n.key
-                ));
-            }
-        }
+        ids.admits(
+            self.hosts
+                .iter()
+                .map(|(key, h)| (h.name.as_str(), key.as_str(), h.node.as_deref())),
+            self.machines.iter().map(String::as_str),
+            &self.forget,
+        )?;
         let mut out = Vec::new();
         for (key, h) in &self.hosts {
-            if h.node.is_none()
-                && let Some(owner) = ids.owner(key)
-            {
-                return Err(format!(
-                    "host {}: its name belongs to tailnet node {owner}; pin it with node, remove the entry or rename it",
-                    h.name
-                ));
-            }
             out.push(Watched {
                 key: key.clone(),
                 class: h.class,
@@ -2509,6 +2495,7 @@ impl Writer {
                     .current_at(k, arrival)
                     .map(|c| c.versions.clone())
             },
+            uncleared: self.uncleared(k, arrival),
         });
         let total = self.unauthorized.total();
         let (before, since) = self.reported;
@@ -2520,6 +2507,55 @@ impl Writer {
             hosts,
         };
         (digest, total)
+    }
+
+    /// The alerts about `host` whose episodes are open and that its current
+    /// heartbeat, if it has one at `at`, shows no finding for. What a
+    /// heartbeat leaves out ends nothing, so a pool exported, a filesystem or
+    /// channel its reporter was told to leave alone, or a mail check no
+    /// longer reported can be owed a clearing with nothing in current state.
+    /// So can the lost class of the node bound to it, whose posts are refused
+    /// while its last heartbeat stays current.
+    ///
+    /// Left out is an alert on a rule the host's Defender expectation has
+    /// taken back: its current state is judged without it, and on a host
+    /// without Defender no heartbeat could ever clear one of no Defender.
+    /// What the client filter only counted opened no episode and is not here
+    /// either.
+    fn uncleared(&self, host: &str, at: Ticks) -> Vec<Uncleared> {
+        let current = self.index.current_at(host, at);
+        let defender = self.defender(host);
+        let applies = |what: &What| match what {
+            What::State { rule, .. } => rule.applies(defender),
+            _ => true,
+        };
+        let subject = Principal::Host(host.to_owned());
+        let node = self.index.roster.nodes.bound(host);
+        let node = node.map(|id| Principal::Node(id.to_owned()));
+        [Some(subject), node]
+            .iter()
+            .flatten()
+            .flat_map(|subject| self.index.windows.uncleared(subject))
+            .filter(|u| applies(&u.what))
+            .filter(|u| !current.is_some_and(|c| c.findings.iter().any(|f| f.shows(&u.what))))
+            .collect()
+    }
+
+    /// The Defender expectation `host` is judged by: its config's, for an
+    /// enrolled host the store's, and else the strictest. While startup
+    /// settles the old watch, a host that does not stay the same host is
+    /// judged by the store's.
+    fn defender(&self, host: &str) -> Defender {
+        let stays = self
+            .settling_as
+            .as_ref()
+            .is_none_or(|s| s.contains_key(host));
+        self.hosts
+            .get(host)
+            .filter(|_| stays)
+            .map(|h| h.defender)
+            .or_else(|| self.index.roster.nodes.defender(host))
+            .unwrap_or(Defender::Present { tamper: true })
     }
 
     fn post(
@@ -2594,20 +2630,9 @@ impl Writer {
         let Some(arrival) = self.settle() else {
             return Answer::Unavailable;
         };
-        // A configured host's expectation is its config's, an enrolled
-        // one's the store's; the fallback is the strictest.
-        let defender = enroll.as_ref().map(|e| e.defender).unwrap_or_else(|| {
-            self.hosts
-                .get(&host)
-                .map(|h| h.defender)
-                .unwrap_or_else(|| {
-                    self.index
-                        .roster
-                        .nodes
-                        .defender(&host)
-                        .unwrap_or(Defender::Present { tamper: true })
-                })
-        });
+        let defender = enroll
+            .as_ref()
+            .map_or_else(|| self.defender(&host), |e| e.defender);
         let at = (arrival, defender);
         let Decision {
             post,
@@ -6112,6 +6137,168 @@ mod tests {
         );
     }
 
+    /// The digest's words for "qa" as decided at `at`.
+    fn digest_of_qa(w: &Writer, at: Ticks) -> Vec<String> {
+        let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
+        let (digest, _) = w.digest(slot, 0, at, false);
+        crate::text::digest(&digest, at, &str::to_owned)
+            .into_iter()
+            .find(|(host, ..)| host == "qa")
+            .expect("qa")
+            .2
+    }
+
+    /// What an alert at noon that current state does not show reads as.
+    fn owed(what: &str) -> String {
+        format!(
+            "alerted {} and not cleared: {what}",
+            crate::time::show(noon())
+        )
+    }
+
+    #[test]
+    fn the_digest_names_an_alert_that_the_current_heartbeat_leaves_out() {
+        let d = dir("ledger-uncleared-storage");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = pinned(&d, Class::Server, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        let mut n = 0;
+        let mut beat = |w: &mut Writer, members: &str| {
+            n += 1;
+            let body = format!(
+                r#"{{"id":"s{n}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0{members}}}"#,
+                crate::time::rfc3339(noon())
+            );
+            assert!(matches!(
+                send(w, Endpoint::Heartbeat, &body),
+                Answer::Stored { .. }
+            ));
+        };
+        let pool = |name: &str, health: &str| {
+            format!(r#","pools":[{{"name":"{name}","guid":"77","health":"{health}","used":10}}]"#)
+        };
+        let fs = |fill: &str| format!(r#","filesystems":[{{"mount":"/srv",{fill}}}]"#);
+        let gone = |w: &Writer| digest_of_qa(w, noon())[1..].to_vec();
+        beat(&mut w, &(pool("tank", "DEGRADED") + &fs(r#""used":85"#)));
+        beat(&mut w, &(pool("tank", "DEGRADED") + &fs(r#""used":95"#)));
+        // Both are in current state, the reading at critical for the warning
+        // too.
+        let shown = digest_of_qa(&w, noon());
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].contains("pool tank is DEGRADED; filesystem /srv is 95% full"));
+        // Exported, and taken out of the config.
+        beat(&mut w, "");
+        let tank = owed("pool tank (guid 77) is not ONLINE");
+        let warned = owed("filesystem /srv is at or above the warning fill level");
+        let full = owed("filesystem /srv reached the critical fill level");
+        let expected = [tank.clone(), full.clone(), warned.clone()];
+        let shown = digest_of_qa(&w, noon());
+        assert!(!shown[0].contains("all quiet"), "{shown:?}");
+        assert!(
+            shown[0].ends_with("\nno findings in the current heartbeat"),
+            "{shown:?}"
+        );
+        assert_eq!(shown[1..], expected);
+        // The same from the store alone.
+        drop(w);
+        clock.store(noon() + TICKS_PER_MINUTE, Ordering::Relaxed);
+        let mut w = pinned(&d, Class::Server, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        assert_eq!(gone(&w), expected);
+        // Bad again under a new name: absorbed, and since the first alert.
+        beat(&mut w, &pool("vault", "FAULTED"));
+        assert_eq!(gone(&w), [full.clone(), warned.clone()]);
+        beat(&mut w, "");
+        assert_eq!(gone(&w), expected);
+        // A fill that cannot be read says nothing of the fill.
+        beat(
+            &mut w,
+            &(pool("vault", "ONLINE") + &fs(r#""error":"not mounted""#)),
+        );
+        assert_eq!(gone(&w), [full, warned]);
+        // Seen healthy, it is over.
+        beat(&mut w, &fs(r#""used":10"#));
+        let shown = digest_of_qa(&w, noon());
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].starts_with("all quiet\n"), "{shown:?}");
+    }
+
+    #[test]
+    fn the_digest_leaves_out_an_alert_whose_expectation_was_taken_back() {
+        let d = dir("ledger-uncleared-defender");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let expecting = |defender| {
+            let mut w = pinned(&d, Class::Server, &clock);
+            if let Some(h) = w.hosts.get_mut("qa") {
+                h.defender = defender;
+            }
+            w.start(|| Ok([1; 16])).expect("start");
+            w
+        };
+        let required = Defender::Present { tamper: true };
+        let mut w = expecting(required);
+        send(&mut w, Endpoint::Heartbeat, &hb("a", &now_text(0), 0));
+        let error = format!(
+            r#"{{"id":"b","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"defender":{{"error":"x"}}}}"#,
+            now_text(0)
+        );
+        send(&mut w, Endpoint::Heartbeat, &error);
+        // One is in current state, the other is not.
+        let none = owed("no Defender state, on a host configured with Defender");
+        assert_eq!(digest_of_qa(&w, noon())[1..], *std::slice::from_ref(&none));
+        drop(w);
+        // The host has no Defender after all: no heartbeat of it can clear
+        // that alert, and it is judged without it. What failed did fail.
+        let mut w = expecting(Defender::Absent);
+        send(&mut w, Endpoint::Heartbeat, &hb("c", &now_text(0), 0));
+        let failed = owed("Defender's state could not be read");
+        assert_eq!(
+            digest_of_qa(&w, noon())[1..],
+            *std::slice::from_ref(&failed)
+        );
+        // Neither alert has ended.
+        drop(w);
+        let mut w = expecting(required);
+        assert_eq!(digest_of_qa(&w, noon())[1..], [none, failed]);
+        // While startup settles the old watch, one whose name goes to another
+        // host is judged as it was, not by what is expected of its successor.
+        if let Some(h) = w.hosts.get_mut("qa") {
+            h.defender = Defender::Absent;
+        }
+        assert_eq!(w.defender("qa"), Defender::Absent);
+        w.settling_as = Some(HashMap::new());
+        assert_eq!(w.defender("qa"), required);
+    }
+
+    #[test]
+    fn the_digest_names_a_channel_not_read_again_since_its_first_report() {
+        let d = dir("ledger-uncleared-gap");
+        let timing = crate::timing::Timing {
+            gap_grace: 0,
+            ..crate::timing::DEFAULT
+        };
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, timing, &clock);
+        w.hosts = pinned(&dir("ledger-uncleared-gap-hosts"), Class::Server, &clock).hosts;
+        w.start(|| Ok([1; 16])).expect("start");
+        let gap = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","host":"qa","sent":"{0}","sender":"s","events":[{{"channel":"kvakk-sender","provider":"kvakk-sender","id":2,"record":0,"time":"{0}","level":1,"fields":[["channel","System"],["try","{id}"]]}}]}}"#,
+                now_text(0)
+            )
+        };
+        send(&mut w, Endpoint::Events, &gap("g1"));
+        // Past its window: the same alert again, and still the first one's.
+        let later = noon() + 2 * crate::time::TICKS_PER_HOUR;
+        clock.store(later, Ordering::Relaxed);
+        send(&mut w, Endpoint::Events, &gap("g2"));
+        assert!(!lines(frames(&d).last().expect("a frame"), "System").is_empty());
+        let shown = digest_of_qa(&w, later);
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown[1].starts_with(&owed("")), "{shown:?}");
+        assert!(shown[1].contains("System"), "{shown:?}");
+    }
+
     #[test]
     fn a_reading_not_taken_pages_once_and_keeps_the_fill_it_hides() {
         let d = dir("ledger-storage-unread");
@@ -8497,6 +8684,11 @@ AAAAAAAAAAAAAAAA";
         ));
         let unclassed = Key::new(Principal::Node("nBox1".to_owned()), What::Unclassed);
         assert!(w.index.windows.episode_open(&unclassed));
+        // Its last heartbeat is still current, but the host is not quiet.
+        let owed = w.uncleared("box", noon());
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].what, What::Unclassed);
+        assert!(w.uncleared("qa", noon()).is_empty());
         // A post admitted before the drop is refused at commit.
         let via = Via::Node("nBox1".to_owned());
         assert_eq!(post_as(&mut w, "box", "b", &via), Answer::Forbidden(true));

@@ -8,6 +8,12 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Added
 
+- `kvakk --check [CONFIG]`, run in the receiver's directory, says whether the
+  names and pins of a config fit the store. A host without `node` cannot have a
+  name a tailnet node owns, an earlier one or a forgotten node's included,
+  and until now only the failing start told. `scripts/rename-host.py` runs it
+  where the store is, and says so where it is not.
+
 - The receiver logs each live stream's id and the last publication position
   handed on whenever that position advances.
 
@@ -195,6 +201,13 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- The daily digest no longer calls a host "all quiet" while an alert about it
+  is open that its heartbeats say nothing of any more, such as a pool alerted
+  as DEGRADED and then exported, or a channel the sender stopped reading. It
+  names them with when they alerted, up to 16 per host, and counts the rest;
+  `reference/delivery.md`, "The daily digest", has the two it leaves out. New
+  digest record tag
+  30; an older kvakk cannot read a store holding it. No sender change.
 - Renaming a host, in the config or by a pin, no longer loses an alert that
   waits under its old name: a channel that could not be read, Defender's
   network sensor flag or a SQL Server stop. If its wait was not over at the

@@ -26,6 +26,22 @@ host. It runs `kvakk --status` against the candidate and an empty data
 directory in a private directory beside the config. Only a successful
 check allows replacement, with the original mode restored explicitly.
 
+A new name can belong to a tailnet node, which only the store tells. So
+`rename-host.py`, before it replaces the config, also runs `kvakk --check` on the
+candidate (`delivery.md`, "Checking a config against the store") in the
+directory the config is in, links resolved, if `data` stands there too, as it
+does for a receiver under deploy. It shows what the check says and leaves the
+config alone if it fails, also for a store it cannot read; run it as kvakk's
+user. Where there is no `data`, as on a workstation, it renames the host and says
+that the name was not checked. Then ask the receiver before the config goes
+there, in its directory:
+
+```sh
+ssh kvakk@receiver 'cd current && ./.deploy-bin/kvakk --check /dev/stdin' < config.toml
+```
+
+The other two editors change no name and no pin, and do not ask.
+
 ## Store inspection
 
 `scripts/store-posts.py` and `scripts/show-event.py` scan for JSON objects

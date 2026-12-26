@@ -117,7 +117,10 @@
 //! reports the old alert
 //! cleared. A rule a config change stops finding (Tamper Protection no
 //! longer required) keeps its episode, since nothing showed the condition
-//! gone; there are at most a host's recoverable rules of them per host.
+//! gone, and so does a pool, filesystem or channel that is reported no more:
+//! there is at most one episode for each a host ever alerted on. While its
+//! episode is open and current state does not show it, the digest names the
+//! alert as not cleared ([`Windows::uncleared`], [`crate::digest`]).
 //!
 //! Windows are judged against kvakk's clock as it reads at each commit. A
 //! window opened while the clock was ahead and then set back by more than
@@ -151,7 +154,7 @@ use crate::{
     content::Endpoint,
     record::{
         Clearing, Dedup, Detail, Frame, Held, Hold, Key, Mark, Page, Principal, Record, Resolved,
-        Verdict, What, Window, key_bytes, unreadable_report, window_size,
+        Uncleared, Verdict, What, Window, key_bytes, unreadable_report, window_size,
     },
     rules::{Class, Kind},
     sqlstop::{Open as Stopped, Wait},
@@ -412,11 +415,21 @@ impl Pending {
     }
 }
 
+/// An alert reported and not yet cleared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Episode {
+    key: Key,
+    /// The arrival of the frame that alerted.
+    since: Ticks,
+    /// For a pool, what the heartbeat that alerted called it.
+    pool: Option<String>,
+}
+
 /// Every window, by key, and every live episode not yet cleared, rebuilt
 /// by replay from the stored decisions.
 pub(crate) struct Windows {
     open: BTreeMap<Vec<u8>, (Key, Open)>,
-    episodes: BTreeSet<Vec<u8>>,
+    episodes: BTreeMap<Vec<u8>, Episode>,
     /// Collection-gap holds pending, by key.
     holds: BTreeMap<Vec<u8>, (Key, Pending)>,
     /// The grace new holds get, as configured
@@ -441,17 +454,18 @@ impl Default for Windows {
     }
 }
 
-/// Whether alerting on `key` begins an episode: a live state rule that a
-/// heartbeat can show to be over, or a sender's report that it could not
-/// read a named channel, which a heartbeat's `read` evidence shows to be
-/// over ([`crate::ledger`]).
-fn episodic(key: &Key) -> bool {
-    matches!(
-        key.what(),
-        What::State { rule, live: true } | What::Resource { rule, live: true, .. }
-            if rule.recovers()
-    ) || key.what().unreadable_channel().is_some()
-        || *key.what() == What::Unclassed
+/// The name the heartbeat in `frame` gives the pool `key` is about.
+fn pool_name(frame: &Frame, key: &Key) -> Option<String> {
+    let Record::Post(p) = &frame.record else {
+        return None;
+    };
+    let Some(Detail::Heartbeat { findings, .. }) = p.outcome.detail() else {
+        return None;
+    };
+    findings
+        .iter()
+        .find(|f| f.what(true) == *key.what())
+        .and_then(|f| f.pool_name().map(str::to_owned))
 }
 
 /// The live key whose open episode absorbs an occurrence of `key`
@@ -489,8 +503,8 @@ fn live_state(key: &Key) -> bool {
 pub(crate) struct Delta {
     arrival: Ticks,
     edits: BTreeMap<Vec<u8>, Option<(Key, Open)>>,
-    /// Episodes begun (true) or ended (false).
-    episodes: BTreeMap<Vec<u8>, bool>,
+    /// Episodes begun (`Some`) or ended (`None`).
+    episodes: BTreeMap<Vec<u8>, Option<Episode>>,
     /// Holds opened or changed (`Some`) or ended (`None`).
     holds: BTreeMap<Vec<u8>, Option<(Key, Pending)>>,
 }
@@ -508,8 +522,7 @@ impl Delta {
     fn episode(&self, base: &Windows, bytes: &[u8]) -> bool {
         self.episodes
             .get(bytes)
-            .copied()
-            .unwrap_or_else(|| base.episodes.contains(bytes))
+            .map_or_else(|| base.episodes.contains_key(bytes), Option::is_some)
     }
 
     /// The window at `bytes` as this frame has left it so far.
@@ -553,7 +566,7 @@ impl Windows {
     pub(crate) const fn new(window: Ticks, grace: Ticks) -> Self {
         Self {
             open: BTreeMap::new(),
-            episodes: BTreeSet::new(),
+            episodes: BTreeMap::new(),
             holds: BTreeMap::new(),
             window,
             grace,
@@ -567,7 +580,7 @@ impl Windows {
         let bytes = key_bytes(key);
         self.holds.contains_key(bytes)
             || (self.grace > 0
-                && !self.episodes.contains(bytes)
+                && !self.episodes.contains_key(bytes)
                 && !self.open.get(bytes).is_some_and(|(_, o)| o.holds(at)))
     }
 
@@ -630,7 +643,23 @@ impl Windows {
     /// Whether `key`'s live episode is open: alerted on and not yet cleared,
     /// whether or not its window still holds.
     pub(crate) fn episode_open(&self, key: &Key) -> bool {
-        self.episodes.contains(key_bytes(key))
+        self.episodes.contains_key(key_bytes(key))
+    }
+
+    /// The alerts about `subject` whose episodes are open, in key order. A
+    /// scan, asked once a day for each host.
+    pub(crate) fn uncleared<'a>(
+        &'a self,
+        subject: &'a Principal,
+    ) -> impl Iterator<Item = Uncleared> + 'a {
+        self.episodes
+            .values()
+            .filter(move |e| e.key.subject() == subject)
+            .map(|e| Uncleared {
+                what: e.key.what().clone(),
+                since: e.since,
+                pool: e.pool.clone(),
+            })
     }
 
     /// Drops every window, episode and hold about `subject`: a host a watch
@@ -638,12 +667,7 @@ impl Windows {
     pub(crate) fn purge(&mut self, subject: &Principal) {
         self.open.retain(|_, (k, _)| k.subject() != subject);
         self.holds.retain(|_, (k, _)| k.subject() != subject);
-        let path = Key::new(subject.clone(), What::PathRefused);
-        let prefix = key_bytes(&path);
-        // A key's bytes begin with its subject's, which the path key's
-        // single tag byte ends.
-        let head = &prefix[..prefix.len().saturating_sub(1)];
-        self.episodes.retain(|b| !b.starts_with(head));
+        self.episodes.retain(|_, e| e.key.subject() != subject);
     }
 
     /// Takes in a delta [`Self::transition`] made against this same state.
@@ -654,12 +678,11 @@ impl Windows {
                 None => self.open.remove(&bytes),
             };
         }
-        for (bytes, begun) in delta.episodes {
-            if begun {
-                self.episodes.insert(bytes);
-            } else {
-                self.episodes.remove(&bytes);
-            }
+        for (bytes, edit) in delta.episodes {
+            match edit {
+                Some(begun) => self.episodes.insert(bytes, begun),
+                None => self.episodes.remove(&bytes),
+            };
         }
         for (bytes, edit) in delta.holds {
             match edit {
@@ -1135,7 +1158,7 @@ impl Windows {
             // A held window must be the open one exactly. Without one, no
             // window may remain but an empty lapsed one: a counted window
             // past its deadline is a summary owed first.
-            let valid = episodic(&c.key)
+            let valid = c.key.what().episodic()
                 && delta.episode(self, &bytes)
                 && match c.held {
                     Some(h) => window.is_some_and(|o| o == Open::from(h) && o.holds(at)),
@@ -1149,7 +1172,7 @@ impl Windows {
                 ));
             }
             delta.edits.insert(bytes.clone(), None);
-            delta.episodes.insert(bytes.clone(), false);
+            delta.episodes.insert(bytes.clone(), None);
             cleared.insert(bytes);
         }
         Ok(cleared)
@@ -1199,8 +1222,20 @@ impl Windows {
                             "invalid dedup window opening",
                         ));
                     }
-                    if episodic(&m.key) {
-                        delta.episodes.insert(bytes.to_vec(), true);
+                    if m.key.what().episodic() {
+                        // Repeats of a report under an open gap episode open
+                        // a window each time the last one ended. The alert
+                        // not cleared is still the first.
+                        let begun = match delta.episodes.get(bytes) {
+                            Some(edit) => edit.clone(),
+                            None => self.episodes.get(bytes).cloned(),
+                        }
+                        .unwrap_or_else(|| Episode {
+                            key: m.key.clone(),
+                            since: at,
+                            pool: pool_name(frame, &m.key),
+                        });
+                        delta.episodes.insert(bytes.to_vec(), Some(begun));
                     }
                     Open {
                         start: at,
@@ -1291,8 +1326,8 @@ impl Windows {
             // not over (the transition refuses both).
             if gone.contains(bytes)
                 || alerted.contains(bytes)
-                || !episodic(k)
-                || !self.episodes.contains(bytes)
+                || !k.what().episodic()
+                || !self.episodes.contains_key(bytes)
             {
                 continue;
             }
@@ -1319,7 +1354,7 @@ impl Windows {
         let absorbed = |key: &Key| {
             absorber(key).is_some_and(|live| {
                 let bytes = key_bytes(&live);
-                self.episodes.contains(bytes) && !gone.contains(bytes)
+                self.episodes.contains_key(bytes) && !gone.contains(bytes)
             })
         };
         let mut positions: BTreeMap<Vec<u8>, usize> = BTreeMap::new();

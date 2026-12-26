@@ -763,7 +763,8 @@ then skips. A malformed map settles neither a hold nor an episode and
 does not affect freshness.
 An id 2 with no `channel`, and an id 1, have no episode: an id 1 means
 records may be lost, which no later read undoes. A channel the sender
-stops reading keeps its episode open and is never called readable. An
+stops reading keeps its episode open and is never called readable; the digest
+names it as not cleared. An
 id 2 stored before kvakk knew `read` has its episode open too, and the
 first heartbeat showing a later read of its channel ends it.
 
@@ -2452,7 +2453,9 @@ rightly: it was built by a running sender within those two minutes.
   `warn_percent` clears it, each alerted level reported cleared; one
   showing the pool `ONLINE` clears its health. A resource the array
   leaves out, or an absent array, ends nothing; a fresh heartbeat
-  without one simply shows none in current state.
+  without one simply shows none in current state. An alert open on it then
+  stays open, so its return in the same condition does not page, and the digest
+  names it as not cleared (`delivery.md`, "The daily digest").
   A reading that could not be taken alerts too, since it may hide any of
   the above, by three rules of their own: `pools_error`, one per host; a
   pool listed with `error` for its fill, by its `guid`; and a filesystem
@@ -2954,7 +2957,8 @@ likewise. A `[[host]]` pin binds a node only through `node = "<stable
 ID>"`; a node whose name matches a pin without `node` is refused and
 alerted the same way, so a name never attaches a node, and a `[[host]]`
 without `node` whose name the store binds to a node stops kvakk at start
-with an error naming the host. Two pins with one `node` are a config
+with an error naming the host (`kvakk --check` finds it before the restart:
+`delivery.md`, "Checking a config against the store"). Two pins with one `node` are a config
 error. A pin added for an enrolled node takes its binding over; a pin
 with a different name renames the host as a config rename does today
 (its history stays under the old name, what was held under it pages first,

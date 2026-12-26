@@ -1696,7 +1696,9 @@ pub(crate) struct Writer {
     /// While startup settles the old watch before storing a changed one:
     /// the configured classes, by which retained hosts are judged (their
     /// silences and the digest's class), so neither contradicts the watch
-    /// about to be stored. Removed hosts keep their stored class.
+    /// about to be stored. Removed hosts, and those whose name goes to
+    /// another node, are not here: they keep their stored class, and their
+    /// pending holds page at once.
     settling_as: Option<HashMap<String, Class>>,
     /// Stable IDs `[tailnet] forget` lists: left out of the watch.
     forget: HashSet<String>,
@@ -1923,7 +1925,9 @@ impl Writer {
             // Settle at the arrival of the replacement, while the old
             // watch can still record a silence due during downtime:
             // retained hosts by their new class, removed ones, and those
-            // given to another node, by their stored class.
+            // given to another node, by their stored class. What is held
+            // under those pages now: a renamed host is one removed here,
+            // and nothing under the new name ends a hold of the old one.
             let replaced = self.index.roster.nodes.replaced(&keys);
             self.settling_as = Some(
                 keys.iter()
@@ -2358,8 +2362,13 @@ impl Writer {
             if due.is_empty() {
                 // Holds whose grace ended page before anything new is
                 // decided: a late heartbeat then finds the gap paged and
-                // ends its episode, and a report joins the page's window.
-                let pages = self.index.windows.pages_due(arrival);
+                // ends its episode, and a report joins the page's window. So
+                // does every hold of a host the watch about to be stored
+                // does not retain, which could end its hold no more.
+                let pages = self
+                    .index
+                    .windows
+                    .pages_due(arrival, self.settling_as.as_ref());
                 if !pages.is_empty() {
                     let count = pages.len();
                     match self.commit(Record::GapPages(pages), arrival, &[]) {
@@ -5591,7 +5600,7 @@ mod tests {
         // Once the first one's grace is over it pages, and takes no place
         // from another: two are beyond the rest, not three.
         let over = noon() + crate::dedup::SQL_HOLD + 1;
-        let due = w.index.windows.pages_due(over);
+        let due = w.index.windows.pages_due(over, None);
         let due: Vec<_> = due.iter().map(|p| p.key.what().clone()).collect();
         let stop = |n: &String| What::sql_stop(format!("SQL Server ({n})")).expect("a stop");
         assert_eq!(
@@ -5809,8 +5818,11 @@ mod tests {
         assert_eq!(gaps(&f[5]), 1);
     }
 
+    /// A watch stored with a hold of a host it removes still pending, as an
+    /// older kvakk stored it, drops the hold unpaged. This one settles the
+    /// hold first ([`Writer::start`]).
     #[test]
-    fn removing_a_host_drops_its_gap_hold_live_and_on_replay() {
+    fn a_watch_stored_over_a_pending_hold_drops_it_live_and_on_replay() {
         let d = dir("ledger-gap-watch");
         let timing = crate::timing::DEFAULT;
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
@@ -8647,6 +8659,218 @@ AAAAAAAAAAAAAAAA";
         assert!(!retry(&w, "nas", &unsent) && !retry(&w, "nas", &first));
         assert_eq!(post(&mut w, "nas", "nNas2", &first), answer);
         assert!(!retry(&w, "vault", &first));
+        // The first node may go on naming it, and is filed under its own
+        // name; what it stored under the other is new there, but for the
+        // one event vault's own history has met.
+        let pinned = Admission {
+            pin: Some(("vault".to_owned(), server)),
+            ..node("nNas1", "vault", saw(Some(server)))
+        };
+        let Admitted::Host { key, names } = w.admit(&pinned) else {
+            panic!("a host");
+        };
+        assert_eq!(key, "vault");
+        assert!(names.contains(&"nas".to_owned()));
+        assert_eq!(
+            post(&mut w, &key, "nNas1", &first),
+            stored("a", Some((1, 1)))
+        );
+        let last = frames(&d).pop().expect("frame");
+        assert!(matches!(&last.record, Record::Post(p) if p.host == "vault"));
+    }
+
+    /// A `kvakk-sender` 2 for the Defender channel, sent by `host` at noon.
+    fn gap_of(host: &str, id: &str) -> String {
+        let channel = crate::contract::channels::DEFENDER_CHANNEL;
+        format!(
+            r#"{{"id":"{id}","host":"{host}","sent":"{0}","sender":"s","events":[{{"channel":"kvakk-sender","provider":"kvakk-sender","id":2,"record":0,"time":"{0}","level":1,"fields":[["channel","{channel}"]]}}]}}"#,
+            crate::time::rfc3339(noon())
+        )
+    }
+
+    /// Posts an events `body` as `host`; the kinds of its new events and how
+    /// many alerts its frame makes.
+    fn events_as(
+        w: &mut Writer,
+        d: &std::path::Path,
+        host: &str,
+        via: &Via,
+        body: &str,
+    ) -> (Vec<Kind>, usize) {
+        let p = prepared(Endpoint::Events, body);
+        let answer = w.post(
+            host.to_owned(),
+            Endpoint::Events,
+            body.as_bytes().to_vec(),
+            p,
+            via,
+        );
+        assert!(matches!(answer, Answer::Stored { .. }), "{answer:?}");
+        let f = frames(d).pop().expect("a frame");
+        (new_kinds(&f), crate::text::alerts(&f).len())
+    }
+
+    /// The alert lines of every page frame stored, with its position.
+    fn page_lines(d: &std::path::Path) -> Vec<(usize, Vec<String>)> {
+        frames(d)
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| matches!(f.record, Record::GapPages(_)))
+            .map(|(i, f)| {
+                let lines = crate::text::alerts(f);
+                (i, lines.iter().map(crate::text::Alert::line).collect())
+            })
+            .collect()
+    }
+
+    /// The hosts the page frame at `at` is about.
+    fn paged_hosts(d: &std::path::Path, at: usize) -> Vec<Principal> {
+        match &frames(d)[at].record {
+            Record::GapPages(pages) => pages.iter().map(|p| p.key.subject().clone()).collect(),
+            _ => panic!("pages"),
+        }
+    }
+
+    /// What is held under a name pages before the watch that takes the name
+    /// from its host, by a pin or in the config, renamed or removed alike,
+    /// and only that: a host the watch retains goes on waiting.
+    #[test]
+    fn a_host_that_leaves_the_watch_pages_what_it_held() {
+        let server = Class::Server;
+        let id = Some("nBox1");
+        let kept = ("kept", server, None);
+        for (name, node, after) in [
+            ("ledger-leave-pin", id, vec![("vault", server, id), kept]),
+            (
+                "ledger-leave-token",
+                None,
+                vec![("vault", server, None), kept],
+            ),
+            ("ledger-leave-removed", None, vec![kept]),
+        ] {
+            let d = dir(name);
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+            let mut w = with_pins(&d, &clock, &[("box", server, node), kept]);
+            let via = node.map_or(Via::Token, |id| Via::Node(id.to_owned()));
+            for (host, via) in [("box", &via), ("kept", &Via::Token)] {
+                let got = events_as(&mut w, &d, host, via, &gap_of(host, "g"));
+                assert_eq!(got, (vec![Kind::CollectionGapHeld], 0), "{name}");
+            }
+            drop(w);
+            // A restart that changes nothing pages nothing.
+            drop(with_pins(&d, &clock, &[("box", server, node), kept]));
+            assert_eq!(page_lines(&d), [], "{name}");
+
+            let w = with_pins(&d, &clock, &after);
+            let pushed = w.outbox.poll(&publish::Since::All);
+            assert_eq!(pushed.len(), 1, "{name}: {pushed:?}");
+            drop(w);
+            let pages = page_lines(&d);
+            let [(at, lines)] = &pages[..] else {
+                panic!("{name}: {pages:?}");
+            };
+            assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+            assert!(
+                lines[0].starts_with("critical: collection gap")
+                    && lines[0].contains(
+                        "not reported read again when kvakk was about to stop watching this host under this name"
+                    ),
+                "{name}: {lines:?}"
+            );
+            assert_eq!(paged_hosts(&d, *at), [Principal::Host("box".to_owned())]);
+            let f = frames(&d);
+            assert_eq!(f.len(), at + 2, "{name}");
+            assert!(matches!(f[at + 1].record, Record::Watch(_)), "{name}");
+
+            // Replayed, it pages no more, and the host that stayed still
+            // waits for its own grace.
+            let mut w = with_pins(&d, &clock, &after);
+            assert_eq!(frames(&d).len(), f.len(), "{name}");
+            clock.store(
+                noon() + crate::timing::DEFAULT.gap_grace + 1,
+                Ordering::Relaxed,
+            );
+            assert!(w.settle().is_some());
+            let pages = page_lines(&d);
+            assert_eq!(pages.len(), 2, "{name}: {pages:?}");
+            let kept = Principal::Host("kept".to_owned());
+            assert_eq!(paged_hosts(&d, pages[1].0), [kept]);
+            assert!(
+                pages[1].1[0].contains("not read again within 10 minutes"),
+                "{name}: {pages:?}"
+            );
+        }
+    }
+
+    /// Two nodes that swap names each page what they held, and neither
+    /// inherits the page's window or episode with the name: its own first
+    /// gap is held afresh.
+    #[test]
+    fn a_name_given_to_another_node_pages_its_holds_and_leaves_none() {
+        let server = Class::Server;
+        let (a, b) = (Some("nBox1"), Some("nBox2"));
+        let d = dir("ledger-leave-swap");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = with_pins(&d, &clock, &[("one", server, a), ("two", server, b)]);
+        for (host, id) in [("one", "nBox1"), ("two", "nBox2")] {
+            let via = Via::Node(id.to_owned());
+            let got = events_as(&mut w, &d, host, &via, &gap_of(host, "g"));
+            assert_eq!(got, (vec![Kind::CollectionGapHeld], 0));
+        }
+        drop(w);
+        let later = noon() + crate::time::TICKS_PER_MINUTE;
+        clock.store(later, Ordering::Relaxed);
+        let swapped = [("one", server, b), ("two", server, a)];
+        drop(with_pins(&d, &clock, &swapped));
+        let pages = page_lines(&d);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].1.len(), 2, "{pages:?}");
+        let mut w = with_pins(&d, &clock, &swapped);
+        for (host, id) in [("one", "nBox2"), ("two", "nBox1")] {
+            let via = Via::Node(id.to_owned());
+            let got = events_as(&mut w, &d, host, &via, &gap_of(host, "g2"));
+            assert_eq!(got, (vec![Kind::CollectionGapHeld], 0), "{host}");
+            // A hold of its own, not one joined.
+            let opened = frames(&d).pop().expect("a frame").dedup.holds;
+            assert_eq!(opened.len(), 1, "{host}");
+            let hold = w.index.windows.pending(&opened[0].key).expect("a hold");
+            assert_eq!((hold.start, hold.count), (later, 1), "{host}");
+        }
+    }
+
+    /// The two warnings that wait page the same way, each in its own words.
+    #[test]
+    fn a_removed_host_warns_of_a_held_flag_and_stop() {
+        let d = dir("ledger-leave-warnings");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        watch_qa(&mut w);
+        let set = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\NIS\\Consumers\\IPS\\DisableBmNetworkSensor = 0x1";
+        let unset = "Default\\NIS\\Consumers\\IPS\\DisableBmNetworkSensor = 0x0";
+        let flag = defender_post("f", &[(1, "2026-12-14T11:59:36Z", unset, set)]);
+        send(&mut w, Endpoint::Events, &flag);
+        let stop = sql_post("s", &[(17147, 9), (7036, 10)]);
+        send(&mut w, Endpoint::Events, &stop);
+        drop(w);
+        drop(with_pins(&d, &clock, &[]));
+        // `with_pins` keeps qa, as a client: it is retained, and waits.
+        assert_eq!(page_lines(&d), []);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.start(|| Ok([1; 16])).expect("start");
+        let pages = page_lines(&d);
+        assert_eq!(pages.len(), 1, "{pages:?}");
+        let lines = &pages[0].1;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for part in [
+            "no Defender platform update had explained it when kvakk was about to stop watching this host under this name",
+            "and nothing shows that it came back with the host",
+        ] {
+            assert!(lines.iter().any(|l| l.contains(part)), "{part}: {lines:?}");
+        }
+        assert!(
+            lines.iter().all(|l| l.starts_with("warning: ")),
+            "{lines:?}"
+        );
     }
 
     /// The body of the last stored post.

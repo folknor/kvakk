@@ -77,8 +77,8 @@ pub(crate) struct Resolved {
     pub(crate) after: Ticks,
 }
 
-/// A hold that ended unresolved, at its deadline ([`Record::GapPages`]) or
-/// by what a post showed ([`Dedup::ended`]): it alerts under its key, at
+/// A hold that ended unresolved, at its deadline or with its host's watch
+/// ([`Record::GapPages`]), or by what a post showed ([`Dedup::ended`]): it alerts under its key, at
 /// that key's severity, as an unheld report would have. `count` is the
 /// reports the hold took in.
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -498,8 +498,9 @@ pub(crate) enum Record {
     Identity([u8; 16]),
     /// The daily digest (R6), decided when its slot came due.
     Digest(Digest),
-    /// Holds whose grace ended, or a host's SQL Server stops beyond those
-    /// it may have held: each pages at its key's severity and opens its R5
+    /// Holds whose grace ended, whose host the watch kvakk was about to store
+    /// did not retain, or a host's SQL Server stops beyond those it may have
+    /// held: each pages at its key's severity and opens its R5
     /// window, and its episode if it has one, in this frame. In stores of
     /// before [`Dedup::ended`] also a SQL Server stop ended by the post in
     /// the next frame.

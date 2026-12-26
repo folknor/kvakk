@@ -290,8 +290,14 @@ fn render(o: &Occurrence<'_>, arrival: Ticks, post: Option<&Post>) -> String {
     }
 }
 
-/// A collection-gap page: the channel, how its grace ended (its stored
-/// span, or a clock set back, which proves no time passed), when the
+/// Why a hold of a gap or a flag paged inside its grace: only a change of
+/// the watch does that. It says what kvakk was about to do, not what it did:
+/// the page is stored before the new watch, which may yet fail.
+const UNWATCHED: &str = "when kvakk was about to stop watching this host under this name";
+
+/// A collection-gap page: the channel, how its hold ended (its stored
+/// span, a watch about to end, or a clock set back, which proves no time
+/// passed), when the
 /// sender first reported it, by the sender's clock, and how many reports
 /// the hold took in. Includes the error from the opening report when stored.
 fn page_text(p: &Page, arrival: Ticks) -> String {
@@ -311,6 +317,8 @@ fn page_text(p: &Page, arrival: Ticks) -> String {
             "not read again within {}",
             duration_text(p.deadline.abs_diff(p.start))
         )
+    } else if crate::dedup::runs(p.start, p.deadline, arrival) {
+        format!("not reported read again {UNWATCHED}")
     } else {
         "its grace ended when kvakk's clock was set back".to_owned()
     };
@@ -342,7 +350,8 @@ fn sql_page_text(p: &Page, arrival: Ticks) -> String {
         )
     } else {
         // Whatever ended it: a post that rules its recovery out, more such
-        // stops than a host may have held, or a clock set back.
+        // stops than a host may have held, a watch about to end, or a clock
+        // set back.
         "and nothing shows that it came back with the host".to_owned()
     };
     format!(
@@ -366,6 +375,8 @@ fn flag_page_text(p: &Page, arrival: Ticks) -> String {
             "no Defender platform update explained it within {}",
             duration_text(p.deadline.abs_diff(p.start))
         )
+    } else if crate::dedup::runs(p.start, p.deadline, arrival) {
+        format!("no Defender platform update had explained it {UNWATCHED}")
     } else {
         "its hold ended when kvakk's clock was set back".to_owned()
     };
@@ -2311,6 +2322,32 @@ mod tests {
         );
         assert!(text.ends_with(r#""box\".ts.net""#), "{text}");
         assert_eq!(who(&node, &|h| h.to_owned()), "tailnet node nAb1CNTRL");
+    }
+
+    /// A page says the grace elapsed, the watch was about to end, or the
+    /// clock was set back, and each only where its times show it.
+    #[test]
+    fn a_page_tells_how_its_hold_ended() {
+        let page = Page {
+            key: Key::new(
+                Principal::Host("qa".to_owned()),
+                What::unreadable("Application".to_owned()).expect("gap key"),
+            ),
+            start: 100 * M,
+            deadline: 110 * M,
+            since: 0,
+            count: 1,
+            error: None,
+        };
+        for (arrival, told) in [
+            (110 * M + 1, "not read again within 10 minutes"),
+            (110 * M, UNWATCHED),
+            (90 * M, UNWATCHED),
+            (90 * M - 1, "kvakk's clock was set back"),
+        ] {
+            let text = page_text(&page, arrival);
+            assert!(text.contains(told), "{arrival}: {text}");
+        }
     }
 
     #[test]

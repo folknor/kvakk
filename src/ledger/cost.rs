@@ -100,7 +100,7 @@ impl Bench {
         for _ in 0..runs {
             let began = Instant::now();
             black_box(self.index.roster.deadman.due_with(self.at, self.at, None));
-            black_box(self.index.windows.pages_due(self.at));
+            black_box(self.index.windows.pages_due(self.at, None));
             black_box(self.index.windows.due(self.at));
             settling += began.elapsed().as_secs_f64();
         }

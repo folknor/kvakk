@@ -464,7 +464,9 @@ no longer configured. The first
 is due at the first slot after the store's publication identity was
 written. It includes every host in the latest committed watch, even if
 the host has yet to post. On startup, before committing a changed watch,
-kvakk settles overdue silences, R5 summaries and any due digest. A host
+kvakk settles overdue silences, pages for pending holds (all of those of a
+host the change removes, renames or replaces; `protocol.md`, "Collection
+gaps"), R5 summaries and any due digest. A host
 that the change removes can therefore appear in that startup digest.
 Committing the changed watch discards recent digest history for removed
 hosts. A host added back starts with empty digest history.

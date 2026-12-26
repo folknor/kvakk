@@ -186,6 +186,17 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- Renaming a host, in the config or by a pin, no longer loses an alert that
+  waits under its old name: a channel that could not be read, Defender's
+  network sensor flag or a SQL Server stop. If its wait was not over at the
+  restart, kvakk dropped it without a word. It now alerts then, before the new
+  watch is stored. So does one of a host that is removed, since a renamed
+  token host looks the same, and of one whose name a pin gives to another
+  node. An older kvakk cannot read a store holding an alert of the first two
+  made before its wait was over. No sender change.
+- `reference/protocol.md` says that a tailnet node may go on naming an
+  earlier name that a pin has since given to another node, and why. Its
+  posts are filed under its own name, as before.
 - A ZFS pool that cannot be opened pages. `zpool` lists it as `FAULTED`
   with no capacity, and kvakk-linux dropped the whole line. And a storage
   reading the reporter could not take is no longer known to its journal

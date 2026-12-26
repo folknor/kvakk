@@ -723,10 +723,21 @@ clock set back by more than the grace ends the hold too, and the page
 says so rather than claiming the grace elapsed. The page is decided by
 the passage of time, like a silence, so either can come first. A report
 that reaches kvakk after a heartbeat already showed a later read is held
-all the same, and pages unless a later heartbeat shows a read after it. A
-host removed from the watch drops its pending holds; one already due when
-the new watch is stored has paged first. A gap paged in the digest counts
-as one collection gap; held reports count nothing.
+all the same, and pages unless a later heartbeat shows a read after it.
+
+A hold ends with the watch of its host. When kvakk starts with a config that
+removes or renames a host, or gives its name to another tailnet node, it
+pages what is held under that name before it stores the new watch, however
+much of the grace is left: nothing that comes later under another name ends
+the hold, and a renamed token host cannot be told from one removed and
+another added. The page says that the channel was not reported read again when
+kvakk was about to stop watching the host under this name. The same holds for
+the two warnings that wait, a network sensor flag ("Security settings") and a
+SQL Server stop ("Sysmon and services"). A kvakk before this rule dropped such
+holds unpaged unless their deadline had passed.
+
+A gap paged in the digest counts as one collection gap; held reports count
+nothing.
 
 The sender reports id 2 on every pass that fails to read the channel,
 not only the first, so R5 summarises a failure that goes on at critical,
@@ -1239,7 +1250,9 @@ before the post's own alerts: it
 opens the warning's dedup window, in which a second stop then counts. Under a
 window already open nothing is held: the stop counts there. At most 64 stops
 of a host wait at once, the first held; the rest page at once, with the same
-words. SQL Server supports 50 instances on a machine.
+words. SQL Server supports 50 instances on a machine. A stop still held when
+its host is removed, renamed or its name given to another node pages then,
+with those words too ("Collection gaps").
 
 Only a stop that is held waits. One that paged, that warned under an open
 window, that a client's post brought, or whose host was taken off the watch
@@ -2066,7 +2079,8 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   update, and nothing is pushed. One update must explain them all; a
   hold some update explains only in part pages whole. Otherwise, once the
   deadline has passed or kvakk's clock was set back to more than 7
-  minutes before the hold opened, the hold pages once as the warning
+  minutes before the hold opened, or before that when its host is removed,
+  renamed or its name given to another node ("Collection gaps"), the hold pages once as the warning
   those sets would have raised ("Defender setting changed", naming how
   many it held), opening that key's R5 window. Every other such set is judged as below, a warning: one under
   an open window counts in it, and on a client it is counted like any
@@ -2903,7 +2917,9 @@ A request there is handled as under "The answers", with step 1 replaced:
    that failed, not readiness between requests.
 
 Step 4 then compares `host` with the node's bound kvakk name instead of
-a token's, or with any earlier name of that node. Authentication precedes
+a token's, or with any earlier name of that node, also one a pin has since
+given to another node ("Binding"). Whatever name of its own a node gives, its
+post is judged and stored under the name it is bound to. Authentication precedes
 the retry lookup on both listeners, and retries share one (host, path,
 `id`) namespace across them, so a post whose 200 was lost on one and is
 resent on the other is a retry. When the post is stored, its node is
@@ -2935,13 +2951,25 @@ without `node` whose name the store binds to a node stops kvakk at start
 with an error naming the host. Two pins with one `node` are a config
 error. A pin added for an enrolled node takes its binding over; a pin
 with a different name renames the host as a config rename does today
-(its history stays under the old name), and the node's earlier names
+(its history stays under the old name, what was held under it pages first,
+"Collection gaps", and an open silence ends without a "back", though a host
+still quiet goes silent again under the new name), and the node's earlier names
 stay accepted in `host` for that node on the tailnet listener, so its
 queued posts still drain; the token route keeps its own check and refuses
-a body naming the old name. Posts are recognised across such a rename:
+a body naming the old name. They stay accepted from it, while it is admitted
+under its own binding, also once a pin has given one to another node: a
+stable ID and not a name says whose post it is, so none of its posts is
+filed under the other node or judged by its rules or history. Refusing them
+would strand every post queued under such a name, since none is ever rebuilt,
+and silence for good a sender that keeps it as its confirmed name after a pin
+renamed its host (below); and giving an old machine's name to its replacement
+is an ordinary thing to do.
+Such a name still enrolls no node but its owner. Posts are recognised across such a rename:
 "Retries" holds over the host's name and the earlier names its node still
 owns, so a post stored under an old name is a retry when it comes again,
-and its `id` stays in use. (A body an older kvakk stored under two names is
+and its `id` stays in use. Once another node gets a name, no retry is known
+by what was stored under it before, so a post the first node stored there and
+sends again, its answer lost, is stored as new and can alert twice. (A body an older kvakk stored under two names is
 answered as under the current one, else as under the oldest.) Events are
 not: "the same host" of "Duplicate events" is the name, since a known event
 is one that name's history has taken in, and each name keeps a history of its
@@ -2954,7 +2982,8 @@ forgetting it is what drops it. A node renamed in the tailnet keeps its
 kvakk name. Episodes, retries and history continue only across one
 stable ID: a pin that gives a name to another node starts that host
 afresh, its predecessor's retries, events, R5 windows and digest history
-dropped and any silence it owed settled under its old class first. A
+dropped, any silence it owed settled under its old class first and what was
+held under the name paged first. A
 `[[host]]` gaining its first `node` keeps the history it had. An
 enrolled name follows the host-name grammar of "Authentication".
 
@@ -2969,13 +2998,16 @@ it stored before is answered as one and enrolls nothing.
 **A sender on the tailnet.** A reporter that posts here sends no
 `Authorization`, connects directly (never through a proxy, which would
 be the peer kvakk looks up) and names in `host` its pinned name, or, for
-a node no `[[host]]` pins, the name it enrolls under. The reference
+a node no `[[host]]` pins, the name it enrolls under; one whose automatic
+name was confirmed before a pin renamed its host goes on with that name. The reference
 Windows and Linux reporters accept an explicit `host` for a pin. With
 no explicit host, they derive the first label of their own
 `Self.DNSName` in `tailscale status --json`, ASCII-lowercased and
 checked against the host-name grammar. They retain a candidate in
 `tailnet-host.json`. A stored answer confirms the name carried by that post,
-so a rename in the tailnet then changes neither side. Before it ever learns a
+so a rename in the tailnet then changes neither side. Nor does a pin's: the
+sender goes on naming the confirmed name, which kvakk accepts as an earlier
+one ("Binding"). Before it ever learns a
 name it captures nothing.
 
 The Windows senders (kvakk-sender 3.20.0, PowerShell, and 4.16.0, compiled)

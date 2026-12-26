@@ -307,7 +307,9 @@ Requirements, not design; how it's built is this project's business.
    explain it yet waits 7 minutes for one (point 13), and warns only if
    none follows. So is a SQL Server stop that a shutdown of the host
    explains: it waits up to 15 minutes for the service to run again after the
-   boot (point 12).
+   boot (point 12). None of the three is dropped unsaid when its host is
+   renamed or removed: it then alerts at once (`protocol.md`, "Collection
+   gaps").
 3. **State rules** on each heartbeat: alert if real-time protection or
    behaviour monitoring is off, Tamper Protection is off on a host whose
    config requires it, signatures are older than the configured age (3

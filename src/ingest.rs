@@ -856,7 +856,10 @@ async fn acquire_body_slots(
 
 /// Step 4's refusal, if the body's `host` is not the caller's: a node may
 /// name its host by any name it is accepted under, and a node admitted to
-/// enroll that names another is refused by its stable ID.
+/// enroll that names another is refused by its stable ID. A node's earlier
+/// name is no other host's here even once a pin gave it to another node
+/// ([`crate::identity::Identities::names`]): the post is filed under `host`,
+/// the node's own, whatever it names.
 fn claim_refusal(
     via: &Via,
     host: &str,
@@ -1438,6 +1441,31 @@ pub(crate) mod tests {
         done.send(()).ok();
         let (response, _) = task.await.expect("task");
         assert_eq!(status_of(&response), "403");
+    }
+
+    /// A node may name its host by any name the writer accepts it under, one
+    /// another node has now included, and the post is its own host's.
+    #[tokio::test]
+    async fn a_node_naming_an_earlier_name_posts_as_its_host() {
+        let (ingest, mut rx, socket, _health) = tailnet_fixture("ingest-tailnet-earlier");
+        drop(tailscaled(&socket, "200 OK", whois_answer(PINNED)));
+        let task = request_on(&ingest, tailnet_post("h0", false), peer());
+        let renamed = Admitted::Host {
+            key: "h1".to_owned(),
+            names: vec!["h1".to_owned(), "h0".to_owned()],
+        };
+        admit(&mut rx, renamed).await;
+        let Command::Post {
+            host, via, reply, ..
+        } = next(&mut rx).await
+        else {
+            panic!("post expected");
+        };
+        assert_eq!(host, "h1");
+        assert!(matches!(via, Via::Node(ref id) if id == PINNED));
+        drop(reply.send(Answer::Unavailable));
+        let (response, _) = task.await.expect("task");
+        assert_eq!(status_of(&response), "503");
     }
 
     fn pinned_host() -> Admitted {

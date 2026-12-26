@@ -195,7 +195,16 @@ impl Identities {
         &self.watch
     }
 
-    /// Every name `id` is accepted under: its key, then its earlier ones.
+    /// Every name `id` is accepted under: its key, then its earlier ones,
+    /// one a pin has since given to another node included, on purpose. The
+    /// node is known by its stable ID, so what it posts is judged and stored
+    /// under its own key whichever of them it names, never as the other
+    /// node's. Refusing would strand what is queued under the name, since a
+    /// sender never rebuilds a queued post, and silence for good a sender
+    /// whose automatic name it is, confirmed and so never changed. An old
+    /// machine renamed so that its replacement gets the name is the usual
+    /// way to come here. For what may already be
+    /// stored under such a name, see [`Self::stored_under`].
     pub(crate) fn names(&self, id: &str) -> Vec<String> {
         self.nodes
             .get(id)
@@ -300,6 +309,9 @@ impl Identities {
         }
     }
 
+    /// Makes `id` the owner of `key`. Another node that had the name keeps it
+    /// among its earlier ones: it may still name it ([`Self::names`]), though
+    /// it owns it no more.
     fn bind(&mut self, id: &str, key: &str) {
         self.ever.insert(key.to_owned());
         self.owners.insert(key.to_owned(), id.to_owned());
@@ -510,7 +522,9 @@ mod tests {
         ids.fold_watch(&[w("k3", "a"), w("k1", "b")], live);
         assert_eq!(under(&ids, "k3"), ["k3", "k2"]);
         assert_eq!(under(&ids, "k1"), ["k1"]);
-        assert!(ids.names("a").contains(&"k1".to_owned()));
+        // Though `a` may go on naming it, and `b` no name of `a`.
+        assert_eq!(ids.names("a"), ["k3", "k1", "k2"]);
+        assert_eq!(ids.names("b"), ["k1"]);
         // Two nodes that swap names each keep only their own.
         ids.fold_watch(&[w("k1", "a"), w("k3", "b")], live);
         assert_eq!(under(&ids, "k1"), ["k1", "k2"]);

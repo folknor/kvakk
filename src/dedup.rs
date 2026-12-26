@@ -69,10 +69,14 @@
 //! ([`Record::GapPages`]) that consumes the hold and alerts at critical
 //! under the channel's key, opening its window and episode as an
 //! unheld report would have, so a later read reports "readable again". A
-//! committed watch drops the holds of the hosts it no longer lists; one
-//! already due when it is committed has paged in the settling before it,
-//! as a silence would. Holds, like every other decision here, are stored
-//! and replayed, never decided again.
+//! hold also ends where its host's watch does: before the writer stores a
+//! watch that removes or renames the host, or gives its name to another
+//! node, it pages what is held under the name, whatever is left of the
+//! grace, since what could resolve it no longer comes under that name. (A
+//! token host's rename looks like a removal and an addition, so a removal
+//! pages too.) An older kvakk stored such a watch with the holds pending and
+//! never paged them; replay drops them there, as it did. Holds, like every
+//! other decision here, are stored and replayed, never decided again.
 //!
 //! The same holds carry one warning (kvakk#15): a Defender 5007 setting
 //! the network sensor flag on a server, with no platform update stored or
@@ -138,7 +142,7 @@
 //! instance) still alerts once per key.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     fmt,
 };
 
@@ -149,7 +153,7 @@ use crate::{
         Clearing, Dedup, Detail, Frame, Held, Hold, Key, Mark, Page, Principal, Record, Resolved,
         Verdict, What, Window, key_bytes, unreadable_report, window_size,
     },
-    rules::Kind,
+    rules::{Class, Kind},
     sqlstop::{Open as Stopped, Wait},
     time::Ticks,
 };
@@ -251,6 +255,15 @@ const MAX_WINDOW: usize = crate::contract::BODY_MAX + crate::contract::HOST_NAME
 const _: () =
     assert!(BATCH + MAX_WINDOW + SUMMARY_FRAME_OVERHEAD <= crate::journal::MAX_PAYLOAD as usize);
 
+/// Whether a span from `start` to `deadline` still runs at `at`: up to the
+/// deadline, that included, and no further before the start than its own
+/// length, past which kvakk's clock was set back and the span has ended.
+pub(crate) fn runs(start: Ticks, deadline: Ticks, at: Ticks) -> bool {
+    // Replay uses stored deadlines, which can span the entire tick range.
+    let from = i128::from(start);
+    at <= deadline && i128::from(at) >= from - (i128::from(deadline) - from)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Open {
     start: Ticks,
@@ -265,11 +278,9 @@ impl Open {
     /// more than that, has ended rather than counting silently until the
     /// clock reaches it again.
     fn holds(&self, at: Ticks) -> bool {
-        // Replay uses stored deadlines, which can span the entire tick range.
-        let start = i128::from(self.start);
         // The deadline itself is included; `passed` below is strict, so
         // equality belongs to the window in the R5 checks.
-        at <= self.deadline && i128::from(at) >= start - (i128::from(self.deadline) - start)
+        runs(self.start, self.deadline, at)
     }
 
     /// Whether a window not holding at `at` ended strictly after its
@@ -397,12 +408,7 @@ impl Pending {
     /// set back by more than the grace ends it rather than holding the page
     /// until the clock reaches it again.
     fn holds(&self, at: Ticks) -> bool {
-        Open {
-            start: self.start,
-            deadline: self.deadline,
-            count: 0,
-        }
-        .holds(at)
+        runs(self.start, self.deadline, at)
     }
 }
 
@@ -711,6 +717,9 @@ impl Windows {
             ));
         }
         if let Record::Watch(hosts) = &frame.record {
+            // The writer has paged these before the watch
+            // ([`Self::pages_due`]). In a store of an older kvakk, which
+            // did not, they end here unpaged, as they did then.
             for (bytes, (key, _)) in &self.holds {
                 let Principal::Host(h) = key.subject() else {
                     continue;
@@ -812,15 +821,15 @@ impl Windows {
         Ok(())
     }
 
-    /// Stages one page: a pending hold exactly as stored, whose grace is
-    /// as `due` says, once.
+    /// Stages one page: a pending hold as it stands, once, but for an error
+    /// that a page of an older kvakk leaves out. Whether its grace is over
+    /// is the caller's to check.
     fn stage_page(
         &self,
         frame: &Frame,
         delta: &mut Delta,
         page: &Page,
         at: At,
-        due: impl Fn(&Pending) -> bool,
     ) -> Result<(), ReplayError> {
         let bytes = key_bytes(&page.key);
         let valid = delta.hold(self, bytes).is_some_and(|(_, p)| {
@@ -833,7 +842,6 @@ impl Windows {
                     .error
                     .as_ref()
                     .is_none_or(|error| p.error.as_ref() == Some(error))
-                && due(p)
         });
         if !valid {
             return Err(ReplayError::for_frame(frame, Some(at), "invalid gap page"));
@@ -860,14 +868,16 @@ impl Windows {
                 .iter()
                 .any(|m| m.opened.is_some() && key_bytes(&m.key) == key_bytes(&page.key));
             let ours = matches!(page.key.subject(), Principal::Host(h) if h == host);
-            if !page.key.what().is_sql_stop() || !ours || !opens {
+            // One past its grace has paged in the settling before the post.
+            let early = runs(page.start, page.deadline, frame.arrival);
+            if !page.key.what().is_sql_stop() || !ours || !opens || !early {
                 return Err(ReplayError::for_frame(
                     frame,
                     Some(at),
                     "invalid ended hold",
                 ));
             }
-            self.stage_page(frame, delta, page, at, |p| p.holds(frame.arrival))?;
+            self.stage_page(frame, delta, page, at)?;
         }
         Ok(())
     }
@@ -910,18 +920,18 @@ impl Windows {
         }
     }
 
-    /// Stages a page frame's pages: each a pending hold exactly as stored,
-    /// its grace over, once. Its opening mark is checked with the marks.
+    /// Stages a page frame's pages, each a pending hold, once
+    /// ([`Self::stage_page`]). Its opening mark is checked with the marks. Why it pages is not
+    /// judged again: a hold whose host leaves the watch pages inside its
+    /// grace, before the watch that says so is stored, a stop beyond those
+    /// its host may have held does too, and so did one that an older kvakk
+    /// ended with its host's next post, before the two were one frame.
     fn stage_pages(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
         let Record::GapPages(pages) = &frame.record else {
             return Ok(());
         };
         for (i, page) in pages.iter().enumerate() {
-            // A stop beyond those its host may have held pages early, as did
-            // one its next frame ended before that was one frame.
-            self.stage_page(frame, delta, page, At::Page(i), |p| {
-                page.key.what().is_sql_stop() || !p.holds(frame.arrival)
-            })?;
+            self.stage_page(frame, delta, page, At::Page(i))?;
         }
         // Every page alerts: one opening mark for each, and nothing else.
         let opened: BTreeSet<&[u8]> = frame
@@ -1414,14 +1424,25 @@ impl Windows {
         }
     }
 
-    /// The pending holds whose grace has ended at `at`, and the SQL Server
-    /// stops beyond the first [`SQL_HOLDS`] of a host, earliest deadline
-    /// first, at most one batch. A scan: a pending hold is a rarer thing than
-    /// a window ([`Self::fold`]).
-    pub(crate) fn pages_due(&self, at: Ticks) -> Vec<Page> {
+    /// The pending holds whose grace has ended at `at`, the SQL Server stops
+    /// beyond the first [`SQL_HOLDS`] of a host, and, while the watch is
+    /// about to change, every hold of a host not in `retained`, the hosts
+    /// that stay the same host in it. Earliest deadline first, at most one
+    /// batch. A scan: a pending hold is a rarer thing than a window
+    /// ([`Self::fold`]).
+    pub(crate) fn pages_due(
+        &self,
+        at: Ticks,
+        retained: Option<&HashMap<String, Class>>,
+    ) -> Vec<Page> {
         let excess = self.excess(at);
+        let leaving = |key: &Key| {
+            retained
+                .is_some_and(|r| matches!(key.subject(), Principal::Host(h) if !r.contains_key(h)))
+        };
         let mut size = 0;
-        let mut out = self.pages(|key, p| !p.holds(at) || excess.contains(key_bytes(key)));
+        let mut out =
+            self.pages(|key, p| !p.holds(at) || leaving(key) || excess.contains(key_bytes(key)));
         let fits = out
             .iter()
             .take_while(|p| {

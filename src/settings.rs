@@ -926,12 +926,16 @@ const WINDEFEND: &str = "WinDefend";
 /// `<drive>:\ProgramData\Microsoft\Windows Defender\Platform\<version>\MsMpEng.exe`.
 const DEFENDER_ENGINE: [&str; 4] = ["ProgramData", "Microsoft", "Windows Defender", "Platform"];
 
-/// Whether `path` is Defender's engine in a versioned platform folder: a
+/// Whether `path` is the in-box engine at its exact path on C: or
+/// Defender's engine in a versioned platform folder on any drive: a
 /// drive letter, the folders of [`DEFENDER_ENGINE`], a version of at least
 /// two dot-separated decimal groups with an optional `-` and decimal
 /// suffix, and `MsMpEng.exe`, every component compared ASCII
 /// case-insensitively.
 fn defender_engine(path: &str) -> bool {
+    if path.eq_ignore_ascii_case(r"C:\Program Files\Windows Defender\MsMpEng.exe") {
+        return true;
+    }
     let parts: Vec<&str> = path.split('\\').collect();
     let [drive, a, b, c, d, version, exe] = parts.as_slice() else {
         return false;
@@ -1546,10 +1550,14 @@ pub(crate) fn network_profile(fields: Fields<'_>) -> bool {
 impl FirewallOperation {
     /// Windows gave each operation new numbers over time. A later one reports
     /// the fields of the first, and 2082, like the later rule numbers, an
-    /// `ErrorCode` too, which kvakk neither judges nor shows. 2101 is not
-    /// among them: it is about the firewall of Hyper-V's virtual machines.
-    /// Neither are changes of connection security (IPsec) rules, which go to
-    /// a channel of their own that kvakk does not read.
+    /// `ErrorCode` too, which kvakk neither judges nor shows.
+    ///
+    /// The sender leaves out 2008 (Group Policy applied, no change named)
+    /// and 2088 to 2092, 2101 and 2102 (the separate Hyper-V firewall).
+    /// MDM rollbacks (2108 to 2110) also go unseen. Undoing a delete gives
+    /// only the restored rule's name, without the ID an ordinary add gives.
+    /// Our history can be stale after a rollback.
+    /// Connection security (IPsec) rules have their own unread channel.
     pub(crate) const fn from_id(id: u64) -> Option<Self> {
         match id {
             2002 | 2083 => Some(Self::Global),
@@ -2448,7 +2456,9 @@ mod tests {
         ] {
             assert_eq!(ids.map(FirewallOperation::from_id), [Some(operation); 2]);
         }
-        for id in [2007, 2101] {
+        for id in [
+            2007, 2008, 2088, 2089, 2090, 2091, 2092, 2101, 2102, 2108, 2109, 2110,
+        ] {
             assert_eq!(FirewallOperation::from_id(id), None);
         }
     }
@@ -2519,6 +2529,7 @@ mod tests {
     #[test]
     fn defenders_engine_rewriting_its_rules() {
         use RuleOperation::{Added, Changed, Deleted};
+        const INBOX: &str = r"C:\Program Files\Windows Defender\MsMpEng.exe";
         const ENGINE: &str =
             "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26100.4-0\\MsMpEng.exe";
         let fields = |app: &str, user: &str, service: Option<&str>| {
@@ -2540,25 +2551,29 @@ mod tests {
                 f.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
             defender_firewall_rule(op, Fields(&pairs))
         };
-        // A delete: the writer alone, whatever the rule.
-        assert!(judge(Deleted, &fields(ENGINE, SYSTEM_SID, None)));
+        for engine in [ENGINE, INBOX] {
+            // A delete needs only the writer. An add or change also needs the service.
+            assert!(judge(Deleted, &fields(engine, SYSTEM_SID, None)));
+            assert!(!judge(Deleted, &fields(engine, "S-1-5-19", None)));
+            assert!(judge(Added, &fields(engine, SYSTEM_SID, Some("WinDefend"))));
+            let lower = engine.to_ascii_lowercase();
+            assert!(judge(
+                Changed,
+                &fields(&lower, SYSTEM_SID, Some("windefend"))
+            ));
+            assert!(!judge(Added, &fields(engine, SYSTEM_SID, None)));
+            assert!(!judge(Added, &fields(engine, SYSTEM_SID, Some("Other"))));
+        }
         let lower = ENGINE.to_ascii_lowercase().replace("c:", "d:");
         assert!(judge(Deleted, &fields(&lower, SYSTEM_SID, None)));
         for v in ["4.18.26110.10", "4.18.1"] {
             let p = ENGINE.replace("4.18.26100.4-0", v);
             assert!(judge(Deleted, &fields(&p, SYSTEM_SID, None)), "{v}");
         }
-        // An add or a change needs the WinDefend service.
-        assert!(judge(Added, &fields(ENGINE, SYSTEM_SID, Some("WinDefend"))));
-        assert!(judge(
-            Changed,
-            &fields(ENGINE, SYSTEM_SID, Some("windefend"))
-        ));
-        assert!(!judge(Added, &fields(ENGINE, SYSTEM_SID, None)));
-        assert!(!judge(Added, &fields(ENGINE, SYSTEM_SID, Some("Other"))));
-        // Anyone else, or another user, or a lookalike path.
-        assert!(!judge(Deleted, &fields(ENGINE, "S-1-5-19", None)));
         for bad in [
+            r"D:\Program Files\Windows Defender\MsMpEng.exe",
+            r"C:\Program Files\Windows Defender\MsMpEng.exe.bak",
+            r"C:\Program Files (x86)\Windows Defender\MsMpEng.exe",
             "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4\\MsMpEng.exe",
             "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18-x\\MsMpEng.exe",
             "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\..\\MsMpEng.exe",

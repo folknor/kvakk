@@ -186,6 +186,10 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- Defender's in-box engine rewriting its firewall rules as SYSTEM now
+  counts in the digest like the engine in a versioned platform folder.
+  An add or change still needs the WinDefend service. No sender change.
+
 - Respelling a staff or known account in the config, in letter case only,
   no longer makes the two linked 4624 tokens of a logon under way at the
   restart count twice, one unlock back two reconnects, or a genuine

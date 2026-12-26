@@ -324,28 +324,21 @@ pub(crate) enum Command {
     Stop { done: oneshot::Sender<()> },
 }
 
-/// The contract's retry key: (host, path, `id`).
-type PostKey = (String, Endpoint, String);
-
-/// Every stored body by (host, path, body digest).
-type BodyKey = (String, Endpoint, [u8; 32]);
-
 /// What kvakk knows from the store, rebuilt by replay.
+///
+/// `posts` and `events` have an entry for every distinct post and event stored,
+/// until their host's name goes to another node ([`Self::purge`]), and no age
+/// ends one: the contract recognises a retry and a repeat however old. So
+/// memory grows with the store, and so does replay, which reads all of it.
+/// Keeping them on disk instead was weighed and put off, on measurement:
+/// `reference/performance.md`, "When disk-backed indexes are warranted".
 pub(crate) struct Index {
     /// Signatures older than this alert (R3), as configured.
     signatures_stale: Ticks,
     /// The fill thresholds (`[storage]`), as configured.
     storage: Storage,
-    /// Every stored post's answer, by its exact body. An identical body is
-    /// a retry whatever its envelope: looked up before the body's envelope
-    /// is judged, so a retry gets the answer stored with the original even
-    /// if a later kvakk would judge that envelope differently. (An accepted
-    /// body's digest fixes its `id`, so this is the contract's (host, path,
-    /// `id`) retry with a byte-identical body.)
-    bodies: HashMap<BodyKey, Answer>,
-    /// Every (host, path, `id`) an accepted post was stored under, for
-    /// "first copy" and `id` reuse.
-    ids: HashSet<PostKey>,
+    /// Every stored post's answer and `id`.
+    posts: posts::Posts,
     /// Every event identity stored, per host: what the histories below have
     /// taken in, so kept and dropped with them.
     events: HashMap<String, HashSet<Identity>>,
@@ -492,8 +485,7 @@ impl Index {
         Self {
             signatures_stale: timing.signatures_stale,
             storage,
-            bodies: HashMap::new(),
-            ids: HashSet::new(),
+            posts: posts::Posts::default(),
             events: HashMap::new(),
             links: HashMap::new(),
             unlocks: HashMap::new(),
@@ -673,44 +665,37 @@ impl Index {
             | Record::GapPages(_)
             | Record::Digest(_) => return,
         };
-        let body_key = (p.host.clone(), p.endpoint, p.digest);
-        // Body identity serves exact retry answers; `ids` separately serves
-        // first-copy and id-reuse decisions. The live path computes this same
-        // answer before commit, and `answer` is pure, so the two agree.
-        self.bodies.entry(body_key).or_insert_with(|| answer(p));
+        self.posts.fold(p);
         self.fold_quiet(p);
         match &p.outcome {
             Outcome::Refused(_) => {}
-            Outcome::Accepted { id, detail, .. } => {
-                self.ids.insert((p.host.clone(), p.endpoint, id.clone()));
-                match &**detail {
-                    Detail::Events(verdicts) => {
-                        self.fold_events(p, frame.arrival, verdicts);
-                    }
-                    // The stored decision, never decided again.
-                    Detail::Heartbeat {
-                        current: true,
-                        sent,
-                        queue: Some(queue),
-                        findings,
-                        ..
-                    } => {
-                        // A reported past failure is not current state.
-                        let c = Current {
-                            sent: *sent,
-                            queue: *queue,
-                            findings: findings
-                                .iter()
-                                .filter(|f| !f.rule().historical())
-                                .cloned()
-                                .collect(),
-                            versions: crate::lag::extract(&p.body),
-                        };
-                        self.current.insert(p.host.clone(), c);
-                    }
-                    Detail::Heartbeat { .. } => {}
+            Outcome::Accepted { detail, .. } => match &**detail {
+                Detail::Events(verdicts) => {
+                    self.fold_events(p, frame.arrival, verdicts);
                 }
-            }
+                // The stored decision, never decided again.
+                Detail::Heartbeat {
+                    current: true,
+                    sent,
+                    queue: Some(queue),
+                    findings,
+                    ..
+                } => {
+                    // A reported past failure is not current state.
+                    let c = Current {
+                        sent: *sent,
+                        queue: *queue,
+                        findings: findings
+                            .iter()
+                            .filter(|f| !f.rule().historical())
+                            .cloned()
+                            .collect(),
+                        versions: crate::lag::extract(&p.body),
+                    };
+                    self.current.insert(p.host.clone(), c);
+                }
+                Detail::Heartbeat { .. } => {}
+            },
         }
     }
 
@@ -794,8 +779,7 @@ impl Index {
     /// hold. Run after the roster folded the watch, so it must not touch
     /// the liveness the new watch just started.
     fn purge(&mut self, key: &str) {
-        self.bodies.retain(|(host, _, _), _| host != key);
-        self.ids.retain(|(host, _, _)| host != key);
+        self.posts.purge(key);
         self.events.remove(key);
         self.links.remove(key);
         self.unlocks.remove(key);
@@ -879,7 +863,8 @@ impl Index {
         self.current_at(host, at).is_none_or(|c| sent >= c.sent)
     }
 
-    /// The answer stored with a byte-identical earlier body, if any.
+    /// The answer stored with a byte-identical earlier body, if any, for a
+    /// body that now reads as `prepared`.
     ///
     /// Posts are recognised, here and by [`Self::reused`], under every name
     /// the host's node still owns: a post queued before a pin renamed the
@@ -893,21 +878,21 @@ impl Index {
     ///
     /// A store from before this rule can hold one body under two names; the
     /// current name's answer is given.
-    fn retry(&self, host: &str, endpoint: Endpoint, body: &[u8]) -> Option<Answer> {
-        let digest = content::digest(body);
-        self.roster
-            .nodes
-            .stored_under(host)
-            .find_map(|key| self.bodies.get(&(key.to_owned(), endpoint, digest)))
-            .cloned()
+    fn retry(
+        &self,
+        host: &str,
+        endpoint: Endpoint,
+        body: &[u8],
+        prepared: &Prepared,
+    ) -> Option<Answer> {
+        let names = self.roster.nodes.stored_under(host);
+        self.posts.retry(names, endpoint, body, prepared)
     }
 
     /// Whether an accepted post of `host` was stored under `id` before.
     fn reused(&self, host: &str, endpoint: Endpoint, id: &str) -> bool {
-        self.roster.nodes.stored_under(host).any(|key| {
-            self.ids
-                .contains(&(key.to_owned(), endpoint, id.to_owned()))
-        })
+        let names = self.roster.nodes.stored_under(host);
+        self.posts.reused(names, endpoint, id)
     }
 
     /// Decides a post that is no [`Self::retry`]: the record to commit.
@@ -1651,7 +1636,8 @@ fn held_reports(host: &str, verdicts: &[Verdict], body: &Body) -> Vec<(Key, Tick
         .collect()
 }
 
-/// The answer a stored post got, and every exact resend of it gets.
+/// The answer a post gets as it is stored, and every exact resend of it from
+/// what [`posts`] kept.
 fn answer(p: &Post) -> Answer {
     match &p.outcome {
         Outcome::Refused(problems) => Answer::Refused(problems.clone()),
@@ -2602,7 +2588,7 @@ impl Writer {
         // nothing new, so it is answered from the stored post even while
         // settlement cannot be stored; a node enrolling again stays
         // unwatched until a post of its own is stored.
-        if let Some(earlier) = self.index.retry(&host, endpoint, &body) {
+        if let Some(earlier) = self.index.retry(&host, endpoint, &body, &prepared) {
             return earlier;
         }
         let Some(arrival) = self.settle() else {
@@ -2767,6 +2753,8 @@ impl Writer {
         self.outbox.push(publish::render(frame, identity, &name));
     }
 }
+
+mod posts;
 
 #[cfg(test)]
 mod cost;
@@ -3365,6 +3353,45 @@ mod tests {
         assert!(matches!(again, Answer::Refused(_)));
         drop(w);
         assert_eq!(frames(&d).len(), 1);
+    }
+
+    /// The other way round: a body stored as accepted that a later kvakk would
+    /// refuse keeps its 200, with the `id` and counts it had.
+    #[test]
+    fn a_retry_of_an_accepted_post_keeps_its_id_where_its_envelope_is_refused_now() {
+        let (mut w, d) = writer("ledger-stable-accepted");
+        let events = ev("a", &[1, 2, 1]);
+        // An `id` written with an escape is stored as what it says.
+        let beat = hb("x", "2026-12-10T20:15:00Z", 0).replace(r#""x""#, r#""\u0078""#);
+        let posts = [
+            (Endpoint::Events, &events, stored("a", Some((2, 1)))),
+            (Endpoint::Heartbeat, &beat, stored("x", None)),
+        ];
+        for (endpoint, body, answer) in &posts {
+            assert_eq!(send(&mut w, *endpoint, body), *answer);
+        }
+        for _ in 0..2 {
+            for (endpoint, body, answer) in &posts {
+                let again = w.post(
+                    "qa".to_owned(),
+                    *endpoint,
+                    body.as_bytes().to_vec(),
+                    Prepared::Refused(vec![content::Problem::Id]),
+                    &Via::Token,
+                );
+                assert_eq!(again, *answer);
+                assert_eq!(send(&mut w, *endpoint, body), *answer);
+            }
+            drop(w);
+            w = reopen(&d);
+        }
+        // The same bytes on another path are another post.
+        assert!(matches!(
+            send(&mut w, Endpoint::Linux, &events),
+            Answer::Stored { .. }
+        ));
+        drop(w);
+        assert_eq!(frames(&d).len(), 3);
     }
 
     fn detail_of(f: &Frame) -> Option<&Detail> {
@@ -6467,7 +6494,7 @@ mod tests {
         assert!(store_problem(&w));
         assert!(!w.health.is_poisoned());
         assert_eq!((w.journal.end(), w.journal.next_seq()), (0, 1));
-        assert!(w.index.bodies.is_empty() && w.index.ids.is_empty());
+        assert!(w.index.posts.is_empty());
         // Nothing was stored, so the resend is a new post, not a retry.
         assert_eq!(
             send(&mut w, Endpoint::Events, &ev("a", &[1])),
@@ -8545,14 +8572,24 @@ AAAAAAAAAAAAAAAA";
         assert_eq!(post_as(&mut w, "nas", "a", &via), stored("a", None));
         assert!(
             w.index
-                .retry("nas", Endpoint::Heartbeat, &frames_body(&d))
+                .retry(
+                    "nas",
+                    Endpoint::Heartbeat,
+                    &frames_body(&d),
+                    &Prepared::Refused(Vec::new())
+                )
                 .is_some()
         );
         // Another node pinned to the name: the host starts afresh.
         let w = tailnet_writer(&d, Some("nNas2"));
         assert!(
             w.index
-                .retry("nas", Endpoint::Heartbeat, &frames_body(&d))
+                .retry(
+                    "nas",
+                    Endpoint::Heartbeat,
+                    &frames_body(&d),
+                    &Prepared::Refused(Vec::new())
+                )
                 .is_none()
         );
         assert_eq!(w.index.roster.nodes.owner("nas"), Some("nNas2"));
@@ -8778,7 +8815,12 @@ AAAAAAAAAAAAAAAA";
         let mut w = with_pins(&d, &clock, &pins);
         let retry = |w: &Writer, key: &str, body: &str| {
             w.index
-                .retry(key, Endpoint::Events, body.as_bytes())
+                .retry(
+                    key,
+                    Endpoint::Events,
+                    body.as_bytes(),
+                    &Prepared::Refused(Vec::new()),
+                )
                 .is_some()
         };
         assert!(retry(&w, "vault", &unsent));

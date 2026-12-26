@@ -248,7 +248,9 @@ fn resume(root: &Path, spec: Spec) -> Progress {
 fn open(root: &Path, config: &crate::config::Config, clock: &Arc<AtomicI64>) -> Writer {
     let mut index = Index::new(config.timing(), config.storage());
     let store = crate::data::in_dir(&root.join("data"), DataFile::Store);
-    let journal = Journal::open(&store, |f| index.apply(&f)).expect("open the store");
+    let mut journal = Journal::open(&store, |f| index.apply(&f)).expect("open the store");
+    // The same bytes, in a small part of the time.
+    journal.unsynced = true;
     let read = Arc::clone(clock);
     let mut writer = Writer::with_clock(
         journal,

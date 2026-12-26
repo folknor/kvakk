@@ -71,11 +71,19 @@ impl Lag {
 /// The `version` object of a heartbeat body, as far as it follows the
 /// grammar. Never a content problem: a malformed component is just not
 /// compared.
+///
+/// Replay asks this of nearly every heartbeat stored, so the rest of the
+/// body is passed over and not built. No stored body names a member twice
+/// ([`crate::json`]).
 pub(crate) fn extract(body: &[u8]) -> Versions {
-    let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(body) else {
-        return Versions::default();
-    };
-    let Some(Value::Object(v)) = m.get("version") else {
+    #[derive(serde::Deserialize)]
+    struct Heartbeat {
+        version: Option<Value>,
+    }
+    let Ok(Heartbeat {
+        version: Some(Value::Object(v)),
+    }) = serde_json::from_slice(body)
+    else {
         return Versions::default();
     };
     let reporter = v.get("reporter").and_then(|r| {

@@ -279,6 +279,7 @@ fn replay(
     retention: publish::Retention,
 ) -> Result<(journal::Journal, ledger::Index, publish::Replayed), String> {
     let (timing, storage) = judging;
+    let began = std::time::Instant::now();
     let mut index = ledger::Index::new(timing, storage);
     let mut frames = 0u64;
     let name = |key: &str| {
@@ -297,11 +298,28 @@ fn replay(
     })?;
     log::info!(
         "store",
-        "{frames} records replayed from {}, {} bytes",
+        "{frames} records replayed from {}, {} bytes, in {} ms; memory {}",
         store_path.display(),
-        journal.end()
+        journal.end(),
+        began.elapsed().as_millis(),
+        memory()
     );
     Ok((journal, index, retained.finish()))
+}
+
+/// What the process has in memory now, and had at most so far, as the kernel
+/// counts it. Logged after replay, which makes most of it: the store is read
+/// whole and its index kept in memory, and `reference/performance.md` says
+/// from what size on that is to be looked at again.
+fn memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map_or("unknown", str::trim)
+    };
+    format!("{}, at most {}", field("VmRSS:"), field("VmHWM:"))
 }
 
 /// Runs the writer on its own thread. `gone` is signalled once its command

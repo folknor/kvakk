@@ -5,8 +5,9 @@
 //! envelope's fate, the retry key, whether the `id` was reused, each event's
 //! verdict and the identity of each new one, a heartbeat's freshness, and
 //! every problem found. Replay after a restart uses the stored decisions
-//! without judging the requests again. It can read accepted event bodies
-//! to rebuild per-channel failure times from events already marked new.
+//! without judging the requests again. It reads accepted bodies for what the
+//! decisions do not hold and later ones need, as when an event was or what a
+//! firewall rule was reported to be ([`crate::ledger`]).
 //! The stored bodies also provide details for display and serve as evidence
 //! for whoever reads the store later.
 //!

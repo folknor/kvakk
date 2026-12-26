@@ -87,6 +87,11 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- The receiver takes about half the memory or less on a large store, and
+  starts faster on one. What it recognises as sent again is
+  unchanged, and so is the store. Its `records replayed` line now says how
+  long that took and how much memory kvakk has.
+
 - kvakk-sender 3.21.0 (PowerShell) and 4.17.0 (compiled) keep file
   activity in queues and index the latest README.md write by folder.
   They reuse the encoded counts when saving an unrelated channel.

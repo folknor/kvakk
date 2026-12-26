@@ -181,6 +181,10 @@ pub(crate) struct Framed<F> {
     /// The same for the sync after a write that went through.
     #[cfg(test)]
     pub(crate) fail_sync: Option<i32>,
+    /// Leaves out the sync after each write, for a test that writes millions
+    /// of frames and whose store need outlive no power loss.
+    #[cfg(test)]
+    pub(crate) unsynced: bool,
 }
 
 impl<F: Stored> Framed<F> {
@@ -236,6 +240,8 @@ impl<F: Stored> Framed<F> {
             refuse_next: None,
             #[cfg(test)]
             fail_sync: None,
+            #[cfg(test)]
+            unsynced: false,
         };
         let size = size(&journal.file).map_err(|e| format!("{shown}: {e}"))?;
         let Scanned {
@@ -711,6 +717,10 @@ impl<F: Stored> Framed<F> {
         #[cfg(test)]
         if let Some(errno) = self.fail_sync.take() {
             return Err(io::Error::from_raw_os_error(errno));
+        }
+        #[cfg(test)]
+        if self.unsynced {
+            return Ok(());
         }
         self.file.sync_data()
     }

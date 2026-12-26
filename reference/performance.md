@@ -8,15 +8,17 @@ measured, on what, with what build, so a later run can be compared with it.
 The receiver replays its whole store before it binds its listeners
 (`replay` in `src/main.rs`), and deploy needs a listener within 30 seconds.
 Replay rebuilds the index (`Index` in `src/ledger.rs`). For exact retries
-and duplicate detection it keeps every stored post's answer, every
-accepted (host, path, `id`) and every stored event identity. These grow
+and duplicate detection it keeps, for every stored post, the SHA-256 of its
+body with its answer and, if it was accepted, that of its `id`
+(`src/ledger/posts.rs`), and every stored event identity, a SHA-256 too. These grow
 with the store and have no age or count limit.
 
 Memory also depends on what the hosts report. For each host the index
 keeps every distinct combination of IPBan rule ID and property hash,
 a flag for each firewall rule ID recording whether all its adds and
-changes were package adds, and the latest failure time for each channel
-reported unreadable. It also keeps the time of every new Defender
+changes were package adds, what each firewall rule was last reported to be,
+when each SQL Server service changed, and the latest failure time for each
+channel reported unreadable. It also keeps the time of every new Defender
 platform update, however many there are, until a record of any host is
 stored more than 10 minutes from the update's arrival, either way. When a watch gives a host name to another node,
 kvakk drops these indexes for that host, including its retry and event
@@ -26,11 +28,16 @@ For each machine the index keeps every stored note's `id` and body
 digest for retries. Only the list of arrival times used to check the
 note budget stops at the latest 100 notes per machine.
 
+With `claims = true` in the config the claims keep, beside the index, every
+message on their ledger and every claim and resolution (`Board` in
+`src/claims/board.rs`), for good as well.
+
 ### Method
 
 `scripts/store-bench.py generate` drives the real writer through a
 simulated clock (the `generate_store` test, `src/ledger/generate.rs`), so
-every frame is decided, checked and appended by the one commit path, and
+every frame is decided, checked and appended by the one commit path, only
+without a sync after each, and
 the store ends at the wall clock, its last heartbeats current. Per host: a
 heartbeat every 5 minutes as a Windows sender builds it; event batches
 spread over the day, each a run of Defender 5007 bookkeeping changes.
@@ -84,8 +91,10 @@ replay. On this disk a dropped cache and a warm one differ by at most
 million records a second here (0.85 to 1.4 GB of store a second, by
 record size).
 
-Memory is about 500 to 650 bytes of RSS per record, almost all of it the
-per-post retry answers and post keys; an event identity adds about 40
+Memory was about 500 to 650 bytes of RSS per record, almost all of it the
+per-post retry answers and post keys, then kept with the host's name and the
+`id` written out for each; the next results are after that ended. An event
+identity adds about 40
 bytes (`dense` holds four times the identities of `year` for 125 MB more).
 It grows in steps as the hash tables double, so the per-record figure
 rises with size.
@@ -95,6 +104,29 @@ signalled that it was done only after freeing the writer, and freeing an
 index of gigabytes outlasted the 1-second stop window. It now signals once
 its command loop has returned and frees the writer afterwards; the stop
 takes 65 ms.
+
+### Results, 2026-12-26
+
+Same machine, with other work on it, the cases generated anew, release
+builds. Before is commit `90a458a`; after is the change that brought this
+section, which keeps two digests and a 16-byte answer for each accepted post, and no longer
+builds the whole of each current heartbeat's body to read its `version`. The two
+started in turn, four times each; times are the range, memory the highest.
+
+| Case | Records | Store bytes | Spawn to listening, before | After | Peak RSS, before | After |
+|---|---|---|---|---|---|---|
+| year | 744,972 | 1,788,745,282 | 2.88 to 3.19 s | 1.79 to 2.03 s | 367 MB | 143 MB |
+| dense | 744,972 | 3,833,205,506 | 4.10 to 4.71 s | 2.90 to 3.54 s | 496 MB | 276 MB |
+| highvolume | 5,606,812 | 23,308,774,528 | 26.0 to 27.3 s | 20.2 to 20.7 s | 3.22 GB | 1.44 GB |
+
+Replay had become half as slow again since the results of 2026-12-16, by what
+kvakk has learned to take from stored posts since; in `year` about half of that
+was the `version`. Of the time after, a little over half is the index's, and the rest
+reading, checking and decoding.
+
+A post is now about 100 to 200 bytes of memory, by how full the tables are. An
+event identity is about 40 as before, and in a store with several events to a
+post these are now the larger part.
 
 ### The claims' start, 2026-12-23
 
@@ -119,19 +151,19 @@ held, so the replay times above say nothing of those.
 
 The receiver host has 7.9 GB RAM, about 7 GB of it available, and no swap.
 Extrapolating from the generated stores at the pilot's rate gives about
-1.8 GB of disk, 2 s of startup time and 0.4 GB of memory per year on the
+1.8 GB of disk, 2 s of startup time and 0.15 GB of memory per year on the
 benchmark machine. At that rate the 30-second deadline
-would come after about a decade and memory sooner only if traffic is far
-denser in identities. Even the high-volume year, sixteen times the
-pilot's events from four times the hosts, starts in under 17 s and fits.
+would come after about a decade. The high-volume year, sixteen times the
+pilot's events from four times the hosts, fits, but takes about 21 s of
+those 30.
 
 Two things this machine cannot show:
 
 - **The receiver host's disk.** Startup reads the whole store, so a cold
   start takes at least its size over the disk's sequential read rate. A
   disk reading 200 MB/s spends 9 s on a 1.8 GB store before any decoding.
-  The receiver's own log measures it on every start: the time from the
-  start to its `records replayed` line.
+  The receiver's own log measures it on every start: its `records replayed`
+  line says how long replay took.
 - **The receiver host's CPU.** Decoding scales with single-core speed; a
   slower core stretches every time above in proportion.
 
@@ -139,13 +171,34 @@ Two things this machine cannot show:
 
 Not now. Revisit when the receiver's logged replay passes 15 seconds,
 half the deadline, or its resident memory passes 2 GB, whichever comes
-first. Before reaching for a disk-backed index, two cheaper structural
-steps would cut memory: keying retries and post keys by a fixed-size
-digest with the host as a small index instead of an owned string per
-entry, and storing the retry answer compactly. Neither shortens replay,
-which reads every record whatever the index holds; a start bounded by
-the deadline at any store size needs an index persisted beside the
-journal at a verified position, so startup replays only the tail.
+first. The `records replayed` line gives the time and the memory as replay
+ends, now and at its highest. A running receiver goes on growing with
+what is posted, and by more than its index, so its memory is to be looked at
+apart from the log too.
+
+Until then both go on growing with the store, without a bound: the contract
+recognises a retry and a repeated event however old, and nothing stored is
+cut from the store. Whoever holds a token can make them grow faster than any case here.
+Revoking the token ends that growth and takes nothing back, and a receiver
+whose replay needs more memory than its host has does not start there.
+
+What the ways on would buy, for when a trigger fires. Measure afresh first:
+which of the two is the limit by then decides between them.
+
+- **The retries and event identities on disk, rebuilt by each start**, with a
+  bounded part in memory. It bounds the memory of these, not of the other
+  things the index keeps, and makes each start write them as well, so replay
+  is no shorter.
+- **An index kept beside the journal at a verified position**, so that a
+  start replays only the tail. It alone bounds the time, and only if
+  everything else replay rebuilds (windows, episodes and holds, bindings, the
+  digest's history, firewall rules, logons) is kept with it. A build that
+  folds a stored frame differently, or a config that shapes the index, has to
+  replay it all again, and a deploy's start, which the deadline is for, is
+  often of such a build.
+- **One transactional store in the journal's place.** It has to give
+  `kvakk --history`, the claims and recovery what the append-only file
+  gives them, and take the deployed store over.
 
 If the store came through a storm of alerts, look first at the scan of the
 open windows (next section).

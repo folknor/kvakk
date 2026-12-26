@@ -11,22 +11,6 @@
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## OPS-001 - A temporary pin can leave a server on client monitoring indefinitely
-
-Source scope: identity-ops.
-
-Requirements 15 and 16 and "Class at each post" in reference/protocol.md require an immediate rise when the observed class outranks the watch. Removing a pin leaves the host enrolled at the pinned class until the next observation warrants a change.
-
-1. Enroll a node whose tag resolves to server. Its saved observation is (no pin, server).
-2. With the node offline, start the receiver with that same node and name pinned as client. Let the watch commit. Remove that pin and restart before the node makes any request. Keep another configured host throughout.
-3. Resume reporting with the original server tag. Even repeated heartbeats leave the node a client. The receiver applies client warning and absence rules, misses the server silence deadline and records no rise for the digest. The listing faithfully repeats this wrong class.
-
-In src/identity.rs, Identities::fold_watch clears a previous observation on a class change only if the observation itself had a pin. Here fold_enroll saved an unpinned observation. In src/roster.rs the watch changes the deadman class independently. Writer::watch_entries in src/ledger.rs carries that client class forward when the pin disappears. Both admit and observe skip an equal observation before identity::effect can compare it with the new watch. Replay reconstructs the same mismatch.
-
-The reverse sequence (client, temporary server pin, unpin, client tag) misses the drop warning. The server watch correctly persists in that case. An unrelated restart cannot repair either sequence.
-
-Invalidate the observation baseline when a committed watch changes the effective class for the same node. Compare with the live class before folding the watch, including rises since the last watch. Do not reset on every watch edit, which would repeat warnings. Test both sequences with a reopen between each step, another restart after the first resumed post and a control where an unrelated host changes during an existing drop. Check the stored effect, deadline, digest and --hosts. Preserve the decisions already stored in historical frames.
-
 ## OPS-003 - A pool's reported fault disappears when its capacity is unreadable
 
 Source scope: classify, identity-ops.

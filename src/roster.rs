@@ -74,10 +74,13 @@ impl Roster {
                 // Judged against the bindings before this watch: a host
                 // it gives to another node starts afresh.
                 let replaced = self.nodes.replaced(hosts);
+                // The nodes first, while the dead-man still holds every
+                // host's class until now, those it is to forget included.
+                let deadman = &self.deadman;
+                self.nodes.fold_watch(hosts, |key| deadman.class(key));
                 for key in &replaced {
                     self.deadman.forget(key);
                 }
-                self.nodes.fold_watch(hosts);
                 self.deadman.watch(hosts, frame.arrival);
                 return replaced;
             }

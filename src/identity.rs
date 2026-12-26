@@ -145,7 +145,9 @@ pub(crate) struct Node {
     pub(crate) key: String,
     /// Keys it was bound to before, still accepted in `host` from it.
     pub(crate) earlier: Vec<String>,
-    /// Its last stored observation: its pin then, and what it saw.
+    /// Its last stored observation: its pin then, and what it saw. None
+    /// once a watch changed the class it was decided against
+    /// ([`Identities::fold_watch`]).
     pub(crate) seen: Option<(Option<Class>, Seen)>,
 }
 
@@ -205,6 +207,24 @@ impl Identities {
             .unwrap_or_default()
     }
 
+    /// The keys a post of host `key` may be stored under already: `key`,
+    /// then the earlier names its node still owns, oldest first. One a pin
+    /// gave to another node since is that node's, and so is what is stored
+    /// under it, though the first node may still name it in `host`
+    /// ([`Self::names`]).
+    pub(crate) fn stored_under<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> {
+        let node = self
+            .owner(key)
+            .and_then(|id| self.nodes.get_key_value(id))
+            .filter(|(_, n)| n.key == key);
+        std::iter::once(key).chain(node.into_iter().flat_map(move |(id, n)| {
+            n.earlier
+                .iter()
+                .map(String::as_str)
+                .filter(move |e| self.owner(e) == Some(id.as_str()))
+        }))
+    }
+
     /// The keys a watch would start afresh: a host whose node it changes
     /// from one stable ID to another.
     pub(crate) fn replaced(&self, hosts: &[Watched]) -> Vec<String> {
@@ -225,8 +245,30 @@ impl Identities {
 
     /// Folds in a committed watch: every node it names bound to its key
     /// (an earlier key kept as a name of the node), every key known, and
-    /// the Defender expectations it stores.
-    pub(crate) fn fold_watch(&mut self, hosts: &[Watched]) {
+    /// the Defender expectations it stores. `live` gives the class each key
+    /// was judged by until now, rises included; none if it was not watched.
+    ///
+    /// A node this watch judges by another class than before, or starts to
+    /// watch, loses its last observation, which was decided against what no
+    /// longer holds: kept, an equal one would be passed over
+    /// ([`effect`] never asked), and a server whose client pin came and went
+    /// unseen would stay a client for good. A node that keeps its class keeps
+    /// the observation, so no other change of the watch repeats an alert.
+    pub(crate) fn fold_watch(&mut self, hosts: &[Watched], live: impl Fn(&str) -> Option<Class>) {
+        // Before any binding below: names may change hands within one watch.
+        for h in hosts {
+            let Some(id) = &h.node else { continue };
+            let before = self
+                .nodes
+                .get(id)
+                .filter(|n| self.owner(&n.key) == Some(id.as_str()))
+                .and_then(|n| live(&n.key));
+            if before != Some(h.class)
+                && let Some(n) = self.nodes.get_mut(id)
+            {
+                n.seen = None;
+            }
+        }
         for h in hosts {
             self.ever.insert(h.key.clone());
             if let Some(d) = h.defender {
@@ -234,14 +276,6 @@ impl Identities {
             }
             if let Some(id) = &h.node {
                 self.bind(id, &h.key);
-                // A pin changed to another class ends a disagreement
-                // observed under the old one: the next observation is
-                // judged afresh.
-                if let Some(n) = self.nodes.get_mut(id)
-                    && matches!(n.seen, Some((Some(pin), _)) if pin != h.class)
-                {
-                    n.seen = None;
-                }
             }
         }
         self.defenders
@@ -440,15 +474,91 @@ mod tests {
             node: Some(node.to_owned()),
             defender: Some(Defender::Absent),
         };
-        ids.fold_watch(&[w("k1", "a")]);
+        let live = |_: &str| Some(Class::Server);
+        ids.fold_watch(&[w("k1", "a")], live);
         assert_eq!(ids.replaced(&[w("k2", "a")]), Vec::<String>::new());
-        ids.fold_watch(&[w("k2", "a")]);
+        ids.fold_watch(&[w("k2", "a")], live);
         assert_eq!(ids.names("a"), vec!["k2".to_owned(), "k1".to_owned()]);
         assert_eq!(ids.owner("k1"), Some("a"));
         // Another node pinned at k2 replaces a there.
         assert_eq!(ids.replaced(&[w("k2", "b")]), vec!["k2".to_owned()]);
-        ids.fold_watch(&[w("k2", "b")]);
+        ids.fold_watch(&[w("k2", "b")], live);
         assert_eq!(ids.owner("k2"), Some("b"));
         assert!(ids.known("k1"));
+    }
+
+    #[test]
+    fn a_post_is_looked_for_under_the_names_its_node_still_owns() {
+        let mut ids = Identities::default();
+        let w = |key: &str, node: &str| Watched {
+            key: key.to_owned(),
+            class: Class::Server,
+            node: Some(node.to_owned()),
+            defender: Some(Defender::Absent),
+        };
+        let live = |_: &str| Some(Class::Server);
+        let under = |ids: &Identities, key: &str| -> Vec<String> {
+            ids.stored_under(key).map(str::to_owned).collect()
+        };
+        // A host no node is bound to is looked for under its own name.
+        assert_eq!(under(&ids, "qa"), ["qa"]);
+        for key in ["k1", "k2", "k3"] {
+            ids.fold_watch(&[w(key, "a")], live);
+        }
+        assert_eq!(under(&ids, "k3"), ["k3", "k1", "k2"]);
+        // A name given to another node is that node's, and only it.
+        ids.fold_watch(&[w("k3", "a"), w("k1", "b")], live);
+        assert_eq!(under(&ids, "k3"), ["k3", "k2"]);
+        assert_eq!(under(&ids, "k1"), ["k1"]);
+        assert!(ids.names("a").contains(&"k1".to_owned()));
+        // Two nodes that swap names each keep only their own.
+        ids.fold_watch(&[w("k1", "a"), w("k3", "b")], live);
+        assert_eq!(under(&ids, "k1"), ["k1", "k2"]);
+        assert_eq!(under(&ids, "k3"), ["k3"]);
+    }
+
+    #[test]
+    fn an_observation_lasts_as_long_as_the_class_it_was_decided_against() {
+        let (server, client) = (Class::Server, Class::Client);
+        let w = |key: &str, node: &str, class| Watched {
+            key: key.to_owned(),
+            class,
+            node: Some(node.to_owned()),
+            defender: Some(Defender::Absent),
+        };
+        let seen = Some((None, saw(Some(server))));
+        let start = || {
+            let mut ids = Identities::default();
+            ids.fold_watch(&[w("k1", "a", server), w("k2", "b", client)], |_| None);
+            for n in ids.nodes.values_mut() {
+                n.seen = seen;
+            }
+            ids
+        };
+        let live = |key: &str| match key {
+            "k1" => Some(server),
+            "k2" => Some(client),
+            _ => None,
+        };
+        let of = |ids: &Identities, id: &str| ids.node(id).and_then(|n| n.seen);
+        // The same class keeps it, under another name too, and so does a
+        // rise since the last watch.
+        let mut ids = start();
+        ids.fold_watch(&[w("k9", "a", server), w("k2", "b", server)], |key| {
+            live(key).map(|_| server)
+        });
+        assert_eq!((of(&ids, "a"), of(&ids, "b")), (seen, seen));
+        // Another class drops it. Each node is compared with its own class,
+        // not with that of the name it takes.
+        let mut ids = start();
+        ids.fold_watch(&[w("k2", "a", client), w("k1", "b", client)], live);
+        assert_eq!((of(&ids, "a"), of(&ids, "b")), (None, seen));
+        // Left out of a watch, then watched again at the same class: a new
+        // watch, though another node held its name meanwhile.
+        let mut ids = start();
+        ids.fold_watch(&[w("k1", "b", server)], live);
+        assert_eq!(of(&ids, "a"), seen);
+        ids.fold_watch(&[w("k3", "a", server)], live);
+        assert_eq!(of(&ids, "a"), None);
     }
 }

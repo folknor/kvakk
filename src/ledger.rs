@@ -343,7 +343,8 @@ pub(crate) struct Index {
     /// Every (host, path, `id`) an accepted post was stored under, for
     /// "first copy" and `id` reuse.
     ids: HashSet<PostKey>,
-    /// Every event identity stored, per host.
+    /// Every event identity stored, per host: what the histories below have
+    /// taken in, so kept and dropped with them.
     events: HashMap<String, HashSet<Identity>>,
     /// Unmatched linked tokens, scoped to the current host binding.
     links: HashMap<String, crate::logins::Links>,
@@ -452,12 +453,12 @@ pub(crate) struct HostView {
     pub(crate) node: Option<String>,
 }
 
-/// A post, decided: a retry's earlier answer, or a record to commit with
-/// the live R5 windows its recovery evidence closes and its collection-gap
-/// inputs.
-enum Decision {
-    Retry(Answer),
-    Commit(Box<Post>, Vec<Key>, Box<Gaps>),
+/// A post, decided: the record to commit, the live R5 windows its recovery
+/// evidence closes and its collection-gap inputs.
+struct Decision {
+    post: Box<Post>,
+    closing: Vec<Key>,
+    gaps: Box<Gaps>,
 }
 
 /// What a post brings to the holds ([`crate::dedup`]): its held reports'
@@ -873,12 +874,37 @@ impl Index {
     }
 
     /// The answer stored with a byte-identical earlier body, if any.
+    ///
+    /// Posts are recognised, here and by [`Self::reused`], under every name
+    /// the host's node still owns: a post queued before a pin renamed the
+    /// host is sent again with the same bytes, and is the same post. Events
+    /// are not ([`Self::events`]): a known event is one this host's history
+    /// has judged and learned from, and what one name's learned another's
+    /// has not. Taken for known there, a firewall rule's retarget would
+    /// not stand against counting that rule's delete. A body resent on the
+    /// token route under a renamed host's old name never comes here: ingest
+    /// refuses it.
+    ///
+    /// A store from before this rule can hold one body under two names; the
+    /// current name's answer is given.
     fn retry(&self, host: &str, endpoint: Endpoint, body: &[u8]) -> Option<Answer> {
-        self.bodies
-            .get(&(host.to_owned(), endpoint, content::digest(body)))
+        let digest = content::digest(body);
+        self.roster
+            .nodes
+            .stored_under(host)
+            .find_map(|key| self.bodies.get(&(key.to_owned(), endpoint, digest)))
             .cloned()
     }
 
+    /// Whether an accepted post of `host` was stored under `id` before.
+    fn reused(&self, host: &str, endpoint: Endpoint, id: &str) -> bool {
+        self.roster.nodes.stored_under(host).any(|key| {
+            self.ids
+                .contains(&(key.to_owned(), endpoint, id.to_owned()))
+        })
+    }
+
+    /// Decides a post that is no [`Self::retry`]: the record to commit.
     fn decide(
         &self,
         host: String,
@@ -889,9 +915,6 @@ impl Index {
         enroll: Option<Box<Enrollment>>,
     ) -> Decision {
         let (arrival, defender) = at;
-        if let Some(earlier) = self.retry(&host, endpoint, &body) {
-            return Decision::Retry(earlier);
-        }
         // An enrolling post is judged by the class it enrolls at.
         let class = enroll
             .as_ref()
@@ -902,7 +925,7 @@ impl Index {
             Prepared::Refused(problems) => Outcome::Refused(problems),
             Prepared::Accepted(a) => {
                 let a = *a;
-                let first = !self.ids.contains(&(host.clone(), endpoint, a.id.clone()));
+                let first = !self.reused(&host, endpoint, &a.id);
                 let server = class.unwrap_or(Class::Server) == Class::Server;
                 let detail = self.detail(&host, &a, &body, first, (arrival, defender), server);
                 let mut gaps = Gaps::default();
@@ -921,24 +944,9 @@ impl Index {
                             .into_iter()
                             .map(|what| Key::new(principal(), what))
                             .collect();
-                        // A channel read in a complete pass that finished
-                        // after its latest reported failure: it resolves a
-                        // hold pending, or ends the episode of a gap paged.
-                        for (channel, at) in &a.read {
-                            let Some(failed) =
-                                self.unreadable.get(&(host.clone(), channel.clone()))
-                            else {
-                                continue;
-                            };
-                            let Some(what) = What::unreadable(channel.clone()) else {
-                                continue;
-                            };
-                            if at <= failed {
-                                continue;
-                            }
-                            let key = Key::new(principal(), what);
+                        for (key, at) in self.read_again(&host, &a.read) {
                             if self.windows.pending(&key).is_some() {
-                                gaps.reads.push((key, *at));
+                                gaps.reads.push((key, at));
                             } else {
                                 closing.push(key);
                             }
@@ -976,7 +984,11 @@ impl Index {
                     client,
                     enrolled: enroll,
                 };
-                return Decision::Commit(Box::new(post), closing, Box::new(gaps));
+                return Decision {
+                    post: Box::new(post),
+                    closing,
+                    gaps: Box::new(gaps),
+                };
             }
         };
         // A refused envelope enrolls nothing.
@@ -990,7 +1002,29 @@ impl Index {
             client,
             enrolled: None,
         };
-        Decision::Commit(Box::new(post), Vec::new(), Box::default())
+        Decision {
+            post: Box::new(post),
+            closing: Vec::new(),
+            gaps: Box::default(),
+        }
+    }
+
+    /// The unreadable-channel keys of `host` that the channels `read` show
+    /// over, each read in a complete pass that finished after the channel's
+    /// latest reported failure, with that pass's time: such a read resolves
+    /// a hold pending, or ends the episode of a gap paged.
+    fn read_again(&self, host: &str, read: &[(String, Ticks)]) -> Vec<(Key, Ticks)> {
+        read.iter()
+            .filter(|(channel, at)| {
+                self.unreadable
+                    .get(&(host.to_owned(), channel.clone()))
+                    .is_some_and(|failed| at > failed)
+            })
+            .filter_map(|(channel, at)| {
+                let what = What::unreadable(channel.clone())?;
+                Some((Key::new(Principal::Host(host.to_owned()), what), *at))
+            })
+            .collect()
     }
 
     /// A client post's quiet episodes: for a heartbeat that became current,
@@ -2567,27 +2601,26 @@ impl Writer {
                 })
         });
         let at = (arrival, defender);
-        match self
+        let Decision {
+            post,
+            mut closing,
+            gaps,
+        } = self
             .index
-            .decide(host, endpoint, body, prepared, at, enroll)
-        {
-            Decision::Retry(answer) => answer,
-            Decision::Commit(post, mut closing, gaps) => {
-                // An enrollment again, with a class, ends the node's
-                // lost-class episode.
-                if let Some(e) = &post.enrolled {
-                    closing.extend(self.unclassed_open(&e.node));
-                }
-                let answer = answer(&post);
-                match self.commit_with(Record::Post(*post), arrival, &closing, &gaps) {
-                    Ok(frame) => {
-                        self.publish(&frame);
-                        answer
-                    }
-                    Err(CommitError::TooLarge) => Answer::TooLarge,
-                    Err(CommitError::Full | CommitError::Unavailable) => Answer::Unavailable,
-                }
+            .decide(host, endpoint, body, prepared, at, enroll);
+        // An enrollment again, with a class, ends the node's lost-class
+        // episode.
+        if let Some(e) = &post.enrolled {
+            closing.extend(self.unclassed_open(&e.node));
+        }
+        let answer = answer(&post);
+        match self.commit_with(Record::Post(*post), arrival, &closing, &gaps) {
+            Ok(frame) => {
+                self.publish(&frame);
+                answer
             }
+            Err(CommitError::TooLarge) => Answer::TooLarge,
+            Err(CommitError::Full | CommitError::Unavailable) => Answer::Unavailable,
         }
     }
 
@@ -4703,16 +4736,16 @@ mod tests {
         let body = flag_events("a", &[(1, 0, 'n')]);
         let p = prepared(Endpoint::Events, &body);
         let at = (noon(), Defender::Absent);
-        let Decision::Commit(mut post, _, mut gaps) = w.index.decide(
+        let Decision {
+            mut post, mut gaps, ..
+        } = w.index.decide(
             "qa".to_owned(),
             Endpoint::Events,
             body.into_bytes(),
             p,
             at,
             None,
-        ) else {
-            panic!("new")
-        };
+        );
         // As that kvakk decided it: held, though nothing here is a set.
         let Outcome::Accepted { detail, .. } = &mut post.outcome else {
             panic!("accepted")
@@ -5232,10 +5265,8 @@ mod tests {
             let prepared = prepared(Endpoint::Events, body);
             let at = (noon(), Defender::Present { tamper: true });
             let body = body.as_bytes().to_vec();
-            match index.decide("qa".to_owned(), Endpoint::Events, body, prepared, at, None) {
-                Decision::Commit(post, _, gaps) => (*post, *gaps),
-                Decision::Retry(_) => panic!("a retry"),
-            }
+            let d = index.decide("qa".to_owned(), Endpoint::Events, body, prepared, at, None);
+            (*d.post, *d.gaps)
         };
         fold(&mut index, watch(Class::Client));
         let down = sql_post("a", &[(17147, 9), (7036, 10)]);
@@ -8034,6 +8065,236 @@ AAAAAAAAAAAAAAAA";
                 .is_none()
         );
         assert_eq!(w.index.roster.nodes.owner("nas"), Some("nNas2"));
+    }
+
+    /// A writer at `d` on `clock`, started with host `qa` and each of
+    /// `pins`: a name, its class and its node.
+    fn with_pins(
+        d: &std::path::Path,
+        clock: &Arc<std::sync::atomic::AtomicI64>,
+        pins: &[(&str, Class, Option<&str>)],
+    ) -> Writer {
+        let mut w = timed(d, crate::timing::DEFAULT, clock);
+        w.hosts = [("qa", Class::Client, None)]
+            .iter()
+            .chain(pins)
+            .map(|&(name, class, node)| {
+                let view = HostView {
+                    name: name.to_owned(),
+                    defender: Defender::Absent,
+                    class,
+                    node: node.map(str::to_owned),
+                };
+                (name.to_owned(), view)
+            })
+            .collect();
+        w.start(|| Ok([1; 16])).expect("start");
+        w
+    }
+
+    /// Enrolls node `nBox1` as `box` at `class` in a new store.
+    fn enrolled_box(
+        name: &str,
+        class: Class,
+    ) -> (std::path::PathBuf, Arc<std::sync::atomic::AtomicI64>) {
+        let d = dir(name);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = with_pins(&d, &clock, &[]);
+        assert!(matches!(
+            w.admit(&node("nBox1", "box", saw(Some(class)))),
+            Admitted::Provisional { .. }
+        ));
+        let via = Via::Provisional("nBox1".to_owned());
+        assert_eq!(post_as(&mut w, "box", "a", &via), stored("a", None));
+        (d, clock)
+    }
+
+    /// The effects of every class observation stored.
+    fn effects(d: &std::path::Path) -> Vec<Effect> {
+        frames(d)
+            .into_iter()
+            .filter_map(|f| match f.record {
+                Record::Observed(o) => Some(o.effect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A pin that came and went while its node was away leaves the class it
+    /// set, and the node's next request, though it shows what was seen
+    /// before the pin, is judged against that class.
+    #[test]
+    fn a_node_back_after_a_passing_pin_is_judged_against_the_class_it_left() {
+        let (server, client) = (Class::Server, Class::Client);
+        for (name, tag, pin, effect) in [
+            ("ledger-pin-passed-client", server, client, Effect::Rise),
+            ("ledger-pin-passed-server", client, server, Effect::Drop),
+        ] {
+            let (d, clock) = enrolled_box(name, tag);
+            let store = crate::data::in_dir(&d, crate::data::DataFile::Store);
+            let listed = |w: &Writer| {
+                let (_, rows) = crate::hosts::read(&store).expect("read");
+                assert_eq!(rows, w.index.roster.rows());
+                rows.iter().find(|r| r.host == "box").and_then(|r| r.class)
+            };
+            drop(with_pins(&d, &clock, &[("box", pin, Some("nBox1"))]));
+            let mut w = with_pins(&d, &clock, &[]);
+            assert_eq!(listed(&w), Some(pin), "{name}");
+            assert_eq!(effects(&d), [], "{name}");
+            // Back 14 minutes after its last heartbeat, so a server not yet
+            // silent.
+            let back = noon() + 14 * crate::time::TICKS_PER_MINUTE;
+            clock.store(back, Ordering::Relaxed);
+            let seen = node("nBox1", "box", saw(Some(tag)));
+            assert!(matches!(w.admit(&seen), Admitted::Host { .. }));
+            assert_eq!(effects(&d), [effect], "{name}");
+            // Up from the client's class, and never down from the server's.
+            assert_eq!(listed(&w), Some(server), "{name}");
+            let alerts = crate::text::alerts(frames(&d).last().expect("frame")).len();
+            assert_eq!(alerts, usize::from(effect == Effect::Drop), "{name}");
+            // Once: not on the next request, nor after a restart.
+            assert!(matches!(w.admit(&seen), Admitted::Host { .. }));
+            drop(w);
+            let mut w = with_pins(&d, &clock, &[]);
+            assert!(matches!(w.admit(&seen), Admitted::Host { .. }));
+            assert_eq!(effects(&d), [effect], "{name}");
+            assert_eq!(listed(&w), Some(server), "{name}");
+            // The server's deadline runs from its last heartbeat.
+            clock.store(
+                noon() + 16 * crate::time::TICKS_PER_MINUTE,
+                Ordering::Relaxed,
+            );
+            assert!(w.settle().is_some());
+            assert!(w.index.roster.deadman.silent("box"), "{name}");
+            let later = noon() + TICKS_PER_DAY;
+            let (slot, skipped) = w.index.recent.due(later).expect("a digest due");
+            let (digest, _) = w.digest(slot, skipped, later, false);
+            let row = digest.hosts.iter().find(|h| h.host == "box").expect("box");
+            assert_eq!(
+                (row.rises, row.class),
+                (u32::from(effect == Effect::Rise), server),
+                "{name}"
+            );
+        }
+    }
+
+    /// Only a change of the node's own class has its observation judged
+    /// again: a drop already told stays told whatever else the watch does.
+    #[test]
+    fn a_watch_that_keeps_a_nodes_class_repeats_no_drop() {
+        let (server, client) = (Class::Server, Class::Client);
+        let (d, clock) = enrolled_box("ledger-drop-once", client);
+        let dropped = node("nBox1", "box", saw(Some(client)));
+        // Risen since the last watch, which has it as a client: what the next
+        // one is compared with is the class it is judged by now.
+        let mut w = with_pins(&d, &clock, &[]);
+        let risen = node("nBox1", "box", saw(Some(server)));
+        assert!(matches!(w.admit(&risen), Admitted::Host { .. }));
+        assert!(matches!(w.admit(&dropped), Admitted::Host { .. }));
+        assert_eq!(effects(&d), [Effect::Rise, Effect::Drop]);
+        drop(w);
+        // Another host comes and goes; then a pin at the class it has, that
+        // renames it too, comes and goes.
+        for pins in [
+            &[("other", server, None)][..],
+            &[],
+            &[("vault", server, Some("nBox1"))],
+            &[],
+        ] {
+            let watch = frames(&d).len();
+            drop(with_pins(&d, &clock, pins));
+            if pins.is_empty() {
+                continue;
+            }
+            assert!(frames(&d).len() > watch);
+        }
+        let mut w = with_pins(&d, &clock, &[]);
+        assert_eq!(
+            w.admit(&dropped),
+            Admitted::Host {
+                key: "vault".to_owned(),
+                names: vec!["vault".to_owned(), "box".to_owned()]
+            }
+        );
+        assert_eq!(effects(&d), [Effect::Rise, Effect::Drop]);
+    }
+
+    /// A post stored before a pin renamed its host is the same post after:
+    /// answered as a retry, its `id` in use. What its events taught stays
+    /// with the old name, so an event read again in another post is new.
+    #[test]
+    fn a_post_stored_before_a_rename_is_a_retry_after_it() {
+        let d = dir("ledger-rename-retry");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let as_named = |name: &str| with_pins(&d, &clock, &[(name, Class::Server, Some("nNas1"))]);
+        let post = |w: &mut Writer, key: &str, node: &str, body: &str| {
+            let p = prepared(Endpoint::Events, body);
+            let via = Via::Node(node.to_owned());
+            let body = body.as_bytes().to_vec();
+            w.post(key.to_owned(), Endpoint::Events, body, p, &via)
+        };
+        // What the sender queued while the host was "nas".
+        let queued = |id: &str, records: &[u32]| ev(id, records).replace("\"qa\"", "\"nas\"");
+        let (first, unsent) = (queued("a", &[1, 2]), queued("b", &[3]));
+
+        let mut w = as_named("nas");
+        let answer = post(&mut w, "nas", "nNas1", &first);
+        assert_eq!(answer, stored("a", Some((2, 0))));
+        drop(w);
+        let mut w = as_named("vault");
+        let before = frames(&d).len();
+        assert_eq!(post(&mut w, "vault", "nNas1", &first), answer);
+        assert_eq!(frames(&d).len(), before);
+        // One not stored yet is, under the name the host has now.
+        assert_eq!(
+            post(&mut w, "vault", "nNas1", &unsent),
+            stored("b", Some((1, 0)))
+        );
+        // Another body under a stored id is a reused id.
+        assert_eq!(
+            post(&mut w, "vault", "nNas1", &queued("a", &[4])),
+            stored("a", Some((1, 0)))
+        );
+        let last = frames(&d).pop().expect("frame");
+        assert!(matches!(
+            &last.record,
+            Record::Post(p) if p.host == "vault"
+                && matches!(p.outcome, Outcome::Accepted { reused: true, .. })
+        ));
+        // An event read again under the new name is judged there.
+        assert_eq!(
+            post(&mut w, "vault", "nNas1", &queued("c", &[1, 3])),
+            stored("c", Some((1, 1)))
+        );
+        drop(w);
+
+        // Renamed again, and back: every stored body stays a retry.
+        for name in ["store", "nas"] {
+            let mut w = as_named(name);
+            let before = frames(&d).len();
+            assert_eq!(post(&mut w, name, "nNas1", &first), answer);
+            assert_eq!(
+                post(&mut w, name, "nNas1", &unsent),
+                stored("b", Some((1, 0)))
+            );
+            assert_eq!(frames(&d).len(), before, "{name}");
+        }
+
+        // A name given to another node goes with what was stored under it:
+        // neither node is answered from it.
+        let (server, nas1, nas2) = (Class::Server, Some("nNas1"), Some("nNas2"));
+        let pins = [("vault", server, nas1), ("nas", server, nas2)];
+        let mut w = with_pins(&d, &clock, &pins);
+        let retry = |w: &Writer, key: &str, body: &str| {
+            w.index
+                .retry(key, Endpoint::Events, body.as_bytes())
+                .is_some()
+        };
+        assert!(retry(&w, "vault", &unsent));
+        assert!(!retry(&w, "vault", &first));
+        assert!(!retry(&w, "nas", &unsent) && !retry(&w, "nas", &first));
+        assert_eq!(post(&mut w, "nas", "nNas2", &first), answer);
+        assert!(!retry(&w, "vault", &first));
     }
 
     /// The body of the last stored post.

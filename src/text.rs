@@ -30,7 +30,7 @@ use crate::{
         self, Class, DEFENDER_ACTION_FAILED, DEFENDER_ACTION_TAKEN, Disposition, Fact, Fields,
         Kind, Occurrence, RECONNECT, Severity, StateFinding, StateRule,
     },
-    settings::{self, FirewallOperation},
+    settings::{self, FirewallOperation, RuleOperation},
     storage::{self, Level},
     time::{self, TICKS_PER_DAY as DAY, TICKS_PER_MINUTE as MINUTE, Ticks, split_tick_duration},
 };
@@ -718,6 +718,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::SqlServerRestarted => "SQL Server stops by a restart of the host",
         Kind::SqlServerShutdown => "SQL Server notes of a shutdown of Windows",
         Kind::SqlServerRunning => "SQL Server starts",
+        Kind::FirewallNetworkProfile => "firewall profile switches with the network",
         Kind::DefenderStrengthened => "Defender settings strengthened",
         Kind::OfficeRule => "Office firewall rules written by its Integrator",
         Kind::StaffLogon => "staff logons and reconnects",
@@ -781,6 +782,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::SqlServerRestarted => "SQL Server stop by a restart of the host",
         Kind::SqlServerShutdown => "SQL Server note of a shutdown of Windows",
         Kind::SqlServerRunning => "SQL Server start",
+        Kind::FirewallNetworkProfile => "firewall profile switch with the network",
         Kind::DefenderStrengthened => "Defender setting strengthened",
         Kind::OfficeRule => "Office firewall rule written by its Integrator",
         Kind::StaffLogon => "staff logon or reconnect",
@@ -900,6 +902,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::SqlServerRestarted
         | Kind::SqlServerShutdown
         | Kind::SqlServerRunning
+        | Kind::FirewallNetworkProfile
         | Kind::OfficeRule
         | Kind::DefenderStrengthened
         | Kind::DefenderFirewallRule
@@ -1051,12 +1054,9 @@ fn asr_block(fields: Fields<'_>) -> String {
 /// [`FirewallOperation::threat`] builds it, `rule <RuleId> <64 hex>`,
 /// split from the right so an id with spaces survives.
 fn rule_id_of_threat(id: u64, threat: &str) -> Option<&str> {
-    if matches!(
-        FirewallOperation::from_id(id),
-        None | Some(FirewallOperation::Profile)
-    ) {
+    let Some(FirewallOperation::Rule(_)) = FirewallOperation::from_id(id) else {
         return None;
-    }
+    };
     let (rule, hash) = threat.strip_prefix("rule ")?.rsplit_once(' ')?;
     let hex = hash.len() == 64
         && hash
@@ -1122,8 +1122,11 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
     {
         text.push_str(&format!(", {what}"));
     }
+    let firewall = matches!(kind, Kind::FirewallChanged | Kind::IpBanRuleChanged)
+        .then(|| FirewallOperation::from_id(facts.id))
+        .flatten();
     let names: &[&str] = if matches!(kind, Kind::FirewallChanged | Kind::IpBanRuleChanged) {
-        match FirewallOperation::from_id(facts.id) {
+        match firewall {
             Some(FirewallOperation::Profile) => &[
                 "Profiles",
                 "SettingType",
@@ -1132,9 +1135,10 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
                 "ModifyingUser",
                 "ModifyingApplication",
             ],
-            Some(
-                FirewallOperation::Added | FirewallOperation::Changed | FirewallOperation::Deleted,
-            ) => {
+            Some(FirewallOperation::Global) => &settings::GLOBAL_FIELDS,
+            Some(FirewallOperation::AllDeleted) => &settings::STORE_FIELDS,
+            Some(FirewallOperation::Reset) => &settings::RESET_FIELDS,
+            Some(FirewallOperation::Rule(_)) => {
                 append_firewall_rule(&mut text, facts.id, fields);
                 return text;
             }
@@ -1161,6 +1165,9 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
         };
         if let Some(value) = value {
             text.push_str(&format!(", {name} {}", shown_field(kind, name, value)));
+            if let Some(word) = firewall.and_then(|o| o.number_name(name, value)) {
+                text.push_str(&format!(" ({word})"));
+            }
         }
     }
     text
@@ -1313,11 +1320,9 @@ fn firewall_part(text: &mut String, fields: Fields<'_>, label: &str, name: &str)
 /// asks for it first. Nothing for a delete, which reports none of them.
 fn firewall_rule_state(id: u64, fields: Fields<'_>) -> String {
     let left = match FirewallOperation::from_id(id) {
-        Some(FirewallOperation::Added) => "",
-        Some(FirewallOperation::Changed) => "left ",
-        Some(FirewallOperation::Deleted | FirewallOperation::Profile) | None => {
-            return String::new();
-        }
+        Some(FirewallOperation::Rule(RuleOperation::Added)) => "",
+        Some(FirewallOperation::Rule(RuleOperation::Changed)) => "left ",
+        _ => return String::new(),
     };
     let word = |name: &str, known: &[(&str, &str)]| match fields.one(name) {
         Ok(value) => Some(known.iter().find(|(v, _)| *v == value).map_or_else(
@@ -1527,6 +1532,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::SqlServerRestarted
         | Kind::SqlServerShutdown
         | Kind::SqlServerRunning
+        | Kind::FirewallNetworkProfile
         | Kind::ZfsFault
         | Kind::ZfsRoutine
         | Kind::SmartFailing
@@ -2475,7 +2481,7 @@ mod tests {
                 Kind::FirewallChanged,
                 FIREWALL_CHANNEL,
                 FIREWALL_PROVIDER,
-                2002
+                2101
             ),
             "firewall change"
         );
@@ -2508,6 +2514,66 @@ mod tests {
             assert_eq!(
                 event_text(&facts, Some(&event)),
                 r"firewall profile setting changed, Profiles 2, SettingType 1, SettingValue 00000000, SettingValueString No, ModifyingUser S-1-5-18, ModifyingApplication C:\Windows\System32\netsh.exe"
+            );
+        }
+    }
+
+    /// An event about no one rule shows what it is about and who did it, and
+    /// a summary keeps who did it.
+    #[test]
+    fn a_firewall_event_about_no_one_rule_says_what_and_who() {
+        let by = [
+            ("ModifyingUser", "S-1-5-21-1-2-3-500"),
+            ("ModifyingApplication", r"C:\Windows\System32\netsh.exe"),
+        ];
+        let setting = [
+            ("SettingType", "3"),
+            ("SettingValueSize", "4"),
+            ("SettingValue", "00000000"),
+            ("SettingValueDisplay", "No"),
+        ];
+        for (id, first, expected) in [
+            (
+                2059,
+                &[("Store Type", "2")][..],
+                "all rules of a firewall store deleted, Store Type 2 (local)",
+            ),
+            (
+                2033,
+                &[("Store Type", "12")],
+                "all rules of a firewall store deleted, Store Type 12",
+            ),
+            (2032, &[], "firewall reset to its defaults"),
+            (
+                2083,
+                &setting,
+                "firewall global setting changed, SettingType 3 (disable stateful FTP), SettingValue 00000000, SettingValueDisplay No",
+            ),
+        ] {
+            let fields = [first, &by].concat();
+            let threat = FirewallOperation::from_id(id).map(|o| o.threat(Fields(&fields)));
+            let summary = event_headline(
+                Kind::FirewallChanged,
+                FIREWALL_CHANNEL,
+                FIREWALL_PROVIDER,
+                id,
+                threat.as_deref(),
+            );
+            assert!(summary.contains("netsh.exe"), "{summary}");
+            let facts = EventFacts {
+                identity: [0; 32],
+                kind: Kind::FirewallChanged,
+                threat,
+                channel: FIREWALL_CHANNEL.to_owned(),
+                provider: FIREWALL_PROVIDER.to_owned(),
+                id,
+            };
+            let event = serde_json::json!({ "fields": fields });
+            assert_eq!(
+                event_text(&facts, Some(&event)),
+                format!(
+                    r"{expected}, ModifyingUser S-1-5-21-1-2-3-500, ModifyingApplication C:\Windows\System32\netsh.exe"
+                )
             );
         }
     }

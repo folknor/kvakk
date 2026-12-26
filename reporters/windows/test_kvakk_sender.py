@@ -3296,7 +3296,7 @@ class OperatorContract(unittest.TestCase):
             lines = [x for x in f.read().splitlines() if re.match(r"^\$ReporterVersion = '[0-9.]+'", x)]
         self.assertEqual(lines, [f"$ReporterVersion = '{REPORTER_VERSION}'"])
 
-    def test_example_selects_every_firewall_operation(self):
+    def test_example_selects_exactly_the_firewall_operations(self):
         import re
         with open(os.path.join(HERE, "config.example.json"), encoding="utf-8") as f:
             selected = json.load(f)["channels"][FIREWALL]
@@ -3305,8 +3305,10 @@ class OperatorContract(unittest.TestCase):
         with open(os.path.join(ROOT, "src", "settings.rs"), encoding="utf-8") as f:
             operation = f.read().split("impl FirewallOperation {", 1)[1]
         arms = operation.split("fn from_id(", 1)[1].split("match id {", 1)[1].split("}", 1)[0]
-        self.assertRegex(arms, r"^\s*(?:[0-9 |]+=> Some\(Self::\w+\),\s*)+_ => None,\s*$")
-        self.assertLessEqual(set(map(int, re.findall(r"[0-9]+", arms))), set(selected))
+        self.assertRegex(
+            arms, r"^\s*(?:[0-9 |]+=> Some\(Self::\w+(?:\(RuleOperation::\w+\))?\),\s*)+_ => None,\s*$")
+        # A number the receiver does not know would alert at critical.
+        self.assertEqual(sorted(map(int, re.findall(r"[0-9]+", arms))), sorted(selected))
 
     def test_subscription_shape(self):
         import xml.dom.minidom

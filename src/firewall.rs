@@ -27,7 +27,7 @@ use crate::{
     contract::channels::{EVENTLOG_PROVIDER, FIREWALL_CHANNEL, FIREWALL_PROVIDER, SENDER, SYSTEM},
     record::Verdict,
     rules::{Fields, Kind, loss},
-    settings::{self, FirewallOperation},
+    settings::{self, FirewallOperation, RuleOperation},
     time::{TICKS_PER_MINUTE, Ticks, ticks_from_seconds},
 };
 
@@ -92,24 +92,32 @@ pub(crate) struct Firewall {
 /// What one event of a post means to the memory.
 enum Step {
     /// A rule added, changed or deleted.
-    Rule(FirewallOperation),
+    Rule(RuleOperation),
     /// The history up to here has a hole; `restarted` when the channel's
     /// record numbers may have begun again.
     Lost { restarted: bool },
 }
 
 /// How a new event bears on the memory; `None` for one that does not. A
-/// profile setting is no rule, and a channel that could not be read for a
-/// while (`kvakk-sender` 2) is read on from where it was.
+/// setting is no rule, and a channel that could not be read for a while
+/// (`kvakk-sender` 2) is read on from where it was. The Windows Firewall
+/// service emptying a store of its own is taken to leave the rules known here
+/// alone ([`settings::service_store_cleared`]). Any other deletion of a whole
+/// store, and a reset, may have ended any rule, since no rule event says which
+/// store its rule is in, or put others in their place unreported: a hole.
 fn step(f: &EventFacts, fields: Fields<'_>) -> Option<Step> {
     let names = |field: &str| loss::may_be(fields, field, &[FIREWALL_CHANNEL]);
     match (f.channel.as_str(), f.provider.as_str(), f.id) {
-        (FIREWALL_CHANNEL, provider, id) => match FirewallOperation::from_id(id) {
-            Some(FirewallOperation::Profile) if provider == FIREWALL_PROVIDER => None,
-            Some(operation) if provider == FIREWALL_PROVIDER => Some(Step::Rule(operation)),
-            // Anything else the channel holds may have changed any rule.
-            _ => Some(Step::Lost { restarted: false }),
+        (FIREWALL_CHANNEL, FIREWALL_PROVIDER, id) => match FirewallOperation::from_id(id) {
+            Some(FirewallOperation::Profile | FirewallOperation::Global) => None,
+            Some(FirewallOperation::AllDeleted) if settings::service_store_cleared(fields) => None,
+            Some(FirewallOperation::Rule(operation)) => Some(Step::Rule(operation)),
+            // Anything the channel holds that is not known may have too.
+            Some(FirewallOperation::AllDeleted | FirewallOperation::Reset) | None => {
+                Some(Step::Lost { restarted: false })
+            }
         },
+        (FIREWALL_CHANNEL, _, _) => Some(Step::Lost { restarted: false }),
         (SENDER, SENDER, 1) if names("channel") => Some(Step::Lost { restarted: true }),
         // It names the record it skipped, so the numbers go on.
         (SENDER, SENDER, 5) if names("channel") => Some(Step::Lost { restarted: false }),
@@ -282,7 +290,7 @@ impl Firewall {
     /// which rule it is about.
     fn rule(
         &mut self,
-        operation: FirewallOperation,
+        operation: RuleOperation,
         fields: Fields<'_>,
         time: Ticks,
     ) -> Result<Option<Kind>, ()> {
@@ -303,7 +311,7 @@ impl Firewall {
             .one("ModifyingApplication")
             .ok()
             .filter(|w| !w.is_empty() && fields.one("ModifyingUser") == Ok(settings::SYSTEM_SID));
-        if operation == FirewallOperation::Deleted {
+        if operation == RuleOperation::Deleted {
             self.deleted.retain(|d| d.rule != id);
             let Some(state) = before.and_then(|r| r.state).filter(|_| !protected) else {
                 return Ok(None);
@@ -322,7 +330,7 @@ impl Firewall {
         let kind = match (state, &before) {
             _ if protected => None,
             // Added where none is known: is it one just deleted?
-            (Some(new), None) if operation == FirewallOperation::Added => self
+            (Some(new), None) if operation == RuleOperation::Added => self
                 .deleted
                 .iter()
                 .enumerate()
@@ -343,7 +351,7 @@ impl Firewall {
                 Some(Rule {
                     state: Some(old), ..
                 }),
-            ) if operation == FirewallOperation::Changed => {
+            ) if operation == RuleOperation::Changed => {
                 let disabled = old.active && !new.active && old.rest == new.rest;
                 (disabled && old.inbound_allow).then_some(Kind::FirewallNarrowed)
             }
@@ -735,7 +743,8 @@ mod tests {
                 ),
                 true,
             ),
-            (fw(2033, 2, 30, Vec::new()), true),
+            // A number kvakk does not know.
+            (fw(2101, 2, 30, Vec::new()), true),
             (fw(CHANGE, 2, 30, no_id), true),
             // An old event, a clock set back, and a date to come.
             (fw(CHANGE, 1, 30, rule("z", &[])), true),
@@ -784,6 +793,50 @@ mod tests {
             if forgets {
                 assert_eq!(together, vec![], "{about}");
             }
+        }
+    }
+
+    /// All rules of a store deleted, or a reset, may have ended any rule;
+    /// but the service's own store at its start, and a setting, end none.
+    #[test]
+    fn a_wipe_forgets_every_rule_but_for_the_services_own() {
+        let clear = |store: &'static str| {
+            vec![
+                ("Store Type", store),
+                (
+                    "ModifyingUser",
+                    "S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052",
+                ),
+                ("ModifyingApplication", settings::SVCHOST),
+            ]
+        };
+        for (id, fields, forgets) in [
+            (2033, clear("2"), true),
+            (2059, clear("2"), true),
+            (2059, Vec::new(), true),
+            (2032, Vec::new(), true),
+            (2060, Vec::new(), true),
+            (2033, clear("12"), false),
+            (2059, clear("12"), false),
+            (2002, Vec::new(), false),
+            (2083, Vec::new(), false),
+        ] {
+            let judged = each(vec![
+                fw(ADD, 1, 0, rule("a", &[])),
+                fw(ADD, 2, 1, rule("b", &[])),
+                fw(DELETE, 3, 2, gone("b")),
+                fw(id, 4, 30, fields),
+                // Known no more, and no longer put back.
+                fw(ADD, 5, 31, rule("b", &[])),
+                fw(DELETE, 6, 60, gone("a")),
+            ]);
+            let (back, narrowed) = if forgets {
+                (None, None)
+            } else {
+                (RESTORED, NARROWED)
+            };
+            let expected = vec![None, None, NARROWED, None, back, narrowed];
+            assert_eq!(judged, expected, "{id}");
         }
     }
 

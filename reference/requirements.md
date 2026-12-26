@@ -477,15 +477,20 @@ Requirements, not design; how it's built is this project's business.
     caps, by who, which subcategory and what;
     Windows Firewall profile setting changes and rules added,
     changed or deleted (2003 to 2006, and the numbers newer Windows builds
-    write for the same operations) are warnings. Not Sysmon registry
-    events. Routine families are counted in the digest and never alerted:
+    write for the same operations) are warnings, and so are all rules of a
+    store deleted at once (2033), a reset of the firewall (2032) and a
+    changed global setting (2002). Not Sysmon registry
+    events, nor connection security (IPsec) rules. The profile in use
+    changing with the network, which Windows reports as a global setting, is
+    stored only. Routine families are counted in the digest and never alerted:
     IPBan rewriting its own block rules (`IPBan_Block_*`, by IPBan's
     executable exactly, on a host whose config gives that executable's
     path) and refreshing its Emerging Threats blocklist
     (`IPBan_EmergingThreats_*` block rules, by that executable as SYSTEM;
     an allow rule or another writer warns), the Windows Firewall service (svchost as one exact service SID)
     adding and deleting rules, which it does for Windows' own per-app and
-    per-session rules (a change still warns), Edge's installer, run as
+    per-session rules (a change still warns), and emptying a store of its own
+    at every start (any other store warns), Edge's installer, run as
     SYSTEM by Edge Update, adding Edge's mDNS rule, a browser's updater
     (Brave's, Google's or Edge's), as SYSTEM, writing a rule for that
     browser's own program or deleting a rule (a rule for any other program
@@ -613,7 +618,7 @@ that report to it.
 17. **Client rules.** On a client, what the rules decide for an
     event or a heartbeat is filtered once, at commit: critical stays
     critical and alerts as on a server; warning and notice become counted
-    in the digest (logons, reconnects, firewall rule churn, 5007s that
+    in the digest (logons, reconnects, firewall changes, a reset included, 5007s that
     weaken nothing, ASR blocks, a SQL Server stop, stale signatures,
     `rejected`, a queue backlog, storage warnings), each warning state
     rule counted once per opening; counted and stored-only decisions are

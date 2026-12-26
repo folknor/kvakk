@@ -38,7 +38,7 @@ use crate::{
         Claim, Clearing, Detail, Effect, Enrollment, Frame, Key, Observation, Outcome, Page,
         PeerRefusal, Post, Principal, Record, Silence, Verdict, What, Window,
     },
-    settings::{self, Change, FirewallFamily, FirewallOperation},
+    settings::{self, Change, FirewallFamily, FirewallOperation, RuleOperation},
     site::HostRules,
     sqlstop,
     storage::{Filesystem, Level, ONLINE, Pool, Storage},
@@ -125,7 +125,8 @@ enum Kind: u8, inventory KINDS {
     TamperBlocked = 16,
     /// Security 4719: the audit policy changed. Critical.
     AuditPolicyChanged = 17,
-    /// A Windows Firewall profile setting or rule changed. Warning.
+    /// A Windows Firewall setting or rule changed, all rules of a store
+    /// were deleted, or the firewall was reset. Warning.
     FirewallChanged = 18,
     /// A Defender 5007 whose `Old Value` or `New Value` kvakk cannot read.
     /// Critical.
@@ -165,7 +166,9 @@ enum Kind: u8, inventory KINDS {
     /// counted, never alerted, whatever the rule. A change, or any other
     /// actor, is [`Kind::FirewallChanged`]. Until the second ruling the
     /// kind covered only the "Usermode Font Driver Host" rules, by any
-    /// service SID; records stored then keep that decision.
+    /// service SID; records stored then keep that decision. Also that
+    /// service emptying a store of its own at each start
+    /// ([`crate::settings::service_store_cleared`]).
     WindowsSessionRule = 25,
     /// A logon or reconnect by a staff account configured for that host
     /// ([`crate::logins`], owner's ruling, 2026-12-15): counted in the
@@ -319,6 +322,10 @@ enum Kind: u8, inventory KINDS {
     /// `kvakk-sender` 6: SQL Server reached the running state. Stored only,
     /// as evidence. Its threat is the service's display name, as a stop's.
     SqlServerRunning = 57,
+    /// The Windows Firewall service saying that the profile in use is
+    /// another, as when a network comes or goes
+    /// ([`crate::settings::network_profile`]). Stored only.
+    FirewallNetworkProfile = 58,
 }
 }
 
@@ -369,6 +376,7 @@ impl Kind {
             | Self::SqlServerStopHeld
             | Self::SqlServerShutdown
             | Self::SqlServerRunning
+            | Self::FirewallNetworkProfile
             | Self::DefenderUpdateFlagHeld => Disposition::Store,
             Self::IpBanBlockRule
             | Self::DefenderFirewallRule
@@ -563,32 +571,18 @@ fn classify_fields(
     if (channel, provider) == (FIREWALL_CHANNEL, FIREWALL_PROVIDER)
         && let Some(operation) = FirewallOperation::from_id(id)
     {
-        let ipban = rules.ipban();
-        let family = FirewallFamily::of(operation, fields);
-        let kind = if settings::defender_firewall_rule(operation, fields) {
-            Kind::DefenderFirewallRule
-        } else if family == Some(FirewallFamily::EmergingThreats)
-            && ipban.is_some_and(|a| settings::ipban_emerging_threats_rule(operation, fields, a))
-        {
-            Kind::IpBanBlockRule
-        } else if family.is_some() {
-            Kind::FirewallChanged
-        } else if ipban.is_some_and(|a| settings::ipban_block_rule(operation, fields, a)) {
-            Kind::IpBanBlockRule
-        } else if settings::windows_service_rule(operation, fields) {
-            Kind::WindowsSessionRule
-        } else if settings::edge_mdns_rule(operation, fields) {
-            Kind::EdgeMdnsRule
-        } else if settings::browser_updater_rule(operation, fields) {
-            Kind::BrowserUpdaterRule
-        } else if settings::office_rule(operation, fields) {
-            Kind::OfficeRule
-        } else if settings::package_rule(operation, fields) {
-            Kind::PackageRule
-        } else if ipban.is_some_and(|a| settings::ipban_rule(operation, fields, a)) {
-            Kind::IpBanRuleChanged
-        } else {
-            Kind::FirewallChanged
+        let kind = match operation {
+            FirewallOperation::Rule(operation) => firewall_rule(operation, fields, rules.ipban()),
+            FirewallOperation::AllDeleted if settings::service_store_cleared(fields) => {
+                Kind::WindowsSessionRule
+            }
+            FirewallOperation::Global if settings::network_profile(fields) => {
+                Kind::FirewallNetworkProfile
+            }
+            FirewallOperation::Profile
+            | FirewallOperation::Global
+            | FirewallOperation::AllDeleted
+            | FirewallOperation::Reset => Kind::FirewallChanged,
         };
         return (kind, Some(operation.threat(fields)));
     }
@@ -615,6 +609,37 @@ fn classify_fields(
         return (Kind::KnownLsassAccess, threat);
     }
     (kind, threat)
+}
+
+/// What becomes of an event about one firewall rule; `ipban` is where the
+/// host's config says IPBan is.
+fn firewall_rule(operation: RuleOperation, fields: Fields<'_>, ipban: Option<&str>) -> Kind {
+    let family = FirewallFamily::of(operation, fields);
+    if settings::defender_firewall_rule(operation, fields) {
+        Kind::DefenderFirewallRule
+    } else if family == Some(FirewallFamily::EmergingThreats)
+        && ipban.is_some_and(|a| settings::ipban_emerging_threats_rule(operation, fields, a))
+    {
+        Kind::IpBanBlockRule
+    } else if family.is_some() {
+        Kind::FirewallChanged
+    } else if ipban.is_some_and(|a| settings::ipban_block_rule(fields, a)) {
+        Kind::IpBanBlockRule
+    } else if settings::windows_service_rule(operation, fields) {
+        Kind::WindowsSessionRule
+    } else if settings::edge_mdns_rule(operation, fields) {
+        Kind::EdgeMdnsRule
+    } else if settings::browser_updater_rule(operation, fields) {
+        Kind::BrowserUpdaterRule
+    } else if settings::office_rule(operation, fields) {
+        Kind::OfficeRule
+    } else if settings::package_rule(operation, fields) {
+        Kind::PackageRule
+    } else if ipban.is_some_and(|a| settings::ipban_rule(fields, a)) {
+        Kind::IpBanRuleChanged
+    } else {
+        Kind::FirewallChanged
+    }
 }
 
 /// Events whose kind and description are both fixed by their source and ID.
@@ -1812,6 +1837,39 @@ mod tests {
         assert_eq!(rule(2097, name, svchost, &SERVICE.to_lowercase()), fw);
     }
 
+    /// The Windows Firewall service empties store 12 at each start and tells
+    /// of each network change; anyone or anything else warns.
+    #[test]
+    fn the_firewall_services_own_store_and_network_changes_are_quiet() {
+        const SERVICE: &str = "S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052";
+        const ENGINE: &str =
+            "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26100.4-0\\MsMpEng.exe";
+        let svchost = settings::SVCHOST;
+        let kind = |id, what: (&str, &str), user: &str, app: &str| {
+            let fields = [what, ("ModifyingUser", user), ("ModifyingApplication", app)];
+            firewall_kind(id, &fields)
+        };
+        let fw = Kind::FirewallChanged;
+        for id in [2033, 2059] {
+            let cleared = |store, user, app| kind(id, ("Store Type", store), user, app);
+            assert_eq!(cleared("12", SERVICE, svchost), Kind::WindowsSessionRule);
+            assert_eq!(cleared("2", SERVICE, svchost), fw);
+            assert_eq!(cleared("12", "S-1-5-18", svchost), fw);
+            assert_eq!(cleared("12", SERVICE, "C:\\x.exe"), fw);
+            assert_eq!(cleared("2", "S-1-5-18", ENGINE), fw);
+        }
+        for id in [2002, 2083] {
+            let set = |setting, user| kind(id, ("SettingType", setting), user, "");
+            assert_eq!(set("2", SERVICE), Kind::FirewallNetworkProfile);
+            assert_eq!(set("2", "S-1-5-18"), fw);
+            assert_eq!(set("3", SERVICE), fw);
+        }
+        for id in [2032, 2060] {
+            let none = ("Store Type", "12");
+            assert_eq!(kind(id, none, SERVICE, svchost), fw);
+        }
+    }
+
     #[test]
     fn defenders_engine_rewriting_its_rules_is_counted_before_any_other_rule() {
         const ENGINE: &str =
@@ -2698,7 +2756,14 @@ mod tests {
         let fw = |i| k(FIREWALL_CHANNEL, FIREWALL_PROVIDER, i);
         assert_eq!(fw(2099), Kind::FirewallChanged);
         assert_eq!(fw(2082), Kind::FirewallChanged);
-        assert_eq!(fw(2002), Kind::Unrecognised);
+        for id in [2002, 2083, 2032, 2060, 2033, 2059] {
+            assert_eq!(fw(id), Kind::FirewallChanged, "{id}");
+        }
+        assert_eq!(fw(2101), Kind::Unrecognised);
+        assert_eq!(
+            Kind::FirewallNetworkProfile.disposition(),
+            Disposition::Store
+        );
         assert_eq!(
             Kind::FirewallChanged.disposition(),
             alert(Severity::Warning)

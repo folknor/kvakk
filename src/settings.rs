@@ -955,12 +955,11 @@ fn defender_engine(path: &str) -> bool {
 /// once and [`defender_engine`]. A delete carries only the rule's name and
 /// ID, and names are localized, so for a delete the writer is the match;
 /// an add or a change also needs `ServiceName` once and `WinDefend` (ASCII
-/// case-insensitively). Never a profile event.
-pub(crate) fn defender_firewall_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+/// case-insensitively).
+pub(crate) fn defender_firewall_rule(operation: RuleOperation, fields: Fields<'_>) -> bool {
     let rule = match operation {
-        FirewallOperation::Profile => return false,
-        FirewallOperation::Deleted => true,
-        FirewallOperation::Added | FirewallOperation::Changed => fields
+        RuleOperation::Deleted => true,
+        RuleOperation::Added | RuleOperation::Changed => fields
             .one("ServiceName")
             .is_ok_and(|s| s.eq_ignore_ascii_case(WINDEFEND)),
     };
@@ -975,13 +974,11 @@ pub(crate) fn defender_firewall_rule(operation: FirewallOperation, fields: Field
 /// warns as an ordinary rule event and is never judged by the other
 /// exceptions: a WinDefend rule written by anything but Defender's engine
 /// as SYSTEM alerts.
-fn names_windefend(operation: FirewallOperation, fields: Fields<'_>) -> bool {
-    matches!(
-        operation,
-        FirewallOperation::Added | FirewallOperation::Changed
-    ) && fields
-        .all("ServiceName")
-        .any(|s| s.eq_ignore_ascii_case(WINDEFEND))
+fn names_windefend(operation: RuleOperation, fields: Fields<'_>) -> bool {
+    matches!(operation, RuleOperation::Added | RuleOperation::Changed)
+        && fields
+            .all("ServiceName")
+            .any(|s| s.eq_ignore_ascii_case(WINDEFEND))
 }
 
 /// IPBan's block rules; its allow-list rules (`IPBan_GlobalWhitelist_*`)
@@ -998,15 +995,10 @@ const IPBAN_BLOCK_PREFIX: &str = "IPBan_Block_";
 /// `ModifyingApplication` once, exactly the configured `application`. A
 /// missing or repeated field is not evidence of it. Decided independently
 /// of `RuleId` and the rule's threat.
-pub(crate) fn ipban_block_rule(
-    operation: FirewallOperation,
-    fields: Fields<'_>,
-    application: &str,
-) -> bool {
-    operation != FirewallOperation::Profile
-        && fields
-            .one("RuleName")
-            .is_ok_and(|n| n.starts_with(IPBAN_BLOCK_PREFIX))
+pub(crate) fn ipban_block_rule(fields: Fields<'_>, application: &str) -> bool {
+    fields
+        .one("RuleName")
+        .is_ok_and(|n| n.starts_with(IPBAN_BLOCK_PREFIX))
         && fields
             .one("ModifyingApplication")
             .is_ok_and(|a| a == application)
@@ -1043,7 +1035,7 @@ pub(crate) enum FirewallFamily {
 }
 
 impl FirewallFamily {
-    pub(crate) fn of(operation: FirewallOperation, fields: Fields<'_>) -> Option<Self> {
+    pub(crate) fn of(operation: RuleOperation, fields: Fields<'_>) -> Option<Self> {
         if names_windefend(operation, fields) {
             Some(Self::WinDefend)
         } else if names_emerging_threats(fields) {
@@ -1055,7 +1047,7 @@ impl FirewallFamily {
 }
 
 /// Whether a rule event is IPBan itself refreshing its Emerging Threats
-/// blocklist: not a profile change; `RuleName` once, starting with the
+/// blocklist: `RuleName` once, starting with the
 /// prefix (case-sensitive); `ModifyingApplication` once, exactly the
 /// configured `application`; `ModifyingUser` once, exactly SYSTEM; and
 /// for an add or a change, `Action` once and exactly `2` (block), so
@@ -1064,14 +1056,13 @@ impl FirewallFamily {
 /// routine, so IPBan disabling a chunk, narrowing its scope or removing
 /// it counts too, though each of those can widen access.
 pub(crate) fn ipban_emerging_threats_rule(
-    operation: FirewallOperation,
+    operation: RuleOperation,
     fields: Fields<'_>,
     application: &str,
 ) -> bool {
     let action = match operation {
-        FirewallOperation::Profile => return false,
-        FirewallOperation::Deleted => true,
-        FirewallOperation::Added | FirewallOperation::Changed => {
+        RuleOperation::Deleted => true,
+        RuleOperation::Added | RuleOperation::Changed => {
             fields.one("Action").is_ok_and(|a| a == BLOCK)
         }
     };
@@ -1095,13 +1086,8 @@ const IPBAN_PREFIX: &str = "IPBan_";
 /// [`ipban_block_rule`]. The store decides whether its property hash was
 /// seen before for that rule (`crate::ledger`); a defect `RuleId` stays an
 /// ordinary rule event, so malformed events never share that memory.
-pub(crate) fn ipban_rule(
-    operation: FirewallOperation,
-    fields: Fields<'_>,
-    application: &str,
-) -> bool {
-    operation != FirewallOperation::Profile
-        && fields.one("RuleId").is_ok_and(|r| !r.is_empty())
+pub(crate) fn ipban_rule(fields: Fields<'_>, application: &str) -> bool {
+    fields.one("RuleId").is_ok_and(|r| !r.is_empty())
         && fields
             .one("RuleName")
             .is_ok_and(|n| n.starts_with(IPBAN_PREFIX))
@@ -1126,11 +1112,9 @@ const FIREWALL_SERVICE_SID: &str = "S-1-5-80-3088073201-1464728630-1879813800-11
 /// rule's name or scope. It proves who wrote the rule, not what the rule
 /// is. A change is never this, and any other actor (an installer or `netsh`
 /// reports its own process) still warns.
-pub(crate) fn windows_service_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
-    matches!(
-        operation,
-        FirewallOperation::Added | FirewallOperation::Deleted
-    ) && fields.one("RuleId").is_ok_and(|r| !r.is_empty())
+pub(crate) fn windows_service_rule(operation: RuleOperation, fields: Fields<'_>) -> bool {
+    matches!(operation, RuleOperation::Added | RuleOperation::Deleted)
+        && fields.one("RuleId").is_ok_and(|r| !r.is_empty())
         && fields
             .one("ModifyingApplication")
             .is_ok_and(|a| a == SVCHOST)
@@ -1165,14 +1149,14 @@ pub(crate) const SYSTEM_SID: &str = "S-1-5-18";
 /// stored event: such an add counts whatever they say. Matched from the
 /// report alone, not a stored event; one that does not match falls through
 /// to the other rule classifiers.
-pub(crate) fn edge_mdns_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+pub(crate) fn edge_mdns_rule(operation: RuleOperation, fields: Fields<'_>) -> bool {
     let writer = |a: &str| {
         below(a, &EDGE_INSTALL).is_some_and(|n| n > 1)
             && a.rsplit('\\')
                 .next()
                 .is_some_and(|f| f.eq_ignore_ascii_case("setup.exe"))
     };
-    operation == FirewallOperation::Added
+    operation == RuleOperation::Added
         && fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
         && fields.one("ModifyingApplication").is_ok_and(writer)
         && fields
@@ -1256,7 +1240,7 @@ const BROWSERS: [Browser; 3] = [
 ];
 
 /// Whether a rule event is a browser's updater rewriting that browser's
-/// own rule (kvakk#17): not a profile change; `ModifyingUser` once and
+/// own rule (kvakk#17): `ModifyingUser` once and
 /// exactly SYSTEM; `ModifyingApplication` once and at least one folder
 /// below a [`BROWSERS`] updater's folder (whatever its file name, which
 /// was not seen whole); `RuleId` once and non-empty; and for an add or a
@@ -1265,9 +1249,8 @@ const BROWSERS: [Browser; 3] = [
 /// warns. A delete carries only the rule's name and ID, so for a delete
 /// the writer is the whole match. Ports, addresses and action are not
 /// checked: the owner ruled the browser's own program the boundary.
-pub(crate) fn browser_updater_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
-    if operation == FirewallOperation::Profile
-        || !fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
+pub(crate) fn browser_updater_rule(operation: RuleOperation, fields: Fields<'_>) -> bool {
+    if !fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
         || !fields.one("RuleId").is_ok_and(|r| !r.is_empty())
     {
         return false;
@@ -1281,7 +1264,7 @@ pub(crate) fn browser_updater_rule(operation: FirewallOperation, fields: Fields<
     else {
         return false;
     };
-    operation == FirewallOperation::Deleted
+    operation == RuleOperation::Deleted
         || fields
             .one("ApplicationPath")
             .is_ok_and(|p| browser.programs.iter().any(|f| below(p, f).is_some()))
@@ -1371,7 +1354,7 @@ fn ordinary_name(name: &str) -> bool {
 /// updater nor an update: any SYSTEM service in svchost adding a rule for a
 /// program in the package counts. Ports, addresses and action are not
 /// checked: the package's own program is the boundary.
-pub(crate) fn package_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
+pub(crate) fn package_rule(operation: RuleOperation, fields: Fields<'_>) -> bool {
     let program = |p: &str| {
         below(p, &WINDOWS_APPS).is_some_and(|n| n > 1) && {
             let rest: Vec<&str> = p.split('\\').skip(WINDOWS_APPS.len()).collect();
@@ -1380,7 +1363,7 @@ pub(crate) fn package_rule(operation: FirewallOperation, fields: Fields<'_>) -> 
                 && rest[1..].iter().all(|n| ordinary_name(n))
         }
     };
-    operation == FirewallOperation::Added
+    operation == RuleOperation::Added
         && fields
             .one("ModifyingApplication")
             .is_ok_and(|a| a == SVCHOST)
@@ -1403,8 +1386,8 @@ const OFFICE_INTEGRATOR: [&str; 2] = ["Integration", "Integrator.exe"];
 /// Whether a rule event is Office's Integrator, as SYSTEM, adding or
 /// changing a rule for a program inside its own Office root (kvakk#24,
 /// owner's ruling): it re-registers Office's rules on every Office update.
-/// An add or a change (never a delete, which names no program, nor a
-/// profile event), `ModifyingUser` once and exactly SYSTEM, `RuleId` once
+/// An add or a change (never a delete, which names no program),
+/// `ModifyingUser` once and exactly SYSTEM, `RuleId` once
 /// and non-empty, `ModifyingApplication` once and exactly
 /// [`OFFICE_INTEGRATOR`] below a root, and `ApplicationPath` once, below
 /// that same root with every component below it an [`ordinary_name`].
@@ -1412,11 +1395,9 @@ const OFFICE_INTEGRATOR: [&str; 2] = ["Integration", "Integrator.exe"];
 /// change is judged by the rule it leaves: what it allowed before is not in
 /// the event. Ports, addresses and action are not checked: Office's own
 /// program is the boundary, as for browsers.
-pub(crate) fn office_rule(operation: FirewallOperation, fields: Fields<'_>) -> bool {
-    if !matches!(
-        operation,
-        FirewallOperation::Added | FirewallOperation::Changed
-    ) || !fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
+pub(crate) fn office_rule(operation: RuleOperation, fields: Fields<'_>) -> bool {
+    if !matches!(operation, RuleOperation::Added | RuleOperation::Changed)
+        || !fields.one("ModifyingUser").is_ok_and(|u| u == SYSTEM_SID)
         || !fields.one("RuleId").is_ok_and(|r| !r.is_empty())
     {
         return false;
@@ -1456,7 +1437,7 @@ pub(crate) enum RuleEvidence {
 
 /// A rule event's [`RuleEvidence`] and the `RuleId` it is about, which must
 /// be present once and non-empty. A delete by any other writer or user, one
-/// of a [`FirewallFamily`], a profile change, and an event without one
+/// of a [`FirewallFamily`], an event about no one rule, and one without one
 /// `RuleId` give none.
 ///
 /// In the order the rules judge in: an add of a family is no package's even
@@ -1466,14 +1447,15 @@ pub(crate) fn package_evidence(
     operation: FirewallOperation,
     fields: Fields<'_>,
 ) -> Option<(&str, RuleEvidence)> {
+    let FirewallOperation::Rule(operation) = operation else {
+        return None;
+    };
     let rule = fields.one("RuleId").ok().filter(|r| !r.is_empty())?;
     let family = FirewallFamily::of(operation, fields).is_some();
     let evidence = match operation {
-        FirewallOperation::Added if !family && package_rule(operation, fields) => {
-            RuleEvidence::Package
-        }
-        FirewallOperation::Added | FirewallOperation::Changed => RuleEvidence::Taint,
-        FirewallOperation::Deleted
+        RuleOperation::Added if !family && package_rule(operation, fields) => RuleEvidence::Package,
+        RuleOperation::Added | RuleOperation::Changed => RuleEvidence::Taint,
+        RuleOperation::Deleted
             if !family
                 && fields
                     .one("ModifyingApplication")
@@ -1482,7 +1464,7 @@ pub(crate) fn package_evidence(
         {
             RuleEvidence::Delete
         }
-        FirewallOperation::Deleted | FirewallOperation::Profile => return None,
+        RuleOperation::Deleted => return None,
     };
     Some((rule, evidence))
 }
@@ -1490,10 +1472,75 @@ pub(crate) fn package_evidence(
 /// The operation reported by a recognised Windows Firewall event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FirewallOperation {
+    /// A setting of one or more profiles changed.
     Profile,
+    /// A setting that belongs to no profile changed, or the profile in use
+    /// did ([`network_profile`]).
+    Global,
+    /// One rule, which the event names.
+    Rule(RuleOperation),
+    /// Every rule of one store deleted at once. It names none of them.
+    AllDeleted,
+    /// The whole firewall put back to its defaults. It names no rule either.
+    Reset,
+}
+
+/// What a rule event did to its rule. A rule on what counts that asks this
+/// cannot be asked about an event that is about no one rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleOperation {
     Added,
     Changed,
     Deleted,
+}
+
+/// What an alert shows of a global setting change, a store's deletion and a
+/// reset, and what tells their R5 buckets apart: who did it too, since
+/// nothing else says it was another program the second time.
+pub(crate) const GLOBAL_FIELDS: [&str; 5] = [
+    "SettingType",
+    "SettingValue",
+    "SettingValueDisplay",
+    "ModifyingUser",
+    "ModifyingApplication",
+];
+pub(crate) const STORE_FIELDS: [&str; 3] = ["Store Type", "ModifyingUser", "ModifyingApplication"];
+pub(crate) const RESET_FIELDS: [&str; 2] = ["ModifyingUser", "ModifyingApplication"];
+
+/// The store the Windows Firewall service empties by itself. No list of
+/// Microsoft's names it.
+const SERVICE_STORE: &str = "12";
+
+/// Whether a [`FirewallOperation::AllDeleted`] is the Windows Firewall
+/// service emptying its own store: `Store Type` once and exactly
+/// [`SERVICE_STORE`], `ModifyingApplication` once and exactly svchost,
+/// `ModifyingUser` once and exactly that service's SID. Published logs of
+/// Windows 11 hold one at every start of the service and at every Group
+/// Policy refresh, each just before a Tenant Restrictions update, and no
+/// other deletion of all rules. In them, rules reported before one are changed
+/// or deleted one by one after it. So kvakk assumes that it leaves the rules
+/// it remembers alone ([`crate::firewall`]); were one gone after all, this
+/// relies on an add being reported before the rule's next change or delete,
+/// which replaces what was known. The same service emptying another store, or
+/// another writer this one, warns.
+pub(crate) fn service_store_cleared(fields: Fields<'_>) -> bool {
+    fields.one("Store Type") == Ok(SERVICE_STORE)
+        && fields.one("ModifyingApplication") == Ok(SVCHOST)
+        && fields.one("ModifyingUser") == Ok(FIREWALL_SERVICE_SID)
+}
+
+/// The `SettingType` of the profile in use, among the global settings.
+const CURRENT_PROFILE: &str = "2";
+
+/// Whether a [`FirewallOperation::Global`] says only that the profile in use
+/// is another: `SettingType` once and exactly [`CURRENT_PROFILE`],
+/// `ModifyingUser` once and exactly the Windows Firewall service's SID. It
+/// writes one when a network comes or goes. `ModifyingApplication` is empty in
+/// every one in the published logs, and is not asked: a switch by hand that is
+/// reported with those two fields is stored only too, whatever it names.
+pub(crate) fn network_profile(fields: Fields<'_>) -> bool {
+    fields.one("SettingType") == Ok(CURRENT_PROFILE)
+        && fields.one("ModifyingUser") == Ok(FIREWALL_SERVICE_SID)
 }
 
 impl FirewallOperation {
@@ -1501,12 +1548,17 @@ impl FirewallOperation {
     /// the fields of the first, and 2082, like the later rule numbers, an
     /// `ErrorCode` too, which kvakk neither judges nor shows. 2101 is not
     /// among them: it is about the firewall of Hyper-V's virtual machines.
+    /// Neither are changes of connection security (IPsec) rules, which go to
+    /// a channel of their own that kvakk does not read.
     pub(crate) const fn from_id(id: u64) -> Option<Self> {
         match id {
+            2002 | 2083 => Some(Self::Global),
             2003 | 2082 => Some(Self::Profile),
-            2004 | 2071 | 2097 => Some(Self::Added),
-            2005 | 2073 | 2099 => Some(Self::Changed),
-            2006 | 2052 => Some(Self::Deleted),
+            2004 | 2071 | 2097 => Some(Self::Rule(RuleOperation::Added)),
+            2005 | 2073 | 2099 => Some(Self::Rule(RuleOperation::Changed)),
+            2006 | 2052 => Some(Self::Rule(RuleOperation::Deleted)),
+            2032 | 2060 => Some(Self::Reset),
+            2033 | 2059 => Some(Self::AllDeleted),
             _ => None,
         }
     }
@@ -1514,17 +1566,51 @@ impl FirewallOperation {
     pub(crate) const fn description(self) -> &'static str {
         match self {
             Self::Profile => "firewall profile setting changed",
-            Self::Added => "firewall rule added",
-            Self::Changed => "firewall rule changed",
-            Self::Deleted => "firewall rule deleted",
+            Self::Global => "firewall global setting changed",
+            Self::Rule(RuleOperation::Added) => "firewall rule added",
+            Self::Rule(RuleOperation::Changed) => "firewall rule changed",
+            Self::Rule(RuleOperation::Deleted) => "firewall rule deleted",
+            Self::AllDeleted => "all rules of a firewall store deleted",
+            Self::Reset => "firewall reset to its defaults",
         }
     }
 
-    /// The rule ID and hash of its reported properties, or for a profile
-    /// change, the setting and its new value.
+    /// The provider's own name for a number one of its events holds in
+    /// `field`, for the reader; `None` for one its list does not have.
+    pub(crate) fn number_name(self, field: &str, value: &str) -> Option<&'static str> {
+        Some(match (self, field, value) {
+            (Self::AllDeleted, "Store Type", "1") => "Group Policy result",
+            (Self::AllDeleted, "Store Type", "2") => "local",
+            (Self::AllDeleted, "Store Type", "3") => "service hardening, static",
+            (Self::AllDeleted, "Store Type", "4") => "service hardening, configurable",
+            (Self::AllDeleted, "Store Type", "5") => "dynamic",
+            (Self::AllDeleted, "Store Type", "6") => "Group Policy",
+            (Self::AllDeleted, "Store Type", "11") => "MDM",
+            (Self::Global, "SettingType", "2") => "current profile",
+            (Self::Global, "SettingType", "3") => "disable stateful FTP",
+            (Self::Global, "SettingType", "4") => "disable stateful PPTP, ignored",
+            (Self::Global, "SettingType", "5") => "IPsec SA idle time",
+            (Self::Global, "SettingType", "6") => "IPsec preshared key encoding",
+            (Self::Global, "SettingType", "7") => "IPsec exempt",
+            (Self::Global, "SettingType", "8") => "IPsec CRL check",
+            (Self::Global, "SettingType", "9") => "IPsec through NAT",
+            (Self::Global, "SettingType", "10") => "policy version",
+            (Self::Global, "SettingType", "11") => "binary version supported",
+            (Self::Global, "SettingType", "12") => "remote machine authorization list",
+            (Self::Global, "SettingType", "13") => "remote user authorization list",
+            _ => return None,
+        })
+    }
+
+    /// The rule ID and hash of its reported properties, or for an event
+    /// about no one rule, what it reports of the setting, store or reset.
     pub(crate) fn threat(self, fields: Fields<'_>) -> String {
-        if self == Self::Profile {
-            return format!("profile {}", encoded(fields, &PROFILE_FIELDS));
+        match self {
+            Self::Profile => return format!("profile {}", encoded(fields, &PROFILE_FIELDS)),
+            Self::Global => return format!("global {}", encoded(fields, &GLOBAL_FIELDS)),
+            Self::AllDeleted => return format!("store {}", encoded(fields, &STORE_FIELDS)),
+            Self::Reset => return format!("reset {}", encoded(fields, &RESET_FIELDS)),
+            Self::Rule(_) => {}
         }
         let rule = match one(fields, "RuleId", "") {
             Ok(r) => r,
@@ -2333,11 +2419,12 @@ mod tests {
             tamper_threat(Fields(&[("Value", "x, changed type y")])),
             tamper_threat(Fields(&[("Value", "x"), ("Changed Type", "y")]))
         );
-        let a = FirewallOperation::Changed.threat(Fields(&[("RuleId", "r"), ("Action", "3")]));
-        let b = FirewallOperation::Changed.threat(Fields(&[("RuleId", "r"), ("Action", "2")]));
+        let changed = FirewallOperation::Rule(RuleOperation::Changed);
+        let a = changed.threat(Fields(&[("RuleId", "r"), ("Action", "3")]));
+        let b = changed.threat(Fields(&[("RuleId", "r"), ("Action", "2")]));
         assert!(a.starts_with("rule r ") && a != b);
         assert_eq!(
-            FirewallOperation::Deleted.threat(Fields(&[])),
+            FirewallOperation::Rule(RuleOperation::Deleted).threat(Fields(&[])),
             "defect: RuleId missing"
         );
         assert_eq!(
@@ -2346,7 +2433,7 @@ mod tests {
         );
         assert_eq!(
             FirewallOperation::from_id(2097),
-            Some(FirewallOperation::Added)
+            Some(FirewallOperation::Rule(RuleOperation::Added))
         );
         for id in [2003, 2082] {
             assert_eq!(
@@ -2354,14 +2441,84 @@ mod tests {
                 Some(FirewallOperation::Profile)
             );
         }
+        for (ids, operation) in [
+            ([2002, 2083], FirewallOperation::Global),
+            ([2033, 2059], FirewallOperation::AllDeleted),
+            ([2032, 2060], FirewallOperation::Reset),
+        ] {
+            assert_eq!(ids.map(FirewallOperation::from_id), [Some(operation); 2]);
+        }
         for id in [2007, 2101] {
             assert_eq!(FirewallOperation::from_id(id), None);
         }
     }
 
+    /// Who did it is part of what tells two apart, and a repeated or missing
+    /// field reads as neither.
+    #[test]
+    fn a_firewall_event_about_no_one_rule_is_keyed_by_what_it_reports() {
+        let by = [("ModifyingUser", "u"), ("ModifyingApplication", "a")];
+        let with = |first: &[(&'static str, &'static str)]| [first, &by].concat();
+        assert_eq!(
+            FirewallOperation::Reset.threat(Fields(&by)),
+            r#"reset [["u"],["a"]]"#
+        );
+        assert_eq!(
+            FirewallOperation::AllDeleted.threat(Fields(&with(&[("Store Type", "2")]))),
+            r#"store [["2"],["u"],["a"]]"#
+        );
+        assert_eq!(
+            FirewallOperation::AllDeleted.threat(Fields(&with(&[]))),
+            r#"store [[],["u"],["a"]]"#
+        );
+        let global = with(&[
+            ("SettingType", "3"),
+            ("SettingValueSize", "4"),
+            ("SettingValue", "00000000"),
+            ("SettingValueDisplay", "No"),
+        ]);
+        assert_eq!(
+            FirewallOperation::Global.threat(Fields(&global)),
+            r#"global [["3"],["00000000"],["No"],["u"],["a"]]"#
+        );
+    }
+
+    #[test]
+    fn only_the_firewall_service_clears_its_own_store_and_reports_the_network() {
+        let store = [
+            ("Store Type", SERVICE_STORE),
+            ("ModifyingUser", FIREWALL_SERVICE_SID),
+            ("ModifyingApplication", SVCHOST),
+        ];
+        let network = [
+            ("SettingType", CURRENT_PROFILE),
+            ("ModifyingUser", FIREWALL_SERVICE_SID),
+        ];
+        assert!(service_store_cleared(Fields(&store)));
+        assert!(network_profile(Fields(&network)));
+        // Whatever else the event says, or does not.
+        let more = [network[0], network[1], ("ModifyingApplication", "")];
+        assert!(network_profile(Fields(&more)));
+        type Judge = fn(Fields<'_>) -> bool;
+        let cases: [(&[(&str, &str)], Judge); 2] =
+            [(&store, service_store_cleared), (&network, network_profile)];
+        for (whole, judge) in cases {
+            for at in 0..whole.len() {
+                let mut other = whole.to_vec();
+                other[at].1 = "3";
+                assert!(!judge(Fields(&other)), "{other:?}");
+                other.remove(at);
+                assert!(!judge(Fields(&other)), "{other:?}");
+                let mut twice = whole.to_vec();
+                twice.push(whole[at]);
+                assert!(!judge(Fields(&twice)), "{twice:?}");
+            }
+        }
+    }
+
     #[test]
     fn defenders_engine_rewriting_its_rules() {
-        use FirewallOperation::{Added, Changed, Deleted, Profile};
+        use RuleOperation::{Added, Changed, Deleted};
         const ENGINE: &str =
             "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26100.4-0\\MsMpEng.exe";
         let fields = |app: &str, user: &str, service: Option<&str>| {
@@ -2399,10 +2556,6 @@ mod tests {
         ));
         assert!(!judge(Added, &fields(ENGINE, SYSTEM_SID, None)));
         assert!(!judge(Added, &fields(ENGINE, SYSTEM_SID, Some("Other"))));
-        assert!(!judge(
-            Profile,
-            &fields(ENGINE, SYSTEM_SID, Some("WinDefend"))
-        ));
         // Anyone else, or another user, or a lookalike path.
         assert!(!judge(Deleted, &fields(ENGINE, "S-1-5-19", None)));
         for bad in [
@@ -2429,7 +2582,8 @@ mod tests {
 
     #[test]
     fn a_family_with_its_own_rule_is_never_a_packages() {
-        use FirewallOperation::{Added, Changed, Deleted, Profile};
+        use FirewallOperation::{AllDeleted, Global, Profile, Reset, Rule};
+        use RuleOperation::{Added, Changed, Deleted};
         const TEAMS: &str = "C:\\Program Files\\WindowsApps\\MSTeams_25290.205.3863.3390_x64__8wekyb3d8bbwe\\ms-teams.exe";
         let judge = |operation, named: (&str, &str), writer: &str| {
             let pairs = [
@@ -2453,16 +2607,19 @@ mod tests {
             Some(RuleEvidence::Delete),
         );
         for (operation, named, expected) in [
-            (Added, plain, package),
-            (Added, threats, taint),
-            (Added, defender, taint),
-            (Changed, plain, taint),
-            (Changed, threats, taint),
-            (Deleted, plain, delete),
-            (Deleted, threats, None),
+            (Rule(Added), plain, package),
+            (Rule(Added), threats, taint),
+            (Rule(Added), defender, taint),
+            (Rule(Changed), plain, taint),
+            (Rule(Changed), threats, taint),
+            (Rule(Deleted), plain, delete),
+            (Rule(Deleted), threats, None),
             // Only an add or a change is a WinDefend rule by its service.
-            (Deleted, defender, delete),
+            (Rule(Deleted), defender, delete),
             (Profile, plain, None),
+            (Global, plain, None),
+            (AllDeleted, plain, None),
+            (Reset, plain, None),
         ] {
             assert_eq!(
                 judge(operation, named, SVCHOST),
@@ -2470,7 +2627,7 @@ mod tests {
                 "{operation:?} {named:?}"
             );
         }
-        assert_eq!(judge(Deleted, plain, "C:\\other.exe"), None);
+        assert_eq!(judge(Rule(Deleted), plain, "C:\\other.exe"), None);
     }
 
     #[test]
@@ -2483,13 +2640,14 @@ mod tests {
             ("Action", "3"),
             ("RuleId", "r"),
         ];
+        let changed_rule = FirewallOperation::Rule(RuleOperation::Changed);
         assert_ne!(
-            FirewallOperation::Changed.threat(Fields(&original)),
-            FirewallOperation::Changed.threat(Fields(&changed))
+            changed_rule.threat(Fields(&original)),
+            changed_rule.threat(Fields(&changed))
         );
         assert_eq!(
-            FirewallOperation::Changed.threat(Fields(&original)),
-            FirewallOperation::Changed.threat(Fields(&reordered))
+            changed_rule.threat(Fields(&original)),
+            changed_rule.threat(Fields(&reordered))
         );
     }
 }

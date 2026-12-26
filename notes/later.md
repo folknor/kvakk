@@ -47,6 +47,18 @@ Bounding that needs its own policy, decided at commit like every other
 decision, e.g. a cap on new windows per host per hour with one summary for
 the overflow.
 
+## Bound what one sender may store
+
+Any token or enrolled node may post as many new posts as the writer can sync,
+all kept for good. What is limited is the size of a body and how many are in
+flight; only notes have a budget. What one sender stores takes disk, memory for
+its retries and event identities, and replay time, all shared by every host,
+and revoking its token gives none of it back. A disk-backed index would bound
+part of the memory and neither of the others. It takes a compromised or runaway
+sender posting for hours. A bound per host and day, answered so that a correct
+sender keeps the post queued, would contain it, but it changes the wire
+contract and holds back a real incident's events.
+
 ## Watcher clock skew detection
 
 The watcher assumes NTP and detects no skew. The receiver may then report

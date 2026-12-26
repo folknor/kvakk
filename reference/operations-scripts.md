@@ -32,7 +32,11 @@ candidate (`delivery.md`, "Checking a config against the store") in the
 directory the config is in, links resolved, if `data` stands there too, as it
 does for a receiver under deploy. It shows what the check says and leaves the
 config alone if it fails, also for a store it cannot read; run it as kvakk's
-user. Where there is no `data`, as on a workstation, it renames the host and says
+user. A pin that takes a name from another node is allowed. The script
+prints the check's warning before replacing the config. If the replacement
+was unintended, correct the config before restarting kvakk.
+
+Where there is no `data`, as on a workstation, it renames the host and says
 that the name was not checked. Then ask the receiver before the config goes
 there, in its directory:
 

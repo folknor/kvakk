@@ -4,8 +4,9 @@
 Usage: rename-host.py CONFIG OLD NEW
 
 Refuses an absent or ambiguous host or an existing destination name, and,
-where the receiver's data directory is beside CONFIG, a name its store keeps
-for a tailnet node. Without one it says that the name was not checked.
+where the receiver's data directory is beside CONFIG, an unpinned host
+taking a tailnet node's name. A pin taking another node's name warns and
+proceeds. Without the data directory it says the name was not checked.
 Rewrites CONFIG in place (mode kept). Requires Python 3.11+, tomlkit and
 kvakk on PATH to validate the result.
 """

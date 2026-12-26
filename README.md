@@ -366,7 +366,8 @@ PORT=8080 kvakk
   (`reference/delivery.md`, "Watched hosts").
 - `kvakk --check [CONFIG]` says whether the names and pins of a config fit
   that store, so that a changed config does not keep kvakk from starting: a
-  tailnet node keeps its earlier names. Run it the same way, before the restart
+  tailnet node keeps its earlier names. It warns when a pin takes a name from
+  another node and the host will start afresh. Run it before the restart
   (`reference/delivery.md`, "Checking a config against the store").
 - `kvakk --verdicts [SINCE] [--json]` prints how the claimed alerts were
   resolved, by whom and with what words. Run it the same way

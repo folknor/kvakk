@@ -278,19 +278,26 @@ impl Identities {
         }))
     }
 
+    /// The node a pin would replace, for both the writer and `--check`.
+    /// A name absent from the last watch can still belong to a node.
+    pub(crate) fn replaces(&self, key: &str, node: &str) -> Option<&str> {
+        self.watch
+            .iter()
+            .find(|w| w.key == key)
+            .and_then(|w| w.node.as_deref())
+            .or_else(|| self.owner(key))
+            .filter(|&before| before != node)
+    }
+
     /// The keys a watch would start afresh: a host whose node it changes
     /// from one stable ID to another.
     pub(crate) fn replaced(&self, hosts: &[Watched]) -> Vec<String> {
         hosts
             .iter()
             .filter(|h| {
-                let before = self
-                    .watch
-                    .iter()
-                    .find(|w| w.key == h.key)
-                    .and_then(|w| w.node.as_deref())
-                    .or_else(|| self.owner(&h.key));
-                matches!((before, h.node.as_deref()), (Some(a), Some(b)) if a != b)
+                h.node
+                    .as_deref()
+                    .is_some_and(|id| self.replaces(&h.key, id).is_some())
             })
             .map(|h| h.key.clone())
             .collect()

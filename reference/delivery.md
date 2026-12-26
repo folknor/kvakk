@@ -465,6 +465,13 @@ node, an earlier name or a forgotten node's included, and that no
 cannot tell the first, since it lists no earlier names. A config that kvakk
 could not load, or a watcher's, is refused too.
 
+A pin may give another node's name to its own node. For each such name
+the check warns on standard output, naming the host and both stable IDs.
+This includes earlier names and names of forgotten nodes. The host starts
+afresh at restart ("Binding" in `protocol.md`). The old records stay in the
+store. A first pin on a name with no bound node or a return to a name the
+node still owns keeps that name's history and draws no warning.
+
 Like `--hosts` it serves nothing, and reads the store without
 writing to it, alongside a running kvakk or without one. It exits 0 and names the
 store and the last record it read, or says that there is no store yet, whose

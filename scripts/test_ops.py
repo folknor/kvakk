@@ -111,6 +111,17 @@ class Operations(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
         self.command("rename-host", "qa", "new", code=1)
 
+    def test_pinned_rename_warns_of_replacement(self):
+        data = self.root / "data"
+        data.mkdir()
+        (data / "store").write_bytes(watches([("nas", b"nNas"), ("box", b"nBox")]))
+        self.path.write_text(CONFIG.replace("name = 'nas'", "name = 'nas'\nnode = 'nNas'"))
+        report = self.command("rename-host", "nas", "Box")
+        self.assertIn("warning: host Box: node nNas replaces node nBox", report)
+        self.assertIn("starts afresh", report)
+        self.assertLess(report.index("warning:"), report.index("renamed nas to Box"))
+        self.assertEqual(tomllib.loads(self.path.read_text())["host"][1]["name"], "Box")
+
     def test_rename_asks_the_store(self):
         def rename(new, code=0):
             result = subprocess.run(

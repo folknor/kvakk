@@ -59,7 +59,7 @@ class Refused(Exception):
 
 
 def check_names(kvakk: str, candidate: Path, directory: Path) -> None:
-    """Ask the store, where it is beside the config, whether kvakk would start."""
+    """Ask the store, where it is beside the config, whether the names and pins fit."""
     try:
         # The entry itself: a link to nowhere is a store that cannot be read.
         os.lstat(directory / "data")
@@ -77,7 +77,7 @@ def check_names(kvakk: str, candidate: Path, directory: Path) -> None:
     )
     if checked.returncode != 0:
         raise Refused(checked.stderr.strip())
-    print(checked.stdout.strip())
+    print(checked.stdout.strip(), flush=True)
 
 
 def replace(path: Path, result: str, mode: int, renamed: bool) -> None:

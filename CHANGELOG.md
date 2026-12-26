@@ -12,7 +12,8 @@ All notable changes to kvakk are recorded here. The format follows
   names and pins of a config fit the store. A host without `node` cannot have a
   name a tailnet node owns, an earlier one or a forgotten node's included,
   and until now only the failing start told. `scripts/rename-host.py` runs it
-  where the store is, and says so where it is not.
+  where the store is, and says so where it is not. Both warn when a pin
+  gives another node's name to a new owner, starting that host afresh.
 
 - The receiver logs each live stream's id and the last publication position
   handed on whenever that position advances.

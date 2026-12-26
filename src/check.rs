@@ -60,10 +60,21 @@ fn check(root: &Root, path: &Path) -> Result<String, String> {
         || "which is empty".to_owned(),
         |seq| format!("read up to record {seq}"),
     );
-    Ok(format!(
+    let mut report = vec![format!(
         "names and pins fit the store at {}, {read}",
         store.display()
-    ))
+    )];
+    for host in config.hosts() {
+        if let Some(node) = host.node()
+            && let Some(before) = roster.nodes.replaces(host.key().as_str(), node)
+        {
+            report.push(format!(
+                "warning: host {}: node {node} replaces node {before} at restart. The host starts afresh, losing its retry, alert and digest history.",
+                host.name()
+            ));
+        }
+    }
+    Ok(report.join("\n"))
 }
 
 fn admits(config: &Config, nodes: &crate::identity::Identities) -> Result<(), String> {
@@ -154,9 +165,21 @@ mod tests {
                 )
             );
         }
-        // An explicit pin may take any of them.
-        let pinned = "[[host]]\nname = \"old\"\nnode = \"nC\"\n";
-        check(&config(pinned, "")).expect("pinned");
+        // Report every replacement, but neither a node's own earlier
+        // name nor a name being pinned for the first time.
+        let pinned =
+            |name: &str, node: &str| format!("[[host]]\nname = \"{name}\"\nnode = \"{node}\"\n");
+        let hosts = pinned("OLD", "nC") + &pinned("gone", "nD");
+        let report = check(&config(&hosts, "")).expect("pinned");
+        assert_eq!(report.matches("warning:").count(), 2);
+        assert!(report.contains("host OLD: node nC replaces node nA"));
+        assert!(report.contains("host gone: node nD replaces node nB"));
+        let hosts = pinned("OLD", "nA") + &pinned("free", "nD");
+        assert!(
+            !check(&config(&hosts, ""))
+                .expect("same node")
+                .contains("warning:")
+        );
         let machine = format!(
             "{}[[machine]]\nname = \"ops\"\nnode = \"nA\"\n",
             host("free")

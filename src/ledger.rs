@@ -719,8 +719,11 @@ impl Index {
                 known.insert(f.identity);
             }
         }
-        for (_, token) in crate::logins::tokens(verdicts, &p.body) {
-            self.links.entry(p.host.clone()).or_default().pair(token);
+        for (i, token) in crate::logins::tokens(verdicts, &p.body) {
+            if let Verdict::New(f) = &verdicts[i] {
+                let links = self.links.entry(p.host.clone()).or_default();
+                links.fold(token, f.kind);
+            }
         }
         // The answers are the stored decisions; only the state moves.
         self.unlocks
@@ -2771,15 +2774,20 @@ mod tests {
         }
     }
 
+    /// The rules [`prepared`] judges every host by.
+    fn fixed_rules() -> crate::site::HostRules {
+        crate::site::HostRules::with(
+            crate::logins::tests::known(&["TESTDOMAIN02\\userb"], &[("LAB\\adm", "192.0.2.5")]),
+            Vec::new(),
+            Some("C:\\Program Files\\IPBan\\Example.IPBan.exe"),
+        )
+    }
+
     fn prepared(endpoint: Endpoint, body: &str) -> Prepared {
         content::prepare(
             endpoint,
             &parse_object(body.as_bytes()).expect("object"),
-            &crate::site::HostRules::with(
-                crate::logins::tests::known(&["TESTDOMAIN02\\userb"], &[("LAB\\adm", "192.0.2.5")]),
-                Vec::new(),
-                Some("C:\\Program Files\\IPBan\\Example.IPBan.exe"),
-            ),
+            &fixed_rules(),
         )
     }
 
@@ -4149,20 +4157,210 @@ mod tests {
         })
     }
 
-    /// The new kinds of each post, the writer reopened between posts, and
-    /// the texts alerted.
-    fn judged(name: &str, posts: Vec<Vec<serde_json::Value>>) -> (Vec<Vec<Kind>>, Vec<String>) {
-        let (mut w, d) = writer(name);
-        for (i, events) in posts.into_iter().enumerate() {
+    /// Posts each step's events as `qa`, judged by its rules, the writer
+    /// reopened after each.
+    fn restarted_between(
+        mut w: Writer,
+        d: &std::path::Path,
+        steps: Vec<(crate::site::HostRules, Vec<serde_json::Value>)>,
+    ) {
+        for (i, (rules, events)) in steps.into_iter().enumerate() {
             let body = serde_json::json!({
                 "id": format!("p{i}"), "host": "qa", "sent": "2026-12-10T20:14:05Z",
                 "sender": "s", "events": events,
-            });
-            send(&mut w, Endpoint::Events, &body.to_string());
+            })
+            .to_string();
+            let p = content::prepare(
+                Endpoint::Events,
+                &parse_object(body.as_bytes()).expect("object"),
+                &rules,
+            );
+            w.post(
+                "qa".to_owned(),
+                Endpoint::Events,
+                body.into_bytes(),
+                p,
+                &Via::Token,
+            );
             drop(w);
-            w = reopen(&d);
+            w = reopen(d);
         }
-        drop(w);
+    }
+
+    /// The config may be edited while half a logon is still to come. How it
+    /// spells the account does not matter; whether it lists it does.
+    #[test]
+    fn a_respelled_entry_splits_no_logon_and_a_changed_one_does() {
+        use crate::logins::tests::known;
+        const Y: &str = "192.0.2.5";
+        let staff = |a: &str| known(&[a], &[]);
+        let source = |a: &str| known(&[], &[(a, Y)]);
+        let (counted, listed, linked) = (Kind::StaffLogon, Kind::KnownLogon, Kind::LinkedLogon);
+        // The rules at each half, then the kinds and digest rows. The same
+        // IDs come once more, after a restart: the pair is spent.
+        for (name, first, second, kinds, rows) in [
+            (
+                "ledger-respelled-staff",
+                staff("LAB\\adm"),
+                staff("lab\\ADM"),
+                [counted, linked, counted],
+                vec![("LAB\\adm", 1), ("lab\\ADM", 1)],
+            ),
+            (
+                "ledger-respelled-known",
+                source("LAB\\adm"),
+                source("lab\\ADM"),
+                [listed, linked, listed],
+                vec![
+                    ("LAB\\adm from 192.0.2.5", 1),
+                    ("lab\\ADM from 192.0.2.5", 1),
+                ],
+            ),
+            (
+                "ledger-staff-turned-known",
+                staff("LAB\\adm"),
+                source("LAB\\adm"),
+                [counted, listed, listed],
+                vec![("LAB\\adm", 1), ("LAB\\adm from 192.0.2.5", 2)],
+            ),
+            (
+                "ledger-staff-turned-unlisted",
+                staff("LAB\\adm"),
+                staff("LAB\\other"),
+                [counted, Kind::Logon, Kind::Logon],
+                vec![("LAB\\adm", 1)],
+            ),
+        ] {
+            let rules = |l: &crate::logins::Logins| {
+                crate::site::HostRules::with(l.clone(), Vec::new(), None)
+            };
+            let (mut w, d) = server_01_writer(name);
+            w.start(|| Ok([1; 16])).expect("start");
+            restarted_between(
+                w,
+                &d,
+                vec![
+                    (rules(&first), vec![adm(1, 10, Y, 0, ("0xa", "0xb"))]),
+                    (rules(&second), vec![adm(2, 10, Y, 100, ("0xb", "0xa"))]),
+                    (rules(&second), vec![adm(3, 10, Y, 200, ("0xb", "0xa"))]),
+                ],
+            );
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon() + TICKS_PER_DAY));
+            timed(&d, crate::timing::DEFAULT, &clock).settle();
+            let f = frames(&d);
+            let judged: Vec<Kind> = f.iter().flat_map(new_kinds).collect();
+            assert_eq!(judged, kinds, "{name}");
+            let mut counts: Vec<_> = f
+                .iter()
+                .filter_map(|f| match &f.record {
+                    Record::Digest(d) => Some(&d.hosts),
+                    _ => None,
+                })
+                .flatten()
+                .flat_map(|h| h.staff.iter().chain(&h.known))
+                .map(|r| (r.account.as_str(), r.logons))
+                .collect();
+            counts.sort_unstable();
+            assert_eq!(counts, rows, "{name}");
+        }
+    }
+
+    /// Two halves an older kvakk counted apart, for a respelled entry, are
+    /// not paired by reading its store: each is still a candidate.
+    #[test]
+    fn replay_never_pairs_halves_stored_as_two_logons() {
+        const Y: &str = "192.0.2.5";
+        let rules = |a: &str| {
+            let logins = crate::logins::tests::known(&[a], &[]);
+            crate::site::HostRules::with(logins, Vec::new(), None)
+        };
+        let (w, d) = writer("ledger-historical-halves");
+        restarted_between(
+            w,
+            &d,
+            vec![
+                (rules("LAB\\adm"), vec![adm(1, 10, Y, 0, ("0xa", "0xb"))]),
+                (rules("lab\\ADM"), vec![adm(2, 10, Y, 100, ("0xb", "0xa"))]),
+            ],
+        );
+        let mut index = Index::default();
+        let mut halves = Vec::new();
+        for mut f in frames(&d) {
+            if let Record::Post(p) = &mut f.record
+                && let Outcome::Accepted { detail, .. } = &mut p.outcome
+                && let Detail::Events(verdicts) = &mut **detail
+            {
+                for v in verdicts.iter_mut() {
+                    if let Verdict::New(e) = v {
+                        e.kind = Kind::StaffLogon;
+                    }
+                }
+                halves.extend(crate::logins::tokens(verdicts, &p.body));
+            }
+            index.apply(&f).expect("applies");
+        }
+        assert_eq!(halves.len(), 2);
+        // A half pairs with the other one, so both are there.
+        for (_, half) in halves {
+            assert!(index.links["qa"].clone().pair(half));
+        }
+    }
+
+    #[test]
+    fn a_respelled_known_logon_backs_each_reconnect_once() {
+        const Y: &str = "192.0.2.5";
+        let none = ("0x1", "0x0");
+        let rules = |a: &str| {
+            crate::site::HostRules::with(
+                crate::logins::tests::known(&[], &[(a, Y)]),
+                Vec::new(),
+                None,
+            )
+        };
+        let (w, d) = writer("ledger-respelled-reconnects");
+        restarted_between(
+            w,
+            &d,
+            vec![
+                // One unlock, counted on, and its late half.
+                (
+                    rules("LAB\\adm"),
+                    vec![
+                        adm(1, 7, Y, 0, ("0xa", "0xb")),
+                        adm(2, 0, Y, 0, none),
+                        adm(3, 7, Y, 20_000, none),
+                    ],
+                ),
+                (
+                    rules("lab\\adm"),
+                    vec![
+                        adm(4, 7, Y, 1_000, ("0xb", "0xa")),
+                        adm(5, 0, Y, 3_000, none),
+                        // An unlock stored under the old spelling.
+                        adm(6, 0, Y, 20_500, none),
+                    ],
+                ),
+                (rules("LAB\\ADM"), vec![adm(7, 0, Y, 20_500, none)]),
+            ],
+        );
+        let kinds: Vec<_> = frames(&d).iter().map(new_kinds).collect();
+        let (notice, known, unlock) = (Kind::Logon, Kind::KnownLogon, Kind::KnownUnlock);
+        assert_eq!(
+            kinds,
+            [
+                vec![unlock, known, unlock],
+                vec![unlock, notice, known],
+                vec![notice],
+            ]
+        );
+    }
+
+    /// The new kinds of each post, the writer reopened between posts, and
+    /// the texts alerted.
+    fn judged(name: &str, posts: Vec<Vec<serde_json::Value>>) -> (Vec<Vec<Kind>>, Vec<String>) {
+        let (w, d) = writer(name);
+        let posts = posts.into_iter().map(|events| (fixed_rules(), events));
+        restarted_between(w, &d, posts.collect());
         let f = frames(&d);
         (
             f.iter().map(new_kinds).filter(|k| !k.is_empty()).collect(),
@@ -6791,10 +6989,13 @@ AAAAAAAAAAAAAAAA";
         // A half stored as an ordinary logon, as before the rule, pairs with
         // a program's: they are one logon by the same evidence.
         let unnamed = program_with("ProcessName", "-");
+        let cached = program_with("LogonType", "11");
         let again = [
             event(5, "0x2", "0x1", &PROGRAM),
             event(6, "0x7", "0x8", &unnamed),
             event(7, "0x8", "0x7", &PROGRAM),
+            // By cached credentials (kvakk#66): one more repeat.
+            event(8, "0x9", "0x0", &cached),
         ];
         send(&mut w, Endpoint::Events, &post("c", &again));
         drop(w);
@@ -6815,7 +7016,7 @@ AAAAAAAAAAAAAAAA";
             (summaries[0].severity, summaries[0].text.as_str()),
             (
                 rules::Severity::Notice,
-                "2 more in the window (60 minutes): interactive logon requested by a program: \
+                "3 more in the window (60 minutes): interactive logon requested by a program: \
                  SRV\\Administrator by C:\\Program Files\\Agent\\svc.exe as WORKGROUP\\SRV$"
             )
         );
@@ -6845,6 +7046,7 @@ AAAAAAAAAAAAAAAA";
                 program,
                 (Kind::Logon, false),
                 (Kind::LinkedLogon, false),
+                program,
             ]
         );
     }
@@ -6863,38 +7065,13 @@ AAAAAAAAAAAAAAAA";
                 None,
             )
         };
-        let (before, after) = (listing(&[]), listing(&[ACCEPTED]));
-        let post = |w: &mut Writer, r: u32, own: &str, linked: &str, fields: &[(&str, &str)]| {
-            // The entry is added after the first two logons.
-            let rules = if r <= 2 { &before } else { &after };
-            let mut fields = fields.to_vec();
-            fields.extend([("TargetLogonId", own), ("TargetLinkedLogonId", linked)]);
-            let body = serde_json::json!({
-                "id": format!("p{r}"), "host": "qa", "sent": "2026-12-10T20:14:05Z",
-                "sender": "s", "events": [{
-                    "channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
-                    "id": 4624, "record": r, "time": "2026-12-10T20:14:03Z", "level": 0,
-                    "fields": fields,
-                }],
-            })
-            .to_string();
-            let p = content::prepare(
-                Endpoint::Events,
-                &parse_object(body.as_bytes()).expect("object"),
-                rules,
-            );
-            w.post(
-                "qa".to_owned(),
-                Endpoint::Events,
-                body.into_bytes(),
-                p,
-                &Via::Token,
-            );
-        };
+        let [account, program, _] = ACCEPTED;
+        let respelled = [account, program, "workgroup\\srv$"];
         let (mut w, d) = server_01_writer("ledger-known-programs");
         w.start(|| Ok([1; 16])).expect("start");
         let other = program_with("ProcessName", "C:\\other.exe");
         let unnamed = program_with("ProcessName", "-");
+        let cached = program_with("LogonType", "11");
         let known = Kind::KnownLogon;
         let steps = [
             // Not listed yet: the first notifies, the second is a repeat.
@@ -6911,13 +7088,33 @@ AAAAAAAAAAAAAAAA";
             ("0x7", "0x6", &PROGRAM, known),
             // Replay spent the first pair: the same IDs open a new one.
             ("0x2", "0x1", &PROGRAM, known),
+            // By cached credentials (kvakk#66): counted in the same row, and
+            // no half of a type 2.
+            ("0xa", "0x0", &cached, known),
+            ("0xb", "0xc", &PROGRAM, known),
+            ("0xc", "0xb", &cached, known),
+            // One logon, the entry respelled between its halves.
+            ("0xd", "0xe", &PROGRAM, known),
+            ("0xe", "0xd", &PROGRAM, Kind::LinkedLogon),
         ];
-        for (r, (own, linked, fields, _)) in (1..).zip(steps) {
-            post(&mut w, r, own, linked, fields);
-            drop(w);
-            w = reopen(&d);
-        }
-        drop(w);
+        let posts = (1..).zip(steps).map(|(r, (own, linked, fields, _))| {
+            // The entry is added after the first two logons, and respelled
+            // for the last.
+            let rules = match r {
+                1 | 2 => listing(&[]),
+                15 => listing(&[respelled]),
+                _ => listing(&[ACCEPTED]),
+            };
+            let mut fields = fields.to_vec();
+            fields.extend([("TargetLogonId", own), ("TargetLinkedLogonId", linked)]);
+            let event = serde_json::json!({
+                "channel": "Security", "provider": "Microsoft-Windows-Security-Auditing",
+                "id": 4624, "record": r, "time": "2026-12-10T20:14:03Z", "level": 0,
+                "fields": fields,
+            });
+            (rules, vec![event])
+        });
+        restarted_between(w, &d, posts.collect());
         // Past every window and the next digest's slot.
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon() + TICKS_PER_DAY));
         let mut w = timed(&d, crate::timing::DEFAULT, &clock);
@@ -6958,7 +7155,7 @@ AAAAAAAAAAAAAAAA";
                 account: "SRV\\Administrator by \"C:\\Program Files\\Agent\\svc.exe\" \
                           as WORKGROUP\\SRV$"
                     .to_owned(),
-                logons: 5,
+                logons: 9,
                 reconnects: 0,
             }]
         );

@@ -56,11 +56,3 @@ depends on distinct events, independent of fleet size. If profiling shows
 pressure, index both time boundaries and preserve inclusive equality,
 rollback behavior, commit-only expiry and deterministic batch ordering.
 I found no separate range or default mismatch in src/timing.rs.
-
-## HYGIENE-299 - No ledger test mixes a program's type 2 and cached logons
-
-A 4624 of type 11 that a program asked for is judged as its type 2 logon, with
-one threat, window and digest row. The tests of this are in `src/logins.rs` and
-`src/text.rs`. No test in `src/ledger.rs` stores both types for one program,
-so neither the shared window nor the shared digest row is tested across a
-restart.

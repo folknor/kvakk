@@ -8,7 +8,7 @@
 //! No field joins the two records, so the match is inferred, and every doubt
 //! leaves the 4778 a notice (`reference/protocol.md`, "Logons").
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, net::IpAddr};
 
 use crate::{
     logins::{self, Token},
@@ -25,19 +25,31 @@ const KEPT_MAX: usize = 128;
 /// be, both ways.
 const NEAR_SECONDS: i64 = 2;
 
-/// One stored 4624 of type 7.
+/// One unlock: a stored 4624 of type 7, or the two of one split token.
 #[derive(Clone)]
 struct Unlock {
     /// The account's comparison key; `None` if its fields cannot be read,
     /// which stands against every account.
     account: Option<String>,
-    /// The known logon it matched when it was stored.
-    label: Option<String>,
+    /// The address it came from, if that was listed for the account when it
+    /// was stored. How the entry was spelled then does not matter.
+    source: Option<IpAddr>,
     time: Ticks,
-    /// Its split token's evidence, if it has any.
+    /// The time of its split token's other half, once that is stored.
+    other: Option<Ticks>,
+    /// Its split token's evidence, until the other half is stored.
     token: Option<Token>,
     /// A reconnect has been counted on it.
     spent: bool,
+}
+
+impl Unlock {
+    /// Whether a reconnect at `time` is near either half.
+    fn near(&self, time: Ticks) -> bool {
+        let span = ticks_from_seconds(NEAR_SECONDS).unsigned_abs();
+        let near = |t: Ticks| t.abs_diff(time) <= span;
+        near(self.time) || self.other.is_some_and(near)
+    }
 }
 
 /// One host's latest unlocks, rebuilt by replay from stored events. Every
@@ -55,12 +67,23 @@ impl Unlocks {
     /// order: each candidate's index, and whether it is counted. A candidate
     /// is a 4778 whose own fields match a known logon, its label as threat.
     /// Run on a copy to decide and on the index once committed, it answers
-    /// the same: a reconnect not counted changes nothing.
+    /// the same: a reconnect not counted changes nothing. The second half of
+    /// an unlock that notifies is not linked yet on the copy and is
+    /// ([`Kind::LinkedLogon`]) on the index, so both kinds are taken.
+    ///
+    /// A stored count that finds no unlock was matched otherwise by an older
+    /// kvakk. Which unlock it used is not stored, so none kept by then, its
+    /// whole post's included, backs another reconnect; each still stands
+    /// against one.
     pub(crate) fn take(&mut self, verdicts: &[Verdict], body: &[u8]) -> Vec<(usize, bool)> {
         let relevant = |v: &Verdict| {
             matches!(v, Verdict::New(f) if matches!(f.id, 4624 | RECONNECT) && matches!(
                 f.kind,
-                Kind::Logon | Kind::KnownLogon | Kind::KnownUnlock | Kind::Unlock
+                Kind::Logon
+                    | Kind::LinkedLogon
+                    | Kind::KnownLogon
+                    | Kind::KnownUnlock
+                    | Kind::Unlock
             ))
         };
         if !verdicts.iter().any(relevant) {
@@ -83,14 +106,22 @@ impl Unlocks {
             let fields = Fields(&pairs);
             if f.id == RECONNECT {
                 let account = logins::identity(fields, "AccountDomain", "AccountName");
-                if let (Some(account), Some(label)) = (account, &f.threat) {
-                    candidates.push((i, account, label.clone(), time));
+                let source = logins::address(fields, "ClientAddress");
+                if f.threat.is_some()
+                    && let (Some(account), Some(source)) = (account, source)
+                {
+                    let stored = f.kind == Kind::KnownLogon;
+                    candidates.push((i, account, source, time, stored));
                 }
             } else if fields.one("LogonType") == Ok(logins::UNLOCK) {
                 self.add(Unlock {
-                    account: logins::identity(fields, "TargetDomainName", "TargetUserName"),
-                    label: f.threat.clone(),
+                    account: logins::account(fields),
+                    source: f
+                        .threat
+                        .as_ref()
+                        .and_then(|_| logins::address(fields, "IpAddress")),
                     time,
+                    other: None,
                     token: logins::token(fields, time, f.threat.as_deref()),
                     spent: false,
                 });
@@ -98,49 +129,59 @@ impl Unlocks {
         }
         candidates
             .into_iter()
-            .map(|(i, account, label, time)| (i, self.spend(&account, &label, time)))
+            .map(|(i, account, source, time, stored)| {
+                let counted = self.spend(&account, source, time);
+                if stored && !counted {
+                    for u in &mut self.kept {
+                        u.spent = true;
+                    }
+                }
+                (i, counted)
+            })
             .collect()
     }
 
-    /// The other half of a split token is the same unlock, spent or not.
+    /// The other half of a split token is the same unlock, spent or not, at
+    /// a time of its own. Each half matches once.
     fn add(&mut self, unlock: Unlock) {
         if let Some(token) = &unlock.token
-            && self
+            && let Some(first) = self
                 .kept
-                .iter()
-                .any(|u| u.token.as_ref().is_some_and(|t| t.mates(token)))
+                .iter_mut()
+                .find(|u| u.token.as_ref().is_some_and(|t| t.mates(token)))
         {
+            first.other = Some(unlock.time);
+            first.token = None;
             return;
         }
         if self.kept.len() == KEPT_MAX
             && let Some(old) = self.kept.pop_front()
         {
-            self.lost = Some(self.lost.map_or(old.time, |t| t.max(old.time)));
+            self.lost = self.lost.max(Some(old.time)).max(old.other);
         }
         self.kept.push_back(unlock);
     }
 
-    /// Whether an unspent unlock with this label is near `time` and nothing
-    /// near it says the account came from anywhere else, another address
-    /// listed for it included. Spends the unlock.
-    fn spend(&mut self, account: &str, label: &str, time: Ticks) -> bool {
+    /// Whether an unspent unlock of this account from `source` is near `time`
+    /// and nothing near it says the account came from anywhere else, another
+    /// address listed for it included. Spends the unlock.
+    fn spend(&mut self, account: &str, source: IpAddr, time: Ticks) -> bool {
         let span = ticks_from_seconds(NEAR_SECONDS);
         if self.lost.is_some_and(|t| t >= time.saturating_sub(span)) {
             return false;
         }
-        let near = |u: &Unlock| u.time.abs_diff(time) <= span.unsigned_abs();
-        let ours = |u: &Unlock| u.label.as_deref() == Some(label);
+        let ours = |u: &Unlock| u.source == Some(source) && u.account.as_deref() == Some(account);
         if self
             .kept
             .iter()
-            .any(|u| near(u) && !ours(u) && u.account.as_deref().is_none_or(|a| a == account))
+            .any(|u| u.near(time) && !ours(u) && u.account.as_deref().is_none_or(|a| a == account))
         {
             return false;
         }
         match self
             .kept
             .iter_mut()
-            .find(|u| near(u) && ours(u) && !u.spent)
+            .find(|u| u.near(time) && ours(u) && !u.spent)
         {
             Some(u) => {
                 u.spent = true;
@@ -158,11 +199,16 @@ mod tests {
     use super::*;
     use crate::content::EventFacts;
 
-    fn unlock(label: Option<&str>, time: Ticks) -> Unlock {
+    /// Two addresses.
+    const Y: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 5));
+    const Z: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 6));
+
+    fn unlock(source: Option<IpAddr>, time: Ticks) -> Unlock {
         Unlock {
             account: Some("D\\A".to_owned()),
-            label: label.map(str::to_owned),
+            source,
             time,
+            other: None,
             token: None,
             spent: false,
         }
@@ -172,13 +218,69 @@ mod tests {
     fn each_unlock_counts_one_reconnect_near_it() {
         let s = ticks_from_seconds(1);
         let mut u = Unlocks::default();
-        u.add(unlock(Some("y"), 0));
-        assert!(!u.spend("D\\A", "y", 3 * s), "too late");
-        assert!(!u.spend("D\\A", "z", 0), "another source");
-        assert!(u.spend("D\\A", "y", 2 * s));
-        assert!(!u.spend("D\\A", "y", 0), "spent");
-        u.add(unlock(Some("y"), s));
-        assert!(u.spend("D\\A", "y", s));
+        u.add(unlock(Some(Y), 0));
+        assert!(!u.spend("D\\A", Y, 3 * s), "too late");
+        assert!(!u.spend("D\\A", Z, 0), "another source");
+        assert!(u.spend("D\\A", Y, 2 * s));
+        assert!(!u.spend("D\\A", Y, 0), "spent");
+        u.add(unlock(Some(Y), s));
+        assert!(u.spend("D\\A", Y, s));
+    }
+
+    /// One half of a split token, `own` 1 or 2, from `source`.
+    fn half(own: u8, source: Option<IpAddr>, time: Ticks) -> Unlock {
+        let (a, b) = if own == 1 {
+            ("0x1", "0x2")
+        } else {
+            ("0x2", "0x1")
+        };
+        let fields = [
+            ("LogonType", logins::UNLOCK),
+            ("TargetDomainName", "D"),
+            ("TargetUserName", "a"),
+            ("TargetLogonId", a),
+            ("TargetLinkedLogonId", b),
+        ];
+        Unlock {
+            token: logins::token(Fields(&fields), time, None),
+            ..unlock(source, time)
+        }
+    }
+
+    #[test]
+    fn a_split_token_is_one_unlock_at_both_its_times() {
+        let s = ticks_from_seconds(1);
+        // Near the second half alone, and once for both.
+        let mut u = Unlocks::default();
+        u.add(half(1, Some(Y), 0));
+        u.add(half(2, Some(Y), s));
+        assert!(u.spend("D\\A", Y, 3 * s));
+        assert!(!u.spend("D\\A", Y, 0));
+        // The second half from elsewhere stands against it where the first
+        // no longer does.
+        let mut u = Unlocks::default();
+        u.add(half(1, None, 0));
+        u.add(half(2, None, s));
+        u.add(unlock(Some(Y), 3 * s));
+        assert!(!u.spend("D\\A", Y, 3 * s));
+        assert!(u.spend("D\\A", Y, 4 * s));
+        // Each half matches once: a third is an unlock of its own.
+        let mut u = Unlocks::default();
+        for own in [1, 2, 2] {
+            u.add(half(own, Some(Y), 0));
+        }
+        assert!(u.spend("D\\A", Y, 0));
+        assert!(u.spend("D\\A", Y, 0));
+        assert!(!u.spend("D\\A", Y, 0));
+        // Dropped, it leaves the time around its later half unproven.
+        let mut u = Unlocks::default();
+        u.add(half(1, None, 0));
+        u.add(half(2, None, s));
+        for _ in 0..KEPT_MAX {
+            u.add(unlock(Some(Y), 3 * s));
+        }
+        assert!(!u.spend("D\\A", Y, 3 * s));
+        assert!(u.spend("D\\A", Y, 4 * s));
     }
 
     /// The events post these events make, and each event's verdict as the
@@ -269,6 +371,51 @@ mod tests {
         );
     }
 
+    /// Its first half may have been dropped here while still a candidate
+    /// for linking.
+    #[test]
+    fn a_linked_unlock_is_taken_as_it_was_before_linking() {
+        let [a, _] = logins::tests::SOURCES;
+        for kind in [Kind::Logon, Kind::LinkedLogon] {
+            let (mut verdicts, body) =
+                post(&[(4624, "192.0.2.6", 0), (4624, a, 1), (RECONNECT, a, 1)]);
+            let Verdict::New(f) = &mut verdicts[0] else {
+                panic!("new")
+            };
+            f.kind = kind;
+            assert_eq!(
+                Unlocks::default().take(&verdicts, &body),
+                [(2, false)],
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// An older kvakk may have counted a reconnect these rules find no
+    /// unlock for. The rest then back none either, but a later one does.
+    #[test]
+    fn a_stored_count_without_an_unlock_spends_all_kept() {
+        let [a, _] = logins::tests::SOURCES;
+        let mut u = Unlocks::default();
+        let (mut verdicts, body) = post(&[(4624, a, 0), (RECONNECT, a, 10)]);
+        // Judged now, it is not counted and changes nothing.
+        let mut live = u.clone();
+        assert_eq!(live.take(&verdicts, &body), [(1, false)]);
+        let (near, near_body) = post(&[(RECONNECT, a, 0)]);
+        assert_eq!(live.take(&near, &near_body), [(0, true)]);
+        let Verdict::New(f) = &mut verdicts[1] else {
+            panic!("new")
+        };
+        f.kind = Kind::KnownLogon;
+        u.take(&verdicts, &body);
+        let mut next = |events: &[(u64, &str, u32)]| {
+            let (verdicts, body) = post(events);
+            u.take(&verdicts, &body)
+        };
+        assert_eq!(next(&[(RECONNECT, a, 0)]), [(0, false)]);
+        assert_eq!(next(&[(4624, a, 20), (RECONNECT, a, 20)]), [(1, true)]);
+    }
+
     #[test]
     fn an_unlock_from_elsewhere_or_unreadable_stands_against_it() {
         for (account, blocks) in [
@@ -277,12 +424,12 @@ mod tests {
             (Some("D\\B".to_owned()), false),
         ] {
             let mut u = Unlocks::default();
-            u.add(unlock(Some("y"), 0));
+            u.add(unlock(Some(Y), 0));
             u.add(Unlock {
                 account,
                 ..unlock(None, 0)
             });
-            assert_eq!(u.spend("D\\A", "y", 0), !blocks);
+            assert_eq!(u.spend("D\\A", Y, 0), !blocks);
         }
     }
 
@@ -297,9 +444,9 @@ mod tests {
                 ..unlock(None, s)
             });
         }
-        u.kept.push_back(unlock(Some("y"), s));
-        u.kept.push_back(unlock(Some("y"), 3 * s));
-        assert!(!u.spend("D\\A", "y", s));
-        assert!(u.spend("D\\A", "y", 3 * s));
+        u.kept.push_back(unlock(Some(Y), s));
+        u.kept.push_back(unlock(Some(Y), 3 * s));
+        assert!(!u.spend("D\\A", Y, s));
+        assert!(u.spend("D\\A", Y, 3 * s));
     }
 }

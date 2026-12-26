@@ -841,8 +841,11 @@ accepts keeps its own decision. Both
 records must agree on staff or known logon status, `LogonType`, nonempty
 `TargetDomainName` and `TargetUserName`, and the values or absence of
 `TargetUserSid`, `IpAddress` and `WorkstationName`. These fields compare
-byte for byte. A repeated field in this check prevents pairing. An
-unmatched record keeps its own decision.
+byte for byte. How the config spells the entry is not compared: one whose
+accounts are respelled between the halves is the same entry, and the logon
+is counted under the first half's spelling. A repeated field in this check
+prevents pairing. An unmatched record keeps its own decision, also when
+kvakk later reads its store again.
 
 **Program logons (kvakk#54).** A program can ask Windows for an
 interactive logon itself, as a service does to check a password it holds.
@@ -976,9 +979,15 @@ address is one listed for that account on that host:
   (before or after it there) or an earlier one, and no type 7 of that
   account (or of an unreadable one) in those posts and within those 2
   seconds came from anywhere else, another listed address included. Each
-  unlock counts one reconnect, the oldest unused one first; the two halves of a split token are one unlock. Otherwise it
+  unlock counts one reconnect, the oldest unused one first. The two halves
+  of a split token (paired as linked tokens are) are one unlock, near
+  whatever is within 2 seconds of either. How the entry was spelled when an
+  unlock was stored does not matter. Otherwise it
   notifies. kvakk keeps the host's last 128 unlocks, and counts no
-  reconnect whose 2 seconds reach back to one it has dropped.
+  reconnect whose 2 seconds reach back to one it has dropped. Where its
+  store holds a counted reconnect these rules find no unlock for, one an
+  older kvakk matched otherwise, no unlock stored up to then, in the same
+  post included, backs another.
 
 The digest shows a count per `DOMAIN\name from address`, logons and
 reconnects apart. The decision is made once, when the event is stored.

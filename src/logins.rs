@@ -71,17 +71,36 @@ impl Token {
 pub(crate) struct Links(VecDeque<Token>);
 
 impl Links {
-    /// Consume one reciprocal match. An isolated token always stands alone.
+    /// Decides a new token: consume one reciprocal match, or keep it. An
+    /// isolated token always stands alone.
     pub(crate) fn pair(&mut self, token: Token) -> bool {
-        if let Some(i) = self.0.iter().position(|old| old.mates(&token)) {
-            self.0.remove(i);
-            return true;
+        let linked = self.consume(&token);
+        if !linked {
+            self.keep(token);
         }
+        linked
+    }
+
+    /// Takes in a stored token as it was decided, never deciding it again:
+    /// two halves an older kvakk counted apart both stay unmatched.
+    pub(crate) fn fold(&mut self, token: Token, kind: Kind) {
+        if kind == Kind::LinkedLogon {
+            self.consume(&token);
+        } else {
+            self.keep(token);
+        }
+    }
+
+    fn consume(&mut self, token: &Token) -> bool {
+        let mate = self.0.iter().position(|old| old.mates(token));
+        mate.and_then(|i| self.0.remove(i)).is_some()
+    }
+
+    fn keep(&mut self, token: Token) {
         if self.0.len() == 128 {
             self.0.pop_front();
         }
         self.0.push_back(token);
-        false
     }
 }
 
@@ -121,10 +140,44 @@ pub(crate) fn tokens(verdicts: &[crate::record::Verdict], body: &[u8]) -> Vec<(u
         .collect()
 }
 
+/// What a stored decision's label says of the logon. How the config entry
+/// was spelled is for the digest alone and never compared: the entry may be
+/// respelled between the halves of one logon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Unlisted,
+    Staff,
+    Known,
+}
+
+impl Standing {
+    /// Read from the label, since a [`Kind::LinkedLogon`] no longer says
+    /// which it was. A staff label is the event's account in some spelling;
+    /// a known logon's goes on after the account.
+    fn of(fields: Fields<'_>, label: Option<&str>) -> Self {
+        match label {
+            None => Self::Unlisted,
+            Some(l) if account(fields).is_some_and(|a| a == fold(l)) => Self::Staff,
+            Some(_) => Self::Known,
+        }
+    }
+}
+
+/// The account a 4624 logs on, as a comparison key.
+pub(crate) fn account(fields: Fields<'_>) -> Option<String> {
+    identity(fields, "TargetDomainName", "TargetUserName")
+}
+
+/// The one address a field holds, as addresses are compared.
+pub(crate) fn address(fields: Fields<'_>, name: &str) -> Option<IpAddr> {
+    let address = fields.one(name).ok()?.parse::<IpAddr>().ok()?;
+    Some(address.to_canonical())
+}
+
 /// `label` is the decision's stored label: a staff entry, a known logon, or
-/// none. One account is never both staff and known on one host, so it tells
-/// them apart, and the halves of a known program's logon pair only under
-/// one entry: a half no entry accepts keeps its own decision.
+/// none. With the fields compared here, its [`Standing`] names the entry it
+/// matched, but for a known program's: that takes the program and the caller
+/// too, so a half no entry accepts keeps its own decision.
 pub(crate) fn token(
     fields: Fields<'_>,
     time: crate::time::Ticks,
@@ -145,11 +198,18 @@ pub(crate) fn token(
     if own == linked {
         return None;
     }
+    let standing = Standing::of(fields, label);
     let mut hash = Sha256::new();
-    hash.update([u8::from(label.is_some())]);
-    let label = label.unwrap_or_default();
-    hash.update((label.len() as u64).to_le_bytes());
-    hash.update(label.as_bytes());
+    hash.update([standing as u8]);
+    // A known logon of these types is a program's, of any other an address's.
+    if standing == Standing::Known && matches!(fields.one("LogonType"), Ok("2" | "11")) {
+        let program = fields.one("ProcessName").ok()?;
+        let caller = identity(fields, "SubjectDomainName", "SubjectUserName")?;
+        for part in [program, &caller] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+    }
     for name in [
         "LogonType",
         "TargetDomainName",
@@ -604,10 +664,10 @@ impl Logins {
     /// The known logon this account and the address in `source` match.
     fn known(&self, account: Option<String>, fields: Fields<'_>, source: &str) -> Option<&Known> {
         let account = account?;
-        let source = fields.one(source).ok()?.parse::<IpAddr>().ok()?;
+        let source = address(fields, source)?;
         self.known
             .iter()
-            .find(|k| k.key == account && k.source == source.to_canonical())
+            .find(|k| k.key == account && k.source == source)
     }
 
     /// The kind of a 4624 of type 7. For an account with a known logon on
@@ -616,7 +676,7 @@ impl Logins {
     /// beside it claims, the authentication is heard. An account that cannot
     /// be read may be one of them. Any other account's is stored only.
     fn judge_unlock(&self, fields: Fields<'_>) -> (Kind, Option<String>) {
-        let account = identity(fields, "TargetDomainName", "TargetUserName");
+        let account = account(fields);
         let listed = match &account {
             Some(a) => self.known.iter().any(|k| k.key == *a),
             None => !self.known.is_empty(),
@@ -1313,6 +1373,93 @@ pub(crate) mod tests {
             other[4].1 = bad;
             assert!(token(Fields(&other), 0, None).is_none(), "{bad}");
         }
+    }
+
+    /// The two halves of one split token, of these fields each under a label.
+    fn halves(a: (&[(&str, &str)], Option<&str>), b: (&[(&str, &str)], Option<&str>)) -> bool {
+        let half = |(fields, label): (&[(&str, &str)], Option<&str>), own, linked| {
+            let mut fields = fields.to_vec();
+            fields.extend([("TargetLogonId", own), ("TargetLinkedLogonId", linked)]);
+            token(Fields(&fields), 0, label).expect("token")
+        };
+        half(a, "0x1", "0x2").mates(&half(b, "0x2", "0x1"))
+    }
+
+    #[test]
+    fn a_respelled_entry_is_the_same_standing_and_another_is_not() {
+        let rdp = [
+            ("LogonType", "10"),
+            ("TargetDomainName", "Dom"),
+            ("TargetUserName", "adm"),
+            ("IpAddress", "192.0.2.5"),
+        ];
+        let label = |l: &Logins, f: &[(&str, &str)]| judge(l, f).1;
+        let staff = |s: &str| label(&rules(&[], &[s]), &rdp);
+        let source = |s: &str| label(&known(&[], &[(s, "192.0.2.5")]), &rdp);
+        let pairs = |a: Option<String>, b: Option<String>| {
+            halves((&rdp, a.as_deref()), (&rdp, b.as_deref()))
+        };
+        assert!(pairs(staff("DOM\\adm"), staff("dom\\ADM")));
+        assert!(pairs(source("DOM\\adm"), source("dom\\ADM")));
+        assert!(!pairs(staff("DOM\\adm"), source("DOM\\adm")));
+        assert!(!pairs(staff("DOM\\adm"), None));
+        assert!(!pairs(source("DOM\\adm"), None));
+
+        // A program's entry is its program and caller too, the accounts in
+        // any case and the program as it is.
+        let [account, program, caller] = ACCEPTED;
+        let entry = |e| label(&programs(&[], &[], &[e]).expect("valid"), &PROGRAM);
+        let a = entry(ACCEPTED);
+        let b = entry(["srv\\administrator", program, "workgroup\\srv$"]);
+        assert!(a.is_some() && b.is_some() && a != b);
+        assert!(halves((&PROGRAM, a.as_deref()), (&PROGRAM, b.as_deref())));
+        for (name, value, e) in [
+            (
+                "ProcessName",
+                "C:\\Program Files\\Agent\\SVC.exe",
+                [account, "C:\\Program Files\\Agent\\SVC.exe", caller],
+            ),
+            (
+                "SubjectUserName",
+                "other",
+                [account, program, "WORKGROUP\\other"],
+            ),
+        ] {
+            let fields = program_with(name, value);
+            let c = label(&programs(&[], &[], &[e]).expect("valid"), &fields);
+            assert!(c.is_some());
+            assert!(
+                !halves((&PROGRAM, a.as_deref()), (&fields, c.as_deref())),
+                "{name}"
+            );
+        }
+        let lower = program_with("SubjectUserName", "srv$");
+        assert!(halves((&PROGRAM, a.as_deref()), (&lower, a.as_deref())));
+    }
+
+    #[test]
+    fn stored_halves_stay_as_they_were_decided() {
+        let token = |own, linked| {
+            let fields = [
+                ("LogonType", "10"),
+                ("TargetDomainName", "D"),
+                ("TargetUserName", "a"),
+                ("TargetLogonId", own),
+                ("TargetLinkedLogonId", linked),
+            ];
+            token(Fields(&fields), 0, Some("D\\a")).expect("token")
+        };
+        // Counted apart by an older kvakk: both can still be matched.
+        let mut links = Links::default();
+        links.fold(token("0x1", "0x2"), Kind::StaffLogon);
+        links.fold(token("0x2", "0x1"), Kind::StaffLogon);
+        assert!(links.clone().pair(token("0x1", "0x2")));
+        assert!(links.clone().pair(token("0x2", "0x1")));
+        // Linked: its first half is spent, and it is no candidate itself.
+        links.fold(token("0x2", "0x1"), Kind::LinkedLogon);
+        assert!(!links.clone().pair(token("0x2", "0x1")));
+        assert!(links.pair(token("0x1", "0x2")));
+        assert!(!links.pair(token("0x1", "0x2")));
     }
 
     #[test]

@@ -186,6 +186,14 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- Respelling a staff or known account in the config, in letter case only,
+  no longer makes the two linked 4624 tokens of a logon under way at the
+  restart count twice, one unlock back two reconnects, or a genuine
+  reconnect notify. And the second half of a linked type 7 is evidence at
+  its own time too: one from an address that is not listed, within 2 seconds
+  of a reconnect its first half is too far from, now makes that reconnect
+  notify, where it was counted. What is stored stays as it is. No sender
+  change.
 - A tailnet node pinned to another class and unpinned again before it made a
   request kept that class while its tags or owner gave the same one as before
   the pin: a server stayed on a client's rules, without a server's silence

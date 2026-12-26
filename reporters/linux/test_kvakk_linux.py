@@ -148,6 +148,15 @@ class Config(unittest.TestCase):
             with self.assertRaises(kl.ConfigError, msg=url):
                 kl.Config(dict(base, url=url))
 
+    def test_token_host_is_a_dns_label(self):
+        base = {"token": TOKEN, "url": "https://kvakk.example.org"}
+        kl.Config(dict(base, host="S" * 63))
+        for host in (None, "", 1, "server_01", "-server", "server-", "a" * 64, "a.b"):
+            with self.assertRaises(kl.ConfigError, msg=host):
+                kl.Config(dict(base, host=host))
+        with self.assertRaises(kl.ConfigError):
+            kl.Config(base)
+
     def test_filesystems_checked(self):
         base = {"host": "h", "token": TOKEN, "url": "https://kvakk.example.org"}
         with self.assertRaises(kl.ConfigError):
@@ -171,7 +180,7 @@ class Tailnet(Base):
 
     def test_route_config_and_pin(self):
         for options in ({"tailnet": "true"}, {"url": "https://receiver.example"},
-                        {"host": "-invalid"}):
+                        {"host": "-invalid"}, {"host": None}):
             with self.assertRaises(kl.ConfigError):
                 self.config(**options)
         self.config(url="http://100.64.0.1:8443")
@@ -199,29 +208,97 @@ class Tailnet(Base):
         self.assertEqual(self.queued(), [])
         self.assertEqual(self.rx.requests, [])
 
-    def test_candidate_tracks_rename_and_confirms_host_from_queued_bytes(self):
+    def test_lost_answer_keeps_first_name_across_rename(self):
         self.rx.answer = lambda endpoint, body: (200, b'{"ok":true}')
-        path = os.path.join(self.cfg.state, "tailnet-host.json")
         with patch.object(kl, "tailnet_candidate", return_value="first"):
             self.assertEqual(self.run_reporter(self.config(), "smartd"), 0)
-        self.assertEqual(kl.read_tailnet_name(path), ("first", False))
-        cfg = self.config()
-        with patch.object(kl, "tailnet_candidate", return_value="renamed"):
-            cfg.host = kl.resolve_tailnet_name(self.spool)
-        self.assertEqual(cfg.host, "renamed")
-        with patch.object(kl, "tailnet_candidate", return_value=None):
-            self.assertEqual(kl.resolve_tailnet_name(self.spool), "renamed")
         original = self.rx.requests[0][1]
         self.rx.answer = lambda endpoint, body: stored(endpoint, body["id"])
-        kl.deliver(cfg, self.spool, self.spool.send_lock(0), kl.HOOK_BUDGET)
+        with patch.object(kl, "tailnet_candidate", return_value="renamed") as lookup:
+            self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 0)
+            lookup.assert_not_called()
+        self.assertEqual(self.rx.requests[-1][1], original)
+        self.assertEqual([b["host"] for b in self.rx.bodies()], ["first"] * 3)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(kl.read_tailnet_name(self.spool.name_path), ("first", True))
+        self.assertTrue(all(auth is None for _, _, auth in self.rx.requests))
+
+    def test_interrupted_heartbeat_survives_and_is_not_sent_concurrently(self):
+        send = kl.send
+
+        def interrupt(cfg, endpoint, data, limit):
+            queued, = self.queued()
+            with self.assertRaises(BlockingIOError):
+                self.spool.read(queued)
+            kl.deliver(cfg, self.spool, self.spool.send_lock(0), 10)
+            send(cfg, endpoint, data, limit)
+            raise KeyboardInterrupt
+
+        with patch.object(kl, "tailnet_candidate", return_value="first"), \
+                patch.object(kl, "send", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_reporter(self.config(), "heartbeat")
+        original = self.rx.requests[0][1]
+        self.assertEqual(self.spool.read(self.queued()[0]), original)
+        with patch.object(kl, "tailnet_candidate", return_value="renamed") as lookup:
+            self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 0)
+            lookup.assert_not_called()
         self.assertEqual(self.rx.requests[-1][1], original)
         self.assertEqual(self.queued(), [])
-        self.assertEqual(kl.read_tailnet_name(path), ("first", True))
-        with patch.object(kl, "tailnet_candidate") as candidate:
+
+    def test_only_refused_candidate_changes_and_old_bytes_can_confirm(self):
+        self.rx.answer = lambda endpoint, body: refused(403)
+        with patch.object(kl, "tailnet_candidate", side_effect=["first", "second"]):
+            self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 1)
+        self.assertEqual(kl.read_tailnet_name(self.spool.name_path), ("second", False))
+        first = self.rx.requests[0][1]
+        self.rx.answer = lambda e, b: stored(e, b["id"]) if b["host"] == "first" else refused(403)
+        with patch.object(kl, "tailnet_candidate", return_value="second"):
+            self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 1)
+        self.assertEqual(self.rx.requests[-1][1], first)
+        self.assertEqual(kl.read_tailnet_name(self.spool.name_path), ("first", True))
+        second = self.rx.requests[1][1]
+        self.spool.add("linux", kl.encode(kl.envelope(self.config(host="first"))), tried=True)
+        with patch.object(kl, "tailnet_candidate") as lookup:
             self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 0)
-            candidate.assert_not_called()
-        self.assertEqual(self.rx.bodies()[-1]["host"], "first")
-        self.assertTrue(all(auth is None for _, _, auth in self.rx.requests))
+            lookup.assert_not_called()
+        self.assertEqual([b["host"] for b in self.rx.bodies()[-3:]], ["first", "second", "first"])
+        remaining, = self.queued()
+        self.assertEqual(self.spool.read(remaining), second)
+
+    def test_overlapping_lookup_cannot_replace_a_published_name(self):
+        def slow_lookup():
+            with patch.object(kl, "tailnet_candidate", return_value="winner"):
+                self.spool.capture(cfg, "linux", kl.envelope(cfg))
+            return "stale"
+
+        cfg = self.config()
+        with patch.object(kl, "tailnet_candidate", side_effect=slow_lookup):
+            kl.hook(cfg, kl.smartd_event({}))
+        self.assertEqual([b["host"] for b in self.rx.bodies()], ["winner", "winner"])
+
+    def test_unusable_name_file_stops_capture(self):
+        for data in (b"{", b'{"name":"node"}', b'{"name":"node","confirmed":1}'):
+            self.spool._write(self.spool.name_path, data)
+            with patch.object(kl, "tailnet_candidate") as lookup:
+                self.assertEqual(self.run_reporter(self.config(), "smartd"), 1)
+                lookup.assert_not_called()
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(self.rx.requests, [])
+
+    def test_confirmation_failure_keeps_post(self):
+        write = kl.Spool._write
+
+        def fail(spool, path, data):
+            if path == spool.name_path and json.loads(data)["confirmed"]:
+                raise OSError("disk full")
+            write(spool, path, data)
+
+        with patch.object(kl, "tailnet_candidate", return_value="node"), \
+                patch.object(kl.Spool, "_write", fail):
+            self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 1)
+        self.assertEqual(self.spool.read(self.queued()[0]), self.rx.requests[0][1])
+        self.assertEqual(self.run_reporter(self.config(), "heartbeat"), 0)
+        self.assertEqual(self.queued(), [])
 
     def test_fresh_heartbeat_confirms_name(self):
         with patch.object(kl, "tailnet_candidate", return_value="node"):
@@ -410,6 +487,14 @@ class Delivery(Base):
         kl.deliver(self.cfg, self.spool, self.spool.send_lock(0), 30)
         self.assertEqual([b["events"][0]["n"] for b in self.rx.bodies()], [0, 1])
         self.assertEqual(len(self.queued()), 2)
+
+    def test_token_refusal_defers_retries_but_each_new_post_still_goes_once(self):
+        self.rx.answer = lambda e, b: refused(403) if b["host"].lower() == "old" else stored(e, b["id"])
+        for host, tried in (("OLD", True), ("old", False), ("old", False), ("good", True)):
+            self.spool.add("linux", kl.encode(dict(kl.envelope(self.cfg), host=host)), tried=tried)
+        kl.deliver(self.cfg, self.spool, self.spool.send_lock(0), 30)
+        self.assertEqual([b["host"] for b in self.rx.bodies()], ["old", "old", "good"])
+        self.assertEqual(len(self.queued()), 3)
 
     def test_new_fault_goes_before_a_stuck_head(self):
         stuck = kl.envelope(self.cfg, events=[{"source": "zed", "n": "stuck"}])

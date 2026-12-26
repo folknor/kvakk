@@ -24,7 +24,8 @@ For the tailnet listener, set tailnet = true and use an http receiver base
 URL (without /v1/). The reporter connects directly and sends no token. Set
 host for a pinned name, or omit it to derive the first label of Self.DNSName
 from tailscale status --json. The state directory keeps the candidate in
-tailnet-host.json, and a stored answer confirms the name from that post.
+tailnet-host.json until a 403 allows another lookup. A stored answer
+confirms the name from that post and ends lookups.
 
 Delivery. A hook writes its one post durably into queue/ before it sends
 anything, so a fault survives a receiver outage, a crash or a reboot. The
@@ -39,9 +40,9 @@ heartbeat invocation exit successfully without sending. As "The answers"
 says, only kvakk's own 200 removes a post. Its own 400 or 413 moves it to
 rejected/ (or splits it) and anything else leaves it queued.
 
-The fresh heartbeat is sent before it is written anywhere, and is queued only
-when its answer leaves it unacknowledged; one lost to a crash in flight is
-not resent, and the next run's heartbeat replaces it.
+Until an automatic name is confirmed, the heartbeat goes into the queue
+before sending. Otherwise it goes there only if unacknowledged. After a
+403, retries under that name wait for the next run.
 
 What a host needs, besides the config:
   zed.d:   zed.d/all-kvakk.sh linked into zed's zedlet directory.
@@ -68,7 +69,7 @@ import urllib.parse
 import uuid
 
 NAME = "kvakk-linux"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SENDER = f"{NAME} {VERSION}"
 
 CONFIG = "/etc/kvakk/linux.toml"
@@ -126,7 +127,7 @@ class Config:
         self.tailnet = raw.get("tailnet", False)
         if not isinstance(self.tailnet, bool):
             raise ConfigError("tailnet must be true or false")
-        self.auto_name = self.tailnet and self.host is None
+        self.auto_name = self.tailnet and "host" not in raw
         self.token = None if self.tailnet else raw.get("token")
         self.state = raw.get("state", STATE)
         self.filesystems = raw.get("filesystems", [])
@@ -134,13 +135,10 @@ class Config:
         for key, value in (("url", self.url), ("state", self.state)):
             if not isinstance(value, str) or not value:
                 raise ConfigError(f"{key} must be a non-empty string")
-        if self.tailnet:
-            if not self.auto_name and not host_name(self.host):
-                raise ConfigError("host must be a kvakk host name")
-        else:
-            for key, value in (("host", self.host), ("token", self.token)):
-                if not isinstance(value, str) or not value:
-                    raise ConfigError(f"{key} must be a non-empty string")
+        if not self.auto_name and not host_name(self.host):
+            raise ConfigError("host must be a kvakk host name")
+        if not self.tailnet and (not isinstance(self.token, str) or not self.token):
+            raise ConfigError("token must be a non-empty string")
         u = urllib.parse.urlsplit(self.url)
         if not u.hostname or u.username is not None or u.password is not None:
             raise ConfigError("url must have a receiver address without credentials")
@@ -321,11 +319,16 @@ class Spool:
     the post's bytes as first written. The sequence is taken under the short
     spool lock, and the file is complete and synced before it gets its name,
     so the names' order is the order posts were written. "new" means never
-    attempted. Only the holder of the send lock renames or removes queued
-    files."""
+    attempted. The send lock covers all retries. A periodic run holds a
+    lock on its own prequeued heartbeat until its first try is settled."""
 
     def __init__(self, state):
         self.state = state
+        self.name_path = os.path.join(state, "tailnet-host.json")
+        # One spool per invocation, including the handoff after a drain.
+        self.deferred = set()
+        self.refresh_tried = False
+        self.failed_confirmations = set()
         self.queue = os.path.join(state, "queue")
         self.rejected = os.path.join(state, "rejected")
         # The state directory's parent must exist; the reporter creates only
@@ -411,24 +414,57 @@ class Spool:
 
     def add(self, endpoint, data, tried=False, sequence=None):
         """Write a post into the queue durably; its file name."""
-        fd = self.spool_lock()
-        try:
-            seq = f"{self._next_sequence():020d}" if sequence is None else sequence
-            name = f"{seq}.{endpoint}.{'tried' if tried else 'new'}"
-            if sequence is not None and any(
-                    n.split(".", 1)[0] == seq for n in self.entries(self.queue)):
-                # A split interrupted by a crash, done again: the half
-                # already written keeps its id.
-                return name
-            self._write(os.path.join(self.queue, name), data)
+        return self._locked(lambda: self._add(endpoint, data, tried, sequence))
+
+    def _add(self, endpoint, data, tried, sequence=None):
+        seq = f"{self._next_sequence():020d}" if sequence is None else sequence
+        name = f"{seq}.{endpoint}.{'tried' if tried else 'new'}"
+        if sequence is not None and any(
+                n.split(".", 1)[0] == seq for n in self.entries(self.queue)):
+            # A split interrupted by a crash, done again: the half
+            # already written keeps its id.
             return name
-        finally:
-            os.close(fd)
+        self._write(os.path.join(self.queue, name), data)
+        return name
+
+    def capture(self, cfg, endpoint, body):
+        """Choose the name and publish under the same lock. Ask tailscale
+        outside it, then honour any name another run has kept meanwhile."""
+        candidate = None
+        if cfg.auto_name and read_tailnet_name(self.name_path)[0] is None:
+            candidate = tailnet_candidate()
+
+        def publish():
+            confirmed = True
+            if cfg.auto_name:
+                name, confirmed = read_tailnet_name(self.name_path)
+                if name is None:
+                    if not candidate:
+                        raise ConfigError("no usable tailnet name and none kept")
+                    name = candidate
+                    self._write(self.name_path, encode({"name": name, "confirmed": False}))
+                body["host"] = name
+            data = encode_post(endpoint, body)
+            if endpoint == "linux":
+                self._add(endpoint, data, False)
+                return
+            if confirmed:
+                return data, None, None
+            queued = self._add(endpoint, data, True)
+            guard = open(os.path.join(self.queue, queued), "rb")
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX)
+            except OSError:
+                guard.close()
+                raise
+            return data, queued, guard
+
+        return self._locked(publish)
 
     def _locked(self, step):
         fd = self.spool_lock()
         try:
-            step()
+            return step()
         finally:
             os.close(fd)
 
@@ -440,7 +476,13 @@ class Spool:
             os.close(fd)
 
     def read(self, name):
-        with open(os.path.join(self.queue, name), "rb") as f:
+        path = os.path.join(self.queue, name)
+        with open(path, "rb") as f:
+            if name.endswith(".heartbeat.tried"):
+                # The periodic run may have settled and unlinked the file
+                # between open and flock. Under send.lock no retry can race us.
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.stat(path)
             return f.read()
 
     # Removing, marking and rejecting take the spool lock too, so a count or
@@ -532,61 +574,89 @@ def tailnet_candidate():
 
 
 def read_tailnet_name(path):
+    # A dangling link is unusable too. Only an absent entry permits lookup.
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None, False
     try:
         with open(path, "rb") as f:
             kept = strict_json(f.read())
-    except (FileNotFoundError, ValueError):
-        return None, False
-    if isinstance(kept, dict) and host_name(kept.get("name")):
-        return kept["name"], kept.get("confirmed") is True
-    return None, False
+    except ValueError as e:
+        raise ConfigError(f"invalid {path}: {e}") from e
+    if (isinstance(kept, dict) and host_name(kept.get("name"))
+            and isinstance(kept.get("confirmed"), bool)):
+        return kept["name"], kept["confirmed"]
+    raise ConfigError(f"invalid {path}")
 
 
-def resolve_tailnet_name(spool):
-    path = os.path.join(spool.state, "tailnet-host.json")
-    name, confirmed = read_tailnet_name(path)
-    if confirmed:
-        return name
+def refresh_name(spool, refused, deadline):
+    def current():
+        name, confirmed = read_tailnet_name(spool.name_path)
+        return name and not confirmed and name.lower() == refused
+
+    if spool.refresh_tried or not current():
+        return
+    spool.refresh_tried = True
+    if deadline is not None and deadline - time.monotonic() < TAILSCALE_TIMEOUT:
+        return
     candidate = tailnet_candidate()
-    # Never hold the spool lock while asking tailscale. A stored answer
-    # handled while it ran takes precedence over the candidate.
-    fd = spool.spool_lock()
+    if candidate and candidate != refused:
+        def replace():
+            if current():
+                spool._write(spool.name_path, encode({"name": candidate, "confirmed": False}))
+
+        spool._locked(replace)
+
+
+def post_host(data):
     try:
-        name, confirmed = read_tailnet_name(path)
-        if confirmed:
-            return name
-        if candidate and candidate != name:
-            spool._write(path, encode({"name": candidate, "confirmed": False}))
-        if candidate:
-            return candidate
-        if name:
-            warn(f"tailnet name unavailable; using the kept candidate {name}")
-            return name
-    finally:
-        os.close(fd)
-    raise ConfigError("no tailnet name: tailscale gives no usable name and none is kept")
+        host = json.loads(data).get("host")
+    except (ValueError, AttributeError):
+        return None
+    return host if isinstance(host, str) else None
 
 
-def post_outcome(cfg, spool, endpoint, data, limit=REQUEST_MAX):
+def post_outcome(cfg, spool, endpoint, data, deadline=None):
+    limit = REQUEST_MAX if deadline is None else min(REQUEST_MAX, deadline - time.monotonic())
+    if limit <= 0:
+        return KEEP
     status, answer = send(cfg, endpoint, data, limit)
     outcome = classify(endpoint, data, status, answer)
+    if status == 403:
+        name = post_host(data)
+        if name is not None:
+            spool.deferred.add(name.lower())
+            if cfg.auto_name:
+                try:
+                    refresh_name(spool, name.lower(), deadline)
+                except (OSError, ConfigError) as e:
+                    warn(f"tailnet name refresh failed: {e}")
+        return KEEP
     if outcome != DONE or not cfg.auto_name:
         return outcome
-    name = json.loads(data).get("host")
-    if not host_name(name):
-        return outcome
-    path = os.path.join(spool.state, "tailnet-host.json")
+    name = post_host(data)
 
     def confirm():
-        _, confirmed = read_tailnet_name(path)
-        if not confirmed:
-            spool._write(path, encode({"name": name, "confirmed": True}))
+        _, confirmed = read_tailnet_name(spool.name_path)
+        if confirmed:
+            # A previous rename may have succeeded but its directory sync failed.
+            spool._sync_dir(spool.state)
+        else:
+            if not host_name(name):
+                raise ConfigError("stored post has no usable host")
+            spool._write(spool.name_path, encode({"name": name, "confirmed": True}))
 
     try:
+        if name and name.lower() in spool.failed_confirmations:
+            return KEEP
         spool._locked(confirm)
-    except OSError as e:
+    except (OSError, ConfigError) as e:
         # Retry the same post so confirmation can still be made durable.
         warn(f"tailnet name confirmation failed: {e}")
+        if name is not None:
+            spool.failed_confirmations.add(name.lower())
+            spool.deferred.add(name.lower())
         return KEEP
     return outcome
 
@@ -619,43 +689,42 @@ def _settle(spool, name, data, outcome):
         spool.mark_tried(name)
 
 
-def _attempt(cfg, spool, name, deadline):
-    """One try of a queued post within the time left; its outcome, or None
-    if no time is left or the file has gone."""
-    left = deadline - time.monotonic()
-    if left <= 0:
-        return None
-    try:
-        data = spool.read(name)
-    except FileNotFoundError:
-        return None
-    endpoint = _endpoint(name)
-    outcome = post_outcome(cfg, spool, endpoint, data, min(REQUEST_MAX, left))
-    _settle(spool, name, data, outcome)
-    return outcome
-
-
 def _deliver_once(cfg, spool, deadline, attempted):
-    """Under the send lock, one post at a time, looking again before each:
-    the oldest never-tried post if there is one, else the oldest tried one,
-    stopping at the first tried post that stays queued or was tried already
-    in this run. Looking again lets a post captured meanwhile, or the halves
-    of a split, go before younger retries."""
+    """Look again after each try for new posts, including split halves.
+    Among retries, pass over deferred hosts and stop at the first other
+    post that stays queued or was already tried this run."""
+    skipped = set()
     while time.monotonic() < deadline:
         names = spool.snapshot()
-        fresh = [n for n in names if n.endswith(".new") and n not in attempted]
-        if fresh:
-            attempted.add(fresh[0])
-            _attempt(cfg, spool, fresh[0], deadline)
-            continue
-        tried = [n for n in names if n.endswith(".tried")]
-        if not tried:
-            return
-        name = tried[0]
-        if name in attempted or name[: -len("tried")] + "new" in attempted:
-            return
-        attempted.add(name)
-        if _attempt(cfg, spool, name, deadline) in (None, KEEP):
+        fresh = next((n for n in names if n.endswith(".new") and n not in attempted), None)
+        for name in ([fresh] if fresh else names):
+            if not fresh and not name.endswith(".tried"):
+                continue
+            if name in skipped:
+                continue
+            if time.monotonic() >= deadline:
+                return
+            try:
+                data = spool.read(name)
+            except FileNotFoundError:
+                continue
+            except BlockingIOError:
+                return
+            if not fresh:
+                if spool.deferred and (post_host(data) or "").lower() in spool.deferred:
+                    skipped.add(name)
+                    continue
+                if name in attempted or name.removesuffix("tried") + "new" in attempted:
+                    return
+            attempted.add(name)
+            outcome = post_outcome(cfg, spool, _endpoint(name), data, deadline)
+            _settle(spool, name, data, outcome)
+            if not fresh and outcome == KEEP:
+                if (post_host(data) or "").lower() not in spool.deferred:
+                    return
+                skipped.add(name)
+            break
+        else:
             return
 
 
@@ -743,14 +812,8 @@ def smartd_event(env):
 def hook(cfg, event):
     """Write the event's post into the queue, then try it if the send lock is
     free. Never longer than HOOK_BUDGET."""
-    body = encode(envelope(cfg, events=[event]))
-    if len(body) > POST_MAX:
-        # One event cannot be split; cut every string the daemon gave, which
-        # brings one event far below the limit.
-        event = {k: v[:4096] if isinstance(v, str) else v for k, v in event.items()}
-        body = encode(envelope(cfg, events=[event]))
     spool = Spool(cfg.state)
-    spool.add("linux", body)
+    spool.capture(cfg, "linux", envelope(cfg, events=[event]))
     deliver(cfg, spool, spool.send_lock(0), HOOK_BUDGET)
 
 
@@ -867,8 +930,7 @@ def heartbeat_body(cfg, spool):
 
 
 def periodic(cfg):
-    """The fresh heartbeat first, outside the queue, queued only if its
-    answer leaves it unacknowledged; then the queue. Return None if another
+    """Send the fresh heartbeat first, then drain. Return None if another
     periodic run already holds the lock."""
     spool = Spool(cfg.state)
     lock = spool.periodic_lock()
@@ -880,24 +942,37 @@ def periodic(cfg):
         os.close(lock)
 
 
-def _periodic(cfg, spool):
-    spool.sweep()
-    body = heartbeat_body(cfg, spool)
+def encode_post(endpoint, body):
     data = encode(body)
-    if len(data) > POST_MAX:
-        # Only readings with absurdly long names get here; without them the
-        # heartbeat still proves the host alive, and leaving them out ends
-        # nothing at kvakk.
+    if len(data) <= POST_MAX:
+        return data
+    if endpoint == "linux":
+        # A single event cannot be split.
+        event = body["events"][0]
+        body["events"] = [{k: v[:4096] if isinstance(v, str) else v for k, v in event.items()}]
+    else:
         warn("heartbeat over the post size; pools and filesystems left out")
         body.pop("pools", None)
         body.pop("filesystems", None)
-        data = encode(body)
-    outcome = post_outcome(cfg, spool, "heartbeat", data)
+    return encode(body)
+
+
+def _periodic(cfg, spool):
+    spool.sweep()
+    data, queued, guard = spool.capture(cfg, "heartbeat", heartbeat_body(cfg, spool))
     tried = set()
-    if outcome == KEEP:
-        tried.add(spool.add("heartbeat", data, tried=True))
-    elif outcome == REJECT:
-        spool.reject_bytes("heartbeat", data)
+    try:
+        outcome = post_outcome(cfg, spool, "heartbeat", data)
+        if queued:
+            tried.add(queued)
+            _settle(spool, queued, data, outcome)
+        elif outcome == KEEP:
+            tried.add(spool.add("heartbeat", data, tried=True))
+        elif outcome == REJECT:
+            spool.reject_bytes("heartbeat", data)
+    finally:
+        if guard:
+            guard.close()
     deliver(cfg, spool, spool.send_lock(LOCK_WAIT), RUN_BUDGET, tried)
     return outcome
 
@@ -911,13 +986,15 @@ def main(argv):
         return 2
     try:
         cfg = load_config()
-        if cfg.auto_name:
-            cfg.host = resolve_tailnet_name(Spool(cfg.state))
+        return report(cfg, argv[1])
     except (OSError, ValueError, ConfigError) as e:
-        warn(f"config: {e}")
+        warn(str(e))
         return 1
+
+
+def report(cfg, mode):
     env = {k: text(v) for k, v in os.environ.items()}
-    if argv[1] == "zed":
+    if mode == "zed":
         try:
             event = zed_event(env)
         except ValueError as e:
@@ -925,7 +1002,7 @@ def main(argv):
             return 1
         if event is not None:
             hook(cfg, event)
-    elif argv[1] == "smartd":
+    elif mode == "smartd":
         hook(cfg, smartd_event(env))
     else:
         outcome = periodic(cfg)

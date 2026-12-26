@@ -62,14 +62,3 @@ compares labels.
 Both take a restart with a respelled entry between events seconds apart by
 their own times. A separation of matching identity from label covers them
 only if it reaches `src/unlocks.rs`. Read in the source, not reproduced.
-
-## RULES-020 - Fill messages say past a level that is inclusive
-
-Source scope: timeline.
-
-The fill comparisons are inclusive. At exactly 80 percent under the
-defaults, fill_text, headline and opening_text say "past" the warning
-level. Use "at or above" in all three. A separate case worth wording
-explicitly is a reading of 85 after 95. The critical episode is still
-open by design, but the digest's "85% full, critical level reached"
-does not distinguish the earlier peak from the current reading.

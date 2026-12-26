@@ -1213,8 +1213,9 @@ a server kvakk counts a stop when all of this is stored:
 - the same service running again (`kvakk-sender` 6), under the same `param1`,
   at most 15 minutes after the stop, in a post whose `boot` is after the stop and not after that start.
 
-All times are the events' own. With all of it in the stop's post, or before,
-the stop is counted at once (kind 55). With the start still to come it is
+All times are the events' own. With the 17147 in the stop's post or an
+earlier one and the start in the stop's post, the stop is counted at once
+(kind 55). With the start still to come it is
 stored as held (kind 54), and nothing is said. The start resolves the hold,
 the digest then counting the stop in the window of the post that brought it.
 15 minutes after the stop arrived the hold pages, as the warning the stop
@@ -1271,7 +1272,10 @@ What this accepts: a service that started once counts as back, and a later
 stop is judged by itself; a boot between that no post stated is not seen; a
 start that arrives after the 15 minutes finds the hold paged; and a 17147
 that arrives after its stop, as when it was written between a run's read of
-`Application` and of `System`, explains nothing, and the stop warns. A clock
+`Application` and of `System`, explains nothing, and the stop warns.
+Even a stop queued with its 17147 at shutdown warns if the post reporting
+the service running after boot reaches kvakk first. The start has already
+used up that 17147 by the time the older post arrives. A clock
 set back can place a 17147 before a stop that it followed. A host that does not read `Application`, or whose sender is
 older, warns on every stop as before. On a client a stop is counted as any
 warning is.
@@ -2358,8 +2362,10 @@ rightly: it was built by a running sender within those two minutes.
   open. Each level pages once per episode: a current reading back at
   warning while the resource's critical alert is uncleared is held at
   critical, absorbed by that episode and never pages, and a level that
-  stays reached pages no reminder, as for every state rule. A current
-  heartbeat whose conforming array lists the resource below
+  stays reached pages no reminder, as for every state rule. The digest
+  shows the current reading and the level reached in this episode. At the
+  defaults, 85% after 95% reads "85% full, critical level reached in this
+  episode". A current heartbeat whose conforming array lists the resource below
   `warn_percent` clears it, each alerted level reported cleared; one
   showing the pool `ONLINE` clears its health. A resource the array
   leaves out, or an absent array, ends nothing; a fresh heartbeat

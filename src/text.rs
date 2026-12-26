@@ -527,7 +527,7 @@ const fn headline(rule: StateRule) -> &'static str {
         StateRule::MailSendReported => "the watcher reported a failed mail send",
         StateRule::PoolUnhealthy => "is not ONLINE",
         StateRule::PoolFillWarning | StateRule::FilesystemFillWarning => {
-            "is past the warning fill level"
+            "is at or above the warning fill level"
         }
         StateRule::PoolFillCritical | StateRule::FilesystemFillCritical => {
             "reached the critical fill level"
@@ -548,8 +548,8 @@ fn resource_text(rule: StateRule, resource: &str) -> String {
 /// A fill reading and the level its episode reached.
 fn fill_text(what: &str, level: Level, used: u8) -> String {
     let reached = match level {
-        Level::Warning => "past the warning level",
-        Level::Critical => "critical level reached",
+        Level::Warning => "at or above the warning level",
+        Level::Critical => "critical level reached in this episode",
     };
     format!("{what} is {used}% full, {reached}")
 }
@@ -2090,8 +2090,8 @@ fn client_counts(h: &HostDigest) -> Vec<String> {
 /// per-resource rule names what kind of resource it was about.
 const fn opening_text(rule: StateRule) -> &'static str {
     match rule {
-        StateRule::PoolFillWarning => "a pool past the warning fill level",
-        StateRule::FilesystemFillWarning => "a filesystem past the warning fill level",
+        StateRule::PoolFillWarning => "a pool at or above the warning fill level",
+        StateRule::FilesystemFillWarning => "a filesystem at or above the warning fill level",
         StateRule::PoolUnhealthy => "a pool not ONLINE",
         StateRule::PoolFillCritical => "a pool at the critical fill level",
         StateRule::FilesystemFillCritical => "a filesystem at the critical fill level",
@@ -3341,7 +3341,10 @@ mod tests {
         let client = HostDigest {
             class: Class::Client,
             quieted: vec![(Kind::AsrBlock, 2), (Kind::Logon, 1)],
-            openings: vec![(StateRule::SignaturesStale, 1)],
+            openings: vec![
+                (StateRule::SignaturesStale, 1),
+                (StateRule::PoolFillWarning, 2),
+            ],
             ..h.clone()
         };
         let lines = host_lines(&client, 0);
@@ -3353,7 +3356,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[0].ends_with("\nwarnings opened on a client: signatures are stale 1 time"),
+            lines[0].ends_with("\nwarnings opened on a client: signatures are stale 1 time, a pool at or above the warning fill level 2 times"),
             "{lines:?}"
         );
         let absent = HostDigest {

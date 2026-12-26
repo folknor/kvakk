@@ -4912,6 +4912,24 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_stop_warns_if_the_start_after_boot_arrives_first() {
+        let (mut w, d) = writer("ledger-sql-out-of-order");
+        watch_qa(&mut w);
+        let down = sql_events("a", Some(0), &[(17147, 9, "X", "X"), (7036, 10, "X", "X")])
+            .replace("11:59:55", "11:50:11");
+        send(&mut w, Endpoint::Events, &sql_post("b", &[(6, 155)]));
+        send(&mut w, Endpoint::Events, &down);
+        let f = &frames(&d)[1..];
+        assert_eq!(new_kinds(&f[0]), vec![Kind::SqlServerRunning]);
+        assert_eq!(
+            new_kinds(&f[1]),
+            vec![Kind::SqlServerShutdown, Kind::SqlServerStopped]
+        );
+        assert_eq!(lines(&f[1], "warning: SQL Server stopped").len(), 1);
+        assert_eq!(sql_counts(&w), (1, 0));
+    }
+
+    #[test]
     fn a_stop_by_a_restart_is_held_and_counted_when_the_service_is_back() {
         let d = dir("ledger-sql-back");
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
@@ -5683,6 +5701,7 @@ mod tests {
     #[test]
     fn fill_pages_once_per_level_and_clears_below_warning() {
         let (mut w, d) = writer("ledger-fill");
+        watch_qa(&mut w);
         let beat = |id: &str, used: u8| {
             format!(
                 r#"{{"id":"{id}","host":"qa","sent":"{}","sender":"s","queue":0,"rejected":0,"filesystems":[{{"mount":"/srv","used":{used}}}]}}"#,
@@ -5690,31 +5709,41 @@ mod tests {
             )
         };
         for (id, used) in [
-            ("f1", 85),
-            ("f2", 93),
+            ("f1", 80),
+            ("f2", 95),
             ("f3", 85),
             ("f4", 93),
             ("f5", 70),
             ("f6", 85),
         ] {
             send(&mut w, Endpoint::Heartbeat, &beat(id, used));
+            if id == "f3" {
+                let (digest, _) = w.digest(noon() + TICKS_PER_DAY, 0, noon(), false);
+                let shown = crate::text::digest(&digest, noon(), &str::to_owned);
+                assert!(
+                    shown[0].2[0].contains(
+                        "filesystem /srv is 85% full, critical level reached in this episode"
+                    ),
+                    "{shown:?}"
+                );
+            }
         }
         drop(w);
-        let f = frames(&d);
+        let f = &frames(&d)[1..];
         let shown: Vec<Vec<String>> = f.iter().map(|x| lines(x, "/srv")).collect();
         assert_eq!(
             shown,
             vec![
-                vec!["warning: filesystem /srv is 85% full, past the warning level".to_owned()],
-                vec!["critical: filesystem /srv is 93% full, critical level reached".to_owned()],
+                vec!["warning: filesystem /srv is 80% full, at or above the warning level".to_owned()],
+                vec!["critical: filesystem /srv is 95% full, critical level reached in this episode".to_owned()],
                 // Stepping down pages nothing; the episode stays critical.
                 vec![],
                 vec![],
                 vec![
-                    "info: cleared in current state: filesystem /srv is past the warning fill level".to_owned(),
+                    "info: cleared in current state: filesystem /srv is at or above the warning fill level".to_owned(),
                     "info: cleared in current state: filesystem /srv reached the critical fill level".to_owned(),
                 ],
-                vec!["warning: filesystem /srv is 85% full, past the warning level".to_owned()],
+                vec!["warning: filesystem /srv is 85% full, at or above the warning level".to_owned()],
             ]
         );
         let raised = |x: &Frame| match detail_of(x) {

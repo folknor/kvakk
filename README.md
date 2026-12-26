@@ -108,7 +108,7 @@ receiver: missing heartbeats, which alert.
   current heartbeats running; a queue back at zero by the next current
   heartbeat counts in the digest. On a
   Linux host, when a ZFS pool is not `ONLINE` or a pool or filesystem
-  fills past the `[storage]` thresholds, once per level, until it clears.
+  reaches or exceeds a `[storage]` threshold, once per level, until it clears.
   A state that stays the same pages once, when it begins, and again only
   after it has cleared; in between the digest carries it.
 - **Dedup.** One alert per host, event ID and threat within a configured

@@ -186,6 +186,9 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- Pool and filesystem warnings say "at or above" the warning level.
+  The digest makes clear that the critical level can belong to an earlier
+  reading in the same episode.
 - The receiver logs the ids of new publications made while settling a
   changed watch at startup. The store log now describes pages for pending
   holds without calling every one a collection gap.

@@ -504,6 +504,27 @@ mod tests {
     }
 
     #[test]
+    fn probes_ignore_the_environment_proxy() {
+        crate::client::with_proxy(
+            "watcher::probe::tests::probes_ignore_the_environment_proxy",
+            || {
+                let (url, der, server) = tls_server(b"HTTP/1.1 204 No Content\r\n\r\n");
+                let mut roots = RootCertStore::new();
+                roots.add_der(der).expect("root");
+                let client = agent(roots, super::super::tuning::DEFAULT).expect("agent");
+                assert!(client.config().proxy().is_none());
+                let response = client
+                    .post(url)
+                    .header("Authorization", "Bearer test")
+                    .send_empty()
+                    .expect("direct");
+                assert_eq!(response.status(), 204);
+                server.join().expect("server");
+            },
+        );
+    }
+
+    #[test]
     fn a_server_the_roots_vouch_for_is_reached_and_another_is_a_tls_failure() {
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
         let tuning = super::super::tuning::DEFAULT;

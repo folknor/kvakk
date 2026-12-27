@@ -123,9 +123,70 @@ impl Client {
     }
 }
 
+/// Give just this test an environment proxy, even when the parent has
+/// NO_PROXY set for loopback. A direct request leaves the listener untouched.
+#[cfg(test)]
+pub(crate) fn with_proxy(test: &str, run: impl FnOnce()) {
+    const INSIDE: &str = "KVAKK_TEST_PROXY";
+    if std::env::var_os(INSIDE).is_some() {
+        assert!(ureq::Proxy::try_from_env().is_some());
+        run();
+        return;
+    }
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("proxy");
+    let url = format!("http://{}", proxy.local_addr().expect("address"));
+    let result = std::process::Command::new(std::env::current_exe().expect("this"))
+        .args(["--exact", test])
+        .env_clear()
+        .env(INSIDE, "1")
+        .env("ALL_PROXY", url)
+        .output()
+        .expect("run with proxy");
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{result:?}"
+    );
+    proxy.set_nonblocking(true).expect("nonblocking");
+    assert_eq!(
+        proxy.accept().expect_err("proxy contacted").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_ignore_the_environment_proxy() {
+        use std::io::{BufRead, BufReader, Write};
+
+        with_proxy(
+            "client::tests::commands_ignore_the_environment_proxy",
+            || {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let url = format!("http://{}/v1/open", listener.local_addr().expect("address"));
+                let server = std::thread::spawn(move || {
+                    let (mut tcp, _) = listener.accept().expect("accept");
+                    tcp.set_read_timeout(Some(REQUEST_BOUND)).expect("timeout");
+                    let mut lines = BufReader::new(&tcp).lines();
+                    assert_eq!(
+                        lines.next().expect("request").expect("line"),
+                        "GET /v1/open HTTP/1.1"
+                    );
+                    assert!(lines.any(|line| line.expect("header").is_empty()));
+                    tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .expect("answer");
+                });
+                let client = Client::new();
+                assert!(client.0.config().proxy().is_none());
+                let reply = client.once(&url, None, 2, |_| true).expect("direct");
+                assert_eq!(reply, (200, Some(b"ok".to_vec())));
+                server.join().expect("server");
+            },
+        );
+    }
 
     #[test]
     fn the_origin_is_plain_http_and_bare() {

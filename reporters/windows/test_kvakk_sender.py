@@ -166,12 +166,18 @@ class Receiver:
 
     def __init__(self):
         self.requests = []
+        self.tunnels = []
         self.answer = lambda endpoint, body: stored(endpoint, body["id"])
         self.lock = threading.Lock()
         self.closed = threading.Event()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                with outer.lock:
+                    outer.tunnels.append((self.path, self.headers.get("Authorization")))
+                self.send_error(502)
+
             def do_POST(self):
                 data = self.rfile.read(int(self.headers["Content-Length"]))
                 endpoint = self.path.removeprefix("/v1/")
@@ -329,6 +335,15 @@ class Base(unittest.TestCase):
                 "PSModulePath": STUB + os.pathsep + os.path.join(os.path.dirname(PWSH), "Modules"),
                 "KVAKK_STUB": self.stub, "POWERSHELL_TELEMETRY_OPTOUT": "1",
                 "POWERSHELL_UPDATECHECK": "Off", "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
+
+    def use_proxy(self):
+        proxy = Receiver()
+        self.addCleanup(proxy.close)
+        env = self.env()
+        for name in ("http_proxy", "https_proxy", "all_proxy"):
+            env[name] = env[name.upper()] = f"http://127.0.0.1:{proxy.port}"
+        self.env = lambda: env
+        return proxy
 
     def start(self, mode="periodic", out=subprocess.DEVNULL, cmd=None):
         """A run left going, of this pass's sender or by `cmd`; its failures
@@ -531,13 +546,24 @@ class Heartbeat(Base):
             self.run_sender("events")
 
     def test_a_token_in_plain_http_goes_past_a_proxy(self):
-        proxy = Receiver()
-        self.addCleanup(proxy.close)
-        env = self.env()
-        env.update({name: f"http://127.0.0.1:{proxy.port}" for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")})
-        self.env = lambda: env
+        proxy = self.use_proxy()
         self.run_sender()
-        self.assertEqual((len(self.rx.requests), proxy.requests), (1, []))
+        (endpoint, _, auth), = self.rx.requests
+        self.assertEqual((endpoint, auth), ("heartbeat", f"Bearer {TOKEN}"))
+        self.assertEqual((proxy.requests, proxy.tunnels), ([], []))
+
+    @unittest.skipUnless(EXE, "the compiled sender's environment proxy")
+    def test_https_asks_the_proxy_for_a_tunnel_without_the_token(self):
+        # Off Windows the executable has no TLS. Refuse the tunnel before
+        # the handshake and check that the heartbeat stays queued.
+        proxy = self.use_proxy()
+        target = f"127.0.0.1:{self.rx.port}"
+        self.config(url=f"https://{target}/v1/")
+        self.run_sender()
+        self.assertEqual(proxy.requests, [])
+        self.assertTrue(proxy.tunnels)
+        self.assertEqual(set(proxy.tunnels), {(target, None)})
+        self.assertEqual(len(self.queued()), 1)
 
     @waits(10)
     def test_the_cli_deadline_includes_inherited_output(self):
@@ -3111,11 +3137,13 @@ class Tailnet(Base):
         queued posts it drains."""
         return json.loads(self.rx.requests[self.before][1])
 
-    def test_configured_host_posts_without_a_token(self):
+    def test_configured_host_posts_directly_without_a_token(self):
+        proxy = self.use_proxy()
         self.config(tailnet=True)
         self.run_sender()
         (endpoint, data, auth), = self.rx.requests
         self.assertEqual((endpoint, auth, json.loads(data)["host"]), ("heartbeat", None, "server-01"))
+        self.assertEqual((proxy.requests, proxy.tunnels), ([], []))
         self.assertIsNone(self.name_file(), "a configured host never touches the automatic name")
 
     def test_unpinned_node_sends_its_first_label_and_keeps_it_once_stored(self):

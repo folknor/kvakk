@@ -76,9 +76,16 @@ tasks, the folder's ACL, the token) and updating it are the operator's
 tooling and stay out of this repository.
 
 `reporters/windows/test_kvakk_sender.py` is the conformance suite of both:
-every case of the sender's behaviour runs against the PowerShell sender
+the shared cases run against the PowerShell sender
 and against the compiled one (`--exe`), whose binary `brokkr check` builds
-before its tests; the `windows-senders` check runs both at once. Off Windows the compiled sender answers the event
+before its tests; the `windows-senders` check runs both at once. With a local
+proxy set in the environment, the suite checks that both senders post
+directly over plain HTTP on loopback and in tailnet mode. For HTTPS it
+checks that the compiled sender asks the proxy for a tunnel without
+giving it the bearer token. The proxy refuses CONNECT before the TLS
+handshake, since the test build off Windows has no TLS.
+
+Off Windows the compiled sender answers the event
 log and Defender's classes from the same scenario files as the
 PowerShell stand-in module (`sender/src/stand_in.rs`, never in the
 Windows build). Its Windows code is linted from Linux by brokkr's

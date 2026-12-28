@@ -8012,6 +8012,67 @@ AAAAAAAAAAAAAAAA";
         assert_eq!(h.events, vec![(Kind::Unrecognised, 1)]);
     }
 
+    /// A log's end lost to an unclean stop (kvakk#71) warns on a server and
+    /// is counted on a client. The same report without what shows of the
+    /// stop, or with a doubt about it, is critical on both, also within the
+    /// hour of one that is not.
+    #[test]
+    fn a_lost_tail_warns_on_a_server_and_is_counted_on_a_client() {
+        use crate::rules::tail::tests::LOST;
+        use rules::Severity::{Critical, Warning};
+        let body = |id: &str, fields: &[(&str, &str)]| {
+            let sent = crate::time::rfc3339(noon());
+            let event = serde_json::json!({
+                "channel": "kvakk-sender", "provider": "kvakk-sender", "id": 1, "record": 0,
+                "time": sent, "level": 1, "fields": fields,
+            });
+            serde_json::json!({"id": id, "host": "qa", "sent": sent, "sender": "s", "events": [event]})
+                .to_string()
+        };
+        let mut doubt = LOST;
+        doubt[8].1 = "2026-12-10T12:10:00Z";
+        assert_eq!(doubt[8].0, "read");
+        for (name, class, first) in [
+            ("ledger-tail-server", Class::Server, vec![Warning]),
+            ("ledger-tail-client", Class::Client, vec![]),
+        ] {
+            let d = dir(name);
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+            let mut w = pinned(&d, class, &clock);
+            w.start(|| Ok([1; 16])).expect("start");
+            for (id, fields, kind) in [
+                ("lost", &LOST[..], Kind::LogTailLost),
+                ("plain", &LOST[..5], Kind::CollectionGap),
+                ("doubt", &doubt[..], Kind::CollectionGap),
+            ] {
+                let answer = send(&mut w, Endpoint::Events, &body(id, fields));
+                assert!(matches!(answer, Answer::Stored { .. }), "{answer:?}");
+                assert_eq!(new_kinds(frames(&d).last().expect("frame")), vec![kind]);
+            }
+            let slot = noon() + TICKS_PER_DAY - 6 * crate::time::TICKS_PER_HOUR;
+            let (digest, _) = w.digest(slot, 0, slot, false);
+            let counted = &digest.hosts[0].quieted;
+            drop(w);
+            let alerts: Vec<_> = frames(&d).iter().flat_map(crate::text::alerts).collect();
+            let severities: Vec<_> = alerts.iter().map(|a| a.severity).collect();
+            // The second critical one is folded into the first's window.
+            assert_eq!(severities, [first, vec![Critical]].concat(), "{name}");
+            if class == Class::Client {
+                assert_eq!(*counted, vec![(Kind::LogTailLost, 1)]);
+            } else {
+                assert!(counted.is_empty());
+                assert_eq!(
+                    alerts[0].text,
+                    "a power loss or crash likely took a log's last records, channel \"Security\", \
+                     survived record \"90\", survived time \"2026-12-10T12:01:00Z\", \
+                     anchor record \"100\", anchor time \"2026-12-10T12:02:59.5Z\", \
+                     read \"2026-12-10T12:03:00Z\", resumed \"2026-12-10T12:10:05Z\", \
+                     unclean stop \"2026-12-10T12:10:20Z\""
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_client_goes_absent_and_a_promotion_escalates_with_one_back() {
         let d = dir("ledger-client-absence");

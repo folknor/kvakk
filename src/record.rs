@@ -4910,6 +4910,7 @@ mod tests {
                 (56, Kind::SqlServerShutdown),
                 (57, Kind::SqlServerRunning),
                 (58, Kind::FirewallNetworkProfile),
+                (59, Kind::LogTailLost),
             ],
         );
     }

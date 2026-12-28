@@ -18,6 +18,7 @@
 //! so the commit path, which needs only the keys, never renders.
 
 pub(crate) mod loss;
+pub(crate) mod tail;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -326,6 +327,11 @@ enum Kind: u8, inventory KINDS {
     /// another, as when a network comes or goes
     /// ([`crate::settings::network_profile`]). Stored only.
     FirewallNetworkProfile = 58,
+    /// A continuity failure (`kvakk-sender` 1) whose fields show that an
+    /// unclean stop took the end of the log ([`tail`], kvakk#71). Warning:
+    /// likely, never proven, and records may be lost for good. Any doubt is a
+    /// [`Kind::CollectionGap`], as is every one stored before.
+    LogTailLost = 59,
 }
 }
 
@@ -405,6 +411,7 @@ impl Kind {
             | Self::DefenderChanged
             | Self::FirewallChanged
             | Self::IpBanRuleChanged
+            | Self::LogTailLost
             | Self::SmartWarning => Disposition::Alert(Severity::Warning),
             Self::Logon | Self::ProgramLogon => Disposition::Alert(Severity::Notice),
             Self::DefenderThreat
@@ -620,6 +627,9 @@ fn classify_fields(
         Some((Kind::AuditPolicyChanged, _)) if settings::audit_added(fields) => {
             Kind::AuditPolicyAdded
         }
+        Some((Kind::CollectionGap, _)) if id == 1 && tail::lost_to_a_stop(fields) => {
+            Kind::LogTailLost
+        }
         Some((kind, _)) => kind,
         None => Kind::Unrecognised,
     };
@@ -790,7 +800,7 @@ fn threat(kind: Kind, id: u64, fields: Fields<'_>) -> Option<String> {
         Kind::LogCleared if id == 104 => return named("Channel"),
         // Security 1102 already identifies the cleared log by its event ID.
         Kind::LogCleared => return None,
-        Kind::CollectionGap => return named("channel"),
+        Kind::CollectionGap | Kind::LogTailLost => return named("channel"),
         Kind::ProcessStart => return sysmon::process_threat(fields),
         Kind::FileDrop => return sysmon::file_threat(fields),
         Kind::FileBurst => return Some(sysmon::burst_threat(fields)),

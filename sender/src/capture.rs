@@ -8,9 +8,11 @@
 //! Anything else means the channel was cleared, wrapped past the anchor or
 //! renumbered: a gap (sender event 1) unless the oldest record is exactly the
 //! anchor's plus one, then the channel is read again from its oldest record,
-//! or the oldest one left if it wraps on ([`Capture::recover`]). A gap is
-//! queued before the anchor changes, so a crash cannot turn it into a quiet
-//! start.
+//! or the oldest one left if it wraps on ([`Capture::recover`]). Where an
+//! earlier anchor is still there, the log only lost its end, as an unclean stop
+//! does to it: it is then read again from that one, and the gap says what shows
+//! of the stop (contract "Lost tails", kvakk#71). A gap is queued before the
+//! anchor changes, so a crash cannot turn it into a quiet start.
 //!
 //! With the anchor in place, numbers the slice skips are missing from the log
 //! itself (contract "Missing numbers"). The first time they are a failed read
@@ -54,8 +56,8 @@ use crate::{
     posts,
     run::Run,
     select::{self, SqlChange},
-    state::{Anchor, Reading, State},
-    sysmon, time,
+    state::{Anchor, Marks, Reading, State},
+    sysmon, tail, time,
     wire::channels::{APPLICATION, SYSMON_CHANNEL, SYSTEM},
 };
 
@@ -80,7 +82,7 @@ const ERROR_MAX: usize = 300;
 
 /// A record's `System/TimeCreated/@SystemTime`, freshly rendered; "" when it
 /// cannot be known.
-fn record_time(r: &Record) -> String {
+pub(crate) fn record_time(r: &Record) -> String {
     r.xml()
         .ok()
         .and_then(|xml| event::time_of(&xml).map(str::to_owned))
@@ -88,7 +90,7 @@ fn record_time(r: &Record) -> String {
 }
 
 /// A record's own number: Windows' value, or else the one in its XML.
-fn number(r: &Record) -> Option<u64> {
+pub(crate) fn number(r: &Record) -> Option<u64> {
     r.record_id
         .or_else(|| Parsed::new(&r.xml().ok()?).ok()?.number())
 }
@@ -172,7 +174,7 @@ fn passed(answer: Result<bool>) -> Result<bool> {
 /// One that could be read when it was anchored and cannot be now does not
 /// hold: nothing shows it is the same record. One already unreadable then
 /// (an unknown time) holds by its number.
-fn mark_holds(channel: &str, record: u64, time: &str) -> Result<bool> {
+pub(crate) fn mark_holds(channel: &str, record: u64, time: &str) -> Result<bool> {
     Ok(match fetch(channel, record)? {
         Fetched::Here(r) => time_holds(&record_time(&r), time),
         Fetched::Absent => false,
@@ -414,6 +416,58 @@ fn step(ch: &str, from: &(u64, String), newest: &(u64, String), placed: bool) ->
     })
 }
 
+/// Where a log that lost its end was cut, by the times of its records.
+struct Survived {
+    /// The last record from before the cut.
+    record: u64,
+    time: String,
+    /// The time of the one after it, "" where the log ends at the cut.
+    resumed: String,
+}
+
+/// Where the log was cut: after the last record numbered below the anchor's
+/// and no later than it, within a slice from `mark`. Only told of, never read
+/// by, since a clock set wrong at a boot can misplace it. None where it does
+/// not show.
+fn survived(
+    ch: &str,
+    mark: &(u64, String),
+    (ar, at): (u64, &str),
+    newest: u64,
+) -> Result<Option<Survived>> {
+    let Some(at) = sysmon::millis(at) else {
+        return Ok(None);
+    };
+    let Step::Slice(slice) = read_from(ch, mark.0)? else {
+        return Ok(None);
+    };
+    // What came after the sample is left for the read itself.
+    let end = slice.items.partition_point(|i| i.last() <= newest);
+    let items = slice.items.get(..end).unwrap_or_default();
+    let last = items.iter().enumerate().rev().find_map(|(i, item)| {
+        let time = item.time();
+        let before = item.number() < ar && sysmon::millis(&time).is_some_and(|t| t <= at);
+        before.then_some((i, item.number(), time))
+    });
+    let Some((i, record, time)) = last else {
+        return Ok(None);
+    };
+    // A number a record does not give itself may hide a missing one.
+    let own = |item: &Item| matches!(item, Item::Read(n, r) if number(r) == Some(*n));
+    if !items.iter().skip(i).take(2).all(own) {
+        return Ok(None);
+    }
+    let resumed = match items.get(i + 1) {
+        Some(next) => Some(next.time()).filter(|t| time::is_wire_time(t)),
+        None => (record == newest).then(String::new),
+    };
+    Ok(resumed.map(|resumed| Survived {
+        record,
+        time,
+        resumed,
+    }))
+}
+
 /// What a chunk of a first read's walk back shows.
 enum Chunk {
     /// Its first recent record, as number and time.
@@ -529,6 +583,8 @@ struct Capture<'a> {
     done: Captured,
     /// The channels that committed a slice in this run.
     progressed: HashSet<String>,
+    /// System's newest record before any channel was read.
+    system: Option<Anchor>,
 }
 
 /// What a channel's turn came to.
@@ -594,6 +650,7 @@ pub(crate) fn capture(run: &Run, wait: Duration, told: &mut Told) -> Captured {
         state,
         done,
         progressed: HashSet::new(),
+        system: None,
     };
     c.state.settle_activity(&run.config.activity);
     if !c.report_stopped(told) {
@@ -626,6 +683,7 @@ impl Capture<'_> {
                 log!("run budget spent; capture continues next run");
                 break;
             }
+            let begun = any;
             any = true;
             if firsts > 0 {
                 firsts -= 1;
@@ -633,6 +691,14 @@ impl Capture<'_> {
             }
             if !self.begin(ch, told) {
                 return;
+            }
+            if !begun {
+                // Before any channel is read, but with a turn noted, so that
+                // one that never returns is told of too.
+                self.system = tail::sample().unwrap_or_else(|e| {
+                    log!("no System record to know a later stop by: {e}");
+                    None
+                });
             }
             let reading = self.state.reading.clone();
             match self.turn(ch, ids) {
@@ -760,14 +826,25 @@ impl Capture<'_> {
     /// Taken after the capture, so later than any id 2 an earlier pass
     /// sent, and kept in memory only once it is on disk, so a failed save
     /// cannot publish it. The channel was read fine, so a failed save of
-    /// this time alone is logged, not a read failure.
+    /// this time alone is logged, not a read failure. The System record sampled
+    /// before the capture is kept with it and never without it, since a sample
+    /// later than the read could hide a boot between the two.
     fn read_through(&mut self, ch: &str) {
         self.state.reading = None;
         let before = self
             .state
             .read
             .insert(ch.to_owned(), time::format_utc(time::now()));
+        let marks = self.state.system_marks.get(ch).cloned();
+        if let Some(sample) = &self.system {
+            let marks = self.state.system_marks.entry(ch.to_owned()).or_default();
+            marks.keep(sample);
+        }
         if let Err(e) = self.save() {
+            match marks {
+                Some(m) => self.state.system_marks.insert(ch.to_owned(), m),
+                None => self.state.system_marks.remove(ch),
+            };
             match before {
                 Some(t) => self.state.read.insert(ch.to_owned(), t),
                 None => self.state.read.remove(ch),
@@ -786,7 +863,13 @@ impl Capture<'_> {
             let read = read_after(ch, record, &time)?;
             if mark_holds(ch, record, &time)? {
                 match read {
-                    Step::Slice(slice) => return self.commit(ch, ids, slice),
+                    Step::Slice(slice) => {
+                        if !slice.items.is_empty() {
+                            let marks = self.state.marks.entry(ch.to_owned()).or_default();
+                            marks.keep(&Anchor { record, time });
+                        }
+                        return self.commit(ch, ids, slice);
+                    }
                     // The log is the one it was, so no gap explains this.
                     Step::Refused(e) => return Err(e),
                     Step::Wrapped(_) | Step::Moved => {}
@@ -944,6 +1027,7 @@ impl Capture<'_> {
     /// channel's save carries it.
     fn empty(&mut self, ch: &str) -> Result<()> {
         let anchor = self.state.anchors.remove(ch);
+        self.state.marks.remove(ch);
         let now = time::format_utc(time::now());
         let read = self.state.read.insert(ch.to_owned(), now);
         let saved = self.save();
@@ -959,25 +1043,38 @@ impl Capture<'_> {
         saved
     }
 
-    /// Continuity failed: cleared, wrapped past the anchor, or renumbered. The
-    /// channel is read again from its oldest record, or from the oldest one
-    /// left when it wraps on meanwhile. A gap, unless that is the one after
-    /// the anchor's.
+    /// Continuity failed: cleared, wrapped past the anchor, renumbered, or the
+    /// log lost its end. The channel is read again from the latest earlier
+    /// anchor still there, since all up to that one was queued, or else from
+    /// its oldest record, or from the oldest one left when it wraps on
+    /// meanwhile. A gap, unless the oldest is the one after the anchor's.
     fn recover(&mut self, ch: &str, ids: &[u32], ar: u64, at: &str) -> Result<Turn> {
         // A look at missing numbers was at the log as it was.
         self.state.looks.remove(ch);
         // The newest first: a log cleared after that no longer has it.
         let newest = end_record(ch, true)?;
-        let mut next = end_record(ch, false)?;
-        let (mut reported, mut tried) = (false, false);
+        let mut oldest = end_record(ch, false)?;
+        let mut mark = self.mark_left(ch, ar);
+        let mut evidence = match (&mark, &newest) {
+            (Some(mark), Some(newest)) => self
+                .lost_tail(ch, mark, (ar, at), newest.0)
+                .unwrap_or_else(|e| {
+                    log!("{ch} : nothing to show for a lost tail: {e}");
+                    None
+                }),
+            _ => None,
+        };
+        let (mut reported, mut tried, mut void) = (false, false, false);
         loop {
             // Before anything else is decided, so that no way out of here
             // leaves a known gap unreported.
-            if !reported && next.as_ref().is_none_or(|(o, _)| *o != ar + 1) {
-                self.gap(ch, (ar, at), next.as_ref(), newest.as_ref())?;
+            if !reported && (void || oldest.as_ref().is_none_or(|(o, _)| *o != ar + 1)) {
+                let ends = [oldest.as_ref(), newest.as_ref()];
+                self.gap(ch, (ar, at), ends, evidence.as_deref())?;
                 reported = true;
             }
-            let (from, newest) = match (next, &newest) {
+            let from = mark.clone().or_else(|| oldest.clone());
+            let (from, newest) = match (from, &newest) {
                 (Some(from), Some(newest)) => (from, newest),
                 (None, None) => {
                     self.empty(ch)?;
@@ -994,12 +1091,36 @@ impl Capture<'_> {
                 break;
             }
             tried = true;
-            next = match step(ch, &from, newest, false)? {
-                Step::Slice(slice) => return self.commit(ch, ids, slice),
-                Step::Wrapped(oldest) => Some(oldest),
+            match step(ch, &from, newest, false)? {
+                Step::Slice(slice) => {
+                    // Later marks are of what the log no longer has.
+                    if let Some((kept, _)) = mark {
+                        self.state.marks.entry(ch.to_owned()).or_default().cut(kept);
+                    } else {
+                        self.state.marks.remove(ch);
+                    }
+                    return self.commit(ch, ids, slice);
+                }
+                Step::Wrapped(left) => {
+                    // More is gone than the stop explained, so what was
+                    // reported of it is not left to stand alone.
+                    if evidence.take().is_some() && reported {
+                        (reported, void) = (false, true);
+                    }
+                    mark = None;
+                    oldest = Some(left);
+                }
+                // The same, told before this run gives up: the next one may
+                // find the log going on right after the anchor's number.
+                Step::Moved if evidence.is_some() && reported => {
+                    evidence = None;
+                    (reported, void) = (false, true);
+                    mark = None;
+                    oldest = end_record(ch, false).unwrap_or(oldest);
+                }
                 Step::Moved => break,
                 Step::Refused(e) => return Err(e),
-            };
+            }
         }
         if !reported {
             return Err(moved("recovery"));
@@ -1008,29 +1129,75 @@ impl Capture<'_> {
         Ok(Turn::Stopped)
     }
 
+    /// The latest of a channel's earlier anchors that is still in its log. A
+    /// failure to look only means reading from the oldest record.
+    fn mark_left(&self, ch: &str, ar: u64) -> Option<(u64, String)> {
+        let marks = self.state.marks.get(ch).map(Marks::all).unwrap_or_default();
+        match tail::surviving(ch, marks.iter().filter(|m| m.record < ar)) {
+            Ok(found) => found.map(|m| (m.record, m.time.clone())),
+            Err(e) => {
+                log!("{ch} : earlier anchors not looked for: {e}");
+                None
+            }
+        }
+    }
+
+    /// What shows of an unclean stop that cost the channel its last records, as
+    /// fields for its gap. None where any of it cannot be had.
+    fn lost_tail(
+        &self,
+        ch: &str,
+        mark: &(u64, String),
+        anchor: (u64, &str),
+        newest: u64,
+    ) -> Result<Option<Vec<[String; 2]>>> {
+        let read = self.state.read.get(ch);
+        let Some(read) = read.filter(|t| time::parse_exact(t).is_some()) else {
+            return Ok(None);
+        };
+        let Some(marks) = self.state.system_marks.get(ch) else {
+            return Ok(None);
+        };
+        let Some(cut) = survived(ch, mark, anchor, newest)? else {
+            return Ok(None);
+        };
+        let Some(boots) = tail::boots(marks.all())? else {
+            return Ok(None);
+        };
+        Ok(Some(vec![
+            pair("survived record", cut.record.to_string()),
+            pair("survived time", cut.time),
+            pair("resumed", cut.resumed),
+            pair("read", read.as_str()),
+            pair("alive", boots.alive),
+            pair("boot", boots.first),
+            pair("unclean stop", boots.unclean),
+            pair("next boot", boots.next),
+            pair("last alive", boots.last_alive),
+        ]))
+    }
+
     /// Reports a gap (sender event 1), durable before the anchor changes. The
     /// detector's reset is saved at once, so a recovery that stops short
     /// cannot leave the activity from before the gap for the next run to count
-    /// on.
+    /// on. `evidence` is what [`Capture::lost_tail`] found.
     fn gap(
         &mut self,
         ch: &str,
         (ar, at): (u64, &str),
-        oldest: Option<&(u64, String)>,
-        newest: Option<&(u64, String)>,
+        [oldest, newest]: [Option<&(u64, String)>; 2],
+        evidence: Option<&[[String; 2]]>,
     ) -> Result<()> {
         let id = |r: Option<&(u64, String)>| r.map_or_else(String::new, |(n, _)| n.to_string());
-        let gap = WireEvent::sender(
-            1,
-            time::format_utc(time::now()),
-            vec![
-                pair("channel", ch),
-                pair("anchor record", ar.to_string()),
-                pair("anchor time", at),
-                pair("oldest", id(oldest)),
-                pair("newest", id(newest)),
-            ],
-        );
+        let mut fields = vec![
+            pair("channel", ch),
+            pair("anchor record", ar.to_string()),
+            pair("anchor time", at),
+            pair("oldest", id(oldest)),
+            pair("newest", id(newest)),
+        ];
+        fields.extend_from_slice(evidence.unwrap_or_default());
+        let gap = WireEvent::sender(1, time::format_utc(time::now()), fields);
         self.queue(vec![gap])?;
         self.state.reset_activity();
         self.save()

@@ -55,7 +55,9 @@ State under %ProgramData%\kvakk (ACL SYSTEM + Administrators; token SYSTEM only)
                   way, {"channel", "time"} (contract "Stopped reads"), "looks": per channel
                   the record numbers found missing after its anchor and when,
                   {"time", "missing": [[first, last], ...]} (contract
-                  "Missing numbers")}:
+                  "Missing numbers"), "marks": per channel earlier anchors, and
+                  "system_marks": per channel records System had before the
+                  channel was read through (contract "Lost tails")}:
                   written in one piece, so anchors and activity move
                   together (contract "File activity reports"). Heartbeats
                   carry "read" (contract "Collection gaps")
@@ -127,7 +129,7 @@ $ErrorActionPreference = 'Stop'
 # by number, since a name such as localhost is looked up and could be another's.
 $PublicUrl = '\A(?:(?i:https)://[^/]|(?i:http)://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?/)'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.21.0'
+$ReporterVersion = '3.22.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -148,6 +150,9 @@ $MaxReadPerChannel = 2000                        # records per read slice; the a
 $LookbackMinutes = 10                            # how far back the first read of a channel goes: periodic runs come every
                                                  # 5 minutes, and as much again for a late start
 $SecondLookMinutes = 1                           # how long after numbers were first found missing they may be passed
+$MarksMax = 8                                    # how many marks of one log are kept, and how far apart they are, in
+$MarksApartMs = 60000                            # time or else in records: enough to reach behind what an unclean stop
+$MarksApart = 1000                               # costs a log, with a run every 5 minutes and one on every trigger
 $StaleTries = 3                                  # how often a query is made whose results go stale before their first record
 $CmdletTimeoutSec = 60
 $DefenderRetrySec = 15                           # wait before a failed Defender read is read again; config may set it
@@ -1589,6 +1594,8 @@ function Save-State {
     if ($script:LastTurn) { $s.turn = $script:LastTurn }
     if ($script:Reading) { $s.reading = $script:Reading }
     if ($script:Looks.Count) { $s.looks = $script:Looks }
+    if ($script:Marks.Count) { $s.marks = $script:Marks }
+    if ($script:SystemMarks.Count) { $s.system_marks = $script:SystemMarks }
     $json = $s | ConvertTo-Json -Depth 12 -Compress
     if ($script:ActivityState) {
         # Append the already encoded member inside the outer object.
@@ -1631,6 +1638,52 @@ function Add-Look([string]$ch, [object[]]$runs) {
     $script:Looks[$ch] = [ordered]@{ time = (Get-UtcString (Get-Date)); missing = @($runs | ForEach-Object { , [long[]]@($_.number, $_.last) }) }
 }
 
+# Records a log was seen to have, by which it is known again (contract "Lost
+# tails"): those of a saved marks or system_marks, per channel a list, oldest
+# first. A channel's are dropped where one of them is no mark.
+function ConvertFrom-Marks($saved) {
+    $out = [ordered]@{}
+    if ($saved -isnot [Collections.IDictionary]) { return $out }
+    foreach ($ch in $saved.Keys) {
+        if ($saved[$ch] -isnot [Array]) { continue }
+        $marks = [Collections.Generic.List[object]]::new()
+        $sound = $true
+        foreach ($m in $saved[$ch]) {
+            $sound = $m -is [Collections.IDictionary] -and (Test-Whole $m['record']) -and $m['record'] -ge 0 -and
+                $m['time'] -is [string] -and $null -ne (ConvertTo-Millis $m['time'])
+            if (-not $sound) { break }
+            $marks.Add([ordered]@{ record = [long]$m['record']; time = $m['time'] })
+        }
+        if ($sound) { $out[$ch] = $marks }
+    }
+    $out
+}
+
+# Keeps a record as the latest mark of $ch in $all, unless its time is not known
+# or it is close to the last.
+function Add-Mark([Collections.IDictionary]$all, [string]$ch, [long]$record, [string]$time) {
+    $ms = ConvertTo-Millis $time
+    if ($null -eq $ms) { return }
+    if (-not $all.Contains($ch)) { $all[$ch] = [Collections.Generic.List[object]]::new() }
+    $marks = $all[$ch]
+    if ($marks.Count) {
+        $last = $marks[$marks.Count - 1]
+        if ([Math]::Abs($record - $last.record) -lt $MarksApart -and [Math]::Abs($ms - (ConvertTo-Millis $last.time)) -lt $MarksApartMs) { return }
+    }
+    $marks.Add([ordered]@{ record = $record; time = $time })
+    while ($marks.Count -gt $MarksMax) { $marks.RemoveAt(0) }
+}
+
+# The latest of a channel's $marks below record $below that is still in its log,
+# as @{ record; time }; nothing where none is.
+function Find-Mark([string]$ch, $marks, [long]$below = [long]::MaxValue) {
+    if ($null -eq $marks) { return }
+    for ($i = $marks.Count - 1; $i -ge 0; $i--) {
+        $m = $marks[$i]
+        if ($m.record -lt $below -and (Test-Mark $ch $m.record $m.time)) { return @{ record = $m.record; time = $m.time } }
+    }
+}
+
 # Reads state.json, or gives the empty state when there is none. One that cannot
 # be read throws and changes nothing: starting over would silently skip what
 # lies between the anchors and a first read's start. So does one without the
@@ -1668,6 +1721,8 @@ function Read-State {
     if ($s['looks'] -is [Collections.IDictionary]) {
         foreach ($ch in $s['looks'].Keys) { if (Test-Look $s['looks'][$ch]) { $script:Looks[$ch] = $s['looks'][$ch] } }
     }
+    $script:Marks = ConvertFrom-Marks $s['marks']
+    $script:SystemMarks = ConvertFrom-Marks $s['system_marks']
 }
 
 # The read times for a heartbeat: configured channels only, as the protocol's
@@ -1963,6 +2018,7 @@ function Invoke-FirstRead([string]$ch, [int[]]$ids) {
 function Clear-Anchor([string]$ch) {
     $anchor = $script:Anchors[$ch]
     $had = $script:ReadTimes.Contains($ch); $prev = $script:ReadTimes[$ch]
+    $script:Marks.Remove($ch)
     $script:Anchors.Remove($ch); $script:ReadTimes[$ch] = Get-UtcString (Get-Date)
     try { Save-State }
     catch {
@@ -1974,26 +2030,136 @@ function Clear-Anchor([string]$ch) {
 
 # Reports a gap (sender event 1), durable before the anchor changes. The
 # detector's reset is saved at once: a recovery that stops short keeps it.
-function Add-Gap([string]$ch, [long]$ar, [string]$at, $oldest, $newest) {
-    Add-EventPost @(New-GapEvent 1 @(@('channel', $ch), @('anchor record', [string]$ar), @('anchor time', $at),
-            @('oldest', $(if ($oldest) { [string]$oldest.record } else { '' })), @('newest', $(if ($newest) { [string]$newest.record } else { '' }))))
+# $evidence is what Get-LostTail found.
+function Add-Gap([string]$ch, [long]$ar, [string]$at, $oldest, $newest, [object[]]$evidence) {
+    $pairs = @(@('channel', $ch), @('anchor record', [string]$ar), @('anchor time', $at),
+        @('oldest', $(if ($oldest) { [string]$oldest.record } else { '' })), @('newest', $(if ($newest) { [string]$newest.record } else { '' })))
+    Add-EventPost @(New-GapEvent 1 ($pairs + $evidence))
     Clear-Count; Save-State
 }
 
-# Continuity failed: cleared, wrapped past the anchor, or renumbered. The
-# channel is read again from its oldest record, or from the oldest one left
-# when it wraps on meanwhile. A gap, unless that is the one after the anchor's.
-# $script:Turn as Invoke-Turn.
+# What the System log tells of a stop that cost a channel its last records
+# (contract "Lost tails", kvakk#71). Windows writes a log's newest records to
+# disk a while after it takes them in, so a power loss or a crash drops them, and
+# the log goes on from what was left, under the same numbers. Facts only:
+# whether they make a gap less than critical is kvakk's to say.
+#
+# "The operating system started", the first thing a boot logs, and "The system
+# has rebooted without cleanly shutting down first", logged by the boot that
+# finds it so.
+$BootRecord = "Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12 and "
+$UncleanRecord = "Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41 and "
+
+# The newest record of System that $source selects, any where it is '', or with
+# -Oldest the oldest, numbered above $above and, where given, below $below, as
+# @{ record; time }; nothing where there is none. One without a number or a time
+# cannot be judged by.
+function Find-SystemRecord([string]$source, [long]$above, [long]$below, [switch]$Oldest) {
+    $bound = if ($below) { " and EventRecordID < $below" } else { '' }
+    $r = Get-OneRecord 'System' "*[System[${source}EventRecordID > $above$bound]]" -Oldest:$Oldest
+    if (-not $r) { return }
+    $n = Get-RecordNumber $r; $time = Get-RecordTime $r
+    if ($null -eq $n -or -not (Test-WireTime $time)) { throw 'a System record without a number or a time' }
+    @{ record = $n; time = $time }
+}
+
+# The boots after the latest of the channel's marks of System that System still
+# has, by their place after it and not by the clock, which a boot may have got
+# wrong: @{ first; unclean; alive; next; last }, all times: the first boot, when
+# it logged that the stop before it was unclean, the last sign of life before it,
+# the second boot, and the last sign of life before the latest, both '' when
+# there was only one. Nothing where that does not show, or where the first came
+# after a clean stop.
+function Get-Boots([string]$ch) {
+    $mark = Find-Mark 'System' $script:SystemMarks[$ch]
+    if (-not $mark) { return }
+    $boot = Find-SystemRecord $BootRecord $mark.record -Oldest
+    if (-not $boot) { return }
+    $next = Find-SystemRecord $BootRecord $boot.record -Oldest
+    $unclean = Find-SystemRecord $UncleanRecord $boot.record $(if ($next) { $next.record } else { 0 }) -Oldest
+    $alive = Find-SystemRecord '' 0 $boot.record
+    if (-not $unclean -or -not $alive) { return }
+    $boots = @{ first = $boot.time; unclean = $unclean.time; alive = $alive.time; next = ''; last = '' }
+    if ($next) {
+        $latest = Find-SystemRecord $BootRecord 0
+        $last = if ($latest) { Find-SystemRecord '' 0 $latest.record }
+        if (-not $last) { return }
+        $boots.next = $next.time; $boots.last = $last.time
+    }
+    $boots
+}
+
+# Where a log that lost its end was cut: after the last record numbered below the
+# anchor's and no later than it, within a slice from $mark. @{ record; time;
+# resumed }, resumed being the time of the record after it, '' where the log ends
+# at the cut. Only told of, never read by, since a clock set wrong at a boot can
+# misplace it. Nothing where it does not show.
+function Get-Cut([string]$ch, [hashtable]$mark, [long]$ar, [string]$at, [long]$newest) {
+    $limit = ConvertTo-Millis $at
+    if ($null -eq $limit) { return }
+    $read = Read-From $ch $mark.record
+    if (-not $read.ok) { return }
+    # What came after the sample is left for the read itself.
+    $items = @($read.records | Where-Object { $(if ($_.Contains('last')) { $_.last } else { $_.number }) -le $newest })
+    for ($i = $items.Count - 1; $i -ge 0; $i--) {
+        if ($items[$i].number -ge $ar) { continue }
+        $time = Get-RecordTime $items[$i].record
+        $ms = ConvertTo-Millis $time
+        if ($null -eq $ms -or $ms -gt $limit) { continue }
+        # A number a record does not give itself may hide a missing one.
+        foreach ($item in @($items | Select-Object -Skip $i -First 2)) { if ((Get-RecordNumber $item.record) -ne $item.number) { return } }
+        $cut = @{ record = $items[$i].number; time = $time; resumed = '' }
+        if ($i + 1 -lt $items.Count) {
+            $cut.resumed = Get-RecordTime $items[$i + 1].record
+            if (-not (Test-WireTime $cut.resumed)) { return }
+        } elseif ($cut.record -ne $newest) { return }
+        return $cut
+    }
+}
+
+# What shows of an unclean stop that cost the channel its last records, as pairs
+# for its gap. Nothing where any of it cannot be had.
+function Get-LostTail([string]$ch, [hashtable]$mark, [long]$ar, [string]$at, [long]$newest) {
+    $read = $script:ReadTimes[$ch]
+    if ($read -isnot [string] -or -not (Test-UtcString $read)) { return }
+    $cut = Get-Cut $ch $mark $ar $at $newest
+    if (-not $cut) { return }
+    $boots = Get-Boots $ch
+    if (-not $boots) { return }
+    , @('survived record', [string]$cut.record)
+    , @('survived time', $cut.time)
+    , @('resumed', $cut.resumed)
+    , @('read', $read)
+    , @('alive', $boots.alive)
+    , @('boot', $boots.first)
+    , @('unclean stop', $boots.unclean)
+    , @('next boot', $boots.next)
+    , @('last alive', $boots.last)
+}
+
+# Continuity failed: cleared, wrapped past the anchor, renumbered, or the log
+# lost its end. The channel is read again from the latest earlier anchor still
+# there, since all up to that one was queued, or else from its oldest record, or
+# from the oldest one left when it wraps on meanwhile. A gap, unless the oldest
+# is the one after the anchor's. $script:Turn as Invoke-Turn.
 function Invoke-Recovery([string]$ch, [int[]]$ids, [long]$ar, [string]$at) {
     $script:Looks.Remove($ch)                        # a look at missing numbers was at the log as it was
     # The newest first: a log cleared after that no longer has it.
     $newest = Get-EndRecord $ch
-    $next = Get-EndRecord $ch -Oldest
-    $reported = $tried = $false
+    $oldest = Get-EndRecord $ch -Oldest
+    # A failure to look only means reading from the oldest record.
+    $mark = $null; $evidence = @()
+    try { $mark = Find-Mark $ch $script:Marks[$ch] $ar } catch { Write-SenderLog "$ch : earlier anchors not looked for: $($_.Exception.Message)" }
+    if ($mark -and $newest) {
+        try { $evidence = @(Get-LostTail $ch $mark $ar $at $newest.record) }
+        catch { $evidence = @(); Write-SenderLog "$ch : nothing to show for a lost tail: $($_.Exception.Message)" }
+    }
+    $reported = $tried = $void = $false
     while ($true) {
         # Before anything else is decided, so that no way out of here leaves a
         # known gap unreported.
-        if (-not $reported -and -not ($next -and $next.record -eq $ar + 1)) { Add-Gap $ch $ar $at $next $newest; $reported = $true }
+        if (-not $reported -and ($void -or -not ($oldest -and $oldest.record -eq $ar + 1))) { Add-Gap $ch $ar $at $oldest $newest $evidence; $reported = $true }
+        $next = if ($mark) { $mark } else { $oldest }
         if (-not $next -and -not $newest) { Clear-Anchor $ch; $script:Turn = 'through'; return }   # verified empty
         if (-not $next -or -not $newest) {
             # Truly empty only if both samples say so; if they disagree the log
@@ -2004,9 +2170,23 @@ function Invoke-Recovery([string]$ch, [int[]]$ids, [long]$ar, [string]$at) {
         if ($next.record -gt $newest.record -or ($tried -and (Test-CaptureOver))) { break }
         $tried = $true
         $left = Read-Left $ch $next $newest
-        if ($left.read) { Complete-Slice $ch $ids $left.read; return }
-        if (-not $left.wrapped) { break }
-        $next = $left.wrapped
+        if ($left.read) {
+            # Later marks are of what the log no longer has.
+            if ($mark) { $null = $script:Marks[$ch].RemoveAll({ param($m) $m.record -gt $mark.record }) } else { $script:Marks.Remove($ch) }
+            Complete-Slice $ch $ids $left.read
+            return
+        }
+        # More is gone than the stop explained, so what was reported of it is not
+        # left to stand alone. Where the log moved otherwise that is told before
+        # this run gives up: the next one may find the log going on right after
+        # the anchor's number.
+        $stands = $evidence.Count -and $reported
+        if (-not $left.wrapped -and -not $stands) { break }
+        if ($stands) { $reported = $false; $void = $true }
+        $evidence = @()
+        $mark = $null
+        if ($left.wrapped) { $oldest = $left.wrapped }
+        else { try { $oldest = Get-EndRecord $ch -Oldest } catch { Write-SenderLog "$ch : oldest record not read: $($_.Exception.Message)" } }
     }
     if (-not $reported) { throw 'the log moved during recovery' }
     Write-SenderLog "$ch : log moved during recovery; again next run"
@@ -2030,7 +2210,10 @@ function Invoke-Turn([string]$ch, [int[]]$ids) {
     if (Test-Mark $ch $ar $at) {
         $read = Read-After $ch $ar $at
         if (Test-Mark $ch $ar $at) {
-            if ($read.ok) { return Complete-Slice $ch $ids $read }
+            if ($read.ok) {
+                if ($read.records.Count) { Add-Mark $script:Marks $ch $ar $at }
+                return Complete-Slice $ch $ids $read
+            }
             if ($read.refused) { throw $read.refused }
         }
     }
@@ -2155,12 +2338,19 @@ function Invoke-Channel {
     $waiting = [Collections.Generic.Queue[string]]::new([string[]]@(Get-Order))
     $firsts = $waiting.Count                         # the first turns come before every second one
     $any = $false
+    $system = $null                                  # System's newest record before any channel was read
     while ($waiting.Count) {
         $ch = $waiting.Dequeue()
         if ($any -and (Test-CaptureOver)) { Write-SenderLog 'run budget spent; capture continues next run'; break }
+        $begun = $any
         $any = $true
         if ($firsts -gt 0) { $firsts--; $script:LastTurn = if ($firsts) { $ch } }
         if (-not (Enter-Turn $ch)) { return }
+        if (-not $begun) {
+            # Before any channel is read, but with a turn noted, so that one that
+            # never returns is told of too.
+            try { $system = Find-SystemRecord '' 0 } catch { Write-SenderLog "no System record to know a later stop by: $($_.Exception.Message)" }
+        }
         $reading = $script:Reading
         try {
             $null = Invoke-Turn $ch @($script:Cfg.channels[$ch])
@@ -2172,12 +2362,19 @@ function Invoke-Channel {
                 # id 2 an earlier pass sent. Kept in memory only once it is
                 # on disk, so a failed save can't publish it. The channel
                 # was read fine, so a failed save of this time alone is
-                # logged, not a read failure: no id 2, counts kept.
+                # logged, not a read failure: no id 2, counts kept. The System
+                # record sampled before the capture is kept with it and never
+                # without it, since a sample later than the read could hide a
+                # boot between the two.
                 $script:Reading = $null
                 $had = $script:ReadTimes.Contains($ch); $prev = $script:ReadTimes[$ch]
                 $script:ReadTimes[$ch] = Get-UtcString (Get-Date)
+                $marks = $null
+                if ($script:SystemMarks.Contains($ch)) { $marks = [Collections.Generic.List[object]]::new($script:SystemMarks[$ch]) }
+                if ($system) { Add-Mark $script:SystemMarks $ch $system.record $system.time }
                 try { Save-State }
                 catch {
+                    if ($null -ne $marks) { $script:SystemMarks[$ch] = $marks } else { $script:SystemMarks.Remove($ch) }
                     if ($had) { $script:ReadTimes[$ch] = $prev } else { $script:ReadTimes.Remove($ch) }
                     Write-SenderLog "$ch : read time not saved: $($_.Exception.Message)"
                 }

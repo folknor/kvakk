@@ -53,6 +53,7 @@ mod select;
 mod stand_in;
 mod state;
 mod sysmon;
+mod tail;
 mod tailnet;
 mod time;
 // The wire values the receiver and this sender share. Not every one is

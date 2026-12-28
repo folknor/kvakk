@@ -35,7 +35,8 @@ Driven by the folder in $env:KVAKK_STUB:
   held-<kind>-<nth>-<pid>     written when a call stops at a hold
   release-<kind>-<nth>        the call goes on once this exists
 Kinds: newest (*), oldest (* -Oldest), mark (EventRecordID=n), range
-(EventRecordID >= n), extent (the log's metadata, asked for with
+(EventRecordID >= n), find (one record by its source and number bounds,
+EventRecordID > n), extent (the log's metadata, asked for with
 Get-StubLogInformation, which stands in for a .NET call), toxml (an
 event's ToXml), cim (any CIM query).
 A hold's nth counts calls of that kind in this process.
@@ -83,6 +84,7 @@ function New-StubRecord([Collections.IDictionary]$r) {
     # Without a parse, as Windows needs none.
     $number = if ($null -ne $r['record']) { [long]$r['record'] } else { [long][regex]::Match($xml, '<EventRecordID>\s*(\d+)').Groups[1].Value }
     $id = if ($null -ne $r['id']) { [int]$r['id'] } else { [int][regex]::Match($xml, '<EventID>\s*(\d+)').Groups[1].Value }
+    $provider = [regex]::Match($xml, '<Provider Name="([^"]*)"').Groups[1].Value
     $readable = -not $r['system_error']
     $o = [pscustomobject]@{
         Id           = $(if ($readable) { $id })
@@ -101,7 +103,7 @@ function New-StubRecord([Collections.IDictionary]$r) {
         if ($this.MessageError) { throw [Exception]::new($this.MessageError) }
         $this.Message
     }
-    [pscustomobject]@{ Number = $number; Event = $o; FetchError = $(if ($r['goes_stale']) { New-StaleError } elseif ($r['fetch_error']) { [Exception]::new($r['fetch_error']) }); MessageError = $r['message_error'] }
+    [pscustomobject]@{ Number = $number; Id = $id; Provider = $provider; Event = $o; FetchError = $(if ($r['goes_stale']) { New-StaleError } elseif ($r['fetch_error']) { [Exception]::new($r['fetch_error']) }); MessageError = $r['message_error'] }
 }
 
 # The log's metadata, as .NET's EventLogInformation has it on Windows.
@@ -135,9 +137,11 @@ function Get-WinEvent {
         '^\*$' { if ($Oldest) { 'oldest' } else { 'newest' }; break }
         '^\*\[System\[EventRecordID=(\d+)\]\]$' { 'mark'; break }
         '^\*\[System\[EventRecordID >= (\d+)\]\]$' { 'range'; break }
+        '^\*\[System\[(?:Provider\[@Name=''([^'']+)''\] and EventID=(\d+) and )?EventRecordID > (\d+)(?: and EventRecordID < (\d+))?\]\]$' { 'find'; break }
         default { throw "stub: XPath not understood: $FilterXPath" }
     }
     $from = if ($kind -in 'mark', 'range') { [long]$Matches[1] } else { 0 }
+    $find = if ($kind -eq 'find') { $Matches.Clone() }
     Step $kind @{ log = $LogName; xpath = $FilterXPath }
     $ch = (Get-Scenario)['channels'][$LogName]
     if ($null -eq $ch) {
@@ -154,6 +158,12 @@ function Get-WinEvent {
         'oldest' { $all }
         'mark' { @($all | Where-Object Number -EQ $from) }
         'range' { @($all | Where-Object Number -GE $from) }
+        'find' {
+            $fits = @($all | Where-Object {
+                    (-not $find[1] -or ($_.Provider -ceq $find[1] -and $_.Id -eq [int]$find[2])) -and
+                    $_.Number -gt [long]$find[3] -and (-not $find[4] -or $_.Number -lt [long]$find[4]) })
+            if ($Oldest) { $fits } else { @($fits | Select-Object -Last 1) }
+        }
     }
     $hits = @($hits | Select-Object -First $MaxEvents)
     if (-not $hits.Count) {

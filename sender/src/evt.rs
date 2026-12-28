@@ -26,7 +26,7 @@ use windows_sys::Win32::{
 use crate::{
     error::{Error, Result},
     event::from_units,
-    eventlog::{Ended, Results},
+    eventlog::{Ended, Find, Results},
 };
 
 /// `ERROR_EVT_QUERY_RESULT_STALE` and `ERROR_EVT_QUERY_RESULT_INVALID_POSITION`.
@@ -391,6 +391,10 @@ pub(crate) fn mark(channel: &str, record: u64) -> Result<Results> {
     query(channel, &xpath, false, 1)
 }
 
+pub(crate) fn find(channel: &str, find: &Find) -> Result<Results> {
+    query(channel, &find.xpath(), find.newest, 1)
+}
+
 pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Results> {
     let xpath = format!("*[System[EventRecordID >= {from}]]");
     query(channel, &xpath, false, max)
@@ -436,7 +440,8 @@ mod tests {
     use super::{Event, extent};
     use crate::{
         error::Result,
-        eventlog::{mark, newest, oldest, range},
+        eventlog::{Find, find, mark, newest, oldest, range},
+        wire::channels::SYSTEM,
     };
 
     const APPLICATION: &str = "Application";
@@ -494,6 +499,37 @@ mod tests {
         assert!(first.is_some() && low.is_some());
         assert!(extent.map(|e| e.0) >= first);
         assert!(extent.map(|e| e.1) >= low && extent.map(|e| e.1) <= high);
+    }
+
+    /// The queries behind a lost tail's evidence, against the host's own System
+    /// log, where every boot logs its start.
+    #[test]
+    fn system_records_are_found_by_source_and_number() {
+        let boot = |above, below, newest| {
+            let source = Some(("Microsoft-Windows-Kernel-General", 12));
+            let wanted = Find {
+                source,
+                above,
+                below,
+                newest,
+            };
+            find(SYSTEM, &wanted)
+        };
+        let Ok(Some(latest)) = boot(0, None, true) else {
+            panic!("System has the host's last boot");
+        };
+        assert_eq!(latest.event_id, Some(12));
+        let n = latest.record_id.unwrap_or_default();
+        assert!(matches!(boot(n, None, false), Ok(None)));
+        let again = boot(n - 1, Some(n + 1), false).ok().flatten();
+        assert_eq!(again.and_then(|r| r.record_id), Some(n));
+        let any = Find {
+            below: Some(n),
+            newest: true,
+            ..Find::default()
+        };
+        let before = find(SYSTEM, &any).ok().map(|r| r.and_then(|r| r.record_id));
+        assert!(before.is_some_and(|b| b.is_none_or(|b| b < n)));
     }
 
     fn mark_absent() -> Result<Option<Event>> {

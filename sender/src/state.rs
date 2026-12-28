@@ -6,7 +6,9 @@
 //! first read goes back to (contract "No anchor"). `turn` is where a run was
 //! cut (contract "Turns"), `reading` the turn under way (contract "Stopped
 //! reads"), and `looks` the record numbers found missing in a
-//! channel and not passed yet (contract "Missing numbers"). One file written in one
+//! channel and not passed yet (contract "Missing numbers"). `marks` and
+//! `system_marks` are records by which a channel's log, and System, are known
+//! again after an unclean stop (contract "Lost tails"). One file written in one
 //! piece, so all of it moves together. The lifetime `counts` of senders before
 //! kvakk#26 are neither read nor written: a cutover between the two forms
 //! starts the detector afresh, keeping the anchors and the queue.
@@ -23,7 +25,9 @@ use serde_json::{Map, Value};
 
 use crate::{
     error::{Error, Result},
-    files, time,
+    files,
+    sysmon::millis,
+    time,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -231,6 +235,64 @@ impl Look {
     }
 }
 
+/// How many marks of one log are kept, and how far apart they are, in
+/// milliseconds or else in records: enough to reach behind what an unclean
+/// stop costs a log, with a run every 5 minutes and one on every trigger.
+const MARKS_MAX: usize = 8;
+const MARKS_APART_MS: i64 = 60_000;
+const MARKS_APART: u64 = 1000;
+
+/// Records a log was seen to have, oldest first, by which it is known again
+/// (contract "Lost tails").
+#[derive(Clone, Default, Serialize)]
+#[serde(transparent)]
+pub(crate) struct Marks(Vec<Anchor>);
+
+impl Marks {
+    /// Those of a saved list; none where one of them is no mark.
+    fn read(v: &Value) -> Option<Self> {
+        let marks = Vec::<Anchor>::deserialize(v).ok()?;
+        let sound = v.as_array()?.iter().all(Value::is_object)
+            && marks
+                .iter()
+                .all(|m| i64::try_from(m.record).is_ok() && millis(&m.time).is_some());
+        sound.then_some(Self(marks))
+    }
+
+    /// Keeps `mark`, unless its time is not known or it is close to the last.
+    pub(crate) fn keep(&mut self, mark: &Anchor) {
+        let Some(t) = millis(&mark.time) else {
+            return;
+        };
+        let near = self.0.last().is_some_and(|last| {
+            mark.record.abs_diff(last.record) < MARKS_APART
+                && millis(&last.time).is_some_and(|l| l.abs_diff(t) < MARKS_APART_MS.unsigned_abs())
+        });
+        if !near {
+            self.0.push(mark.clone());
+            let over = self.0.len().saturating_sub(MARKS_MAX);
+            self.0.drain(..over);
+        }
+    }
+
+    /// Drops those above `record`.
+    pub(crate) fn cut(&mut self, record: u64) {
+        self.0.retain(|m| m.record <= record);
+    }
+
+    pub(crate) fn all(&self) -> &[Anchor] {
+        &self.0
+    }
+}
+
+/// The marks of each channel in a saved `marks` or `system_marks`.
+fn marks(v: &Value) -> BTreeMap<String, Marks> {
+    let saved = v.as_object().into_iter().flatten();
+    saved
+        .filter_map(|(ch, m)| Some((ch.clone(), Marks::read(m)?)))
+        .collect()
+}
+
 /// A channel's turn under way: which, and since when by the sender's clock.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub(crate) struct Reading {
@@ -262,6 +324,14 @@ pub(crate) struct State {
     /// anchor is set anew. An older sender drops it, and the look starts over.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) looks: BTreeMap<String, Look>,
+    /// Per channel earlier anchors: everything up to each was queued. An older
+    /// sender drops them, as it does the next.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) marks: BTreeMap<String, Marks>,
+    /// Per channel records System had before a capture that read the channel
+    /// through, so that every boot since that read is after each of them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) system_marks: BTreeMap<String, Marks>,
 }
 
 #[derive(Deserialize)]
@@ -279,6 +349,10 @@ struct Raw {
     reading: Value,
     #[serde(default)]
     looks: Value,
+    #[serde(default)]
+    marks: Value,
+    #[serde(default)]
+    system_marks: Value,
 }
 
 impl State {
@@ -332,6 +406,8 @@ impl State {
                 .flatten()
                 .filter_map(|(ch, look)| Some((ch.clone(), Look::deserialize(look).ok()?)))
                 .collect(),
+            marks: marks(&raw.marks),
+            system_marks: marks(&raw.system_marks),
         })
     }
 

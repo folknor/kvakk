@@ -275,6 +275,10 @@ Behaviour:
   from its log: it is looked for again by a later run, then reported and passed.
   A record that shows only after that is not sent
   (`protocol.md`, "What the sender owes", under **Missing numbers**).
+- A power loss or crash costs a log the records Windows had not written to
+  disk yet, and the sender its place in it. The sender finds its place again by
+  an earlier one, sends what survived, and reports the gap with what shows of
+  the stop (kvakk#71; `protocol.md`, "Lost tails").
 
 ## The receiver (this project)
 
@@ -294,7 +298,8 @@ Requirements, not design; how it's built is this project's business.
    cleared, point 12's process and file events, a service change the
    sender could not tell from a SQL Server stop, a collection gap, an event
    the sender could not read, and any event kvakk does not recognise) and warning (ASR blocks, stale signatures, a SQL Server
-   stop, point 13's other changes). Point 13's weakening settings changes
+   stop, a collection gap that is the end of a log lost to a power loss or
+   crash (kvakk#71; `protocol.md`, "Lost tails"), point 13's other changes). Point 13's weakening settings changes
    are critical. Logons (point 11) notify below both. Some events are
    counted in the digest and never alerted: staff and known logons (point 11),
    known processes (point 12), known programs an ASR rule blocked from

@@ -31,8 +31,9 @@
 //! - `release-<kind>-<nth>`: the call goes on once this exists
 //!
 //! Kinds: newest, oldest, mark (one record by number), range (from a
-//! number on), extent (the log's metadata), toxml (an event's XML), cim (any
-//! WMI query). A hold's nth counts calls of that kind in this process.
+//! number on), find (one record by source and number bounds), extent (the
+//! log's metadata), toxml (an event's XML), cim (any WMI query). A hold's nth
+//! counts calls of that kind in this process.
 
 use std::{collections::HashMap, io::Write, path::PathBuf, sync::Mutex, time::Duration};
 
@@ -42,7 +43,7 @@ use crate::{
     defender::{Status, Threat},
     error::{Error, Result},
     event::from_units,
-    eventlog::{Ended, Results},
+    eventlog::{Ended, Find, Results},
     time,
 };
 
@@ -158,6 +159,8 @@ fn units(hex: &str) -> Result<Vec<u16>> {
 /// gives.
 struct Stored {
     number: u64,
+    id: u32,
+    provider: String,
     fetched: Result<Event>,
 }
 
@@ -170,6 +173,10 @@ impl Stored {
         let number = system_number(r, "record", &xml, "EventRecordID")?;
         let event_id = u32::try_from(system_number(r, "id", &xml, "EventID")?)
             .map_err(|_| Error::new("stand-in: EventID out of range"))?;
+        let provider = xml
+            .split_once("<Provider Name=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map_or_else(String::new, |(name, _)| name.to_owned());
         let readable = r["system_error"].as_bool() != Some(true);
         let fetched = if let Some(e) = r["fetch_timeout"].as_str() {
             Err(Error::timeout(e))
@@ -190,7 +197,12 @@ impl Stored {
                     .map(str::to_owned),
             })
         };
-        Ok(Self { number, fetched })
+        Ok(Self {
+            number,
+            id: event_id,
+            provider,
+            fetched,
+        })
     }
 }
 
@@ -275,6 +287,20 @@ pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Results> {
         records.into_iter().filter(|e| e.number >= from).take(max),
         stale,
     )
+}
+
+pub(crate) fn find(channel: &str, find: &Find) -> Result<Results> {
+    let (mut records, stale) = records(channel, "find", &find.xpath())?;
+    if find.newest {
+        records.reverse();
+    }
+    let fits = |r: &Stored| {
+        find.source
+            .is_none_or(|(provider, id)| r.provider == provider && r.id == id)
+            && r.number > find.above
+            && find.below.is_none_or(|n| r.number < n)
+    };
+    results(records.into_iter().filter(fits).take(1), stale)
 }
 
 /// As Windows' metadata gives it: the oldest number and a count.

@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "kvakk-sender"
-version = "4.17.0"
+version = "4.18.0"
 dependencies = [
  "getrandom",
  "roxmltree",

@@ -69,7 +69,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.21.0"
+PS_VERSION = "3.22.0"
 EXE = "--exe" in sys.argv[1:]
 ABSENT = object()        # a config.json key left out
 
@@ -1834,15 +1834,16 @@ class Stopped(Base):
         # The event is refused for now, and is first in the queue.
         self.rx.answer = lambda e, b: (stored(e, b["id"]) if b["events"][0]["channel"] == "kvakk-sender"
                                        else (503, b""))
-        # toxml: before-check 1, after-check 2, the record read 3, the anchor's time 4.
-        self.scenario["holds"] = [{"kind": "toxml", "nth": 4}]
+        # toxml: System's newest 1, before-check 2, after-check 3, the record read 4,
+        # the anchor's time 5.
+        self.scenario["holds"] = [{"kind": "toxml", "nth": 5}]
         self.save()
         p = self.start("events")
-        self.wait_held("toxml", 4)
+        self.wait_held("toxml", 5)
         self.assertEqual(len(self.queued()), 1)
         os.remove(os.path.join(self.state, "state.json"))
         self.block("state.json")
-        self.release("toxml", 4)
+        self.release("toxml", 5)
         self.assertEqual(p.wait(timeout=120), 1, self.log())
         unsaved = [ch for ch, why in self.unread() if "could not be saved before a read" in why]
         self.assertEqual(unsaved, ["Security", "System"])
@@ -1991,6 +1992,237 @@ class Recovery(Anchored):
         before = self.log_of(5, fetch_error="The data is invalid") + self.log_of(6, 7, 8)
         self.moved("mark", 2, before, self.log_of(*range(6, 10)))
         self.assertEqual((self.sent(), self.oldest(), self.gaps(2)), ([6, 7, 8, 9], ["5"], []))
+
+
+class LostTail(Base):
+    """A log that lost its last records to an unclean stop (kvakk#71): known
+    again by an earlier anchor, read again from there, and told of with what
+    System shows of the stop. Record n of Security is from minute n, and its
+    anchor from before the stop, record 20, is gone."""
+
+    channels = {"Security": [1102]}
+    PLAIN = ["channel", "anchor record", "anchor time", "oldest", "newest"]
+
+    @staticmethod
+    def at(minute):
+        return rtime(0, 60 * minute)
+
+    def mark(self, record, minute=None):
+        return {"record": record, "time": self.at(record if minute is None else minute)}
+
+    def security(self, *numbers, minute=lambda n: n):
+        return [event("Security", n, 1102, shift=60 * minute(n) - n) for n in numbers]
+
+    @staticmethod
+    def system(*records):
+        """System records as (minute, what), numbered from 1."""
+        known = {"boot": ("Microsoft-Windows-Kernel-General", 12), "unclean": ("Microsoft-Windows-Kernel-Power", 41),
+                 "other": ("Microsoft-Windows-Kernel-General", 13), "bugcheck": ("Other", 41)}
+        return [event("System", n, known[what][1], provider=known[what][0], shift=60 * minute - n)
+                for n, (minute, what) in enumerate(records, 1)]
+
+    STOPPED = ((1, "boot"), (17, "other"), (19, "other"), (21, "other"), (30, "boot"), (31, "unclean"), (32, "other"))
+
+    def setUp(self):
+        super().setUp()
+        self.write_state({
+            "anchors": {"Security": self.mark(20)}, "read": {"Security": "2025-01-01T00:20:30.0000000Z"},
+            "marks": {"Security": [self.mark(5), self.mark(10), self.mark(15)]},
+            "system_marks": {"Security": [self.mark(2, 17), self.mark(3, 19)]}})
+        self.records("System", self.system(*self.STOPPED))
+        self.records("Security", self.cut())
+
+    def cut(self):
+        """Records 1 to 12 are left, and the log went on after the boot."""
+        return self.security(*range(1, 13)) + self.security(13, 14, minute=lambda n: n + 20)
+
+    def told(self):
+        return [dict(e["fields"]) for e in self.gaps(1)]
+
+    def sent(self):
+        return [e["record"] for e in self.rx.events() if e["channel"] == "Security"]
+
+    def again(self):
+        self.tearDown()
+        self.setUp()
+
+    def expected(self, **changes):
+        return {"channel": "Security", "anchor record": "20", "anchor time": self.at(20), "oldest": "1", "newest": "14",
+                "survived record": "12", "survived time": self.at(12), "resumed": self.at(33),
+                "read": "2025-01-01T00:20:30.0000000Z", "alive": self.at(21), "boot": self.at(30),
+                "unclean stop": self.at(31), "next boot": "", "last alive": "",
+                **{k.replace("_", " "): v for k, v in changes.items()}}
+
+    def test_a_lost_tail_is_told_with_its_stop_and_read_from_the_last_anchor_left(self):
+        self.run_sender("events")
+        self.assertEqual(self.told(), [self.expected()])
+        self.assertEqual(self.sent(), [10, 11, 12, 13, 14])
+        state = self.read_state()
+        self.assertEqual(state["anchors"]["Security"], self.mark(14, 34))
+        self.assertEqual(state["marks"]["Security"], [self.mark(5), self.mark(10)], "15 is of what was lost")
+        self.assertEqual(state["system_marks"]["Security"][-1], self.mark(7, 32))
+        self.records("Security", self.cut() + self.security(15, minute=lambda n: n + 20))
+        self.run_sender("events")
+        self.assertEqual((self.sent()[5:], len(self.told()), self.gaps(2)), ([15], 1, []))
+
+    def test_a_log_that_has_had_nothing_since_is_told_so(self):
+        self.records("Security", self.security(*range(1, 13)))
+        self.run_sender("events")
+        self.assertEqual(self.told(), [self.expected(newest="12", resumed="")])
+        self.assertEqual(self.sent(), [10, 11, 12])
+
+    def test_later_boots_are_told_of(self):
+        self.records("System", self.system(*self.STOPPED, (40, "other"), (50, "boot"), (55, "other"), (60, "boot")))
+        self.run_sender("events")
+        self.assertEqual(self.told(), [self.expected(next_boot=self.at(50), last_alive=self.at(55))])
+
+    def test_a_stop_that_does_not_show_leaves_a_plain_gap_read_from_the_same_place(self):
+        clean = ((1, "boot"), (17, "other"), (19, "other"), (21, "other"), (30, "boot"), (31, "bugcheck"))
+        state = self.read_state()
+        cases = {
+            "no unclean stop": lambda: self.records("System", self.system(*clean)),
+            "a later one": lambda: self.records("System", self.system(*clean, (50, "boot"), (51, "unclean"))),
+            "no boot": lambda: self.records("System", self.system(*self.STOPPED[:4])),
+            "System was cleared": lambda: self.records("System", self.system((40, "other"), (41, "boot"), (42, "unclean"))),
+            "System cannot be read": lambda: self.scenario["channels"].update(System={"error": "The RPC server is unavailable"}),
+            "no mark of System": lambda: self.write_state({**state, "system_marks": {}}),
+            "marks that are none": lambda: self.write_state({**state, "system_marks": {"Security": [self.mark(3, 19), 5]}}),
+            "never read through": lambda: self.write_state({**state, "read": {}}),
+        }
+        for name, change in cases.items():
+            change()
+            self.save()
+            self.run_sender("events")
+            self.assertEqual([list(f) for f in self.told()], [self.PLAIN], name)
+            self.assertEqual((self.sent(), self.gaps(2)), ([10, 11, 12, 13, 14], []), name)
+            self.again()
+
+    def test_a_cut_that_is_unclear_leaves_a_plain_gap(self):
+        gone = self.security(*range(1, 13)) + self.security(14, 15, minute=lambda n: n + 20)
+        self.records("Security", gone)
+        self.run_sender("events")
+        self.assertEqual([list(f) for f in self.told()], [self.PLAIN])
+        self.assertEqual(self.sent(), [10, 11, 12], "and up to the missing number")
+
+    def test_a_record_that_gives_no_number_shows_no_cut(self):
+        # Record 13 may be missing: the one read as it does not say.
+        unsaid = event("Security", 14, 1102, shift=60 * 34 - 14)
+        unsaid["xml"] = unsaid["xml"].replace("<EventRecordID>14</EventRecordID>", "")
+        self.records("Security", self.security(*range(1, 13)) + [{**unsaid, "record": 14, "id": 1102, "system_error": True}])
+        self.run_sender("events")
+        self.assertEqual([list(f) for f in self.told()], [self.PLAIN])
+
+    def test_another_log_is_read_from_its_oldest_record(self):
+        state = self.read_state()
+        cases = {
+            "cleared": lambda: self.records("Security", self.security(*range(1, 18), minute=lambda n: n + 40)),
+            "wrapped past every mark": lambda: self.records("Security", self.security(*range(25, 28))),
+            "no marks": lambda: self.write_state({k: v for k, v in state.items() if k != "marks"}),
+        }
+        for name, change in cases.items():
+            change()
+            self.run_sender("events")
+            self.assertEqual([list(f) for f in self.told()], [self.PLAIN], name)
+            self.assertEqual(self.sent()[0], int(self.told()[0]["oldest"]), name)
+            self.assertNotIn("marks", self.read_state(), name)
+            self.again()
+
+    def test_a_log_that_wraps_past_the_mark_is_a_plain_gap_too(self):
+        # Range 1 looks for the cut, range 2 reads again from the mark. The log
+        # may wrap to the very record after the anchor's number.
+        for newest, left in ((14, range(13, 18)), (22, range(21, 25))):
+            self.records("Security", self.security(*range(1, 13)) + self.security(*range(13, newest + 1), minute=lambda n: n + 20))
+            self.scenario["holds"] = [{"kind": "range", "nth": 2}]
+            self.save()
+            p = self.start("events")
+            self.wait_held("range", 2)
+            self.scenario["holds"] = []
+            self.records("Security", self.security(*left, minute=lambda n: n + 20))
+            self.release("range", 2)
+            self.assertEqual(p.wait(timeout=120), 0, self.log())
+            first, second = self.told()
+            self.assertEqual(first, self.expected(newest=str(newest)))
+            self.assertEqual((list(second), second["oldest"]), (self.PLAIN, str(left[0])))
+            self.assertEqual(self.sent(), list(left))
+            self.again()
+
+    def test_a_log_that_wraps_past_its_sampled_end_is_a_plain_gap_too(self):
+        # Held once it was read again from the mark, at the look whether the
+        # newest record sampled is still there: marks 1 to 4 are the anchor,
+        # 15, 10 and the one of System.
+        self.scenario["holds"] = [{"kind": "mark", "nth": 5}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("mark", 5)
+        self.assertEqual(self.told(), [], "nothing is sent before the capture ends")
+        self.scenario["holds"] = []
+        self.records("Security", self.security(*range(21, 25), minute=lambda n: n + 20))
+        self.release("mark", 5)
+        self.assertEqual(p.wait(timeout=120), 0, self.log())
+        first, second = self.told()
+        self.assertEqual(first, self.expected())
+        self.assertEqual((list(second), second["oldest"], self.sent()), (self.PLAIN, "21", []))
+        # The log now goes on right after the anchor's number: no gap by itself.
+        self.run_sender("events")
+        self.assertEqual((len(self.told()), self.sent()), (2, [21, 22, 23, 24]))
+
+    def test_marks_are_kept_apart_and_only_the_latest_of_them(self):
+        self.write_state({"anchors": {"Security": self.mark(10)}, "read": {},
+                          "marks": {"Security": [self.mark(n) for n in range(2, 10)]}})
+        for last in (11, 12, 13):
+            # Record 12 is a second after 11.
+            self.records("Security", [event("Security", n, 1102, shift=60 * min(n, 11) - n + max(n - 11, 0))
+                                      for n in range(1, last + 1)])
+            self.run_sender("events")
+        state = self.read_state()
+        self.assertEqual([m["record"] for m in state["marks"]["Security"]], list(range(4, 12)))
+        self.assertEqual((state["anchors"]["Security"]["record"], self.told()), (13, []))
+        self.assertEqual(state["system_marks"]["Security"], [self.mark(7, 32)])
+
+    def test_a_failed_read_moves_no_mark_of_system(self):
+        before = self.read_state()["system_marks"]
+        self.scenario["channels"]["Security"]["error"] = "The RPC server is unavailable"
+        self.save()
+        self.run_sender("events")
+        self.assertEqual((len(self.gaps(2)), self.read_state()["system_marks"]), (1, before))
+
+    def test_a_system_log_that_cannot_be_read_stops_no_other(self):
+        self.records("Security", self.security(*range(1, 22)))
+        self.scenario["channels"]["System"] = {"error": "The RPC server is unavailable"}
+        self.save()
+        self.run_sender("events")
+        self.assertEqual((self.sent(), self.gaps(2), self.told()), ([21], [], []))
+        self.assertIn("no System record to know a later stop by", self.log())
+
+    def test_a_first_look_at_system_that_never_returns_is_told(self):
+        self.scenario["holds"] = [{"kind": "find", "nth": 1}]
+        self.save()
+        p = self.start("events")
+        self.wait_held("find", 1)
+        p.kill()
+        p.wait()
+        self.scenario["holds"] = []
+        self.save()
+        self.run_sender("events")
+        self.assertIn("was never recorded as done", dict(self.gaps(2)[0]["fields"])["error"])
+
+    def test_either_sender_knows_the_log_by_the_other_ones_marks(self):
+        if not EXE:
+            self.skipTest("the compiled sender is built on the --exe pass")
+        ps = [PWSH, "-NoProfile", "-NonInteractive", "-File", SENDER, "-Mode", "events"]
+        exe = [SENDER_EXE, "events"]
+        for first, second in ((ps, exe), (exe, ps)):
+            self.write_state({"anchors": {"Security": self.mark(10)}, "read": {}})
+            self.records("System", self.system(*self.STOPPED[:3]))
+            self.records("Security", self.security(*range(1, 21)))
+            self.assertEqual(self.start("events", cmd=first).wait(timeout=120), 0, self.log())
+            read = self.read_state()["read"]["Security"]
+            self.records("System", self.system(*self.STOPPED))
+            self.records("Security", self.cut())
+            self.assertEqual(self.start("events", cmd=second).wait(timeout=120), 0, self.log())
+            self.assertEqual(self.told(), [self.expected(read=read)])
+            self.assertEqual(self.sent(), [*range(11, 21), *range(10, 15)])
+            self.again()
 
 
 class MissingNumbers(Anchored):

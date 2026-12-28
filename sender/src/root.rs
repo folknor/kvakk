@@ -5,7 +5,7 @@
 //! - `token`: the bearer token; none means queue only. Never read on the
 //!   tailnet
 //! - `tailnet-host.json`: the automatic tailnet name ([`crate::tailnet`])
-//! - `state.json`: anchors, starts, file activity and read times ([`crate::state`])
+//! - `state.json`: anchors, marks, starts, file activity and read times ([`crate::state`])
 //! - `queue\`: `<counter>-<kind>-<id>.json`, sent byte for byte, events posts
 //!   never tried first, then oldest first; beside an events post tried in vain
 //!   an empty file of its name with `.tried` for `.json`

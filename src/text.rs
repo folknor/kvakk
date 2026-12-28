@@ -699,6 +699,7 @@ const fn label(kind: Kind) -> &'static str {
         Kind::ProtectionDisabled => "protection disabled events",
         Kind::LogCleared => "logs cleared",
         Kind::CollectionGap => "collection gaps",
+        Kind::LogTailLost => "logs that likely lost their last records to a power loss or crash",
         Kind::AsrBlock => "attack surface reduction blocks",
         Kind::Unrecognised => "unrecognised events",
         Kind::Logon => "interactive logons and session reconnects",
@@ -763,6 +764,7 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::ProtectionDisabled => "protection disabled event",
         Kind::LogCleared => "log cleared",
         Kind::CollectionGap => "collection gap",
+        Kind::LogTailLost => "log that likely lost its last records to a power loss or crash",
         Kind::AsrBlock => "attack surface reduction block",
         Kind::Unrecognised => "unrecognised event",
         Kind::Logon => "interactive logon or session reconnect",
@@ -831,6 +833,19 @@ const PROGRAM_LOGON: &[&str] = &[
     "WorkstationName",
 ];
 
+/// What a log that lost its last records shows: between which records and
+/// times something may be missing, and the stop.
+const LOST_TAIL: &[&str] = &[
+    "channel",
+    "survived record",
+    "survived time",
+    "anchor record",
+    "anchor time",
+    "read",
+    "resumed",
+    "unclean stop",
+];
+
 /// Which named fields an alert shows, per kind.
 const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
     match kind {
@@ -854,6 +869,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
             "newest",
             "error",
         ],
+        Kind::LogTailLost => LOST_TAIL,
         Kind::Logon if id == RECONNECT => &[
             "AccountDomain",
             "SessionName",
@@ -1509,6 +1525,7 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         }
         Kind::Logon if id == RECONNECT => "session reconnected",
         Kind::Logon => "interactive logon",
+        Kind::LogTailLost => "a power loss or crash likely took a log's last records",
         Kind::LogonExcluded
         | Kind::LinkedLogon
         | Kind::ProgramLogon

@@ -93,6 +93,35 @@ pub(crate) fn mark(channel: &str, record: u64) -> Result<Option<Record>> {
     Ok(found.filter(|r| r.record_id.is_none_or(|n| n == record)))
 }
 
+/// Which record a [`find`] is for: the oldest that fits, or the newest.
+#[derive(Default)]
+pub(crate) struct Find {
+    /// Its provider and event ID; any where not given.
+    pub(crate) source: Option<(&'static str, u32)>,
+    /// Its number is above this one, and below the other where given.
+    pub(crate) above: u64,
+    pub(crate) below: Option<u64>,
+    pub(crate) newest: bool,
+}
+
+impl Find {
+    pub(crate) fn xpath(&self) -> String {
+        let source = self.source.map_or_else(String::new, |(provider, id)| {
+            format!("Provider[@Name='{provider}'] and EventID={id} and ")
+        });
+        let below = self
+            .below
+            .map_or_else(String::new, |n| format!(" and EventRecordID < {n}"));
+        let above = self.above;
+        format!("*[System[{source}EventRecordID > {above}{below}]]")
+    }
+}
+
+/// The one record `find` asks for, if the channel has one.
+pub(crate) fn find(channel: &str, find: &Find) -> Result<Option<Record>> {
+    settled(|| single(backend::find(channel, find)?))
+}
+
 /// Up to `max` records numbered `from` and above, oldest first,
 /// unfiltered. Results gone stale after some of them break the read there; a
 /// log that wraps all the time may do that to every read.

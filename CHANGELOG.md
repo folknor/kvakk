@@ -94,6 +94,18 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- A collection gap that is likely the end of a log lost to a power loss or
+  crash is a warning on a server, counted in the digest on a client, and no
+  longer critical (kvakk#71). It needs kvakk-sender 3.22.0 (PowerShell) or
+  4.18.0 (compiled), which reports what the log and System show of the stop,
+  and reads the log again from an earlier anchor instead of from its oldest
+  record. kvakk makes it a warning only if all of that fits; a cleared log, one
+  wrapped past the anchor and any doubt page at critical as before. The gap and
+  the records that survived are stored either way. Upgrade either side first: gaps
+  stay critical until both are new and the sender has read each channel a few
+  times. New kind 59; an older kvakk cannot read a store holding it. Read "Lost
+  tails" in `reference/protocol.md` for what can still be missed.
+
 - The receiver takes about half the memory or less on a large store, and
   starts faster on one. What it recognises as sent again is
   unchanged, and so is the store. Its `records replayed` line now says how

@@ -448,7 +448,9 @@ as accepted.
   after the anchor may have gone unread: the sender reports a gap (below)
   unless the oldest record now in the channel is exactly the anchor's
   record plus one (the log wrapped and nothing unread was lost). An
-  empty channel with an anchor is a gap.
+  empty channel with an anchor is a gap. So is a log that lost its last
+  records, the anchor's among them, to a power loss or a crash; what shows of
+  that goes with the report ("Lost tails").
   A gap report is queued durably before the anchor is replaced or cleared,
   so a crash cannot turn a detected gap into a quiet start.
 - **Missing numbers.** With the anchor in place before and after the read, a
@@ -486,10 +488,11 @@ as accepted.
   channel verified to hold nothing new, or an id 1, or an id 2. Only after records
   were kept, or an id 1 was reported, in the same run does the sender leave a log
   that changes under it to the next run without a word.
-- **Reading again.** After that the sender reads the channel from its oldest
+- **Reading again.** After that the sender reads the channel from the latest
+  of its marks still in the log, if there is one ("Lost tails"), else from its oldest
   record, inclusive, and the oldest may be overwritten at any moment on a log
   that wraps all the time (kvakk-sender 3.15.0, PowerShell, and 4.11.0,
-  compiled). So the newest record is sampled before the oldest. The oldest must
+  compiled). What follows of the oldest holds for a mark too. So the newest record is sampled before the oldest. The oldest must
   be the first one read, also where it gave no time, and the newest must still
   be there after the read, with its time: the log was then not cleared meanwhile, and what was read
   stands, though its first records may be gone by then. Where the time of the
@@ -648,8 +651,8 @@ channel's `read` time moves, and file activity counting goes on.
   known, so its anchor has none, and the continuity check then goes by the
   number alone. An anchor saved with a time, whose record can no longer be
   read or no longer gives its time, does not hold: nothing shows it is still
-  the same record, so the sender reports id 1 and reads again from the
-  oldest record.
+  the same record, so the sender reports id 1 and reads again ("What the
+  sender owes", under **Reading again**).
 - **After an update.** A sender that an older version left stuck on such a
   record needs nothing done to its state: it reads on from its anchor.
 
@@ -680,6 +683,99 @@ What this leaves, accepted:
   differently. A crash at that point does the same to a report of missing
   numbers.
 
+### Lost tails
+
+Windows writes the newest records of a log to disk a while after it takes
+them in. A power loss or a crash drops those not written yet, and the log goes
+on under the numbers they had. If the sender's anchor was among them, the
+continuity check fails and an id 1 is due, as for a cleared log. The sender
+(kvakk-sender 3.22.0, PowerShell, and 4.18.0, compiled) tells with it what
+shows of the stop, and kvakk decides what that is worth (kvakk#71).
+
+- **Marks.** The sender keeps up to eight earlier anchors of each channel in
+  `state.json`, as `marks`: everything up to each was queued. One is kept only
+  if it is a minute or 1,000 records from the one before it, and has a time. A log
+  that still has a mark, by number and time, is the log it was and was not
+  cleared. After a failed continuity check the sender reads it again from the
+  latest such mark, whatever became of its end, and what it had already sent is
+  a repeat. Marks above that one are then dropped, and all of them where the
+  log has none, or was found empty.
+- **Marks of System.** Before a capture reads any channel, the sender notes the
+  newest record of System. It joins the channel's list, `system_marks`, only
+  when that capture reads the channel through, in the save that moves its
+  `read` time. So every boot since that read comes after each of them in System, by
+  place and not by the clock, which a boot can get wrong. A capture that
+  fails moves none, and a System log that cannot be read is no failed
+  read of the channel.
+- **What shows.** With a mark left in the channel, the id 1 has these fields
+  after its own. All times are the records' own but `read`; the look for
+  the cut reads the first 2,000 records from the mark on, and no more.
+
+| Field | What it says |
+|---|---|
+| `survived record`, `survived time` | The last record numbered below the anchor's and, to the millisecond, no later than it |
+| `resumed` | The time of the record numbered next, empty when the log ends there |
+| `read` | When the channel was last read through, by the sender's clock |
+| `boot` | The first boot after the latest mark of System still there: Microsoft-Windows-Kernel-General 12 |
+| `unclean stop` | When that boot logged that the system had not shut down cleanly: Microsoft-Windows-Kernel-Power 41, before any later boot |
+| `alive` | The last System record before that boot |
+| `next boot`, `last alive` | The second boot after the mark, and the last System record before the latest boot; both empty when there was one |
+
+  If any of it cannot be had, or the record after the survivor is missing or
+  has no time, or either does not give its own number, the id 1 goes without all
+  of them. If the log then wraps past the mark, or turns out to have moved
+  otherwise, while that run reads it again, more is gone than the stop
+  explained, and an id 1 without them follows.
+
+kvakk takes the gap for a lost tail when each field is there once and all of
+this holds; any doubt leaves it a collection gap, critical:
+
+- `oldest` is no higher than `survived record`, which is below `anchor record`,
+  and `survived time` is no later than `anchor time`: the log lost only its end.
+- `anchor time` and `read` are before `boot`, and `unclean stop` is not.
+- `alive` is at most 15 minutes after `read`. With a `next boot`, `unclean stop`
+  is before it, and `last alive` is not before `boot` and at most 15 minutes after
+  it. A host seen to run on for longer without its channel being read may have
+  lost more than a stop takes.
+- With `resumed`: `newest` is above `survived record`, and `resumed` is not
+  before `boot`, but before a `next boot`. Without: `newest` is `survived
+  record`, and there is no `next boot`.
+
+A lost tail is a warning. A client's is counted in the digest, as its other
+warnings are, and either is stored with its post. It is not critical because
+such a stop costs a log its tail whether or not the anchor was in it: where the
+anchor survived, nothing fails and nothing is reported, though records written
+after the last read may be gone just the same. Paging for the one and not the
+other would go by chance. It is not silent, since the records lost are lost
+for good, in unknown number, and since it is likely and never proven. The
+records that did survive are read and alert as always.
+
+What this leaves, accepted:
+
+- An administrator can cut the power to be rid of what was just logged, and can
+  forge logs and times. The warning, or the digest's count, and the stored
+  report are then what tells of it, beside the silence of a host that stays off.
+- A stop that takes only records after the anchor is not noticed, as before. So is
+  a second stop's loss, behind a first one that is told of.
+- A run that fails or is killed after it told of a lost tail, before it has read
+  the log again, leaves the rest to the next one. If the log has by then wrapped
+  to the very record after the anchor's number, that one reports no gap, and the
+  warning stands alone.
+- System loses its own tail too, so the host may have run on some time after
+  `alive`, and the 15 minutes do not count that.
+- A clock that a boot sets back can misplace the cut or make the times fail to
+  fit. The first shows a wrong record as the last survivor, and changes nothing of
+  what is read; the second leaves the gap critical.
+- These gaps stay critical though a stop explains them: with an older sender, or
+  before a new one has saved its marks; a tail longer than the marks reach; a
+  cut whose last survivor or, if the log goes on, the record after it is not
+  among the first 2,000 read from the mark on, however short the tail; a channel that
+  had no record between two stops; and one whose marks of System are gone.
+
+Either side can be updated first. An older kvakk ignores the added fields, and
+an older sender does not send them; both page at critical as before. An
+older sender drops the marks from `state.json`.
+
 ### Collection gaps
 
 The sender reports anything that means events may have gone unread, as an
@@ -689,7 +785,7 @@ time of the record it is about, where that is known:
 
 | `id` | When | `fields` |
 |---|---|---|
-| 1 | The continuity check failed, or could not be made because the anchor's record can no longer be read | `channel`, `anchor record`, `anchor time`, `oldest`, `newest` (empty when the channel is empty) |
+| 1 | The continuity check failed, or could not be made because the anchor's record can no longer be read | `channel`, `anchor record`, `anchor time`, `oldest`, `newest` (empty when the channel is empty); and where an unclean stop shows, those of "Lost tails" |
 | 2 | The sender could not read a channel, or a turn of it was never recorded as done ("What the sender owes", under **Stopped reads**) | `channel`, `error` |
 | 5 | The sender could not read one record, and has moved past it ("Records that cannot be read"), or a run of numbers missing from the log ("What the sender owes", under **Missing numbers**) | `channel`, `record` (its number, or the first missing one), `event` (its event ID, empty when that cannot be known), `error` (at most 300 characters; for missing numbers which ones, and where the log goes on) |
 
@@ -698,7 +794,9 @@ Id 3 is a file activity report and id 4 a 7036 the sender could not read
 one as an unrecognised event, at critical too, without its fields.
 
 kvakk alerts all three at critical: a gap is the situation in which a detection
-could have been missed. A gap that coincides with a log-cleared event for
+could have been missed. The one exception is an id 1 that "Lost tails" makes a
+warning, a kind of its own, so it never shares an R5 window with a critical
+gap. A gap that coincides with a log-cleared event for
 that channel is still a gap, alerted on its own: events may have been
 cleared before the sender read them, and whatever backup the clear made,
 if any, is then the only copy. None is ever folded into another event.

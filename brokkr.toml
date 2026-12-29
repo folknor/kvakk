@@ -29,6 +29,8 @@ name = "workspace"
 packages = ["kvakk", "kvakk-sender", "wmi-bindgen"]
 build_packages = ["kvakk", "kvakk-sender"]
 harness = "nextest"
+# One run reports every failing test, and none is killed before it cleans up.
+fail_fast = false
 
 # Rustdoc is the one compiler pass clippy and the tests never run, so a broken
 # intra-doc link in a doc comment rots unseen, and kvakk's comments link each
@@ -220,6 +222,7 @@ command = "python3 -B reporters/linux/test_kvakk_linux.py"
 expect = "linux reporter tests ok"
 match = "last-line"
 stage = "background"
+writes = true
 
 # The reference Windows reporter under the installed pwsh, which must be a
 # release of a line reporters/windows/powershell-lines.psd1 accepts, with
@@ -235,6 +238,7 @@ command = "python3 -B reporters/windows/test_kvakk_sender.py --both"
 expect = "windows reporter and sender tests ok"
 match = "last-line"
 stage = "post-test"
+writes = true
 
 # The Windows reporter's PowerShell kept to the oldest accepted line, the one
 # the servers run: a static scan for what powershell-lines.psd1 lists as new
@@ -265,6 +269,7 @@ command = "python3 -B scripts/test_store_bench.py"
 expect = "store benchmark tests ok"
 match = "last-line"
 stage = "background"
+writes = true
 
 [[script_check]]
 name = "operations"
@@ -272,3 +277,4 @@ command = "python3 -B scripts/test_ops.py --workspace-bin"
 expect = "operations tests ok"
 match = "last-line"
 stage = "post-test"
+writes = true

@@ -3,18 +3,6 @@
 version = 4
 
 [[package]]
-name = "adler2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
-name = "adler32furious"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
-
-[[package]]
 name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -43,9 +31,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.55"
+version = "0.4.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f5ec8acf5788853e6c93500e39eb1e2b92d86ea059aa070827f37eca6878f84"
+checksum = "022ce9f20484ed9d4edb3cbaaac943594d0f7b655399bd3c263e2ee19f8012cf"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -69,17 +57,6 @@ dependencies = [
  "rustix",
  "slab",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "async-lock"
-version = "3.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
-dependencies = [
- "event-listener",
- "event-listener-strategy",
- "pin-project-lite",
 ]
 
 [[package]]
@@ -148,7 +125,7 @@ dependencies = [
  "futures",
  "http",
  "httpdate",
- "straumr-tls",
+ "straumr-tls 0.0.1",
  "thiserror",
  "tokio",
  "tracing",
@@ -223,14 +200,14 @@ checksum = "1985584fe0310da5930a4e606ace09dc7868995fd763e4f8378c2dc69e88b1ae"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
 name = "bitflags"
-version = "2.13.2"
+version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
 
 [[package]]
 name = "block-buffer"
@@ -307,14 +284,12 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.50"
+version = "0.4.51"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea223e3b7f359ac9545b6735b8440b0e870a1ce7ea92febf1a3f488c133d0f39"
+checksum = "f8dde1fa129667fe35041b341a520283f2315fb3022d11fd5b36a38344f0e38d"
 dependencies = [
  "brotli",
  "compression-core",
- "flate2",
- "memchr",
 ]
 
 [[package]]
@@ -406,7 +381,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -489,19 +464,7 @@ checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
-]
-
-[[package]]
-name = "flate2"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
-dependencies = [
- "crc32fast",
- "miniz_oxide",
- "sirocco",
- "zlib-rs",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -570,7 +533,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -814,7 +777,7 @@ dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -849,7 +812,7 @@ dependencies = [
  "sha2",
  "straumr-http",
  "straumr-server",
- "straumr-tls",
+ "straumr-tls 0.0.2",
  "straumr-ws",
  "tokio",
  "toml",
@@ -864,7 +827,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
- "straumr-tls",
+ "straumr-tls 0.0.2",
  "ureq",
  "windows-core",
  "windows-sys 0.101.0",
@@ -909,16 +872,6 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
-name = "miniz_oxide"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
-dependencies = [
- "adler2",
- "simd-adler32",
-]
 
 [[package]]
 name = "mio"
@@ -1133,7 +1086,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -1203,26 +1156,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
-
-[[package]]
 name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "sirocco"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe0bb60b4d32f2b470fe03345e9595395ea33f6ae1e41d2b2d83a8d7efe03fab"
-dependencies = [
- "adler32furious",
- "crc32fast",
-]
 
 [[package]]
 name = "slab"
@@ -1253,28 +1190,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "straumr-base"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16c8df2a700aed5d2290a20da3eb5227e3fa6d1e53aa66ae3c1d6889f87bfec4"
+
+[[package]]
+name = "straumr-crypto"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20a95e2ff21a1c8d85914ac679822f288bb3b8aadf4256a76281a36ff4aedadb"
+dependencies = [
+ "getrandom",
+ "straumr-base",
+ "straumr-diagnostics 0.0.2",
+]
+
+[[package]]
 name = "straumr-diagnostics"
 version = "0.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e5303e152acf35e1d7b704960010e0f11471423be9347c0e755fedbcf9bccf8"
 
 [[package]]
-name = "straumr-http"
-version = "0.0.1"
+name = "straumr-diagnostics"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b22924c9ca25bf4216bb022cc26412304511a5486eccb36f7ad1ac4bd266e8fa"
+checksum = "e748e150ae4fadc2f46878cba9e5575fa9fd522e275d5469a8f6d5f7c4b4f2af"
 dependencies = [
- "async-channel",
+ "rustix",
+ "straumr-base",
+]
+
+[[package]]
+name = "straumr-http"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7377de9b955e817f994b59b528b28677880f48ad802bdf61494663b6f82c4f07"
+dependencies = [
  "async-compression",
  "async-io",
- "async-lock",
  "async-net",
- "base64",
  "blocking",
  "bytes",
+ "crc32fast",
+ "errno",
  "futures-lite",
  "futures-util",
- "getrandom",
  "http",
  "mzstd",
  "rustix",
@@ -1282,40 +1244,44 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "socket2",
- "straumr-diagnostics",
+ "straumr-base",
+ "straumr-crypto",
+ "straumr-diagnostics 0.0.2",
  "straumr-http-core",
- "straumr-time",
- "straumr-tls",
+ "straumr-time 0.0.2",
+ "straumr-tls 0.0.2",
  "tokio",
  "tokio-util",
  "url",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "straumr-http-core"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d7fa845c9be741dd012db6c52a1166ced77d147186c1817d171febb94cf7e5b"
+checksum = "397beebefb295c614d86fb74e1177313d3d6c529406b3d4ad7734df0e7b9bdb9"
 dependencies = [
+ "bytes",
  "http",
- "straumr-diagnostics",
+ "straumr-base",
 ]
 
 [[package]]
 name = "straumr-server"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "216e8f874c291dc9ff9fa5a49018ec7a0a667215ac9ce0843160dbbf5af2ac34"
+checksum = "4c05c1912209c9beaadc8133be658c795dbf74d15c5ca2286dd0d58738bb8d7c"
 dependencies = [
  "async-channel",
- "base64",
  "futures-lite",
  "rustix",
  "socket2",
- "straumr-diagnostics",
+ "straumr-base",
+ "straumr-diagnostics 0.0.2",
  "straumr-http-core",
- "straumr-time",
- "straumr-tls",
+ "straumr-time 0.0.2",
+ "straumr-tls 0.0.2",
  "tokio",
  "tokio-util",
 ]
@@ -1325,8 +1291,17 @@ name = "straumr-time"
 version = "0.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "493cf4f058d8a23ed825cf4b676e001e957812ba0ad293f1b5e29340d26e6b9d"
+
+[[package]]
+name = "straumr-time"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "405a3feca96074080bcece777bf237a9a5798a4c36a4601fd3457bc342690b42"
 dependencies = [
  "rustix",
+ "socket2",
+ "straumr-base",
+ "straumr-diagnostics 0.0.2",
  "tokio",
 ]
 
@@ -1336,12 +1311,30 @@ version = "0.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50671a0f9d94a375592cbc5c1668437edadbda717ebb2adc47494fd664fe0944"
 dependencies = [
+ "icu_normalizer",
+ "icu_properties",
+ "idna",
+ "straumr-diagnostics 0.0.1",
+ "straumr-time 0.0.1",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "straumr-tls"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc2666eb6c5e4fac0b33b68382a166a932f15b3775b464e8d7f28ade1714648a"
+dependencies = [
  "futures-io",
  "icu_normalizer",
  "icu_properties",
  "idna",
- "straumr-diagnostics",
- "straumr-time",
+ "rustix",
+ "straumr-base",
+ "straumr-crypto",
+ "straumr-diagnostics 0.0.2",
+ "straumr-time 0.0.2",
  "tokio",
  "ureq",
  "windows-sys 0.101.0",
@@ -1349,18 +1342,18 @@ dependencies = [
 
 [[package]]
 name = "straumr-ws"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64a8f0abfd357041a647a47f744b0b43f5f5e24bf8681f91368d9ec6aac775c2"
+checksum = "8f3874d622ab5c47ff2fff22e9b6383863f980dbec2184c6a43dd176d6705c3a"
 dependencies = [
  "futures-core",
  "futures-sink",
- "getrandom",
- "straumr-diagnostics",
+ "straumr-base",
+ "straumr-crypto",
+ "straumr-diagnostics 0.0.2",
  "straumr-http",
  "straumr-http-core",
- "straumr-time",
- "straumr-tls",
+ "straumr-time 0.0.2",
  "sync_wrapper",
  "tokio",
 ]
@@ -1395,9 +1388,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.11"
+version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
+checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1418,27 +1411,28 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1481,7 +1475,7 @@ checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -1787,7 +1781,7 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "synstructure",
 ]
 
@@ -1808,7 +1802,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "synstructure",
 ]
 
@@ -1851,7 +1845,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]

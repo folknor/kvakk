@@ -235,7 +235,7 @@ fn upgrade(
         id: outbox.next_subscription_id(),
         outbox: Arc::clone(outbox),
         stop: stop.clone(),
-        connection: AcceptPolicy::new().connection(),
+        connection: AcceptPolicy::new().connection(&handshake),
     };
     let mut res = Response::new(Body::Socket(Box::new(socket)));
     *res.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -845,6 +845,20 @@ mod tests {
         assert!(outbox.problems().is_empty());
     }
 
+    /// The connection of an upgrade as the app asks for it.
+    fn accepted() -> Connection {
+        let fields = [
+            ("Host", &b"kvakk"[..]),
+            ("Upgrade", b"websocket"),
+            ("Connection", b"Upgrade"),
+            ("Sec-WebSocket-Version", b"13"),
+            ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+        ];
+        let handshake =
+            ServerHandshake::from_request(&straumr_ws::Method::GET, "/alerts/ws", fields);
+        AcceptPolicy::new().connection(&handshake.expect("handshake"))
+    }
+
     /// An unfragmented frame of the server's: its first byte and payload.
     async fn frame(client: &mut tokio::io::DuplexStream) -> Option<(u8, Vec<u8>)> {
         use tokio::io::AsyncReadExt as _;
@@ -872,7 +886,7 @@ mod tests {
             id: outbox.next_subscription_id(),
             outbox: Arc::clone(&outbox),
             stop,
-            connection: AcceptPolicy::new().connection(),
+            connection: accepted(),
         };
         let (mut client, server) = tokio::io::duplex(1 << 16);
         // A masked ping that came with the request, under a mask of zeros.
@@ -944,7 +958,7 @@ mod tests {
             id: outbox.next_subscription_id(),
             outbox: Arc::clone(&outbox),
             stop,
-            connection: AcceptPolicy::new().connection(),
+            connection: accepted(),
         };
         let (mut client, server) = tokio::io::duplex(1 << 16);
         let began = Instant::now();
@@ -1086,8 +1100,7 @@ mod tests {
         /// Of the whole log.
         fn relay(&mut self) -> Pin<Box<impl Future<Output = &'static str> + Send + use<>>> {
             let server = self.server.take().expect("one relay");
-            let connection = AcceptPolicy::new().connection();
-            let ws = WebSocket::from_upgraded(server, &[], connection);
+            let ws = WebSocket::from_upgraded(server, &[], accepted());
             let feed = whole_log(&self.outbox);
             Box::pin(relay(ws, feed, self.stop.subscribe()))
         }
@@ -1280,7 +1293,7 @@ mod tests {
         let (_stop, stop) = watch::channel(false);
         let (mut down, write) = tokio::io::duplex(1 << 16);
         let server = tokio::io::join(Endless, write);
-        let ws = WebSocket::from_upgraded(server, &[], AcceptPolicy::new().connection());
+        let ws = WebSocket::from_upgraded(server, &[], accepted());
         let mut relay = Box::pin(relay(ws, whole_log(&outbox), stop));
         let mut got = Vec::new();
         let mut turns = async |wanted: Option<&[u8]>| {

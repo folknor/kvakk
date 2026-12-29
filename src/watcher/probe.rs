@@ -25,7 +25,7 @@ use std::io::{self, Read};
 use serde_json::{Value, json};
 use straumr_tls::{
     TlsConnector, UreqFailure,
-    tls::{ClientConfig, ClientPolicy, RootCertStore},
+    tls::{ClientConfig, ClientPolicy, RootCertStore, Trust},
 };
 
 use super::{state::Report, tuning::Tuning};
@@ -173,9 +173,8 @@ impl Prober {
 /// The client every probe goes through, trusting `roots` alone.
 fn agent(roots: RootCertStore, tuning: Tuning) -> Result<ureq::Agent, String> {
     // The settings are fixed here, so an error is kvakk's own and names no host.
-    let tls = ClientConfig::builder(ClientPolicy::public())
-        .roots(roots)
-        .build()
+    let tls = Trust::roots(roots)
+        .and_then(|trust| ClientConfig::builder(ClientPolicy::public(), trust).build())
         .and_then(|config| TlsConnector::new(&config))
         .map_err(|e| format!("TLS could not be set up: {e}"))?;
     Ok(tls.agent(
@@ -465,14 +464,17 @@ mod tests {
 
     use super::*;
 
+    fn validity() -> Validity {
+        Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2124, 1, 1, 0, 0, 0),
+        )
+    }
+
     /// A TLS server on loopback for one connection, which answers one
     /// request with `answer` if the handshake succeeds, and its certificate.
     fn tls_server(answer: &'static [u8]) -> (String, Vec<u8>, JoinHandle<()>) {
-        let validity = Validity::new(
-            Time::utc(2024, 1, 1, 0, 0, 0),
-            Time::utc(2124, 1, 1, 0, 0, 0),
-        );
-        let (cert, key) = Certificate::loopback_server(&validity, &[]).expect("certificate");
+        let (cert, key) = Certificate::loopback_server(&validity(), &[]).expect("certificate");
         let der = cert.to_der().to_vec();
         let identity = Identity::new(vec![der.clone()], SigningKey::Ecdsa(key)).expect("identity");
         let config = ServerConfig::builder(ServerPolicy::public(), identity)
@@ -563,7 +565,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("address").port();
         drop(listener);
-        let error = agent(RootCertStore::new(), super::super::tuning::DEFAULT)
+        // Without a root there is no agent.
+        let (cert, _) = Certificate::loopback_server(&validity(), &[]).expect("certificate");
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert.to_der().to_vec()).expect("root");
+        let error = agent(roots, super::super::tuning::DEFAULT)
             .expect("agent")
             .get(format!("https://127.0.0.1:{port}/"))
             .call()

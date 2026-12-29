@@ -22,7 +22,9 @@ use std::{
     time::Duration,
 };
 
-use straumr_http::{Client, Config, ErrorKind, LocalKind, Request, StatusCode, Unix, WireBytes};
+use straumr_http::{
+    Client, Config, DecodedBytes, ErrorKind, LocalKind, Request, StatusCode, Unix, WireBytes,
+};
 
 use crate::{contract::health_problem, record::PEER_NAME_MAX};
 
@@ -103,7 +105,7 @@ async fn ask(socket: &Path, peer: SocketAddr) -> Lookup {
         idle_pool: None,
         decode: false,
         wire_limit: WireBytes(ANSWER_MAX),
-        body_limit: ANSWER_MAX,
+        decoded_limit: DecodedBytes(ANSWER_MAX),
         ..Config::default()
     };
     let Ok(client) = Client::try_tokio(config) else {

@@ -21,15 +21,15 @@ use std::{
         mpsc::{Receiver, sync_channel},
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use futures_util::Stream;
-use http::{HeaderMap, Method, StatusCode, Uri};
+use http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_ENCODING};
 use straumr_server::{
     BodyError, BodyLimit, Cancelled, EventSink, FailureCause, FinalStatus, HeadErrors,
-    HeadTimeouts, ListenerEvent, PeerError, Phase,
+    HeadTimeouts, ListenerEvent, PeerError, Phase, StopSource,
     web::{App, Config, ContextInfo, OnDisconnect, Reply, runtime},
 };
 use tokio::{
@@ -40,6 +40,7 @@ use tokio::{
 use crate::{
     conn::Streaming,
     ingest::Dropped,
+    shutdown,
     subscribe::{Line, Socket, WRITE},
 };
 
@@ -48,21 +49,29 @@ pub(crate) type Response = http::Response<Body>;
 
 /// A request's body, not read yet. The mutex is never locked: it lets a
 /// request be borrowed across an await, which straumr's body alone does not.
-pub(crate) struct Incoming(Mutex<straumr_server::web::Body>);
+pub(crate) struct Incoming {
+    body: Mutex<straumr_server::web::Body>,
+    /// It came with a Content-Encoding.
+    coded: bool,
+}
 
 impl Incoming {
     /// The whole body, or `None` if it is over `limit` bytes.
     pub(crate) async fn collect(self, limit: usize) -> Result<Option<Vec<u8>>, BodyError> {
-        let body = self.0.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if self.coded {
+            // The contract has no Content-Encoding, and straumr leaves it to
+            // whoever reads the body. It is read as a byte that is no JSON,
+            // so it is refused like any other such body, also where none may
+            // be, and whatever its bytes are.
+            return Ok(Some(vec![0]));
+        }
+        let body = self
+            .body
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
         match body.collect(BodyLimit(limit as u64)).await {
             Ok(body) => Ok(Some(body)),
             Err(BodyError::TooLarge) => Ok(None),
-            // One with a Content-Encoding, which the contract does not have
-            // and straumr hands to nobody. It is read as a byte that is no
-            // JSON, so it is refused like any other such body, also where
-            // none may be; without an answer its sender would post it again
-            // for ever.
-            Err(BodyError::Unavailable) => Ok(Some(vec![0])),
             Err(error) => Err(error),
         }
     }
@@ -185,14 +194,8 @@ impl Failure {
     }
 }
 
-/// Tokio's time, which tests pause.
-fn now() -> Instant {
-    tokio::time::Instant::now().into_std()
-}
-
 fn config(header_read: Duration) -> Config {
     let mut config = Config::default();
-    config.transport.clocks.monotonic = now;
     // For each block or line, not for the whole answer. Nothing else ends a
     // stream whose reader takes nothing: its feed ends, but the line being
     // written keeps the connection and its permit. Longer than the feed's own
@@ -218,7 +221,7 @@ fn config(header_read: Duration) -> Config {
 pub(crate) async fn serve<S, H, F>(
     stream: S,
     header_read: Duration,
-    stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
     handler: H,
 ) -> End<S>
 where
@@ -254,8 +257,9 @@ where
         });
     }
     let (events, reported) = sync_channel(4);
+    let stopping = StopSource::new();
     let info = ContextInfo {
-        shutdown: Some(stop),
+        stop: stopping.token(),
         ..ContextInfo::default()
     };
     let served = runtime::serve_connection(
@@ -263,8 +267,17 @@ where
         &app,
         config(header_read),
         info,
-        EventSink::new(events),
+        EventSink::new(events).into(),
     );
+    let served = async {
+        tokio::pin!(served);
+        tokio::select! {
+            biased;
+            () = shutdown::stopped(&mut stop) => stopping.stop(),
+            served = served.as_mut() => return served,
+        }
+        served.await
+    };
     let served = tokio::select! {
         biased;
         Some(why) = drops.recv() => return End::Dropped(why),
@@ -275,7 +288,7 @@ where
         return End::Dropped(why);
     }
     let failure = match served {
-        Ok(Some(up)) => match up.state.downcast::<Socket>() {
+        Ok(Some((up, state))) => match state.downcast::<Socket>() {
             Ok(socket) => return End::Upgraded(up.stream, up.leftover, socket),
             Err(_) => Some(Failure::Other),
         },
@@ -288,10 +301,14 @@ where
 /// `None` for a target or a field that kvakk's types do not take.
 fn request(req: straumr_server::web::Request) -> Option<Request> {
     let head = req.head.view();
-    let mut request = http::Request::new(Incoming(Mutex::new(req.body)));
+    let headers = HeaderMap::try_from(head.headers()).ok()?;
+    let mut request = http::Request::new(Incoming {
+        body: Mutex::new(req.body),
+        coded: headers.contains_key(CONTENT_ENCODING),
+    });
     *request.method_mut() = Method::from_bytes(head.method_str().as_bytes()).ok()?;
     *request.uri_mut() = Uri::try_from(head.target()).ok()?;
-    *request.headers_mut() = HeaderMap::try_from(head.headers()).ok()?;
+    *request.headers_mut() = headers;
     Some(request)
 }
 
@@ -371,6 +388,17 @@ mod tests {
             ),
             (
                 post("Content-Encoding: gzip\r\nContent-Length: 2\r\n\r\nab"),
+                "200",
+                "<\\x00>",
+            ),
+            // Not even one that would pass for JSON, or is empty.
+            (
+                post("Content-Encoding: identity\r\nContent-Length: 2\r\n\r\n{}"),
+                "200",
+                "<\\x00>",
+            ),
+            (
+                post("Content-Encoding: gzip\r\nContent-Length: 0\r\n\r\n"),
                 "200",
                 "<\\x00>",
             ),

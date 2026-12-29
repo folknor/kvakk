@@ -27,7 +27,7 @@ ureq = { version = "3.6", default-features = false }
 # HTTPS through straumr-tls, the receiver's TLS too: pure Rust, no CPU floor,
 # TLS 1.3 on every Windows. Whether a certificate is trusted is still asked of
 # Windows (system-trust). Pinned exactly: straumr is pre-1.0 and its API moves.
-straumr-tls = { version = "=0.0.1", default-features = false, features = ["system-trust", "ureq"] }
+straumr-tls = { version = "=0.0.2", default-features = false, features = ["system-trust", "ureq"] }
 # The runtime of the generated WMI bindings (sender/src/wmi/bindings.rs), on the
 # release of the generator in tools/wmi-bindgen.
 windows-core = "=0.101.0"

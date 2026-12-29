@@ -46,10 +46,10 @@ crc32fast = "1"
 # (src/tailnet.rs). straumr-server drives each connection kvakk accepts
 # (src/exchange.rs), and straumr-ws the ntfy app's default connection, a
 # WebSocket (src/subscribe.rs); no TLS there, Caddy has it.
-straumr-http = { version = "=0.0.1", default-features = false, features = ["high-level-client", "public-suffix", "tokio"] }
-straumr-server = { version = "=0.0.1", default-features = false, features = ["tokio", "web"] }
-straumr-ws = { version = "=0.0.1", default-features = false, features = ["tokio"] }
-straumr-tls = { version = "=0.0.1", default-features = false, features = ["native-roots", "public-suffix", "ureq"] }
+straumr-http = { version = "=0.0.2", default-features = false, features = ["high-level-client", "public-suffix", "tokio"] }
+straumr-server = { version = "=0.0.2", default-features = false, features = ["tokio", "web"] }
+straumr-ws = { version = "=0.0.2", default-features = false, features = ["tokio"] }
+straumr-tls = { version = "=0.0.2", default-features = false, features = ["native-roots", "public-suffix", "ureq"] }
 ureq = { version = "3.6", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # Never arbitrary_precision: under it a wire object with serde_json's private

@@ -143,14 +143,14 @@ impl Client {
 fn agent(config: &AgentConfig) -> Result<Agent> {
     use straumr_tls::{
         SystemTrust, TlsConnector,
-        tls::{ClientConfig, ClientPolicy},
+        tls::{ClientConfig, ClientPolicy, Trust},
     };
     use ureq::unversioned::{
         resolver::DefaultResolver,
         transport::{ConnectProxyConnector, Connector as _, TcpConnector},
     };
-    let tls = ClientConfig::builder(ClientPolicy::public())
-        .system_trust(&SystemTrust::new()?)
+    let trust = Trust::system(&SystemTrust::new()?);
+    let tls = ClientConfig::builder(ClientPolicy::public(), trust)
         .build()
         .and_then(|config| TlsConnector::new(&config))
         .map_err(|e| Error::new(format!("TLS could not be set up: {e}")))?;

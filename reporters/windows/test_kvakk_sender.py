@@ -2905,6 +2905,17 @@ class Sysmon(Base):
                                image="C:\\Windows\\system32\\msiexec.exe") for r in range(2, 5)]
         self.assertEqual(self.capture([recs]), [("files", 3, "c", "2025-01-01T00:00:02.000Z", 4)])
 
+    def test_msiexec_writing_its_own_folders_still_reports(self):
+        """kvakk#72: a product updating itself through the installer service.
+        The installer's rollback copies and package cache count as well."""
+        self.config(file_activity={"files": 3})
+        g = "d7" * 4 + "-1111-2222-3333-444444444444"
+        targets = ["C:\\Config.Msi\\1a2b3c.rbf", "C:\\Windows\\Installer\\1a2b3d.msi",
+                   "C:\\Windows\\System32\\drivers\\vendor.sys"]
+        recs = [self.edge_file(r, g, r, target, image="C:\\Windows\\system32\\msiexec.exe")
+                for r, target in enumerate(targets, 2)]
+        self.assertEqual(self.capture([recs]), [("files", 3, "d", "2025-01-01T00:00:02.000Z", 4)])
+
     def test_activity_kept_under_older_built_in_rules_starts_afresh(self):
         g = "e5" * 4 + "-1111-2222-3333-444444444444"
         self.config(file_activity={"files": 3})

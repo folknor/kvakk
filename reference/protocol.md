@@ -1511,15 +1511,28 @@ counted. Other browsers, a Firefox installed elsewhere, and a user folder
 named any other way (a renamed account's, or one with a number appended)
 stay under the files rule.
 
-**Windows Installer.** `msiexec.exe` has no such rule: an install that
-writes `files` files within the window is reported, at critical
-(kvakk#52). Nothing the sender reads ties a write to a package someone
-approved. A package's own custom actions can run inside `msiexec.exe` as
-SYSTEM, so its name and account cover hostile code too. Sysmon 11 names no
-package or signer and does not tell a new file from an overwritten one, so
-whether existing files were hit cannot be known. Where it writes does not
-tell either: a package chooses its folders, and `C:\Program Files` also
-holds databases and backup software, which ransomware goes for first.
+**Windows Installer.** `msiexec.exe` has no built-in exclusion: when one
+process of it reaches `files` counted files within the window, that is
+reported, at critical (kvakk#52), also when an installed product updates
+itself with nobody logged on (kvakk#72). Windows Installer itself replaces
+and removes existing files as a package tells it to. Leaving out its
+service process, and counting only the processes that run a package's
+custom actions, could therefore hide a package that destroys files that
+way. Sysmon 11 names no package or signer and does not tell a new file from
+an overwritten one. Where the files go does not tell either: a package
+chooses its folders, and `C:\Program Files` also holds databases and backup
+software.
+
+What else a host can show does not settle it. The events Windows Installer
+logs at the end of an install (1033, 11707) can come minutes after the
+burst opened, so waiting for them would delay the alert for a real attack,
+and the product and manufacturer they name are what the package says of
+itself. A valid signature by the maker of an installed product shows who
+made a package, not what its caller asked of it, and nothing the sender
+reads ties each file of the service process to one package. An update
+service that has been taken over installs unattended, as SYSTEM, just as an
+ordinary update does. A lower priority for the service process would hold
+for every package it installs.
 
 **Times.** A record's time `t` is its `UtcTime` (Sysmon's `2025-01-01
 20:14:03.123`), else its `System/TimeCreated/@SystemTime`, in milliseconds

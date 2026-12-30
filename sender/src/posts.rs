@@ -290,13 +290,14 @@ mod tests {
     }
 
     #[test]
-    fn event_post_splices_events_into_the_envelope() {
+    fn event_post_splices_events_into_the_envelope() -> Result<()> {
         let events = ["{\"a\":1}", "{\"b\":2}"];
-        let (id, bytes) = event_post("h", Some("t"), &events).unwrap_or_default();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let (id, bytes) = event_post("h", Some("t"), &events)?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(v["id"], id.as_str());
         assert_eq!(v["host"], "h");
         assert_eq!(v["boot"], "t");
         assert_eq!(v["events"], serde_json::json!([{"a": 1}, {"b": 2}]));
+        Ok(())
     }
 }

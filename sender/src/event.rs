@@ -384,25 +384,22 @@ mod tests {
     }
 
     #[test]
-    fn reads_system_and_fields_in_order() {
+    fn reads_system_and_fields_in_order() -> Result<()> {
         let xml = format!(
             r#"<Event xmlns="{NS}"><System><Provider Name="P"/><EventID Qualifiers="1">1102</EventID><Level>4</Level><TimeCreated SystemTime="2025-01-01T00:00:10.1234567Z"/><EventRecordID>10</EventRecordID><Channel>Security</Channel></System><EventData><Data>unnamed</Data><Data Name="x">1</Data><Data Name="x"> </Data><Binary>00</Binary></EventData></Event>"#
         );
-        let p = Parsed::new(&xml).ok();
-        let p = p.as_ref();
-        assert_eq!(p.map(|p| p.id), Some(1102));
-        assert_eq!(p.map(|p| p.record), Some(10));
-        assert_eq!(p.and_then(|p| p.provider.as_deref()), Some("P"));
+        let p = Parsed::new(&xml)?;
+        assert_eq!(p.id, 1102);
+        assert_eq!(p.record, 10);
+        assert_eq!(p.provider.as_deref(), Some("P"));
+        assert_eq!(p.time.as_deref(), Some("2025-01-01T00:00:10.1234567Z"));
         assert_eq!(
-            p.and_then(|p| p.time.as_deref()),
-            Some("2025-01-01T00:00:10.1234567Z")
+            p.fields,
+            [pair("", "unnamed"), pair("x", "1"), pair("x", " ")]
         );
-        assert_eq!(
-            p.map(|p| p.fields.clone()),
-            Some(vec![pair("", "unnamed"), pair("x", "1"), pair("x", " ")])
-        );
-        assert_eq!(p.and_then(|p| p.first("x")), Some("1"));
-        assert_eq!(p.and_then(|p| p.binary.as_deref()), Some("00"));
+        assert_eq!(p.first("x"), Some("1"));
+        assert_eq!(p.binary.as_deref(), Some("00"));
+        Ok(())
     }
 
     #[test]
@@ -443,15 +440,13 @@ mod tests {
     }
 
     #[test]
-    fn user_data_leaves_by_element_name() {
+    fn user_data_leaves_by_element_name() -> Result<()> {
         let xml = format!(
             r#"<Event xmlns="{NS}"><System><EventID>104</EventID></System><UserData><L xmlns="urn:x"><Channel>Security</Channel><Who><Name>a</Name></Who></L></UserData></Event>"#
         );
-        let p = Parsed::new(&xml).ok();
-        assert_eq!(
-            p.map(|p| p.fields),
-            Some(vec![pair("Channel", "Security"), pair("Name", "a")])
-        );
+        let p = Parsed::new(&xml)?;
+        assert_eq!(p.fields, [pair("Channel", "Security"), pair("Name", "a")]);
+        Ok(())
     }
 
     #[test]

@@ -434,77 +434,98 @@ pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
 }
 
 /// Against the host's own Application channel, which every Windows has and
-/// which is never empty on a CI runner.
+/// which is never empty on a CI runner. These run on Windows alone, so a failure
+/// has to say what Windows gave.
 #[cfg(test)]
 mod tests {
     use super::{Event, extent};
     use crate::{
-        error::Result,
+        error::{Error, Result},
+        event::{Parsed, time_of},
         eventlog::{Find, find, mark, newest, oldest, range},
         wire::channels::SYSTEM,
     };
 
     const APPLICATION: &str = "Application";
+    /// A number no log has come to.
+    const ABSENT: u64 = u64::MAX >> 1;
 
-    #[test]
-    fn newest_oldest_and_a_slice_agree() {
-        let newest = newest(APPLICATION).ok().flatten();
-        let oldest = oldest(APPLICATION).ok().flatten();
-        let (Some(newest), Some(oldest)) = (newest, oldest) else {
-            panic!("the Application channel reads");
-        };
-        assert!(oldest.record_id <= newest.record_id);
-        let first = oldest.record_id.unwrap_or_default();
-        let slice = range(APPLICATION, first, 5).ok();
-        let slice = slice.map(|r| r.records).unwrap_or_default();
-        let ids: Vec<u64> = slice.iter().filter_map(|e| e.record_id).collect();
-        assert_eq!(ids.first(), Some(&first), "oldest first");
-        assert!(ids.windows(2).all(|w| w[0] < w[1]));
-        assert!(ids.len() <= 5);
+    /// The record a query that must find one gave.
+    fn found(record: Option<Event>) -> Result<Event> {
+        record.ok_or_else(|| Error::new("the query found no record"))
+    }
+
+    fn number(record: &Event) -> Result<u64> {
+        let number = record.record_id;
+        number.ok_or_else(|| Error::new("the record gives no number"))
     }
 
     #[test]
-    fn a_record_renders_and_its_mark_finds_it() {
-        let Some(newest) = newest(APPLICATION).ok().flatten() else {
-            panic!("the Application channel reads");
-        };
-        let xml = newest.xml().unwrap_or_default();
-        let parsed = crate::event::Parsed::new(&xml).ok();
-        let number = newest.record_id.unwrap_or_default();
-        assert_eq!(parsed.as_ref().map(|p| p.record), Some(number));
+    fn newest_oldest_and_a_slice_agree() -> Result<()> {
+        let last = number(&found(newest(APPLICATION)?)?)?;
+        let first = number(&found(oldest(APPLICATION)?)?)?;
+        assert!(first <= last, "oldest {first}, newest {last}");
+        let slice = range(APPLICATION, first, 5)?;
+        if let Some(e) = slice.broken {
+            return Err(e);
+        }
+        let ids = slice
+            .records
+            .iter()
+            .map(number)
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(ids.first(), Some(&first), "oldest first: {ids:?}");
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+        assert!(ids.len() <= 5, "{ids:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_renders_and_its_mark_finds_it() -> Result<()> {
+        let newest = found(newest(APPLICATION)?)?;
+        let xml = newest.xml()?;
+        let parsed = Parsed::new(&xml)?;
+        let number = number(&newest)?;
+        assert_eq!(parsed.record, number, "{xml}");
         assert_eq!(
-            parsed.as_ref().map(|p| p.id),
+            Some(parsed.id),
             newest.event_id.map(i64::from),
-            "the System values and the XML agree"
+            "the System values and the XML agree: {xml}"
         );
-        assert!(crate::event::time_of(&xml).is_some());
+        assert!(time_of(&xml).is_some(), "{xml}");
         assert_eq!(
-            parsed.and_then(|p| p.time).as_deref(),
-            crate::event::time_of(&xml),
+            parsed.time.as_deref(),
+            time_of(&xml),
             "the time read without a parse is the parsed one"
         );
-        let mark = mark(APPLICATION, number).ok().flatten();
-        assert_eq!(mark.map(|m| m.record_id), Some(newest.record_id));
-        assert!(matches!(mark_absent(), Ok(None)));
+        let mark = |n| mark(APPLICATION, n).map(|r| r.map(|r| r.record_id));
+        assert_eq!(mark(number)?, Some(Some(number)));
+        assert_eq!(mark(ABSENT)?, None);
+        Ok(())
     }
 
     #[test]
-    fn the_logs_metadata_agrees_with_its_records() {
-        let number = |e: Result<Option<Event>>| e.ok().flatten().and_then(|e| e.record_id);
+    fn the_logs_metadata_agrees_with_its_records() -> Result<()> {
         // Other programs write to the channel meanwhile, so its end is
         // bounded from both sides, and its start may only move up.
-        let (first, low) = (number(oldest(APPLICATION)), number(newest(APPLICATION)));
-        let extent = extent(APPLICATION).ok().flatten();
-        let high = number(newest(APPLICATION));
-        assert!(first.is_some() && low.is_some());
-        assert!(extent.map(|e| e.0) >= first);
-        assert!(extent.map(|e| e.1) >= low && extent.map(|e| e.1) <= high);
+        let first = number(&found(oldest(APPLICATION)?)?)?;
+        let low = number(&found(newest(APPLICATION)?)?)?;
+        let extent = extent(APPLICATION)?;
+        let high = number(&found(newest(APPLICATION)?)?)?;
+        let seen = format!("metadata {extent:?}, oldest {first}, newest {low} then {high}");
+        let Some((start, end)) = extent else {
+            panic!("the metadata has the log empty: {seen}");
+        };
+        let at_start = mark(APPLICATION, start)?.map(|r| r.record_id);
+        assert!(start >= first, "{seen}, at its start {at_start:?}");
+        assert!(end >= low && end <= high, "{seen}");
+        Ok(())
     }
 
     /// The queries behind a lost tail's evidence, against the host's own System
     /// log, where every boot logs its start.
     #[test]
-    fn system_records_are_found_by_source_and_number() {
+    fn system_records_are_found_by_source_and_number() -> Result<()> {
         let boot = |above, below, newest| {
             let source = Some(("Microsoft-Windows-Kernel-General", 12));
             let wanted = Find {
@@ -515,31 +536,32 @@ mod tests {
             };
             find(SYSTEM, &wanted)
         };
-        let Ok(Some(latest)) = boot(0, None, true) else {
-            panic!("System has the host's last boot");
-        };
+        let latest = found(boot(0, None, true)?)?;
         assert_eq!(latest.event_id, Some(12));
-        let n = latest.record_id.unwrap_or_default();
-        assert!(matches!(boot(n, None, false), Ok(None)));
-        let again = boot(n - 1, Some(n + 1), false).ok().flatten();
-        assert_eq!(again.and_then(|r| r.record_id), Some(n));
+        let n = number(&latest)?;
+        assert_eq!(boot(n, None, false)?.map(|r| r.record_id), None);
+        let again = found(boot(n - 1, Some(n + 1), false)?)?;
+        assert_eq!(number(&again)?, n);
         let any = Find {
             below: Some(n),
             newest: true,
             ..Find::default()
         };
-        let before = find(SYSTEM, &any).ok().map(|r| r.and_then(|r| r.record_id));
-        assert!(before.is_some_and(|b| b.is_none_or(|b| b < n)));
-    }
-
-    fn mark_absent() -> Result<Option<Event>> {
-        mark(APPLICATION, u64::MAX >> 1)
+        if let Some(before) = find(SYSTEM, &any)? {
+            let before = number(&before)?;
+            assert!(before < n, "{before} is not below {n}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn nothing_matched_is_empty_and_a_missing_channel_is_an_error() {
-        let past_end = range(APPLICATION, u64::MAX >> 1, 10).ok();
-        assert!(past_end.is_some_and(|r| r.records.is_empty() && r.broken.is_none()));
+    fn nothing_matched_is_empty_and_a_missing_channel_is_an_error() -> Result<()> {
+        let past_end = range(APPLICATION, ABSENT, 10)?;
+        if let Some(e) = past_end.broken {
+            return Err(e);
+        }
+        assert_eq!(past_end.records.len(), 0);
         assert!(newest("kvakk-no-such-channel/Operational").is_err());
+        Ok(())
     }
 }

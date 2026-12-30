@@ -32,14 +32,18 @@ pub(crate) fn hex32() -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Result;
+
     #[test]
-    fn guid_shape() {
-        let g = super::guid().ok().unwrap_or_default();
-        assert_eq!(g.len(), 36);
+    fn guid_shape() -> Result<()> {
+        let g = super::guid()?;
+        assert_eq!(g.len(), 36, "{g}");
         assert_eq!(&g[14..15], "4");
         assert!(
             g.bytes()
-                .all(|b| b == b'-' || b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                .all(|b| b == b'-' || b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{g}"
         );
+        Ok(())
     }
 }

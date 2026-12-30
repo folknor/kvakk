@@ -244,74 +244,84 @@ mod tests {
     struct Scratch(PathBuf);
 
     impl Scratch {
-        fn new(name: &str) -> Self {
+        fn new(name: &str) -> Result<Self> {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
                 .join(".test-scratch")
                 .join(format!("sender-files-{name}-{}", std::process::id()));
-            std::fs::remove_dir_all(&dir).ok();
-            std::fs::create_dir_all(&dir).ok();
-            Self(dir)
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            std::fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
         }
     }
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
+            // A leftover is harmless, and a panic here would hide the test's.
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// What a claim came to, for an assertion to show.
+    fn outcome(claim: &Claim) -> &'static str {
+        match claim {
+            Claim::Held(_) => "held",
+            Claim::Gone => "gone",
+            Claim::Busy => "busy",
         }
     }
 
     #[test]
-    fn a_held_lock_is_contention_not_an_error() {
-        let s = Scratch::new("lock");
+    fn a_held_lock_is_contention_not_an_error() -> Result<()> {
+        let s = Scratch::new("lock")?;
         let path = s.0.join("capture.lock");
-        let held = lock(&path, Duration::ZERO).ok().flatten();
-        assert!(held.is_some());
-        let second = lock(&path, Duration::ZERO);
-        assert!(matches!(second, Ok(None)), "held elsewhere: none, no error");
+        let held = lock(&path, Duration::ZERO)?;
+        assert!(held.is_some(), "nobody else holds it");
+        let second = lock(&path, Duration::ZERO)?;
+        assert!(second.is_none(), "held elsewhere: none, no error");
         drop(held);
-        assert!(matches!(lock(&path, Duration::ZERO), Ok(Some(_))));
+        assert!(lock(&path, Duration::ZERO)?.is_some(), "free again");
+        Ok(())
     }
 
     #[test]
-    fn a_claim_is_exclusive_and_lets_its_holder_retire_the_file() {
-        let s = Scratch::new("claim");
+    fn a_claim_is_exclusive_and_lets_its_holder_retire_the_file() -> Result<()> {
+        let s = Scratch::new("claim")?;
         let path = s.0.join("000000000001-events-x.json");
-        std::fs::write(&path, b"{}").ok();
-        let Ok(Claim::Held(file)) = claim(&path) else {
-            panic!("the first claim holds");
-        };
-        assert!(matches!(claim(&path), Ok(Claim::Busy)));
-        let moved = s.0.join("moved.json");
-        assert!(
-            move_durable(&path, &moved).is_ok(),
-            "the holder can move it"
-        );
-        drop(file);
-        assert!(matches!(claim(&path), Ok(Claim::Gone)));
+        std::fs::write(&path, b"{}")?;
+        let first = claim(&path)?;
+        assert_eq!(outcome(&first), "held");
+        assert_eq!(outcome(&claim(&path)?), "busy");
+        // The holder can move it.
+        move_durable(&path, &s.0.join("moved.json"))?;
+        drop(first);
+        assert_eq!(outcome(&claim(&path)?), "gone");
+        Ok(())
     }
 
     #[test]
-    fn a_durable_write_replaces_and_leaves_nothing_behind() {
-        let s = Scratch::new("write");
+    fn a_durable_write_replaces_and_leaves_nothing_behind() -> Result<()> {
+        let s = Scratch::new("write")?;
         let path = s.0.join("state.json");
-        assert!(write_durable(&path, b"one").is_ok());
-        assert!(write_durable(&path, b"two").is_ok());
-        assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&b"two"[..]));
-        let names: Vec<_> = std::fs::read_dir(&s.0)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
+        write_durable(&path, b"one")?;
+        write_durable(&path, b"two")?;
+        assert_eq!(std::fs::read(&path)?, b"two");
+        let names = std::fs::read_dir(&s.0)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
         assert_eq!(names.len(), 1, "no temporary file left: {names:?}");
+        Ok(())
     }
 
     #[test]
-    fn text_drops_a_byte_order_mark() {
-        let s = Scratch::new("text");
+    fn text_drops_a_byte_order_mark() -> Result<()> {
+        let s = Scratch::new("text")?;
         let path = s.0.join("config.json");
-        std::fs::write(&path, b"\xEF\xBB\xBF{}").ok();
-        assert_eq!(read_text(&path).ok().as_deref(), Some("{}"));
+        std::fs::write(&path, b"\xEF\xBB\xBF{}")?;
+        assert_eq!(read_text(&path)?, "{}");
+        Ok(())
     }
 }

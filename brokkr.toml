@@ -83,6 +83,20 @@ multiline = true
 pattern = '\bdrop\s*\([^;]*?\bcommit\s*\('
 message = "Handle the store commit result; do not discard it with drop()."
 
+# Much of the sender runs only on a Windows CI runner nobody can log in to, so
+# a failed test's output is all there is to go by. An error turned into None, a
+# default or false fails the assertion after it without a word of why.
+[[textlint]]
+name = "sender tests keep their errors"
+paths = ["sender/src/**/*.rs"]
+region = "code"
+test_code = "only"
+multiline = true
+pattern = '\.ok\(\)|\.unwrap_or_default\(\)|\.is_ok\(\)|\blet\s+Ok\(|\bmatches!\([^;]*?,\s*(?:Ok|Err)\('
+require_live_paths = true
+must_scan = ["sender/src/evt.rs", "sender/src/files.rs", "sender/src/http.rs"]
+message = "a failed test must say why: return Result and use ?, and give assertions the values they judge"
+
 # The document-folder rules from AGENTS.md, enforced rather than trusted.
 #
 # notes/ carries no truth guarantee, so nothing durable may cite it: not a

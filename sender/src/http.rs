@@ -258,8 +258,9 @@ mod tests {
     fn a_public_server_is_trusted() {
         let client = Client::new("https://github.com/", Some("x")).expect("client");
         // Without the token: only that there is an answer counts.
-        let answer = client.agent.get("https://github.com/").call();
-        assert!(answer.is_ok(), "{}", causes(&answer.expect_err("error")));
+        if let Err(e) = client.agent.get("https://github.com/").call() {
+            panic!("{}", causes(&e));
+        }
     }
 
     /// Nobody vouches for a self-signed one, and it gets no request.
@@ -285,10 +286,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().expect("accept");
             tcp.set_read_timeout(Some(CONNECT_BOUND)).expect("timeout");
-            let Ok(mut tls) = TlsStream::new(tcp, Connection::server(&config)) else {
-                return 0;
-            };
-            tls.read(&mut [0; 64]).unwrap_or(0)
+            // A handshake the client breaks off is what is wanted.
+            TlsStream::new(tcp, Connection::server(&config))
+                .map_or(0, |mut tls| tls.read(&mut [0; 64]).unwrap_or(0))
         });
         // Without a token, and so past any proxy of the environment, which
         // would leave the server waiting.

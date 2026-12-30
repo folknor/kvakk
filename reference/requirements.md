@@ -355,8 +355,16 @@ Requirements, not design; how it's built is this project's business.
    storm (e.g. a scanner tripping one ASR rule hundreds of times) becomes
    one alert plus a summary. An ASR block's threat is its rule, so each
    rule's first block notifies; under the rule that guards LSASS it is the
-   program and user too, so each one's first block does (kvakk#56). The summary gives the count and stored window length,
-   and pages one priority below the alert it follows.
+   program and user too, so each one's first block does (kvakk#56). The summary gives the count, the stored
+   window length and when kvakk received the last repeat. It comes when the
+   window ends, long after an alert that has often been looked at, so a
+   warning's makes no sound (kvakk#76), and the warning's next occurrence
+   alerts afresh: a storm of them that goes on alerts once per window, each
+   time of something that just happened. A critical's summary sounds, one
+   priority below its alert, since a repeat can differ in what the alert told
+   and nothing else says so: a log cleared a second time, by someone else, is
+   one. After it, as after a notice's silent one, the next window follows at
+   once, and what comes in it is only counted.
    After a clock rollback, a counted repeat can have a timestamp earlier
    than the opening alert. Logons (point 11)
    are the exception: every one notifies (on a client each is counted

@@ -134,6 +134,9 @@ pub(crate) struct Window {
     /// next one beginning where this ended; none if that too had passed by
     /// commit, so nothing stays open.
     pub(crate) next: Option<Ticks>,
+    /// The arrival of the last repeat counted (kvakk#76). None only in a
+    /// summary stored before it was kept.
+    pub(crate) last: Option<Ticks>,
 }
 
 /// An R5 dedup key: who, and what.
@@ -1198,6 +1201,10 @@ enum RecordTag: u8, inventory RECORD_TAGS {
     /// (what, as a key holds it after its subject, when it alerted, the
     /// optional pool name) and the count beyond them.
     DigestUncleared = 30,
+    /// Summaries that say when each window's last repeat arrived: the
+    /// [`RecordTag::Summaries`] layout with that time after each window.
+    /// Every new summary is stored under it.
+    SummariesTimed = 31,
 }
 }
 
@@ -1444,13 +1451,7 @@ impl Frame {
                 e.u8(why.code());
                 e.opt_str(name.as_deref());
             }
-            Record::Summaries(windows) => {
-                e.u8(RecordTag::Summaries.code());
-                e.len(windows.len());
-                for w in windows {
-                    e.window(w);
-                }
-            }
+            Record::Summaries(windows) => e.summaries(windows)?,
             Record::Identity(bytes) => {
                 e.u8(RecordTag::Identity.code());
                 e.bytes(bytes);
@@ -1750,9 +1751,15 @@ fn decode_record(d: &mut Dec<'_>) -> Option<Record> {
         RecordTag::Watch | RecordTag::WatchClasses | RecordTag::WatchNodes => {
             Record::Watch(decode_watch(d, tag)?)
         }
-        RecordTag::Summaries => {
+        RecordTag::Summaries | RecordTag::SummariesTimed => {
+            let timed = tag == RecordTag::SummariesTimed;
             let n = d.u32()?;
-            Record::Summaries((0..n).map(|_| d.window()).collect::<Option<_>>()?)
+            let windows: Vec<Window> = (0..n).map(|_| d.window(timed)).collect::<Option<_>>()?;
+            // Without a window there is no time to store it under this for.
+            if timed && windows.is_empty() {
+                return None;
+            }
+            Record::Summaries(windows)
         }
         RecordTag::Identity => Record::Identity(d.take(16)?.try_into().ok()?),
         RecordTag::Note => Record::Note(decode_note(d)?),
@@ -2313,6 +2320,25 @@ impl Enc {
             What::Unclassed => self.u8(KeyTag::Unclassed.code()),
         }
     }
+    /// Summaries, their tag first. All or none of them have the last repeat's
+    /// arrival: a mix has no encoding, and is none.
+    fn summaries(&mut self, windows: &[Window]) -> Option<()> {
+        let timed = windows.iter().any(|w| w.last.is_some());
+        let tag = if timed {
+            RecordTag::SummariesTimed
+        } else {
+            RecordTag::Summaries
+        };
+        self.u8(tag.code());
+        self.len(windows.len());
+        for w in windows {
+            self.window(w);
+            if timed {
+                self.i64(w.last?);
+            }
+        }
+        Some(())
+    }
     fn window(&mut self, w: &Window) {
         self.key(&w.key);
         self.i64(w.start);
@@ -2814,13 +2840,14 @@ impl<'a> Dec<'a> {
         }
         Some(out)
     }
-    fn window(&mut self) -> Option<Window> {
+    fn window(&mut self, timed: bool) -> Option<Window> {
         Some(Window {
             key: self.key()?,
             start: self.i64()?,
             deadline: self.i64()?,
             count: self.u32()?,
             next: self.opt_i64()?,
+            last: if timed { Some(self.i64()?) } else { None },
         })
     }
     fn page(&mut self, errors: bool) -> Option<Page> {
@@ -3076,6 +3103,9 @@ fn encode_key(subject: &Principal, what: &What) -> Vec<u8> {
 pub(crate) fn window_size(w: &Window) -> usize {
     let mut e = Enc::new(usize::MAX);
     e.window(w);
+    if let Some(last) = w.last {
+        e.i64(last);
+    }
     e.finish()
         .expect("window fields fit the length format")
         .len()
@@ -3207,6 +3237,7 @@ mod tests {
             deadline: 5,
             count: 4,
             next,
+            last: Some(3),
         }
     }
 
@@ -3262,6 +3293,7 @@ mod tests {
             Record::Digest(d) if d.hosts.iter().any(|h| h.rises > 0) => 23,
             Record::Silence(s) if s.class == Class::Client => 15,
             Record::Silence(_) => 5,
+            Record::Summaries(w) if w.iter().any(|w| w.last.is_some()) => 31,
             Record::Summaries(_) => 6,
             Record::Identity(_) => 7,
             Record::Digest(d) if d.hosts.iter().any(|h| !h.lag.is_empty()) => 18,
@@ -3696,6 +3728,16 @@ mod tests {
             every_key()
                 .into_iter()
                 .map(|k| window(k, Some(77)))
+                .collect(),
+        ));
+        // As stored before kvakk#76, without the last repeat's arrival.
+        round_trip(Record::Summaries(
+            every_key()
+                .into_iter()
+                .map(|k| Window {
+                    last: None,
+                    ..window(k, Some(77))
+                })
                 .collect(),
         ));
         round_trip(Record::Silence(Silence {
@@ -4460,6 +4502,7 @@ mod tests {
                 (28, RecordTag::DigestKnownLogons),
                 (29, RecordTag::DigestLsass),
                 (30, RecordTag::DigestUncleared),
+                (31, RecordTag::SummariesTimed),
             ],
         );
         pinned(

@@ -1004,7 +1004,8 @@ logon type is not in the key: a cached logon counts as a repeat of one of
 type 2, and the summary does not say which were cached. The
 key is the names reported: a replaced executable at the same path, or a
 use of the same password by an intruder inside that program, counts as a
-repeat while windows with repeats follow one another, as for any alert. On
+repeat while windows with repeats follow one another, as for any notice or
+critical alert (a warning's window has none after it). On
 a server it is not merely counted in the digest, since a program that
 suddenly holds an administrator's password matters; on a client it is, as
 any logon there. Where a field is in doubt, or the threat would be stored
@@ -2263,9 +2264,9 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
 
 **IPBan's other rules, stored only when seen before** (IPBan rewrites
 its allow-list `IPBan_GlobalWhitelist_0` unchanged every few minutes, and
-even folded under R5 unchanged rewrites would keep notifying, a summary
-each window or, with a window shorter than the rewrites' spacing, an
-alert each time). This covers the static deny list from IPBan's config,
+even folded under R5 unchanged rewrites would keep notifying, an alert
+each window or, with a window shorter than the rewrites' spacing, each
+time). This covers the static deny list from IPBan's config,
 `IPBan_GlobalBlacklist_0`, rewritten unchanged with the allow-list; it is
 not the ban list (bans go to `IPBan_Block_*`, above), so an edit to it,
 an address removed included, warns. On a host configured with `ipban`, a

@@ -116,7 +116,9 @@ receiver: missing heartbeats, which alert.
   A state that stays the same pages once, when it begins, and again only
   after it has cleared; in between the digest carries it.
 - **Dedup.** One alert per host, event ID and threat within a configured
-  window (one hour by default). A storm becomes one alert plus a summary.
+  window (one hour by default). A storm becomes one alert plus a summary,
+  which says how many more came and when the last did. Only a critical alert's
+  summary makes a sound; after a warning's, the next one alerts again.
   Logons classified for notification are sent individually, but for
   repeated logons by one program, such as a service checking a password.
 - **Dead-man.** A host alerts after going without a fresh heartbeat for

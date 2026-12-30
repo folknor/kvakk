@@ -2382,8 +2382,9 @@ impl Writer {
     ///
     /// R5 summaries ([`crate::dedup`]) are settled the same way, after the
     /// silences: one bounded batch per round, so silences fallen due while
-    /// a batch synced go first. Bounded too: a summarised window rolls with
-    /// nothing counted, so it is not due again until a new occurrence.
+    /// a batch synced go first. Bounded too: a summarised window ends or
+    /// rolls with nothing counted, so it is not due again until a new
+    /// occurrence.
     ///
     /// At most one digest per call: a clock going back and forth across a
     /// slot would otherwise make digests due again and again within it.
@@ -3362,6 +3363,42 @@ mod tests {
             "{summaries:?}"
         );
         assert!(summaries[1].contains(PROGRAM), "{summaries:?}");
+    }
+
+    /// kvakk#76: a program blocked twice within a minute sounds once. The
+    /// count an hour later is silent and says how old it is, and the next
+    /// block is heard as it comes, not an hour late.
+    #[test]
+    fn a_warnings_repeats_are_told_silently_and_the_next_one_sounds() {
+        use crate::asr::tests::{BLOCK, PROGRAM};
+        let d = dir("ledger-silent-summary");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let rules = crate::site::HostRules::default();
+        let block = |minute, record| {
+            clock.store(noon() + minute * TICKS_PER_MINUTE, Ordering::Relaxed);
+            // Replay before each: it folds what the writer decided.
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            post_asr(&mut w, asr_post(record, &[BLOCK.to_vec()], &rules));
+        };
+        block(0, 0);
+        block(1, 1);
+        // The post at minute 90 has the window that ended settled first.
+        block(90, 2);
+        let told: Vec<(u8, String)> = frames(&d)
+            .iter()
+            .flat_map(|f| publish::render(f, &[0; 16], &str::to_owned))
+            .map(|p| (p.presentation.ntfy().0, p.message))
+            .collect();
+        let priorities: Vec<u8> = told.iter().map(|(p, _)| *p).collect();
+        assert_eq!(priorities, [4, 2, 4], "{told:?}");
+        let last = crate::time::show(noon() + TICKS_PER_MINUTE);
+        assert!(
+            told[1].1.starts_with(&format!(
+                "1 more in the window (60 minutes), last received {last}: "
+            )) && told[1].1.contains(PROGRAM),
+            "{told:?}"
+        );
+        assert_eq!(told[0].1, told[2].1);
     }
 
     #[test]
@@ -7957,13 +7994,12 @@ AAAAAAAAAAAAAAAA";
             .flat_map(crate::text::alerts)
             .collect();
         assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert_eq!(summaries[0].severity, rules::Severity::Notice);
         assert_eq!(
-            (summaries[0].severity, summaries[0].text.as_str()),
-            (
-                rules::Severity::Notice,
-                "3 more in the window (60 minutes): interactive logon requested by a program: \
-                 SRV\\Administrator by C:\\Program Files\\Agent\\svc.exe as WORKGROUP\\SRV$"
-            )
+            summaries[0].text,
+            "3 more in the window (60 minutes), last received 2026-12-14 12:00 UTC: \
+             interactive logon requested by a program: \
+             SRV\\Administrator by C:\\Program Files\\Agent\\svc.exe as WORKGROUP\\SRV$"
         );
         let kinds: Vec<_> = frames(&d)
             .iter()
@@ -8081,7 +8117,7 @@ AAAAAAAAAAAAAAAA";
             "ProcessName C:\\Program Files\\Agent\\svc.exe",
             "ProcessName C:\\other.exe",
             "ProcessName -",
-            "1 more in the window (60 minutes): ",
+            "1 more in the window (60 minutes), last received ",
         ]) {
             assert!(alert.contains(says), "{alerts:?}");
         }

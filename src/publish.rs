@@ -292,15 +292,17 @@ pub(crate) enum Presentation {
 }
 
 impl Presentation {
-    /// One alert's ntfy priority: its severity's, one lower for an R5
-    /// summary, which only counts repeats of an alert already sent.
+    /// One alert's ntfy priority. An R5 summary only counts repeats of an
+    /// alert already sent, up to a window ago, so it is 2, which makes no
+    /// sound (kvakk#76). A critical's still sounds, one below its alert: its
+    /// repeats can differ in what the alert told, and nothing else says so.
     pub(crate) const fn priority(severity: Severity, summary: bool) -> u8 {
-        let p = match severity {
-            Severity::Critical => 5,
-            Severity::Warning => 4,
-            Severity::Notice | Severity::Info => 3,
-        };
-        if summary { p - 1 } else { p }
+        match (severity, summary) {
+            (Severity::Critical, false) => 5,
+            (Severity::Critical, true) | (Severity::Warning, false) => 4,
+            (Severity::Notice | Severity::Info, false) => 3,
+            (Severity::Warning | Severity::Notice | Severity::Info, true) => 2,
+        }
     }
 
     /// A single alert's presentation.
@@ -1586,6 +1588,7 @@ mod tests {
             deadline: 1,
             count: 1,
             next: None,
+            last: Some(1),
         };
         let frame = Frame {
             seq: 1,
@@ -1607,8 +1610,8 @@ mod tests {
         assert!(publication.message.contains("\ncritical: "));
         let line: serde_json::Value =
             serde_json::from_str(&publication.line()).expect("ntfy message");
-        // Summaries page one priority below their alerts: the critical's
-        // 4 is the loudest, the tag still the worst severity's.
+        // The critical summary's 4 is the loudest, the tag still the worst
+        // severity's.
         assert_eq!(line["priority"], 4);
         assert_eq!(line["tags"], json!(["rotating_light"]));
 
@@ -1629,10 +1632,10 @@ mod tests {
     }
 
     #[test]
-    fn a_summary_pages_one_priority_below_its_alert() {
+    fn only_a_criticals_summary_sounds() {
         for (severity, alert, summary) in [
             (Severity::Critical, 5, 4),
-            (Severity::Warning, 4, 3),
+            (Severity::Warning, 4, 2),
             (Severity::Notice, 3, 2),
             (Severity::Info, 3, 2),
         ] {

@@ -202,8 +202,8 @@ pub(crate) struct Alert {
     pub(crate) key: Option<Key>,
     /// A logon: published as a message of its own, never grouped.
     pub(crate) alone: bool,
-    /// An R5 window's summary: it adds a count to an alert the owner has
-    /// already seen, so it pages one ntfy priority below it.
+    /// An R5 window's summary: it adds a count to an alert already sent, and
+    /// has a priority of its own ([`crate::publish::Presentation::priority`]).
     pub(crate) summary: bool,
 }
 
@@ -698,14 +698,19 @@ fn key_text(subject: &Principal, what: &What) -> String {
     }
 }
 
-/// A window's summary names its stored span. A clock rollback can put
-/// a counted repeat's timestamp before the opening alert.
+/// A window's summary names its stored span and, where stored, when kvakk
+/// received the last repeat, so an old one reads as old (kvakk#76):
+/// "received", since the sender can have kept it queued. A clock rollback can
+/// put a counted repeat's timestamp before the opening alert.
 fn window_text(w: &Window) -> String {
     let what = key_text(w.key.subject(), w.key.what());
     // The stored span, so a late summary or a clock step does not change
     // it; abs_diff holds at the tick range's ends.
     let span = duration_text(w.deadline.abs_diff(w.start));
-    format!("{} more in the window ({span}): {what}", w.count)
+    let last = w.last.map_or_else(String::new, |at| {
+        format!(", last received {}", time::show(at))
+    });
+    format!("{} more in the window ({span}){last}: {what}", w.count)
 }
 
 /// A clearing. The count covers the window still open at the clearing
@@ -2483,10 +2488,20 @@ mod tests {
             deadline,
             count: 2,
             next: None,
+            last: None,
         };
+        // As stored before kvakk#76: no word of when the last was.
         assert_eq!(
             window_text(&w(0, TICKS_PER_HOUR)),
             "2 more in the window (60 minutes): the ntfy token was used on a path it may not use"
+        );
+        assert_eq!(
+            window_text(&Window {
+                last: time::parse("2026-12-30T09:33:50Z"),
+                ..w(0, TICKS_PER_HOUR)
+            }),
+            "2 more in the window (60 minutes), last received 2026-12-30 09:33 UTC: \
+             the ntfy token was used on a path it may not use"
         );
         // A fractional stored span is shown exactly, never floored: a
         // floored bound would claim more than the count supports.

@@ -123,10 +123,17 @@ are grouped by the host they are about, in the order they first appear,
 and cut into messages of at most eight; a message's tag is its worst
 alert's (critical `rotating_light`, warning `warning`, "back"
 `white_check_mark`) and its priority the highest of its alerts' own:
-critical 5, warning 4, notice and "back" 3, and an R5 summary one below
-the alert it counts repeats of (a critical's summary 4), since it adds a
-count to an alert the owner has already seen. Priority is rendering, not
+critical 5, warning 4, notice and "back" 3, a critical's R5 summary 4 and
+any other 2, at which the app makes no sound: it adds a count to an alert
+sent up to a window earlier (`requirements.md`, point 5, says why a
+critical's still sounds). A summary grouped with a louder alert sounds with
+it. Priority is rendering, not
 stored, so replay and `--history` give older summaries the same priority.
+A summary says how many more came in the window and when kvakk received the
+last of them, by its own clock and to the minute (`1 more in the window (60
+minutes), last received 2026-12-30 09:33 UTC: ...`): not when it happened,
+since a sender can have kept it queued. One stored before kvakk kept that
+time does not give it.
 A logon (`protocol.md`, "Logons") is
 the exception: each is a message of its own at priority 3 with `key`,
 never grouped, so every logon is a notification, except that R5 folds the

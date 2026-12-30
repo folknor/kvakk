@@ -20,11 +20,17 @@
 //! ([`crate::timing::Timing::dedup_window`], an hour by default); later occurrences while it is open are
 //! counted. An occurrence exactly at the deadline is still inside it. When
 //! the deadline has passed and the window counted repeats, the writer
-//! commits a summary ([`Record::Summaries`]) and the next window begins
-//! where that one ended, so a storm that goes on is one alert and then one
-//! summary per window, never an alert and a summary at every boundary. A
-//! window that ends with nothing counted lapses without a record, and the
-//! next occurrence alerts afresh.
+//! commits a summary ([`Record::Summaries`]), which says when the last of
+//! them arrived. What follows depends on the key's severity (kvakk#76). A
+//! warning's summary is silent on the phone and ends the window for good, so
+//! the next occurrence alerts afresh: a storm that goes on is one alert per
+//! window, each of something that just happened, and a silent count between
+//! them. After a critical's or a notice's the next window begins where that
+//! one ended, so a storm that goes on is one alert and then one summary per
+//! window: a critical's sounds, since its key can take in what the alert did
+//! not tell (a log cleared a second time, by someone else), and a notice's
+//! does not. A window that ends with nothing counted lapses without a
+//! record, and the next occurrence alerts afresh.
 //!
 //! A live heartbeat state rule that can recover also has an episode: it
 //! begins when the rule alerts (a mark opening its window) and ends only on
@@ -167,7 +173,7 @@ use crate::{
         Clearing, Dedup, Detail, Frame, Held, Hold, Key, Mark, Page, Principal, Record, Resolved,
         Uncleared, Verdict, What, Window, key_bytes, unreadable_report, window_size,
     },
-    rules::{Class, Kind},
+    rules::{Class, Kind, Severity, key_severity},
     settings::{FirewallOperation, RuleOperation},
     sqlstop::{Open as Stopped, Wait},
     time::Ticks,
@@ -284,6 +290,9 @@ struct Open {
     start: Ticks,
     deadline: Ticks,
     count: u32,
+    /// The arrival of the last repeat counted, in the order stored; none
+    /// while nothing is.
+    last: Option<Ticks>,
 }
 
 impl Open {
@@ -303,14 +312,13 @@ impl Open {
     const fn passed(&self, at: Ticks) -> bool {
         at > self.deadline
     }
-}
 
-impl From<Held> for Open {
-    fn from(h: Held) -> Self {
-        Self {
-            start: h.start,
-            deadline: h.deadline,
-            count: h.count,
+    /// The window as a clearing states it.
+    const fn held(&self) -> Held {
+        Held {
+            start: self.start,
+            deadline: self.deadline,
+            count: self.count,
         }
     }
 }
@@ -544,6 +552,19 @@ fn live_state(key: &Key) -> bool {
     absorber(key).is_some_and(|live| key_bytes(&live) == key_bytes(key))
 }
 
+/// Whether a window of `key` that counted repeats is followed by the next
+/// one, in which an occurrence only counts. Not a warning's (kvakk#76): its
+/// summary is silent ([`crate::publish::Presentation::priority`]), so what
+/// comes after it must alert by itself or never be heard. A critical's
+/// summary sounds, and a notice's repeats are routine. Nor a live state's,
+/// counted before kvakk#28: its episode absorbs every later repeat.
+///
+/// Decides new summaries only. Replay takes a stored one's successor as it
+/// is, a warning's of before too.
+fn rolls(key: &Key) -> bool {
+    !live_state(key) && key_severity(key.what()) != Severity::Warning
+}
+
 /// A frame's arrival and checked edits: each key it touches, with the
 /// window it leaves there (`None`: removed). Made by
 /// [`Windows::transition`] without changing anything, so the writer can
@@ -590,23 +611,24 @@ impl Delta {
         w: &Window,
         at: At,
     ) -> Result<(Vec<u8>, Open), ReplayError> {
-        let expected = Open {
+        let stated = Held {
             start: w.start,
             deadline: w.deadline,
             count: w.count,
         };
         let bytes = key_bytes(&w.key).to_vec();
-        if self
-            .get(base, &bytes)
-            .is_some_and(|(_, open)| *open == expected)
-        {
-            Ok((bytes, expected))
-        } else {
-            Err(ReplayError::for_frame(
+        // A summary stored before kvakk#76 does not say when the last was.
+        match self.get(base, &bytes) {
+            Some((_, open))
+                if open.held() == stated && (w.last.is_none() || w.last == open.last) =>
+            {
+                Ok((bytes, *open))
+            }
+            _ => Err(ReplayError::for_frame(
                 frame,
                 Some(at),
                 "dedup close or summary differs from the open window",
-            ))
+            )),
         }
     }
 }
@@ -1250,7 +1272,7 @@ impl Windows {
             let valid = c.key.what().episodic()
                 && delta.episode(self, &bytes)
                 && match c.held {
-                    Some(h) => window.is_some_and(|o| o == Open::from(h) && o.holds(at)),
+                    Some(h) => window.is_some_and(|o| o.held() == h && o.holds(at)),
                     None => window.is_none_or(|o| o.count == 0 && !o.holds(at)),
                 };
             if !valid {
@@ -1330,6 +1352,7 @@ impl Windows {
                         start: at,
                         deadline,
                         count: m.counted,
+                        last: (m.counted > 0).then_some(at),
                     }
                 }
                 // Absorbed by the open episode of its live state key
@@ -1357,6 +1380,7 @@ impl Windows {
                             )
                         })?;
                     open.count = open.count.saturating_add(m.counted);
+                    open.last = Some(at);
                     open
                 }
             };
@@ -1392,6 +1416,7 @@ impl Windows {
                         start: w.deadline,
                         deadline,
                         count: 0,
+                        last: None,
                     };
                     (w.key.clone(), open)
                 });
@@ -1421,11 +1446,7 @@ impl Windows {
                 continue;
             }
             let held = match self.open.get(bytes) {
-                Some((_, o)) if o.holds(at) => Some(Held {
-                    start: o.start,
-                    deadline: o.deadline,
-                    count: o.count,
-                }),
+                Some((_, o)) if o.holds(at) => Some(o.held()),
                 // A summary is owed first; never reached after settling.
                 Some((_, o)) if o.count > 0 => continue,
                 _ => None,
@@ -1639,8 +1660,8 @@ impl Windows {
 
     /// The windows whose deadline has passed at `at` with repeats counted,
     /// earliest deadline first, at most one batch. Each rolls into the next
-    /// window, unless that one too has passed. Found by a scan, as in
-    /// [`Self::fold`].
+    /// window if its key does ([`rolls`]) and that one has not passed too.
+    /// Found by a scan, as in [`Self::fold`].
     pub(crate) fn due(&self, at: Ticks) -> Vec<Window> {
         let mut due: Vec<(&Vec<u8>, &Key, &Open)> = self
             .open
@@ -1652,12 +1673,7 @@ impl Windows {
         let mut out = Vec::new();
         let mut size = 0;
         for (_, key, o) in due {
-            // A live state's window counted before kvakk#28 ends here: its
-            // episode absorbs every later repeat, so no successor.
-            let next = o
-                .deadline
-                .checked_add(self.window)
-                .filter(|_| !live_state(key));
+            let next = o.deadline.checked_add(self.window).filter(|_| rolls(key));
             // Keep the successor through its deadline; if downtime passed
             // it, no successor remains open.
             let w = Window {
@@ -1666,6 +1682,7 @@ impl Windows {
                 deadline: o.deadline,
                 count: o.count,
                 next: next.filter(|&deadline| o.passed(at) && at <= deadline),
+                last: o.last,
             };
             size += window_size(&w);
             if size > BATCH && !out.is_empty() {
@@ -1750,6 +1767,10 @@ mod tests {
                     rule: StateRule::Threats,
                     ..
                 } => StateFinding::Threats(1),
+                What::State {
+                    rule: StateRule::Rejected,
+                    ..
+                } => StateFinding::Rejected(1),
                 other => panic!("unexpected test key: {other:?}"),
             })
             .collect();
@@ -1822,6 +1843,82 @@ mod tests {
         assert!(w.due(10 * WINDOW).is_empty());
         let d = post(&mut w, 10 * WINDOW, &[k], &[]);
         assert!(d.marks[0].opened.is_some());
+    }
+
+    /// A warning, in samples that did not become current: no episode.
+    fn warning() -> Key {
+        let what = What::State {
+            rule: StateRule::Rejected,
+            live: false,
+        };
+        assert_eq!(key_severity(&what), Severity::Warning);
+        Key::new(Principal::Host("qa".to_owned()), what)
+    }
+
+    /// kvakk#76: what follows a warning's silent summary alerts by itself.
+    #[test]
+    fn a_warnings_summary_ends_its_window_for_good() {
+        let mut w = Windows::default();
+        let k = warning();
+        post(&mut w, 0, std::slice::from_ref(&k), &[]);
+        post(&mut w, M, std::slice::from_ref(&k), &[]);
+        // Still going on at the deadline: no different.
+        post(&mut w, WINDOW, std::slice::from_ref(&k), &[]);
+        let due = w.due(WINDOW + 1);
+        assert_eq!(
+            (due[0].count, due[0].last, due[0].next),
+            (2, Some(WINDOW), None)
+        );
+        commit(&mut w, WINDOW + 1, Record::Summaries(due), Dedup::default());
+        assert!(w.open.is_empty());
+        let d = post(&mut w, WINDOW + 1, &[k], &[]);
+        assert_eq!(d.marks[0].opened, Some(2 * WINDOW + 1));
+    }
+
+    #[test]
+    fn a_window_knows_when_its_last_repeat_arrived() {
+        let mut w = Windows::default();
+        let k = queued(1);
+        // Repeats in the post that opened it.
+        post(&mut w, 5 * M, &[k.clone(), k.clone()], &[]);
+        let end = 5 * M + WINDOW + 1;
+        assert_eq!(w.due(end)[0].last, Some(5 * M));
+        post(&mut w, 9 * M, std::slice::from_ref(&k), &[]);
+        // The last stored, not the latest: the clock was set back.
+        post(&mut w, 2 * M, std::slice::from_ref(&k), &[]);
+        let due = w.due(end);
+        assert_eq!(due[0].last, Some(2 * M));
+        // Replay refuses another time.
+        let mut wrong = due.clone();
+        wrong[0].last = Some(9 * M);
+        let summaries = |windows| Frame {
+            seq: 2,
+            arrival: end,
+            record: Record::Summaries(windows),
+            dedup: Dedup::default(),
+        };
+        assert!(w.transition(&summaries(wrong)).is_err());
+        // The next window starts without one.
+        w.apply(&summaries(due)).expect("the summary replays");
+        let (_, next) = w.open.values().next().expect("a critical's rolls");
+        assert_eq!((next.count, next.last), (0, None));
+    }
+
+    /// A store of before kvakk#76: a warning's summary with a next window and
+    /// no time of its last repeat. That window counts, and is then the last.
+    #[test]
+    fn a_warnings_stored_successor_is_replayed_as_it_was() {
+        let mut w = Windows::default();
+        let k = warning();
+        post(&mut w, 0, &[k.clone(), k.clone()], &[]);
+        let mut old = w.due(WINDOW + 1);
+        old[0].next = Some(2 * WINDOW);
+        old[0].last = None;
+        commit(&mut w, WINDOW + 1, Record::Summaries(old), Dedup::default());
+        let d = post(&mut w, WINDOW + M, std::slice::from_ref(&k), &[]);
+        assert_eq!((d.marks[0].opened, d.marks[0].counted), (None, 1));
+        let due = w.due(2 * WINDOW + 1);
+        assert_eq!((due[0].last, due[0].next), (Some(WINDOW + M), None));
     }
 
     #[test]

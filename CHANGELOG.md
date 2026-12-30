@@ -105,6 +105,19 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Changed
 
+- The summary of a warning's repeats no longer sounds on the phone
+  (kvakk#76): it comes when the window ends, up to an hour after the last of
+  them, and goes out at priority 2 instead of 3. The warning's next
+  occurrence then alerts afresh at priority 4 instead of only being counted
+  in a next window, so a storm of warnings that goes on alerts once per
+  window, of something that just happened. A critical's summary still sounds
+  at 4, and a notice's was silent already. Every summary now says when kvakk
+  received the last repeat. New record tag 31; an older kvakk cannot read a
+  store holding one, which the first summary of any alert stores. Summaries
+  stored before get the new priority too, without the time. A window that
+  followed a warning's summary before the upgrade still only counts until it
+  ends, and its summary is silent. No sender change.
+
 - A collection gap that is likely the end of a log lost to a power loss or
   crash is a warning on a server, counted in the digest on a client, and no
   longer critical (kvakk#71). It needs kvakk-sender 3.22.0 (PowerShell) or

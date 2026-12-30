@@ -639,13 +639,17 @@ channel's `read` time moves, and file activity counting goes on.
 - **The record or the channel.** When a read fails at a record, the sender
   first makes sure that the channel answers otherwise: past that record,
   or at its oldest or newest. Then it asks for that one record again. If it
-  still fails, the numbers in the log's own metadata say whether the channel
-  holds it. That is the oldest number and a count, so where numbers are missing
-  the newest record's own number counts too. If the channel holds it, the record
+  still fails, the numbers of the channel's oldest and newest records say whether
+  the channel holds it. Where one of the two cannot be had, it is told by the
+  other and the count of records in the log's own metadata. The oldest record
+  number in that metadata is never used: it is not in the numbering of
+  `EventRecordID`, and Windows has given 1 for a log that began far above it. If
+  the channel holds it, the record
   is taken to be unreadable, also where it might be missing. If not, it is gone: the log wrapped past it, which the
   continuity check decides, or it is missing, if there are records after it
   ("Missing numbers"). If the channel gives nothing else either, or its
-  metadata cannot be read, or nothing can be read after a record that is
+  metadata cannot be read, or neither its oldest nor its newest record gives a
+  number, or nothing can be read after a record that is
   missing, the channel failed: id 2, and the anchor stays.
 - **As the anchor.** The time of a record that cannot be fetched is not
   known, so its anchor has none, and the continuity check then goes by the
@@ -672,8 +676,13 @@ What this leaves, accepted:
 - With no anchor, a channel cleared between the two looks at the same missing
   numbers has them passed after one look at the new log.
 - With no anchor, a newest record that gives no number is numbered from the
-  log's metadata, read a moment later, so the newest is then the first one
-  whose number could be established.
+  oldest one and the log's count, read a moment later, so the newest is then the
+  first one whose number could be established.
+- A log whose oldest and newest records both give no number is a failed channel
+  (id 2) wherever a number is needed of them, until it goes on.
+- Where numbers are missing, an oldest record that gives no number is taken to
+  have a higher one than it has, and readable records below that can be passed
+  over. If the log is being read again after a gap, the id 1 tells of it.
 - With no anchor, a read that times out among the recent records is a failed
   read (id 2) on every run until it answers, though the newest record alone
   would read.

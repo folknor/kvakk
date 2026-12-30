@@ -13,13 +13,12 @@ use std::{cell::RefCell, collections::HashMap, io, rc::Rc, sync::OnceLock};
 use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, GetLastError},
     System::EventLog::{
-        EVT_HANDLE, EVT_LOG_PROPERTY_ID, EVT_VARIANT, EvtClose, EvtCreateRenderContext,
-        EvtFormatMessage, EvtFormatMessageEvent, EvtGetLogInfo, EvtLogNumberOfLogRecords,
-        EvtLogOldestRecordNumber, EvtNext, EvtOpenChannelPath, EvtOpenLog,
-        EvtOpenPublisherMetadata, EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection,
-        EvtQueryReverseDirection, EvtRender, EvtRenderContextSystem, EvtRenderEventValues,
-        EvtRenderEventXml, EvtSystemEventID, EvtSystemEventRecordId, EvtSystemProviderName,
-        EvtVarTypeString, EvtVarTypeUInt16, EvtVarTypeUInt64,
+        EVT_HANDLE, EVT_VARIANT, EvtClose, EvtCreateRenderContext, EvtFormatMessage,
+        EvtFormatMessageEvent, EvtGetLogInfo, EvtLogNumberOfLogRecords, EvtNext,
+        EvtOpenChannelPath, EvtOpenLog, EvtOpenPublisherMetadata, EvtQuery, EvtQueryChannelPath,
+        EvtQueryForwardDirection, EvtQueryReverseDirection, EvtRender, EvtRenderContextSystem,
+        EvtRenderEventValues, EvtRenderEventXml, EvtSystemEventID, EvtSystemEventRecordId,
+        EvtSystemProviderName, EvtVarTypeString, EvtVarTypeUInt16, EvtVarTypeUInt64,
     },
 };
 
@@ -400,24 +399,10 @@ pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Results> {
     query(channel, &xpath, false, max)
 }
 
-fn log_number(log: &Handle, property: EVT_LOG_PROPERTY_ID) -> Result<u64> {
-    let mut value = EVT_VARIANT::default();
-    let mut used = 0_u32;
-    let size = u32::try_from(size_of::<EVT_VARIANT>())
-        .map_err(|_| Error::new("log property too large"))?;
-    // SAFETY: the buffer is one EVT_VARIANT of `size` bytes.
-    let ok = unsafe { EvtGetLogInfo(log.0, property, size, &raw mut value, &raw mut used) };
-    if ok == 0 {
-        return Err(os_error("the log's metadata", last_error()));
-    }
-    if !i32::try_from(value.Type).is_ok_and(|t| t == EvtVarTypeUInt64) {
-        return Err(Error::new("the log's metadata has no such number"));
-    }
-    // SAFETY: read under its type tag.
-    Ok(unsafe { value.Anonymous.UInt64Val })
-}
-
-pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
+/// How many records the log holds, by its metadata. The metadata's oldest record
+/// number is not asked for: it is no `EventRecordID`. Windows gave 1 for a log
+/// whose records were numbered from 5755.
+pub(crate) fn count(channel: &str) -> Result<u64> {
     let path = wide(channel);
     // SAFETY: a NUL-terminated channel name; the local session.
     let log = unsafe { EvtOpenLog(0, path.as_ptr(), EvtOpenChannelPath) };
@@ -425,12 +410,28 @@ pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
         return Err(os_error(&format!("open {channel}"), last_error()));
     }
     let log = Handle(log);
-    let count = log_number(&log, EvtLogNumberOfLogRecords)?;
-    if count == 0 {
-        return Ok(None);
+    let mut value = EVT_VARIANT::default();
+    let mut used = 0_u32;
+    let size = u32::try_from(size_of::<EVT_VARIANT>())
+        .map_err(|_| Error::new("log property too large"))?;
+    // SAFETY: the buffer is one EVT_VARIANT of `size` bytes.
+    let ok = unsafe {
+        EvtGetLogInfo(
+            log.0,
+            EvtLogNumberOfLogRecords,
+            size,
+            &raw mut value,
+            &raw mut used,
+        )
+    };
+    if ok == 0 {
+        return Err(os_error("the log's metadata", last_error()));
     }
-    let oldest = log_number(&log, EvtLogOldestRecordNumber)?;
-    Ok(Some((oldest, oldest.saturating_add(count - 1))))
+    if !i32::try_from(value.Type).is_ok_and(|t| t == EvtVarTypeUInt64) {
+        return Err(Error::new("the log's metadata has no record count"));
+    }
+    // SAFETY: read under its type tag.
+    Ok(unsafe { value.Anonymous.UInt64Val })
 }
 
 /// Against the host's own Application channel, which every Windows has and
@@ -438,8 +439,9 @@ pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
 /// has to say what Windows gave.
 #[cfg(test)]
 mod tests {
-    use super::{Event, extent};
+    use super::{Event, count};
     use crate::{
+        capture::extent,
         error::{Error, Result},
         event::{Parsed, time_of},
         eventlog::{Find, find, mark, newest, oldest, range},
@@ -506,19 +508,25 @@ mod tests {
 
     #[test]
     fn the_logs_metadata_agrees_with_its_records() -> Result<()> {
-        // Other programs write to the channel meanwhile, so its end is
-        // bounded from both sides, and its start may only move up.
-        let first = number(&found(oldest(APPLICATION)?)?)?;
-        let low = number(&found(newest(APPLICATION)?)?)?;
-        let extent = extent(APPLICATION)?;
-        let high = number(&found(newest(APPLICATION)?)?)?;
-        let seen = format!("metadata {extent:?}, oldest {first}, newest {low} then {high}");
-        let Some((start, end)) = extent else {
-            panic!("the metadata has the log empty: {seen}");
+        // Other programs write to the channel meanwhile, so each end, which
+        // can only move up, is bounded from both sides.
+        let ends = || -> Result<(u64, u64)> {
+            let first = number(&found(oldest(APPLICATION)?)?)?;
+            Ok((first, number(&found(newest(APPLICATION)?)?)?))
         };
-        let at_start = mark(APPLICATION, start)?.map(|r| r.record_id);
-        assert!(start >= first, "{seen}, at its start {at_start:?}");
-        assert!(end >= low && end <= high, "{seen}");
+        let before = ends()?;
+        let count = count(APPLICATION)?;
+        let extent = extent(APPLICATION)?;
+        let after = ends()?;
+        let seen = format!("count {count}, extent {extent:?}, ends {before:?} then {after:?}");
+        let Some((start, end)) = extent else {
+            panic!("the log is taken to be empty: {seen}");
+        };
+        assert!(start >= before.0 && start <= after.0, "{seen}");
+        assert!(end >= before.1 && end <= after.1, "{seen}");
+        // An end that cannot be read is told by the other and the count.
+        assert!(before.1 < after.0 + count, "{seen}");
+        assert!(count <= after.1 + 1 - before.0, "{seen}");
         Ok(())
     }
 

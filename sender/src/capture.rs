@@ -129,24 +129,41 @@ fn fetch(channel: &str, record: u64) -> Result<Fetched> {
         Err(e) if e.is_channels() => return Err(e),
         Err(e) => e,
     };
-    let Ok(extent) = eventlog::extent(channel) else {
-        return Err(again);
+    let extent = match extent(channel) {
+        Err(e) if e.is_channels() => return Err(e),
+        Err(_) => return Err(again),
+        Ok(extent) => extent,
     };
     Ok(match extent {
-        // The metadata's newest is too low where numbers are missing.
-        Some((oldest, newest))
-            if record >= oldest && (record <= newest || newest_reaches(channel, record)?) =>
-        {
-            Fetched::Unreadable(again)
-        }
+        Some((oldest, newest)) if (oldest..=newest).contains(&record) => Fetched::Unreadable(again),
         _ => Fetched::Absent,
     })
 }
 
-/// Does the channel's newest record give a number no lower than `record`?
-fn newest_reaches(channel: &str, record: u64) -> Result<bool> {
-    let newest = eventlog::newest(channel);
-    passed(newest.map(|r| r.and_then(|r| number(&r)).is_some_and(|n| n >= record)))
+/// The channel's oldest and newest record numbers, `None` when it is empty.
+/// Each is its record's own, or where that cannot be had, the other's and the
+/// log's count of its records: where numbers are missing, that is too near.
+/// An error where neither can be had, or the count cannot.
+pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
+    let own = |record: Result<Option<Record>>| match record {
+        Err(e) if e.is_channels() => Err(e),
+        Err(_) => Ok(None),
+        Ok(record) => Ok(record.and_then(|r| number(&r))),
+    };
+    let ends = (
+        own(eventlog::oldest(channel))?,
+        own(eventlog::newest(channel))?,
+    );
+    let count = eventlog::count(channel)?;
+    let Some(span) = count.checked_sub(1) else {
+        return Ok(None);
+    };
+    match ends {
+        (Some(oldest), Some(newest)) => Ok(Some((oldest, newest))),
+        (Some(oldest), None) => Ok(Some((oldest, oldest.saturating_add(span)))),
+        (None, Some(newest)) => Ok(Some((newest.saturating_sub(span), newest))),
+        (None, None) => Err(Error::new("neither end of the log gives its number")),
+    }
 }
 
 /// Does the channel answer apart from the record numbered `record`: the
@@ -183,8 +200,8 @@ pub(crate) fn mark_holds(channel: &str, record: u64, time: &str) -> Result<bool>
 }
 
 /// The number and time of the channel's newest or oldest record, `None`
-/// when it is empty. Where the record itself does not give its number, the
-/// log's metadata does.
+/// when it is empty. Where the record itself does not give its number,
+/// [`extent`] does.
 fn end_record(channel: &str, newest: bool) -> Result<Option<(u64, String)>> {
     let found = if newest {
         eventlog::newest(channel)
@@ -197,15 +214,16 @@ fn end_record(channel: &str, newest: bool) -> Result<Option<(u64, String)>> {
             Some(n) => return Ok(Some((n, record_time(&r)))),
             None => Error::new("a record without a readable number"),
         },
-        // Nor does stale metadata stand in for a stale answer.
+        // Nor does the count stand in for a stale answer.
         Err(e) if e.is_channels() => return Err(e),
         Err(e) => e,
     };
-    match eventlog::extent(channel) {
+    match extent(channel) {
         Ok(Some((first, last))) => {
             let number = if newest { last } else { first };
             Ok(Some((number, String::new())))
         }
+        Err(e) if e.is_channels() => Err(e),
         _ => Err(failed),
     }
 }

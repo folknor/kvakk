@@ -138,9 +138,9 @@ pub(crate) fn range(channel: &str, from: u64, max: usize) -> Result<Read> {
     })
 }
 
-/// The channel's oldest and newest record numbers as its log's own metadata
-/// has them, which fetches no record; `None` when it is empty. It counts its
-/// records, so where numbers are missing among them the newest is above this.
-pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
-    backend::extent(channel)
+/// How many records the channel holds by its log's own metadata, which fetches
+/// none of them. The one thing taken from there: the metadata's oldest record
+/// number is not in the records' own numbering.
+pub(crate) fn count(channel: &str) -> Result<u64> {
+    backend::count(channel)
 }

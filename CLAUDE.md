@@ -20,7 +20,7 @@ Do not use your Memory functionality. Durable context belongs in CLAUDE.md or th
 ### Windows sender
 
 - The `windows-msvc` lint sweep clippy-checks the compiled sender's Windows code from Linux; it does not run it. Anything under `#[cfg(windows)]` is unproven until it has run on a Windows box.
-- The Windows workflow (`.github/workflows/windows.yml`) runs only when triggered by hand. Trigger it before every sender release, on the commit to be released (`gh workflow run windows.yml`), and release only once it is green. The release itself is the same workflow run on the pushed `sender-v<version>` tag (`gh workflow run windows.yml --ref sender-v<version>`). Triggering it is outward-facing: ask first, as for a push.
+- The Windows workflow (`.github/workflows/windows.yml`) runs only when triggered by hand. That is the owner's decision and it stays that way: never suggest or add an automatic trigger. Trigger it before every sender release, on the commit to be released (`gh workflow run windows.yml`), and release only once it is green. The release itself is the same workflow run on the pushed `sender-v<version>` tag (`gh workflow run windows.yml --ref sender-v<version>`). Triggering it is outward-facing: ask first, as for a push.
 - `windows-core` (sender/Cargo.toml) and `windows-bindgen` (tools/wmi-bindgen) are pinned to the same release. Never bump one without the other, and rerun `brokkr run wmi-bindgen` after.
 
 ### Subagents

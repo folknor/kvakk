@@ -214,6 +214,13 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- kvakk-sender 3.22.1 (PowerShell) and 4.18.1 (compiled) no longer take a
+  record number from an event log's metadata. Its oldest number is not an
+  `EventRecordID`: Windows gave 1 for a log that began at 5755. Where a record
+  could not be read, the sender could then anchor far below the log's end,
+  report a gap that was none, or take an overwritten record for an unreadable
+  one. The numbers now come from the log's oldest and newest records, and only
+  the count from the metadata. No receiver change.
 - The daily digest no longer calls a host "all quiet" while an alert about it
   is open that its heartbeats say nothing of any more, such as a pool alerted
   as DEGRADED and then exported, or a channel the sender stopped reading. It

@@ -25,7 +25,7 @@ Driven by the folder in $env:KVAKK_STUB:
                  read), "render_error" (ToXml throws) and "message_error"
                  (its message cannot be formatted, which Get-WinEvent, and
                  only it, reports as an error of the read). A channel with
-                 "no_metadata": true gives nulls for its record numbers.
+                 "no_metadata": true gives nulls for its metadata.
                  The records are in the log's order, as listed.
                  "goes_stale": true on a record: results go stale at it;
                  "stale": {"<kind>": [nth, ...]} on a channel: those calls of
@@ -106,7 +106,9 @@ function New-StubRecord([Collections.IDictionary]$r) {
     [pscustomobject]@{ Number = $number; Id = $id; Provider = $provider; Event = $o; FetchError = $(if ($r['goes_stale']) { New-StaleError } elseif ($r['fetch_error']) { [Exception]::new($r['fetch_error']) }); MessageError = $r['message_error'] }
 }
 
-# The log's metadata, as .NET's EventLogInformation has it on Windows.
+# The log's metadata, as .NET's EventLogInformation has it on Windows. Its oldest
+# number is no EventRecordID there either: Windows gave 1 for a log whose
+# records were numbered from 5755.
 function Get-StubLogInformation {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$LogName)
@@ -115,8 +117,7 @@ function Get-StubLogInformation {
     if ($null -eq $ch) { throw "stub: no log $LogName" }
     if ($ch['error']) { throw [Exception]::new($ch['error']) }
     if ($ch['no_metadata']) { return [pscustomobject]@{ RecordCount = $null; OldestRecordNumber = $null } }
-    $numbers = @(foreach ($r in @($ch['records'])) { if ($r) { (New-StubRecord $r).Number } })
-    [pscustomobject]@{ RecordCount = @($numbers).Count; OldestRecordNumber = @($numbers)[0] }
+    [pscustomobject]@{ RecordCount = @($ch['records'] | Where-Object { $_ }).Count; OldestRecordNumber = 1 }
 }
 
 # The host's last boot, if the scenario has one.

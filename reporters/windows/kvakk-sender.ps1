@@ -129,7 +129,7 @@ $ErrorActionPreference = 'Stop'
 # by number, since a name such as localhost is looked up and could be another's.
 $PublicUrl = '\A(?:(?i:https)://[^/]|(?i:http)://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?/)'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.22.0'
+$ReporterVersion = '3.22.1'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -1400,16 +1400,32 @@ function Read-WithoutMessage([string]$ch, [string]$xpath, [switch]$Oldest) {
     if ($failures) { throw $failures[0] }
 }
 
-# The channel's oldest and newest record numbers as its log's own metadata
-# has them, which fetches no record; nothing when it is empty. It counts its
-# records, so where numbers are missing the newest is above this. Read from .NET,
+# The number of the channel's newest or oldest record, or nothing where it
+# cannot be had. Throws on a stale answer, which is none.
+function Get-EndNumber([string]$ch, [switch]$Oldest) {
+    try { $r = Get-OneRecord $ch '*' -Oldest:$Oldest } catch { if (Test-Stale $_) { throw }; return }
+    if ($r) { Get-RecordNumber $r }
+}
+
+# The channel's oldest and newest record numbers; nothing when it is empty. Each
+# is its record's own, or where that cannot be had, the other's and the count of
+# records in the log's metadata: where numbers are missing, that is too near.
+# Throws where neither can be had, or the count cannot. The metadata's
+# OldestRecordNumber is never used, since it is no EventRecordID: Windows gave 1
+# for a log whose records were numbered from 5755. Read from .NET,
 # since the PowerShell lines differ over Get-WinEvent's list of logs; off
 # Windows only the tests' stub module has the command.
 function Get-Extent([string]$ch) {
+    $first = Get-EndNumber $ch -Oldest
+    $last = Get-EndNumber $ch
     $log = if ($IsWindows) { [Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.GetLogInformation($ch, [Diagnostics.Eventing.Reader.PathType]::LogName) }
     else { Get-StubLogInformation -LogName $ch -ErrorAction Stop }
-    if ($null -eq $log.RecordCount -or ($log.RecordCount -gt 0 -and $null -eq $log.OldestRecordNumber)) { throw "the metadata of $ch has no record numbers" }
-    if ($log.RecordCount -gt 0) { [long]$log.OldestRecordNumber; [long]$log.OldestRecordNumber + [long]$log.RecordCount - 1 }
+    if ($null -eq $log.RecordCount) { throw "the metadata of $ch has no record count" }
+    if ($log.RecordCount -le 0) { return }
+    if ($null -eq $first -and $null -eq $last) { throw "neither end of $ch gives its number" }
+    $span = [long]$log.RecordCount - 1
+    if ($null -ne $first) { [long]$first } else { [Math]::Max([long]0, [long]$last - $span) }
+    if ($null -ne $last) { [long]$last } else { [long]$first + $span }
 }
 
 # Does the channel answer apart from record $record: the next number, with a
@@ -1419,13 +1435,6 @@ function Test-Answer([string]$ch, [long]$record) {
     try { $null = Get-OneRecord $ch "*[System[EventRecordID >= $($record + 1)]]" -Oldest; return $true } catch { if (Test-Stale $_) { throw } }
     try { if (Get-OneRecord $ch '*' -Oldest) { return $true } } catch { if (Test-Stale $_) { throw } }
     try { [bool](Get-OneRecord $ch '*') } catch { if (Test-Stale $_) { throw }; $false }
-}
-
-# Does the channel's newest record give a number no lower than $record?
-function Test-Reach([string]$ch, [long]$record) {
-    try { $r = Get-OneRecord $ch '*' } catch { if (Test-Stale $_) { throw }; return $false }
-    $n = if ($r) { Get-RecordNumber $r }
-    $null -ne $n -and $n -ge $record
 }
 
 # Record $record asked for by itself: @{ record }, @{} when the channel has
@@ -1443,9 +1452,8 @@ function Read-One([string]$ch, [long]$record) {
         catch {
             $again = $_
             if (Test-Stale $again) { throw }
-            try { $extent = @(Get-Extent $ch) } catch { throw $again }
-            # The metadata's newest is too low where numbers are missing.
-            if ($extent.Count -and $record -ge $extent[0] -and ($record -le $extent[1] -or (Test-Reach $ch $record))) {
+            try { $extent = @(Get-Extent $ch) } catch { if (Test-Stale $_) { throw }; throw $again }
+            if ($extent.Count -and $record -ge $extent[0] -and $record -le $extent[1]) {
                 return @{ why = $again.Exception.GetBaseException().Message }
             }
             return @{}
@@ -1466,7 +1474,7 @@ function Test-Mark([string]$ch, [long]$record, [string]$time) {
 
 # The number and time of the channel's newest or oldest record as
 # @{ record; time }, or $null when it is empty. Where the record itself does
-# not give its number, the log's metadata does.
+# not give its number, Get-Extent does.
 function Get-EndRecord([string]$ch, [switch]$Oldest) {
     try {
         $r = Get-OneRecord $ch '*' -Oldest:$Oldest
@@ -1476,9 +1484,9 @@ function Get-EndRecord([string]$ch, [switch]$Oldest) {
         throw 'a record without a readable number'
     } catch {
         $failure = $_
-        # Nor does the metadata stand in for a stale answer.
+        # Nor does the count stand in for a stale answer.
         if (Test-Stale $failure) { throw }
-        try { $extent = @(Get-Extent $ch) } catch { throw $failure }
+        try { $extent = @(Get-Extent $ch) } catch { if (Test-Stale $_) { throw }; throw $failure }
         if (-not $extent.Count) { throw $failure }
         @{ record = $(if ($Oldest) { $extent[0] } else { $extent[1] }); time = '' }
     }

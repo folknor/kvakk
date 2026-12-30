@@ -21,7 +21,7 @@
 //!   `"system_error": true` (it has no number and event ID to read),
 //!   `"render_error"` (no XML) and `"message_error"` (no message, which in
 //!   `Get-WinEvent` breaks the read); a channel with `"no_metadata": true`
-//!   gives no numbers of its own. The records are in the log's order, as
+//!   gives no count of them. The records are in the log's order, as
 //!   listed. `"goes_stale": true` on a record: results go stale at it;
 //!   `"stale": {"<kind>": [nth, ...]}` on a channel: those calls of that kind
 //!   (below) go stale before their first record, all of them with `true`
@@ -303,16 +303,13 @@ pub(crate) fn find(channel: &str, find: &Find) -> Result<Results> {
     results(records.into_iter().filter(fits).take(1), stale)
 }
 
-/// As Windows' metadata gives it: the oldest number and a count.
-pub(crate) fn extent(channel: &str) -> Result<Option<(u64, u64)>> {
+/// As Windows' metadata gives it.
+pub(crate) fn count(channel: &str) -> Result<u64> {
     let (records, _) = records(channel, "extent", "")?;
     if scenario()?["channels"][channel]["no_metadata"].as_bool() == Some(true) {
-        return Err(Error::new("the log's metadata has no such number"));
+        return Err(Error::new("the log's metadata has no record count"));
     }
-    let count = u64::try_from(records.len()).map_err(|_| Error::new("stand-in: count"))?;
-    Ok(records
-        .first()
-        .map(|r| (r.number, r.number.saturating_add(count - 1))))
+    u64::try_from(records.len()).map_err(|_| Error::new("stand-in: count"))
 }
 
 /// One WMI class as the stand-in answers it.

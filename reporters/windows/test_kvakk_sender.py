@@ -69,7 +69,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.22.0"
+PS_VERSION = "3.22.1"
 EXE = "--exe" in sys.argv[1:]
 ABSENT = object()        # a config.json key left out
 
@@ -1203,6 +1203,37 @@ class BadRecords(Base):
         self.run_sender("events")
         self.assertEqual((self.sent("Security"), self.unreadable()), ([], [("Security", 2, "")]))
         self.settled("Security", 2)
+
+    # Below, logs numbered from far above 1, as they are once cleared or wrapped:
+    # the oldest number in Windows' metadata is then none of theirs.
+    def lost(self, record):
+        return {**event("Security", record, 1102), "fetch_error": "The data is invalid"}
+
+    def test_an_unreadable_newest_record_is_numbered_as_the_log_is(self):
+        self.records("Security", [event("Security", r, 1102) for r in (5755, 5756)] + [self.lost(5757)])
+        self.run_sender("events")
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([], [("Security", 5757, "")]))
+        self.settled("Security", 5757)
+
+    def test_an_unreadable_oldest_record_is_numbered_as_the_log_is(self):
+        # The log wrapped just past the anchor, so nothing is lost.
+        self.anchored("Security", [event("Security", 5755, 4719)])
+        self.records("Security", [self.lost(5756)] + [event("Security", r, 1102) for r in (5757, 5758)])
+        self.run_sender("events")
+        self.assertEqual((self.gaps(1), self.gaps(2)), ([], []))
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([5757, 5758], [("Security", 5756, "")]))
+        self.settled("Security", 5758)
+
+    def test_a_log_that_numbers_neither_end_fails_until_it_goes_on(self):
+        log = [self.lost(5755), event("Security", 5756, 1102), self.lost(5757)]
+        self.records("Security", log)
+        self.run_sender("events")
+        self.assertEqual((len(self.gaps(2)), self.unreadable(), self.read_state()["anchors"]), (1, [], {}))
+        self.records("Security", log + [event("Security", 5758, 1102)])
+        self.run_sender("events")
+        self.assertEqual((self.sent("Security"), self.unreadable()), ([5758], [("Security", 5757, "")]))
+        self.assertEqual((self.gaps(1), len(self.gaps(2))), ([], 1), "none but the first run's")
+        self.assertEqual(self.read_state()["anchors"]["Security"]["record"], 5758)
 
     def test_a_record_without_readable_system_values_is_judged_from_its_xml(self):
         self.anchored("Security", [event("Security", 1, 4719)])

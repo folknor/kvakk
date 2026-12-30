@@ -461,12 +461,14 @@ struct Decision {
 /// What a post brings to the holds ([`crate::dedup`]): its held reports'
 /// and held network sensor flags' keys with each one's sender `time`, in
 /// record order, and the held keys its evidence resolves, with the
-/// evidence's time: a channel read again, or a platform update for a flag.
+/// evidence's time: a channel read again, a platform update for a flag, a
+/// service running again, or a firewall rule put back.
 #[derive(Default)]
 struct Gaps {
     held: Vec<(Key, Ticks)>,
     reads: Vec<(Key, Ticks)>,
-    /// Pending holds of SQL Server stops the post shows cannot be resolved:
+    /// Pending holds of SQL Server stops and firewall rule deletes the post
+    /// shows cannot be resolved:
     /// they page in its own frame, before its alerts.
     ended: Vec<Key>,
 }
@@ -672,7 +674,7 @@ impl Index {
             Outcome::Refused(_) => {}
             Outcome::Accepted { detail, .. } => match &**detail {
                 Detail::Events(verdicts) => {
-                    self.fold_events(p, frame.arrival, verdicts);
+                    self.fold_events(p, (frame.arrival, frame.seq), verdicts);
                 }
                 // The stored decision, never decided again.
                 Detail::Heartbeat {
@@ -701,7 +703,8 @@ impl Index {
     }
 
     /// Index only committed events, both live and during replay.
-    fn fold_events(&mut self, p: &Post, arrival: Ticks, verdicts: &[Verdict]) {
+    fn fold_events(&mut self, p: &Post, at: (Ticks, u64), verdicts: &[Verdict]) {
+        let (arrival, _) = at;
         let known = self.events.entry(p.host.clone()).or_default();
         for v in verdicts {
             if let Verdict::New(f) = v {
@@ -734,7 +737,7 @@ impl Index {
         self.firewall
             .entry(p.host.clone())
             .or_default()
-            .take(verdicts, &p.body, arrival);
+            .take(verdicts, &p.body, at);
         self.sql
             .entry(p.host.clone())
             .or_default()
@@ -1167,7 +1170,8 @@ impl Index {
         server: bool,
     ) -> (Vec<Verdict>, Gaps) {
         let mut verdicts = self.recognised(host, a, arrival);
-        self.firewall_history(host, a, &mut verdicts, body, arrival);
+        let (undone, unanswered) =
+            self.firewall_history(host, a, &mut verdicts, body, (arrival, server));
         let mut reads = self.flag_resolutions(host, &verdicts, body);
         self.sensor_flags(host, a, &mut verdicts, body, (arrival, server), &reads);
         // Of a client too: a stop held while it was a server still waits, and
@@ -1189,10 +1193,12 @@ impl Index {
         };
         let recovered = sql.recovered.into_iter();
         reads.extend(recovered.filter_map(|(name, at)| Some((key(name)?, at))));
+        reads.extend(undone);
+        let stopped = sql.ended.into_iter().filter_map(key);
         let gaps = Gaps {
             held: held_reports(host, &verdicts, body),
             reads,
-            ended: sql.ended.into_iter().filter_map(key).collect(),
+            ended: stopped.chain(unanswered).collect(),
         };
         (verdicts, gaps)
     }
@@ -1246,21 +1252,26 @@ impl Index {
     /// shows to be routine: only of those no rule matched, whose warning is
     /// not the last word. That bounds what is counted, never what the
     /// histories learn from. A package's delete is one also where the other
-    /// would count it.
+    /// would count it. On a server, a delete that a later post may answer is
+    /// held ([`Self::settle_firewall`]). Returns the pending holds that the
+    /// post resolves, each with its answer's time, and those it ends.
     fn firewall_history(
         &self,
         host: &str,
         a: &Accepted,
         verdicts: &mut [Verdict],
         body: &Body,
-        arrival: Ticks,
-    ) {
+        (arrival, server): (Ticks, bool),
+    ) -> (Vec<(Key, Ticks)>, Vec<Key>) {
         let deleted = self.package_deletes(host, verdicts, body);
         let none = crate::firewall::Firewall::default();
         let firewall = self.firewall.get(host).unwrap_or(&none);
-        let routine = firewall.judge(verdicts, body, arrival);
+        // The frame is not stored yet, so it has the number of none that is.
+        let judged = firewall.judge(verdicts, body, (arrival, u64::MAX));
         let packages = deleted.into_iter().map(|i| (i, Kind::PackageRuleDeleted));
-        for (i, kind) in packages.chain(routine) {
+        let waits = judged.waits.iter().filter(|_| server);
+        let waits = waits.map(|&i| (i, Kind::FirewallDeleteHeld));
+        for (i, kind) in packages.chain(judged.kinds.iter().copied()).chain(waits) {
             if a.unmatched.contains(&i)
                 && let Some(Verdict::New(f)) = verdicts.get_mut(i)
                 && f.kind == Kind::FirewallChanged
@@ -1268,6 +1279,75 @@ impl Index {
                 f.kind = kind;
             }
         }
+        self.settle_firewall(host, verdicts, &judged, arrival)
+    }
+
+    /// Decides the deletes in `verdicts` that would be held, and the pending
+    /// holds of `host` (kvakk#75), so that replay takes the frame: a hold is
+    /// of one delete, and a key in a frame warns, or waits, or neither. A
+    /// delete warns instead of waiting where its key has a window open,
+    /// another delete in the post, or a hold that the post does not resolve,
+    /// which can be left over from before a hole in the history. What resolves
+    /// a hold is the answer to its very delete, also where the rule is then
+    /// deleted once more: that delete warns by itself. Any other hold ends
+    /// where a warning is under its key or nothing can answer it any more.
+    fn settle_firewall(
+        &self,
+        host: &str,
+        verdicts: &mut [Verdict],
+        judged: &crate::firewall::Judged,
+        arrival: Ticks,
+    ) -> (Vec<(Key, Ticks)>, Vec<Key>) {
+        let undone: HashMap<_, _> = judged.undone.iter().copied().collect();
+        let key = |f: &EventFacts| {
+            let mut held = f.clone();
+            held.kind = Kind::FirewallDeleteHeld;
+            let what = What::held_warning(&held)?;
+            Some(Key::new(Principal::Host(host.to_owned()), what))
+        };
+        let mut waiting = HashMap::new();
+        for v in &*verdicts {
+            if let Verdict::New(f) = v
+                && f.kind == Kind::FirewallDeleteHeld
+                && let Some(key) = key(f)
+            {
+                *waiting.entry(key_bytes(&key).to_vec()).or_insert(0) += 1;
+            }
+        }
+        let mut warned: HashSet<Vec<u8>> = HashSet::new();
+        // Those that cannot wait warn, and then whatever shares their keys.
+        for last in [false, true] {
+            for v in &mut *verdicts {
+                let Verdict::New(f) = v else { continue };
+                let held = f.kind == Kind::FirewallDeleteHeld;
+                if !held && f.kind != Kind::FirewallChanged {
+                    continue;
+                }
+                let key = key(f);
+                let waits = held
+                    && key.as_ref().is_some_and(|key| {
+                        let bytes = key_bytes(key);
+                        let pending = self.windows.pending(key);
+                        waiting.get(bytes) == Some(&1)
+                            && self.windows.can_hold_warning(key, arrival)
+                            && pending.is_none_or(|p| undone.contains_key(&p.place))
+                            && !(last && warned.contains(bytes))
+                    });
+                if !waits {
+                    f.kind = Kind::FirewallChanged;
+                    warned.extend(key.map(|k| key_bytes(&k).to_vec()));
+                }
+            }
+        }
+        let (mut resolved, mut ended) = (Vec::new(), Vec::new());
+        for (key, p) in self.windows.firewall_holds(host) {
+            if let Some(&at) = undone.get(&p.place) {
+                resolved.push((key.clone(), at));
+            } else if warned.contains(key_bytes(key)) || judged.voided.contains(&p.place) {
+                ended.push(key.clone());
+            }
+        }
+        (resolved, ended)
     }
 
     /// Counts the reconnects a known logon's unlock backs, and the second
@@ -4127,6 +4207,488 @@ mod tests {
         for kind in [narrowed, Kind::FirewallRestored] {
             assert_eq!(kind.disposition(), rules::Disposition::Count);
         }
+    }
+
+    const SERVICE: &str = "C:\\Program Files\\Agent\\service.exe";
+    const MSIEXEC: &str = "C:\\Windows\\System32\\msiexec.exe";
+
+    /// A firewall rule event a program writes as SYSTEM: a delete, or an add
+    /// that leaves the rule with a direction, an action and ports.
+    struct FwEvent {
+        rule: String,
+        name: String,
+        by: &'static str,
+        left: Option<(&'static str, &'static str, &'static str)>,
+    }
+
+    fn deleted(rule: &str, name: &str, by: &'static str) -> FwEvent {
+        let (rule, name) = (rule.to_owned(), name.to_owned());
+        FwEvent {
+            rule,
+            name,
+            by,
+            left: None,
+        }
+    }
+
+    fn added(
+        rule: &str,
+        name: &str,
+        by: &'static str,
+        left: (&'static str, &'static str, &'static str),
+    ) -> FwEvent {
+        FwEvent {
+            left: Some(left),
+            ..deleted(rule, name, by)
+        }
+    }
+
+    const INBOUND: (&str, &str, &str) = ("1", "3", "443");
+    const OUTBOUND: (&str, &str, &str) = ("2", "3", "*");
+
+    /// A post of such events, their records from `record` on, each so many
+    /// seconds after 11:50.
+    fn fw_post(record: usize, events: &[(i64, FwEvent)]) -> String {
+        use crate::contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER};
+        let start = crate::time::parse("2026-12-14T11:50:00Z").expect("time");
+        let events: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(i, (seconds, e))| {
+                let mut fields = vec![
+                    ("RuleId", e.rule.as_str()),
+                    ("RuleName", e.name.as_str()),
+                    ("ModifyingUser", "S-1-5-18"),
+                    ("ModifyingApplication", e.by),
+                ];
+                if let Some((direction, action, ports)) = e.left {
+                    fields.extend([("ApplicationPath", SERVICE), ("Active", "1")]);
+                    fields.extend([("Flags", "1"), ("Direction", direction)]);
+                    fields.extend([("Action", action), ("LocalPorts", ports)]);
+                }
+                serde_json::json!({
+                    "channel": FIREWALL_CHANNEL, "provider": FIREWALL_PROVIDER,
+                    "id": if e.left.is_some() { 2097 } else { 2052 },
+                    "record": record + i, "level": 4, "fields": fields,
+                    "time": crate::time::rfc3339(start + ticks_from_seconds(*seconds)),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "id": format!("fw{record}"), "host": "qa", "sent": "2026-12-14T11:59:55Z",
+            "sender": "s", "events": events,
+        })
+        .to_string()
+    }
+
+    /// The messages of a frame as the phone gets them.
+    fn messages(f: &Frame) -> Vec<String> {
+        publish::render(f, &[7; 16], &str::to_owned)
+            .iter()
+            .map(|p| p.message.clone())
+            .collect()
+    }
+
+    /// What the digest would count of `qa`'s firewall events today: those that
+    /// warned, those replaced, and the deletes undone.
+    fn fw_counts(w: &Writer) -> [u32; 3] {
+        let slot = crate::time::parse("2026-12-15T06:00:00Z").expect("time");
+        let (digest, _) = w.digest(slot, 0, slot, false);
+        let qa = digest.hosts.iter().find(|h| h.host == "qa").expect("qa");
+        [
+            Kind::FirewallChanged,
+            Kind::FirewallReplaced,
+            Kind::FirewallUndone,
+        ]
+        .map(|kind| {
+            let row = qa.events.iter().find(|(k, _)| *k == kind);
+            row.map_or(0, |&(_, n)| n)
+        })
+    }
+
+    /// The posts of one update of a product (kvakk#75), whose rules had the
+    /// IDs of `old` and get those of `new`: its service deletes its four, the
+    /// installer replaces five, and the service adds its four, deletes them
+    /// and adds them again, the last adds in a post of their own.
+    fn update(record: usize, at: i64, old: &str, new: &str) -> Vec<String> {
+        let id = |of: &str, i: usize| format!("{{{of}{i}}}");
+        let left = |i: usize| if i == 0 { INBOUND } else { OUTBOUND };
+        let service = |i: usize| format!("Agent service {i}");
+        let port = |i: usize| format!("Agent port {i}");
+        let gone = |of: &str, at: i64| -> Vec<_> {
+            (0..4)
+                .map(|i| (at, deleted(&id(of, i), &service(i), SERVICE)))
+                .collect()
+        };
+        let back = |of: &str, at: i64| -> Vec<_> {
+            (0..4)
+                .map(|i| (at, added(&id(of, i), &service(i), SERVICE, left(i))))
+                .collect()
+        };
+        let between = format!("{new}-");
+        let mut middle: Vec<_> = (4..9)
+            .flat_map(|i| {
+                [
+                    (at + 203, deleted(&id(old, i), &port(i), MSIEXEC)),
+                    (at + 203, added(&id(new, i), &port(i), MSIEXEC, INBOUND)),
+                ]
+            })
+            .collect();
+        middle.extend(back(&between, at + 252));
+        middle.extend(gone(&between, at + 255));
+        vec![
+            fw_post(record, &gone(old, at)),
+            fw_post(record + 4, &middle),
+            fw_post(record + 22, &back(new, at + 285)),
+        ]
+    }
+
+    /// A product updating itself: the first time one warning for each rule
+    /// that kvakk had no report of, the next time nothing.
+    #[test]
+    fn a_product_replacing_its_rules_warns_once_a_rule_and_then_never() {
+        let d = dir("ledger-fw-update");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        watch_qa(&mut w);
+        for body in update(1, 0, "A", "B") {
+            send(&mut w, Endpoint::Events, &body);
+            // Across a restart of kvakk each time.
+            drop(w);
+            w = timed(&d, crate::timing::DEFAULT, &clock);
+        }
+        let f = &frames(&d)[1..];
+        let said: Vec<Vec<String>> = f.iter().map(messages).collect();
+        assert_eq!(said[0], Vec::<String>::new());
+        assert_eq!(said[1].iter().map(|m| m.lines().count()).sum::<usize>(), 9);
+        assert_eq!(said[1].len(), 2);
+        assert_eq!(
+            said[1][0].lines().next(),
+            Some(
+                "firewall rule deleted and one of its name added, what the old one did is not \
+                 known, Agent port 4, enabled, inbound, allow, \
+                 program C:\\Program Files\\Agent\\service.exe, ports 443, \
+                 by C:\\Windows\\System32\\msiexec.exe, as S-1-5-18"
+            )
+        );
+        assert_eq!(said[2], Vec::<String>::new());
+        assert_eq!(f[1].dedup.resolved.len(), 4);
+        assert_eq!(f[2].dedup.resolved.len(), 3);
+        assert_eq!(fw_counts(&w), [0, 9, 12]);
+        // Nothing is left to page.
+        clock.store(noon() + crate::time::TICKS_PER_HOUR, Ordering::Relaxed);
+        w.settle();
+        let settled = frames(&d).split_off(4);
+        let about = |f: &[Frame]| f.iter().flat_map(messages).any(|m| m.contains("firewall"));
+        assert!(!about(&settled));
+        for body in update(101, 300, "B", "C") {
+            send(&mut w, Endpoint::Events, &body);
+        }
+        clock.store(noon() + 90 * TICKS_PER_MINUTE, Ordering::Relaxed);
+        w.settle();
+        assert!(!about(&frames(&d)[4..]));
+        assert_eq!(fw_counts(&w), [0, 9, 18]);
+        assert!(!w.health.is_poisoned());
+    }
+
+    /// What must still warn, and when.
+    #[test]
+    fn a_rule_that_stays_deleted_or_opens_something_warns() {
+        let start = |name: &str, events: &[(i64, FwEvent)]| {
+            let d = dir(name);
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            watch_qa(&mut w);
+            send(&mut w, Endpoint::Events, &fw_post(1, events));
+            (d, clock, w)
+        };
+        let last = |d: &std::path::Path| messages(frames(d).last().expect("a frame"));
+        let out = |rule: &str| added(rule, "Agent out", SERVICE, OUTBOUND);
+        let gone = |rule: &str| deleted(rule, "Agent out", SERVICE);
+
+        // An outbound rule that stays deleted: at the deadline, and not before.
+        let (d, clock, mut w) = start("ledger-fw-stays", &[(0, out("{A}"))]);
+        send(&mut w, Endpoint::Events, &fw_post(11, &[(60, gone("{A}"))]));
+        assert_eq!(last(&d), Vec::<String>::new());
+        clock.store(noon() + crate::dedup::FIREWALL_HOLD, Ordering::Relaxed);
+        w.settle();
+        assert_eq!(frames(&d).len(), 3);
+        clock.store(noon() + crate::dedup::FIREWALL_HOLD + 1, Ordering::Relaxed);
+        w.settle();
+        assert_eq!(
+            last(&d),
+            [
+                "firewall rule deleted, Agent out, by C:\\Program Files\\Agent\\service.exe, \
+                 at 2026-12-14 11:51 UTC, not reported put back within 15 minutes"
+            ]
+        );
+        assert_eq!(fw_counts(&w), [2, 0, 0]);
+        // It comes back too late: the page stands.
+        send(&mut w, Endpoint::Events, &fw_post(21, &[(90, out("{B}"))]));
+        assert_eq!(fw_counts(&w), [2, 0, 0]);
+        assert!(!w.health.is_poisoned());
+
+        // A block rule at once, though a new one of its name follows, and a
+        // new rule for a port beside a replacement.
+        let block = |rule: &str| added(rule, "Agent block", SERVICE, ("1", "2", "*"));
+        let (d, _, mut w) = start("ledger-fw-block", &[(0, block("{A}"))]);
+        let events = [
+            (60, deleted("{A}", "Agent block", SERVICE)),
+            (61, block("{B}")),
+            (62, added("{N}", "New port", SERVICE, INBOUND)),
+        ];
+        send(&mut w, Endpoint::Events, &fw_post(11, &events));
+        let [said] = &last(&d)[..] else {
+            panic!("one message")
+        };
+        let said: Vec<&str> = said.lines().collect();
+        assert_eq!(said.len(), 2);
+        assert!(said[0].starts_with("firewall rule deleted, Agent block"));
+        assert!(said[1].starts_with("firewall rule added, New port, enabled, inbound, allow"));
+
+        // A rule never reported, deleted by a program that says too little.
+        let netsh = "C:\\Windows\\System32\\netsh.exe";
+        let (d, _, w) = start("ledger-fw-netsh", &[(0, deleted("{A}", "X", netsh))]);
+        assert_eq!(last(&d).len(), 1);
+        assert_eq!(fw_counts(&w), [1, 0, 0]);
+    }
+
+    /// A hold is of one delete: the ID back as another rule, or deleted again,
+    /// ends it, and only the answer to that delete resolves it, whatever the
+    /// times.
+    #[test]
+    fn a_held_delete_ends_or_is_answered_by_itself_alone() {
+        let out = |rule: &str| added(rule, "Agent out", SERVICE, OUTBOUND);
+        let gone = |rule: &str| deleted(rule, "Agent out", SERVICE);
+        let run = |name: &str, posts: &[&[(i64, FwEvent)]]| {
+            let d = dir(name);
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            watch_qa(&mut w);
+            for (i, events) in posts.iter().enumerate() {
+                send(&mut w, Endpoint::Events, &fw_post(10 * i + 1, events));
+                assert!(!w.health.is_poisoned(), "{name} {i}");
+                drop(w);
+                w = timed(&d, crate::timing::DEFAULT, &clock);
+            }
+            (w, frames(&d).split_off(1))
+        };
+        // Back under its own ID as another rule.
+        let other = added("{A}", "Agent out", SERVICE, ("2", "3", "1"));
+        let (w, f) = run(
+            "ledger-fw-other",
+            &[&[(0, out("{A}"))], &[(1, gone("{A}"))], &[(2, other)]],
+        );
+        assert_eq!((f[2].dedup.ended.len(), f[2].dedup.resolved.len()), (1, 0));
+        let said = messages(&f[2]).join("\n");
+        assert_eq!(said.lines().count(), 2);
+        assert!(said.contains("11:50 UTC, and nothing shows that it was put back\n"));
+        assert_eq!(fw_counts(&w), [3, 0, 0]);
+        // Deleted once more, at the very same time, then answered: the first
+        // delete has warned by then, and the second counted in its window.
+        let (w, f) = run(
+            "ledger-fw-twice",
+            &[
+                &[(0, out("{A}"))],
+                &[(1, gone("{A}"))],
+                &[(1, gone("{A}"))],
+                &[(2, out("{B}"))],
+            ],
+        );
+        assert_eq!(f[2].dedup.ended.len(), 1);
+        assert_eq!(messages(&f[2]).len(), 1);
+        assert!(f[3].dedup.resolved.is_empty());
+        assert_eq!(fw_counts(&w), [3, 1, 0]);
+        // Put back and deleted again in one post: the first is answered, and
+        // the second waits in its turn.
+        let (w, f) = run(
+            "ledger-fw-again",
+            &[
+                &[(0, out("{A}"))],
+                &[(1, gone("{A}"))],
+                &[(2, out("{A}")), (3, gone("{A}"))],
+                &[(4, out("{A}"))],
+            ],
+        );
+        assert_eq!((f[2].dedup.resolved.len(), f[2].dedup.holds.len()), (1, 1));
+        assert_eq!(f[3].dedup.resolved.len(), 1);
+        assert!(f[1..].iter().all(|f| messages(f).is_empty()));
+        assert_eq!(fw_counts(&w), [1, 0, 2]);
+    }
+
+    /// Put back, and then deleted by a user in the same post: the first delete
+    /// is answered, and the second warns as what it is.
+    #[test]
+    fn a_users_delete_after_an_answer_warns_by_itself() {
+        let out = |rule: &str| added(rule, "Agent out", SERVICE, OUTBOUND);
+        let gone = |rule: &str| deleted(rule, "Agent out", SERVICE);
+        let d = dir("ledger-fw-user");
+        let mut w = reopen(&d);
+        send(&mut w, Endpoint::Events, &fw_post(1, &[(0, out("{A}"))]));
+        send(&mut w, Endpoint::Events, &fw_post(11, &[(1, gone("{A}"))]));
+        let then = fw_post(21, &[(2, out("{A}")), (3, gone("{A}"))]);
+        let mut then: serde_json::Value = serde_json::from_str(&then).expect("json");
+        then["events"][1]["fields"][2][1] = "S-1-5-21-1-2-3-1001".into();
+        send(&mut w, Endpoint::Events, &then.to_string());
+        assert!(!w.health.is_poisoned());
+        drop(w);
+        let f = frames(&d);
+        assert_eq!(new_kinds(&f[1]), vec![Kind::FirewallDeleteHeld]);
+        assert_eq!((f[2].dedup.resolved.len(), f[2].dedup.ended.len()), (1, 0));
+        assert_eq!(
+            messages(&f[2]),
+            [
+                "firewall rule deleted, Agent out, by C:\\Program Files\\Agent\\service.exe, \
+                 as S-1-5-21-1-2-3-1001"
+            ]
+        );
+        assert!(reopen(&d).settle().is_some());
+    }
+
+    /// Whatever puts the history in doubt leaves a held delete to warn, and
+    /// the store goes on.
+    #[test]
+    fn a_held_delete_outlives_a_hole_and_warns() {
+        let gone = |rule: &str| deleted(rule, "Agent", MSIEXEC);
+        let malformed = |body: String| {
+            let mut post: serde_json::Value = serde_json::from_str(&body).expect("json");
+            post["events"]
+                .as_array_mut()
+                .expect("events")
+                .push(1.into());
+            post.to_string()
+        };
+        let add = |rule: &str| added(rule, "Agent", MSIEXEC, INBOUND);
+        for (name, then, ended) in [
+            // No answer counts in the post with the hole, or after it.
+            ("ledger-fw-hole", fw_post(11, &[(2, add("{B}"))]), 0),
+            // The same rule deleted again: under the hold's key.
+            ("ledger-fw-hole-key", fw_post(11, &[(2, gone("{A}"))]), 1),
+        ] {
+            let d = dir(name);
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            send(&mut w, Endpoint::Events, &fw_post(1, &[(1, gone("{A}"))]));
+            assert_eq!(new_kinds(&frames(&d)[0]), vec![Kind::FirewallDeleteHeld]);
+            send(&mut w, Endpoint::Events, &malformed(then));
+            assert_eq!(frames(&d)[1].dedup.ended.len(), ended, "{name}");
+            // Seen again after the hole, which is dated as the post was sent.
+            let late = [(596, gone("{A}")), (597, add("{A}"))];
+            send(&mut w, Endpoint::Events, &fw_post(21, &late));
+            assert!(!w.health.is_poisoned(), "{name}");
+            clock.store(noon() + crate::dedup::FIREWALL_HOLD + 1, Ordering::Relaxed);
+            w.settle();
+            let deletes = frames(&d)
+                .iter()
+                .flat_map(messages)
+                .filter(|m| m.contains("firewall rule deleted, Agent, by"))
+                .count();
+            assert_eq!(deletes, 1, "{name}");
+            drop(w);
+            assert!(timed(&d, crate::timing::DEFAULT, &clock).settle().is_some());
+        }
+    }
+
+    /// A client holds nothing, and one that was a server still ends or
+    /// resolves what it held.
+    #[test]
+    fn a_client_holds_no_delete_but_settles_what_it_held() {
+        let watch = |class| Record::Watch(vec![Watched::legacy("qa", class)]);
+        let out = |rule: &str| added(rule, "Agent out", SERVICE, OUTBOUND);
+        let gone = |rule: &str| deleted(rule, "Agent out", SERVICE);
+        let start = |name: &str| {
+            let d = dir(name);
+            let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+            let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+            watch_qa(&mut w);
+            let both = [(0, out("{A}")), (1, gone("{A}")), (2, out("{B}"))];
+            send(&mut w, Endpoint::Events, &fw_post(1, &both));
+            (d, w)
+        };
+        let (d, mut w) = start("ledger-fw-client");
+        assert!(w.commit(watch(Class::Client), noon(), &[]).is_ok());
+        send(&mut w, Endpoint::Events, &fw_post(11, &[(3, gone("{B}"))]));
+        let f = frames(&d);
+        let f = f.last().expect("a frame");
+        assert_eq!(new_kinds(f), vec![Kind::FirewallChanged]);
+        assert!(f.dedup.holds.is_empty() && messages(f).is_empty());
+        for (name, then, settled) in [
+            ("ledger-fw-client-back", out("{C}"), (1, 0)),
+            ("ledger-fw-client-again", gone("{B}"), (0, 1)),
+        ] {
+            let (d, mut w) = start(name);
+            send(&mut w, Endpoint::Events, &fw_post(11, &[(3, gone("{B}"))]));
+            assert!(w.commit(watch(Class::Client), noon(), &[]).is_ok());
+            send(&mut w, Endpoint::Events, &fw_post(21, &[(4, then)]));
+            assert!(!w.health.is_poisoned());
+            let f = frames(&d);
+            let dedup = &f.last().expect("a frame").dedup;
+            assert_eq!((dedup.resolved.len(), dedup.ended.len()), settled, "{name}");
+        }
+    }
+
+    /// No host has more deletes held than one post can end, and replay takes a
+    /// resolution only with an add at its time for each.
+    #[test]
+    fn held_deletes_are_bounded_and_each_resolution_has_its_add() {
+        const HELD: usize = crate::dedup::FIREWALL_HOLDS;
+        let id = |i: usize| format!("{{{i:03}}}");
+        let name = |i: usize| format!("Agent {i:03}");
+        let all = |n: usize| -> Vec<(i64, FwEvent)> {
+            (0..n)
+                .map(|i| (1, deleted(&id(i), &name(i), SERVICE)))
+                .collect()
+        };
+        let d = dir("ledger-fw-many");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        send(&mut w, Endpoint::Events, &fw_post(1, &all(HELD + 3)));
+        w.settle();
+        let f = frames(&d);
+        let Record::GapPages(pages) = &f[1].record else {
+            panic!("pages")
+        };
+        assert_eq!(pages.len(), 3);
+        assert_eq!(w.index.windows.firewall_holds("qa").count(), HELD);
+        // Every one is deleted again: they all end in that post's frame.
+        send(&mut w, Endpoint::Events, &fw_post(101, &all(HELD)));
+        assert!(!w.health.is_poisoned());
+        assert_eq!(frames(&d)[2].dedup.ended.len(), HELD);
+        assert_eq!(w.index.windows.firewall_holds("qa").count(), 0);
+        drop(w);
+        assert!(timed(&d, crate::timing::DEFAULT, &clock).settle().is_some());
+
+        let d = dir("ledger-fw-forged");
+        let mut w = reopen(&d);
+        send(&mut w, Endpoint::Events, &fw_post(1, &all(2)));
+        let back: Vec<_> = (0..2)
+            .map(|i| (2, added(&id(i + 9), &name(i), SERVICE, OUTBOUND)))
+            .collect();
+        send(&mut w, Endpoint::Events, &fw_post(11, &back));
+        drop(w);
+        let mut f = frames(&d);
+        let post = f.pop().expect("the post");
+        assert_eq!(post.dedup.resolved.len(), 2);
+        let mut index = Index::default();
+        index.apply(&f[0]).expect("replays");
+        let forge = |change: &dyn Fn(&mut Frame)| {
+            let bytes = post.encode(usize::MAX).expect("encode");
+            let mut forged = Frame::decode(&bytes).expect("decode");
+            change(&mut forged);
+            index.check(&forged).is_err()
+        };
+        assert!(!forge(&|_| ()));
+        assert!(forge(&|f| f.dedup.resolved[0].after += 1));
+        // One of the two is no add of its own any more.
+        assert!(forge(&|f| {
+            if let Record::Post(p) = &mut f.record
+                && let Outcome::Accepted { detail, .. } = &mut p.outcome
+                && let Detail::Events(v) = &mut **detail
+            {
+                v[1] = Verdict::Known;
+                f.dedup.marks.pop();
+            }
+        }));
     }
 
     /// A host with nothing stored of it yet: its first events post is its own

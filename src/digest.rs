@@ -399,11 +399,14 @@ impl HostRecent {
         window.brief_gaps(&dedup.resolved);
         // Flag holds an update resolved: each flag they held counts
         // beside that update, as one in the update's own post would. So
-        // does a SQL Server stop once the service runs again.
+        // does a SQL Server stop once the service runs again, and a firewall
+        // rule's delete once the rule is back.
         for r in &dedup.resolved {
             if let Some(n) = self.held.remove(key_bytes(&r.key)) {
                 let kind = if r.key.what().is_sql_stop() {
                     Kind::SqlServerRestarted
+                } else if r.key.what().is_firewall_delete() {
+                    Kind::FirewallUndone
                 } else {
                     Kind::DefenderUpdateFlag
                 };

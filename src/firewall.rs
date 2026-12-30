@@ -9,6 +9,14 @@
 //! moments ago is back exactly as it was ([`Kind::FirewallRestored`]), as an
 //! installer or a service that rebuilds its rules leaves it.
 //!
+//! A delete is judged too by whether the rule comes back (kvakk#75). The
+//! delete of an outbound allow rule that is put back is
+//! [`Kind::FirewallUndone`]; one not put back in its own post may wait for a
+//! later one ([`Judged::waits`], held by [`crate::dedup`]). A rule never
+//! reported here gives its delete no meaning: it may have blocked something.
+//! So the add of a rule of its name by the same program is never routine, but
+//! the two are one warning instead of two ([`Kind::FirewallReplaced`]).
+//!
 //! A remembered state is only as good as the history behind it. Whatever
 //! puts that in doubt, a record the sender lost, an event out of order or
 //! one that cannot be read, forgets every state of the host and grants
@@ -52,6 +60,8 @@ struct State {
     active: bool,
     /// An inbound rule whose action is allow, nothing more.
     inbound_allow: bool,
+    /// The same outbound.
+    outbound_allow: bool,
 }
 
 /// A rule believed to exist.
@@ -66,13 +76,55 @@ struct Rule {
     protected: bool,
 }
 
+/// Which stored event is meant: its frame's sequence number and its place in
+/// that post.
+pub(crate) type Place = (u64, usize);
+
 /// A rule SYSTEM deleted moments ago, not yet put back.
 #[derive(Clone)]
 struct Deletion {
     rule: String,
-    state: State,
+    /// `None` if it was not known what the rule was.
+    state: Option<State>,
+    name: Option<String>,
     writer: String,
     time: Ticks,
+    place: Place,
+}
+
+impl Deletion {
+    /// Whether an answer to it leaves nothing to warn of: not of a block rule
+    /// or a bypass, which protected nothing while it was gone, nor of an
+    /// inbound allow, which is routine without one.
+    fn undoable(&self) -> bool {
+        self.state.is_none_or(|s| s.outbound_allow)
+    }
+
+    /// Whether its warning may wait for an answer in a later post. One of a
+    /// rule not known does only where an installed program or Windows
+    /// Installer wrote it: any other writer says too little to wait for.
+    fn waits(&self) -> bool {
+        self.state.map_or_else(
+            || settings::installed_program(&self.writer),
+            |s| s.outbound_allow,
+        )
+    }
+}
+
+/// What a post's firewall events are by the history of the host's rules.
+/// Empty for a post in which the history has a hole.
+#[derive(Default)]
+pub(crate) struct Judged {
+    /// Events by their place in the post, each at most once.
+    pub(crate) kinds: Vec<(usize, Kind)>,
+    /// Deletes of the post that nothing in it answers, but a later one may.
+    pub(crate) waits: Vec<usize>,
+    /// Deletes of earlier posts that an add of this one answers, with the
+    /// add's time.
+    pub(crate) undone: Vec<(Place, Ticks)>,
+    /// Deletes of earlier posts whose rule ID is in use again, or deleted
+    /// again, without an answer: none can come any more.
+    pub(crate) voided: Vec<Place>,
 }
 
 /// One host's firewall rules, rebuilt by replay from stored events.
@@ -144,6 +196,7 @@ fn state(fields: Fields<'_>) -> Option<State> {
     }
     let (direction, action) = (fields.one("Direction").ok()?, fields.one("Action").ok()?);
     let inbound_allow = direction == "1" && action == settings::ALLOW;
+    let outbound_allow = direction == "2" && action == settings::ALLOW;
     let mut names: Vec<&str> = fields.0.iter().map(|&(name, _)| name).collect();
     names.sort_unstable();
     if names.windows(2).any(|n| n[0] == n[1]) {
@@ -165,6 +218,7 @@ fn state(fields: Fields<'_>) -> Option<State> {
         rest: Sha256::digest(encoded.as_bytes()).into(),
         active,
         inbound_allow,
+        outbound_allow,
     })
 }
 
@@ -176,7 +230,18 @@ struct Report<'a> {
     /// Its time, if usable.
     time: Option<Ticks>,
     record: Option<u64>,
+    /// Whether it warns if the history of the rules does not count it.
+    warns: bool,
     fields: Vec<(&'a str, &'a str)>,
+}
+
+/// One rule event in its place.
+struct Event<'a> {
+    operation: RuleOperation,
+    fields: Fields<'a>,
+    time: Ticks,
+    place: Place,
+    warns: bool,
 }
 
 /// What a post holds of this.
@@ -189,9 +254,18 @@ struct Read<'a> {
     undated: Option<Ticks>,
 }
 
-/// Reads what each event is and says, never the kind it was given, so a post
-/// reads the same before it is decided and once it is stored. None if it moves
-/// nothing here.
+/// Whether an event of this kind warns but for its rule's history: the same
+/// before a post is decided and once it is stored, whatever was decided here.
+const fn warns(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::FirewallChanged | Kind::FirewallRestored | Kind::FirewallReplaced
+    )
+}
+
+/// Reads what each event is and says, and of the kind it was given only
+/// [`warns`], so a post reads the same before it is decided and once it is
+/// stored. None if it moves nothing here.
 fn read<'a>(verdicts: &[Verdict], body: &'a Body, arrival: Ticks) -> Option<Read<'a>> {
     let relevant = |v: &Verdict| match v {
         // An event that could not be judged may have been any.
@@ -218,6 +292,7 @@ fn read<'a>(verdicts: &[Verdict], body: &'a Body, arrival: Ticks) -> Option<Read
                 step: step(f, Fields(&fields))?,
                 time: loss::usable(crate::dedup::event_time(events, at), arrival),
                 record: event.get("record").and_then(serde_json::Value::as_u64),
+                warns: warns(f.kind),
                 fields,
             })
         })
@@ -237,28 +312,30 @@ fn read<'a>(verdicts: &[Verdict], body: &'a Body, arrival: Ticks) -> Option<Read
 }
 
 impl Firewall {
-    /// Which events of a post that arrives at `arrival` are routine by what
-    /// the host's rules were, each with its index and kind.
+    /// What the events of a post that arrives at `arrival`, to be stored as
+    /// frame `seq`, are by what the host's rules were.
     pub(crate) fn judge(
         &self,
         verdicts: &[Verdict],
         body: &Body,
-        arrival: Ticks,
-    ) -> Vec<(usize, Kind)> {
-        read(verdicts, body, arrival).map_or_else(Vec::new, |post| self.clone().advance(post))
+        (arrival, seq): (Ticks, u64),
+    ) -> Judged {
+        read(verdicts, body, arrival)
+            .map_or_else(Judged::default, |post| self.clone().advance(post, seq))
     }
 
-    /// Takes in a stored events post that arrived at `arrival`. It moves the
-    /// memory as [`Self::judge`] did a copy, whose answer is stored.
-    pub(crate) fn take(&mut self, verdicts: &[Verdict], body: &Body, arrival: Ticks) {
+    /// Takes in an events post stored as frame `seq` that arrived at
+    /// `arrival`. It moves the memory as [`Self::judge`] did a copy, whose
+    /// answer is stored.
+    pub(crate) fn take(&mut self, verdicts: &[Verdict], body: &Body, (arrival, seq): (Ticks, u64)) {
         if let Some(post) = read(verdicts, body, arrival) {
-            self.advance(post);
+            self.advance(post, seq);
         }
     }
 
     /// Takes in a post's reports in the order listed.
-    fn advance(&mut self, post: Read<'_>) -> Vec<(usize, Kind)> {
-        let mut routine = Vec::new();
+    fn advance(&mut self, post: Read<'_>, seq: u64) -> Judged {
+        let mut out = Judged::default();
         // When the latest event that may be missing was, if one may be.
         let mut hole = post.undated.filter(|_| post.missing);
         let mut lose = |time: Option<Ticks>| {
@@ -289,9 +366,15 @@ impl Firewall {
                         lose(r.time);
                         continue;
                     };
-                    match self.rule(operation, fields, time) {
-                        Ok(kind) => routine.extend(kind.map(|k| (r.at, k))),
-                        Err(()) => lose(Some(time)),
+                    let event = Event {
+                        operation,
+                        fields,
+                        time,
+                        place: (seq, r.at),
+                        warns: r.warns,
+                    };
+                    if self.rule(&event, &mut out).is_err() {
+                        lose(Some(time));
                     }
                 }
             }
@@ -301,9 +384,11 @@ impl Firewall {
             // The hole may lie before an event judged above, wherever in the
             // post it was found.
             self.forget(marked);
-            routine.clear();
+            return Judged::default();
         }
-        routine
+        let waits = self.deleted.iter().filter(|d| d.place.0 == seq);
+        out.waits = waits.filter(|d| d.waits()).map(|d| d.place.1).collect();
+        out
     }
 
     /// Forgets what every rule was. A protected rule stays known as one, and
@@ -339,14 +424,58 @@ impl Firewall {
         in_time && in_order
     }
 
+    /// Drops the deletions of `rule`, whose ID is named again, noting those
+    /// of posts before `seq`.
+    fn void(&mut self, rule: &str, seq: u64, out: &mut Judged) {
+        self.deleted.retain(|d| {
+            if d.rule == rule && d.place.0 != seq {
+                out.voided.push(d.place);
+            }
+            d.rule != rule
+        });
+    }
+
+    /// The deletion that `event`, an add that leaves rule `id` as `new`, puts
+    /// back or replaces, taken out, and what that makes of the add.
+    fn answered(&mut self, event: &Event<'_>, id: &str, new: State) -> Option<(Deletion, Kind)> {
+        let writer = writer(event.fields)?;
+        let near = |d: &Deletion| {
+            (0..=RESTORE).contains(&event.time.saturating_sub(d.time)) && d.writer == writer
+        };
+        // Prefer the deletion this add will void anyway.
+        let first = |fits: &dyn Fn(&Deletion) -> bool| {
+            let fitting = self.deleted.iter().enumerate().filter(|(_, d)| fits(d));
+            let first = fitting.min_by_key(|(_, d)| d.rule != id);
+            first.map(|(at, _)| at)
+        };
+        if let Some(at) = first(&|d| near(d) && d.state == Some(new)) {
+            return Some((self.deleted.remove(at), Kind::FirewallRestored));
+        }
+        // Not one that warns of nothing, and not the ID of a rule that was
+        // known: that one came back as another.
+        let name = name(event.fields).filter(|_| event.warns)?;
+        if self
+            .deleted
+            .iter()
+            .any(|d| d.rule == id && d.state.is_some())
+        {
+            return None;
+        }
+        let at = first(&|d| near(d) && d.state.is_none() && d.name.as_deref() == Some(name))?;
+        Some((self.deleted.remove(at), Kind::FirewallReplaced))
+    }
+
     /// Takes in one rule event in its place; an error if it does not say
     /// which rule it is about.
-    fn rule(
-        &mut self,
-        operation: RuleOperation,
-        fields: Fields<'_>,
-        time: Ticks,
-    ) -> Result<Option<Kind>, ()> {
+    fn rule(&mut self, event: &Event<'_>, out: &mut Judged) -> Result<(), ()> {
+        let &Event {
+            operation,
+            fields,
+            time,
+            place,
+            ..
+        } = event;
+        let (seq, at) = place;
         let id = fields
             .one("RuleId")
             .ok()
@@ -359,46 +488,46 @@ impl Firewall {
         let before = self.rules.remove(id);
         let protected =
             settings::protected_rule(fields) || before.as_ref().is_some_and(|r| r.protected);
-        // SYSTEM's own, by the one program that says it wrote it.
-        let writer = fields
-            .one("ModifyingApplication")
-            .ok()
-            .filter(|w| !w.is_empty() && fields.one("ModifyingUser") == Ok(settings::SYSTEM_SID));
         if operation == RuleOperation::Deleted {
-            self.deleted.retain(|d| d.rule != id);
-            let Some(state) = before.and_then(|r| r.state).filter(|_| !protected) else {
-                return Ok(None);
-            };
-            if let Some(writer) = writer {
+            self.void(id, seq, out);
+            if protected {
+                return Ok(());
+            }
+            let state = before.and_then(|r| r.state);
+            let name = name(fields).map(str::to_owned);
+            if let Some(writer) = writer(fields)
+                && (state.is_some() || name.is_some())
+            {
                 self.deleted.push(Deletion {
                     rule: id.to_owned(),
                     state,
+                    name,
                     writer: writer.to_owned(),
                     time,
+                    place,
                 });
             }
-            return Ok(state.inbound_allow.then_some(Kind::FirewallNarrowed));
+            if state.is_some_and(|s| s.inbound_allow) {
+                out.kinds.push((at, Kind::FirewallNarrowed));
+            }
+            return Ok(());
         }
         let state = state(fields);
         let kind = match (state, &before) {
             _ if protected => None,
             // Added where none is known: is it one just deleted?
-            (Some(new), None) if operation == RuleOperation::Added => self
-                .deleted
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| {
-                    (0..=RESTORE).contains(&time.saturating_sub(d.time))
-                        && d.state == new
-                        && Some(d.writer.as_str()) == writer
+            (Some(new), None) if operation == RuleOperation::Added => {
+                self.answered(event, id, new).map(|(deletion, kind)| {
+                    if deletion.undoable() {
+                        if deletion.place.0 == seq {
+                            out.kinds.push((deletion.place.1, Kind::FirewallUndone));
+                        } else {
+                            out.undone.push((deletion.place, time));
+                        }
+                    }
+                    kind
                 })
-                // Prefer the deletion this add will void anyway.
-                .min_by_key(|(_, d)| d.rule != id)
-                .map(|(at, _)| at)
-                .map(|at| {
-                    self.deleted.remove(at);
-                    Kind::FirewallRestored
-                }),
+            }
             (
                 Some(new),
                 Some(Rule {
@@ -410,11 +539,24 @@ impl Firewall {
             }
             _ => None,
         };
+        out.kinds.extend(kind.map(|k| (at, k)));
         // Reuse voids the old deletion even when another rule matched.
-        self.deleted.retain(|d| d.rule != id);
+        self.void(id, seq, out);
         self.rules.insert(id.to_owned(), Rule { state, protected });
-        Ok(kind)
+        Ok(())
     }
+}
+
+/// The one program that says it wrote a rule event as SYSTEM.
+fn writer(fields: Fields<'_>) -> Option<&str> {
+    let writer = fields.one("ModifyingApplication").ok()?;
+    (!writer.is_empty() && fields.one("ModifyingUser") == Ok(settings::SYSTEM_SID))
+        .then_some(writer)
+}
+
+/// The one name a rule event gives its rule.
+fn name(fields: Fields<'_>) -> Option<&str> {
+    fields.one("RuleName").ok().filter(|n| !n.is_empty())
 }
 
 #[cfg(test)]
@@ -481,6 +623,13 @@ mod tests {
 
     /// One post's new events, an hour after noon.
     fn post(memory: &mut Firewall, events: Vec<Event>) -> Vec<(usize, Kind)> {
+        let mut kinds = judged(memory, 1, events).kinds;
+        kinds.sort_unstable_by_key(|k| k.0);
+        kinds
+    }
+
+    /// All that is judged of one stored as frame `seq`.
+    fn judged(memory: &mut Firewall, seq: u64, events: Vec<Event>) -> Judged {
         let mut verdicts = Vec::new();
         let mut list = Vec::new();
         for (channel, provider, id, record, at, fields) in events {
@@ -503,8 +652,8 @@ mod tests {
                 .into_bytes(),
         );
         let arrival = NOON + crate::time::TICKS_PER_HOUR;
-        let judged = memory.judge(&verdicts, &body, arrival);
-        memory.take(&verdicts, &body, arrival);
+        let judged = memory.judge(&verdicts, &body, (arrival, seq));
+        memory.take(&verdicts, &body, (arrival, seq));
         judged
     }
 
@@ -513,7 +662,11 @@ mod tests {
         let mut memory = Firewall::default();
         events
             .into_iter()
-            .map(|e| post(&mut memory, vec![e]).first().map(|r| r.1))
+            .zip(1..)
+            .map(|(e, seq)| {
+                let kinds = judged(&mut memory, seq, vec![e]).kinds;
+                kinds.first().map(|r| r.1)
+            })
             .collect()
     }
 
@@ -612,10 +765,11 @@ mod tests {
         ];
         assert_eq!(each(events), vec![None, NARROWED, None]);
         // The deleted rule turns out to be there, or the new ID to be taken.
-        for between in [
-            fw(CHANGE, 3, 61, rule("a", &[("Action", "2")])),
-            fw(DELETE, 3, 61, gone("a")),
-            fw(ADD, 3, 61, rule("b", &[("Action", "2")])),
+        for (between, last) in [
+            (fw(CHANGE, 3, 61, rule("a", &[("Action", "2")])), None),
+            // Of the second delete it is not known what it deleted.
+            (fw(DELETE, 3, 61, gone("a")), Some(Kind::FirewallReplaced)),
+            (fw(ADD, 3, 61, rule("b", &[("Action", "2")])), None),
         ] {
             let events = vec![
                 fw(ADD, 1, 0, rule("a", &[])),
@@ -623,7 +777,7 @@ mod tests {
                 between,
                 fw(ADD, 4, 62, rule("b", &[])),
             ];
-            assert_eq!(each(events), vec![None, NARROWED, None, None]);
+            assert_eq!(each(events), vec![None, NARROWED, None, last]);
         }
     }
 
@@ -939,7 +1093,7 @@ mod tests {
         // An event of the post that content refused could have been any.
         let mut memory = Firewall::default();
         post(&mut memory, vec![fw(ADD, 1, 0, rule("a", &[]))]);
-        memory.take(&[Verdict::Malformed], &b"{}".to_vec().into(), NOON);
+        memory.take(&[Verdict::Malformed], &b"{}".to_vec().into(), (NOON, 1));
         assert_eq!(post(&mut memory, vec![fw(DELETE, 2, 1, gone("a"))]), vec![]);
     }
 
@@ -960,7 +1114,7 @@ mod tests {
             ] {
                 let mut memory = Firewall::default();
                 let body = body.to_string().into_bytes().into();
-                memory.take(&verdicts, &body, NOON + SECOND);
+                memory.take(&verdicts, &body, (NOON + SECOND, 1));
                 let add = fw_ticks(ADD, 3, at, rule("a", &[]));
                 assert_eq!(post(&mut memory, vec![add]), vec![]);
                 let judged = post(&mut memory, vec![fw(DELETE, 5, 2, gone("a"))]);
@@ -975,5 +1129,197 @@ mod tests {
             fw(DELETE, 5, 2, gone("a")),
         ];
         assert_eq!(each(events), vec![None; 3]);
+    }
+
+    const MSI: &str = "C:\\Windows\\System32\\msiexec.exe";
+    const OUT: (&str, &str) = ("Direction", "2");
+    const UNDONE: Kind = Kind::FirewallUndone;
+    const REPLACED: Kind = Kind::FirewallReplaced;
+
+    /// A delete of a rule by `writer`.
+    fn gone_by(id: &'static str, writer: &'static str) -> Pairs {
+        let mut pairs = gone(id);
+        pairs[3].1 = writer;
+        pairs
+    }
+
+    #[test]
+    fn a_known_outbound_allow_rule_waits_to_be_put_back() {
+        // In one post both are routine.
+        let known = || {
+            let mut memory = Firewall::default();
+            post(&mut memory, vec![fw(ADD, 1, 0, rule("a", &[OUT]))]);
+            memory
+        };
+        let back = |at| fw(ADD, 3, at, rule("b", &[OUT]));
+        let one = judged(
+            &mut known(),
+            2,
+            vec![fw(DELETE, 2, 60, gone("a")), back(61)],
+        );
+        assert_eq!(one.kinds, vec![(0, UNDONE), (1, Kind::FirewallRestored)]);
+        assert!(one.waits.is_empty() && one.undone.is_empty() && one.voided.is_empty());
+        // In two the delete waits, whoever wrote it, and the add names it.
+        let mut memory = known();
+        let first = judged(&mut memory, 2, vec![fw(DELETE, 2, 60, gone("a"))]);
+        assert_eq!((first.kinds, first.waits), (vec![], vec![0]));
+        let then = judged(&mut memory, 3, vec![back(61)]);
+        assert_eq!(then.kinds, vec![(0, Kind::FirewallRestored)]);
+        assert_eq!(then.undone, vec![((2, 0), NOON + 61 * SECOND)]);
+        // Too late, or as another rule, it answers nothing.
+        for event in [
+            back(661),
+            fw(ADD, 3, 61, rule("b", &[OUT, ("Action", "2")])),
+        ] {
+            let mut memory = known();
+            judged(&mut memory, 2, vec![fw(DELETE, 2, 60, gone("a"))]);
+            let then = judged(&mut memory, 3, vec![event]);
+            assert!(then.kinds.is_empty() && then.undone.is_empty());
+        }
+        // Its ID back as another rule, or deleted again: no answer can come.
+        for event in [
+            fw(ADD, 3, 61, rule("a", &[OUT, ("LocalPorts", "1")])),
+            fw(DELETE, 3, 61, gone("a")),
+        ] {
+            let mut memory = known();
+            judged(&mut memory, 2, vec![fw(DELETE, 2, 60, gone("a"))]);
+            let then = judged(&mut memory, 3, vec![event]);
+            assert_eq!(then.voided, vec![(2, 0)]);
+            assert!(then.kinds.is_empty() && then.undone.is_empty());
+        }
+    }
+
+    /// A block rule or a bypass deleted warns at once, put back or not, and so
+    /// does an outbound allow rule that a user deletes.
+    #[test]
+    fn a_delete_that_opens_something_never_waits() {
+        for edits in [
+            &[("Action", "2")][..],
+            &[("Action", "1")],
+            &[OUT, ("Action", "2")],
+            &[OUT, ("Action", "1")],
+        ] {
+            let mut memory = Firewall::default();
+            post(&mut memory, vec![fw(ADD, 1, 0, rule("a", edits))]);
+            let events = vec![
+                fw(DELETE, 2, 60, gone_by("a", MSI)),
+                fw(ADD, 3, 61, rule("b", edits)),
+            ];
+            let one = judged(&mut memory.clone(), 2, events);
+            assert!(one.kinds.is_empty() && one.waits.is_empty(), "{edits:?}");
+            let one = judged(&mut memory, 2, vec![fw(DELETE, 2, 60, gone_by("a", MSI))]);
+            assert!(one.kinds.is_empty() && one.waits.is_empty(), "{edits:?}");
+        }
+        let mut memory = Firewall::default();
+        post(&mut memory, vec![fw(ADD, 1, 0, rule("a", &[OUT]))]);
+        let mut by_hand = gone("a");
+        by_hand[2].1 = "S-1-5-21-1-2-3-1001";
+        let one = judged(&mut memory, 2, vec![fw(DELETE, 2, 60, by_hand)]);
+        assert!(one.kinds.is_empty() && one.waits.is_empty());
+    }
+
+    #[test]
+    fn a_rule_never_reported_is_replaced_with_one_warning() {
+        let by = |writer| [("ModifyingApplication", writer)];
+        // In one post, and in two, each delete for one add.
+        let events = |writer| {
+            vec![
+                fw(DELETE, 1, 0, gone_by("a", writer)),
+                fw(DELETE, 2, 1, gone_by("b", writer)),
+                fw(ADD, 3, 2, rule("c", &by(writer))),
+                fw(ADD, 4, 3, rule("d", &by(writer))),
+                fw(ADD, 5, 4, rule("e", &by(writer))),
+            ]
+        };
+        for writer in [MSI, APP, NETSH] {
+            assert_eq!(
+                post(&mut Firewall::default(), events(writer)),
+                [(0, UNDONE), (1, UNDONE), (2, REPLACED), (3, REPLACED)]
+            );
+            let mut memory = Firewall::default();
+            let (gone, back) = (events(writer), events(writer).split_off(2));
+            let first = judged(&mut memory, 1, gone.into_iter().take(2).collect());
+            // Only what is installed is trusted to put it back.
+            let waits = if writer == NETSH { vec![] } else { vec![0, 1] };
+            assert_eq!((first.kinds, first.waits), (vec![], waits));
+            let then = judged(&mut memory, 2, back);
+            assert_eq!(then.kinds, vec![(0, REPLACED), (1, REPLACED)]);
+            let places: Vec<_> = then.undone.iter().map(|u| u.0).collect();
+            assert_eq!(places, [(1, 0), (1, 1)]);
+        }
+        // Another name, program, user or time is a rule of its own.
+        for (at, edits) in [
+            (1, &[("RuleName", "Other")][..]),
+            (1, &[("ModifyingApplication", APP)]),
+            (1, &[("ModifyingUser", "S-1-5-21-1-2-3-1001")]),
+            (1, &[("ServiceName", "WinDefend")]),
+            (601, &[]),
+        ] {
+            let edits: Vec<_> = by(MSI).into_iter().chain(edits.iter().copied()).collect();
+            let events = vec![
+                fw(DELETE, 1, 0, gone_by("a", MSI)),
+                fw(ADD, 2, at, rule("b", &edits)),
+            ];
+            assert_eq!(post(&mut Firewall::default(), events), vec![], "{edits:?}");
+        }
+        // A delete without a name says nothing of what would replace it.
+        let events = vec![
+            fw(
+                DELETE,
+                1,
+                0,
+                vec![("RuleId", "a"), ("ModifyingUser", "S-1-5-18"), by(MSI)[0]],
+            ),
+            fw(ADD, 2, 1, rule("b", &by(MSI))),
+        ];
+        let one = judged(&mut Firewall::default(), 1, events);
+        assert!(one.kinds.is_empty() && one.waits.is_empty());
+        // What was known came back as another: two warnings, as ever.
+        let events = vec![
+            fw(ADD, 1, 0, rule("a", &[OUT])),
+            fw(DELETE, 2, 1, gone_by("a", MSI)),
+            fw(DELETE, 3, 2, gone_by("b", MSI)),
+            fw(ADD, 4, 3, rule("a", &by(MSI))),
+        ];
+        let one = judged(&mut Firewall::default(), 1, events);
+        assert_eq!((one.kinds, one.waits), (vec![], vec![2]));
+    }
+
+    /// An exact match is preferred to one of the same name alone.
+    #[test]
+    fn a_known_rule_put_back_leaves_the_unknown_one_waiting() {
+        let mut memory = Firewall::default();
+        let msi = ("ModifyingApplication", MSI);
+        post(&mut memory, vec![fw(ADD, 1, 0, rule("a", &[OUT, msi]))]);
+        let events = vec![
+            fw(DELETE, 2, 1, gone_by("x", MSI)),
+            fw(DELETE, 3, 2, gone_by("a", MSI)),
+            fw(ADD, 4, 3, rule("b", &[OUT, msi])),
+        ];
+        let one = judged(&mut memory, 2, events);
+        assert_eq!(one.kinds, vec![(1, UNDONE), (2, Kind::FirewallRestored)]);
+        assert_eq!(one.waits, vec![0]);
+    }
+
+    /// A post with a hole answers and holds nothing, and ends nothing.
+    #[test]
+    fn a_hole_leaves_every_delete_to_warn() {
+        let hole = || {
+            let named = vec![("channel", FIREWALL_CHANNEL)];
+            (SENDER, SENDER, 1, 0, 3 * SECOND, named)
+        };
+        let mut memory = Firewall::default();
+        judged(&mut memory, 1, vec![fw(DELETE, 1, 0, gone_by("a", MSI))]);
+        let msi = [("ModifyingApplication", MSI)];
+        let events = vec![
+            fw(ADD, 2, 1, rule("b", &msi)),
+            fw(DELETE, 3, 2, gone_by("c", MSI)),
+            hole(),
+        ];
+        let one = judged(&mut memory, 2, events);
+        assert!(one.kinds.is_empty() && one.waits.is_empty());
+        assert!(one.undone.is_empty() && one.voided.is_empty());
+        let later = judged(&mut memory, 3, vec![fw(ADD, 4, 4, rule("d", &msi))]);
+        assert!(later.kinds.is_empty() && later.undone.is_empty());
     }
 }

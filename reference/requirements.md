@@ -314,12 +314,14 @@ Requirements, not design; how it's built is this project's business.
    collection-gap grace (10 minutes by default, 0 pages at once); one read
    again in time is listed in the digest as briefly unreadable, and one
    still unreadable at the end of the grace pages at critical
-   (`protocol.md`, "Collection gaps"). Two warnings are held back too:
+   (`protocol.md`, "Collection gaps"). Three warnings are held back too:
    Defender's network sensor flag on a server with no platform update to
    explain it yet waits 7 minutes for one (point 13), and warns only if
    none follows. So is a SQL Server stop that a shutdown of the host
    explains: it waits up to 15 minutes for the service to run again after the
-   boot (point 12). None of the three is dropped unsaid when its host is
+   boot (point 12). And so is the delete of a firewall rule by a program run
+   as SYSTEM that may put it back: it waits up to 15 minutes for that
+   (point 13). None of these is dropped unsaid when its host is
    renamed or removed: it then alerts at once (`protocol.md`, "Collection
    gaps").
 3. **State rules** on each heartbeat: alert if real-time protection or
@@ -523,7 +525,11 @@ Requirements, not design; how it's built is this project's business.
     program (kvakk#63), and a rule added again by the program that deleted it
     as SYSTEM within the 10 minutes before, every reported property as it
     was (kvakk#53), both judged by what kvakk stored of the host's rules and
-    warning wherever that history is in doubt,
+    warning wherever that history is in doubt, and the delete of an outbound
+    allow rule that such an add undoes (kvakk#75). A delete of one that is not
+    put back warns, on a server after 15 minutes, a block rule's at once. A
+    rule kvakk had no report of, replaced by one of its name, is one warning
+    for the two, never none, since nothing says what the old one did,
     Defender writing its own
     housekeeping values (its configuration hash, toast flag, diagnostics,
     feature controls, cloud-pushed configuration, install and data

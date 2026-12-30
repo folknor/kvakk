@@ -145,7 +145,8 @@ message's alerts or id. The messages a stored record makes, their order,
 their ids and which alerts each holds are therefore fixed for good: claims
 (`protocol.md`, "Claims") name them long after. A change of that grouping
 applies to records stored after it and leaves earlier ones theirs. A post
-that ends held SQL Server stops (`protocol.md`, "Sysmon and services") makes
+that ends held SQL Server stops (`protocol.md`, "Sysmon and services") or
+held firewall rule deletes (`protocol.md`, "Security settings") makes
 their warnings in its own record, ahead of its other alerts; in older stores
 such a warning is a record, and so a message, of its own.
 
@@ -215,11 +216,11 @@ messages, kvakk detects and reports the collision again.
 
 A payload's format is named by the version byte `record.rs` writes first in
 it. kvakk writes format 11, or 12 for a post that ended held SQL Server
-stops, which adds them, and also reads format 10. Every stored tag namespace
+stops or firewall rule deletes, which adds them, and also reads format 10. Every stored tag namespace
 reserves code 0. On startup a complete frame with any other format byte makes kvakk refuse to start and report the
 frame's file offset. Replay uses the dedup decisions stored in each frame.
 Each frame must have one mark per distinct R5 key determined by its
-record and the held stops it ended. The subject, stored verdicts and findings, and their code
+record and the holds it ended. The subject, stored verdicts and findings, and their code
 semantics determine those keys. Replay retains the stored window deadlines and classification.
 Whether a heartbeat became current, its findings and a queue it found back
 at zero are stored decisions too, never decided again. An older kvakk
@@ -550,7 +551,9 @@ wording; `--history` shows every stored digest in this form.
   it; a hold that ended with none counts as one warning, a Defender
   setting change, in the window of its page. A SQL Server stop held for a
   restart of its host (`protocol.md`, "Sysmon and services") counts the same
-  way, as a stop by a restart or as a stop. A host whose
+  way, as a stop by a restart or as a stop, and so does a firewall rule's
+  delete held for the rule to be put back, as one followed by the rule's
+  return or as a firewall change. A host whose
   sender reported a channel unreadable and showed it read again within
   the collection-gap grace gets a "briefly unreadable" line naming each
   such channel (counted by its full stored name, cut to 200 characters

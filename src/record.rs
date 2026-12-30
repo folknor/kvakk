@@ -48,8 +48,8 @@ pub(crate) struct Dedup {
     pub(crate) holds: Vec<Hold>,
     /// Pending holds this frame's read evidence ended in time.
     pub(crate) resolved: Vec<Resolved>,
-    /// Pending holds of SQL Server stops this events post shows can no
-    /// longer be resolved, each paging before the post's own alerts: the
+    /// Pending holds of SQL Server stops and firewall rule deletes this
+    /// events post shows can no longer be resolved, each paging before the post's own alerts: the
     /// page and the evidence for it are one frame. Only a format 12 frame
     /// has any.
     pub(crate) ended: Vec<Page>,
@@ -285,6 +285,31 @@ impl What {
         )
     }
 
+    /// Whether this is the warning key of a firewall rule's delete that names
+    /// its rule: the fourth key a hold may stand on (kvakk#75). A threat too
+    /// long to be stored whole says no more what it is of.
+    pub(crate) fn is_firewall_delete(&self) -> bool {
+        use crate::{
+            contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER},
+            settings::{FirewallOperation, RuleOperation},
+        };
+        matches!(
+            self,
+            Self::Event {
+                kind,
+                channel,
+                provider,
+                id,
+                threat: Some(t),
+            } if kind.kind() == Kind::FirewallChanged
+                && channel == FIREWALL_CHANNEL
+                && provider == FIREWALL_PROVIDER
+                && FirewallOperation::from_id(*id)
+                    == Some(FirewallOperation::Rule(RuleOperation::Deleted))
+                && t.starts_with("rule ")
+        )
+    }
+
     /// Whether alerting on this begins an episode ([`crate::dedup`]): a live
     /// state rule that a heartbeat can show to be over, a sender's report
     /// that it could not read a named channel, which a heartbeat's `read`
@@ -308,17 +333,19 @@ impl What {
     /// Whether this is a warning's key that a hold may stand on, judged by
     /// the held events' own times.
     pub(crate) fn is_held_warning(&self) -> bool {
-        self.is_update_flag() || self.is_sql_stop()
+        self.is_update_flag() || self.is_sql_stop() || self.is_firewall_delete()
     }
 
     /// The warning key a held network sensor flag set
-    /// ([`Kind::DefenderUpdateFlagHeld`]) or SQL Server stop
-    /// ([`Kind::SqlServerStopHeld`]) stands for: the key it would have
+    /// ([`Kind::DefenderUpdateFlagHeld`]), SQL Server stop
+    /// ([`Kind::SqlServerStopHeld`]) or firewall rule's delete
+    /// ([`Kind::FirewallDeleteHeld`]) stands for: the key it would have
     /// alerted under. None for any other event.
     pub(crate) fn held_warning(f: &EventFacts) -> Option<Self> {
         let warning = match f.kind {
             Kind::DefenderUpdateFlagHeld => Kind::DefenderChanged,
             Kind::SqlServerStopHeld => Kind::SqlServerStopped,
+            Kind::FirewallDeleteHeld => Kind::FirewallChanged,
             _ => return None,
         };
         let what = crate::rules::event_what(f, AlertKind::new(warning)?);
@@ -520,8 +547,8 @@ pub(crate) enum Record {
     /// The daily digest (R6), decided when its slot came due.
     Digest(Digest),
     /// Holds whose grace ended, whose host the watch kvakk was about to store
-    /// did not retain, or a host's SQL Server stops beyond those it may have
-    /// held: each pages at its key's severity and opens its R5
+    /// did not retain, or a host's SQL Server stops or firewall rule deletes
+    /// beyond those it may have held: each pages at its key's severity and opens its R5
     /// window, and its episode if it has one, in this frame. In stores of
     /// before [`Dedup::ended`] also a SQL Server stop ended by the post in
     /// the next frame.
@@ -3359,6 +3386,8 @@ mod tests {
             Kind::FirewallNarrowed,
             Kind::FirewallRestored,
             Kind::SqlServerStopHeld,
+            Kind::FirewallDeleteHeld,
+            Kind::FirewallUndone,
             Kind::SqlServerRestarted,
             Kind::SqlServerShutdown,
             Kind::SqlServerRunning,
@@ -4911,6 +4940,9 @@ mod tests {
                 (57, Kind::SqlServerRunning),
                 (58, Kind::FirewallNetworkProfile),
                 (59, Kind::LogTailLost),
+                (60, Kind::FirewallDeleteHeld),
+                (61, Kind::FirewallUndone),
+                (62, Kind::FirewallReplaced),
             ],
         );
     }

@@ -1186,6 +1186,30 @@ fn below(path: &str, folder: &[&str]) -> Option<usize> {
     well_formed.then(|| parts.len() - folder.len())
 }
 
+/// Whether `path` is a program that only an administrator can have put where
+/// it is and that installs or updates others: Windows Installer, or a program
+/// in a Program Files folder. A path is no signature: it decides how long a
+/// warning may wait (`crate::firewall`), never that there is none.
+pub(crate) fn installed_program(path: &str) -> bool {
+    [
+        ["C:", "Program Files"].as_slice(),
+        ["C:", "Program Files (x86)"].as_slice(),
+        ["C:", "Windows", "System32", "msiexec.exe"].as_slice(),
+        ["C:", "Windows", "SysWOW64", "msiexec.exe"].as_slice(),
+    ]
+    .iter()
+    .any(|known| match known.split_last() {
+        Some((exe, folder)) if exe.eq_ignore_ascii_case("msiexec.exe") => {
+            below(path, folder) == Some(1)
+                && path
+                    .rsplit('\\')
+                    .next()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(exe))
+        }
+        _ => below(path, known).is_some(),
+    })
+}
+
 /// A browser whose updater, as SYSTEM, rewrites the browser's own firewall
 /// rules when it installs a new version (kvakk#17).
 struct Browser {
@@ -2644,6 +2668,29 @@ mod tests {
             );
         }
         assert_eq!(judge(Rule(Deleted), plain, "C:\\other.exe"), None);
+    }
+
+    #[test]
+    fn an_installed_program_is_below_program_files_or_windows_installer() {
+        for (path, installed) in [
+            (r"C:\Program Files\Agent\service.exe", true),
+            (r"c:\program files (x86)\Agent\bin\service.exe", true),
+            (r"C:\Windows\System32\msiexec.exe", true),
+            (r"C:\Windows\SysWOW64\MsiExec.exe", true),
+            (r"C:\Windows\System32\x\msiexec.exe", false),
+            (r"C:\Windows\System32\netsh.exe", false),
+            (r"C:\Windows\msiexec.exe", false),
+            (r"C:\Program Files", false),
+            (r"C:\Program Files\..\Users\x.exe", false),
+            (r"C:\Program Files\Agent/../../x.exe", false),
+            (r"C:\Program Files Agent\x.exe", false),
+            (r"D:\Program Files\Agent\service.exe", false),
+            (r"C:\ProgramData\Agent\service.exe", false),
+            ("msiexec.exe", false),
+            ("", false),
+        ] {
+            assert_eq!(installed_program(path), installed, "{path}");
+        }
     }
 
     #[test]

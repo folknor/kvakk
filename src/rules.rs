@@ -332,6 +332,20 @@ enum Kind: u8, inventory KINDS {
     /// likely, never proven, and records may be lost for good. Any doubt is a
     /// [`Kind::CollectionGap`], as is every one stored before.
     LogTailLost = 59,
+    /// A firewall rule's delete by SYSTEM that would warn, held on a server
+    /// for the rule to be added again in a later post ([`crate::firewall`],
+    /// kvakk#75): stored only. The hold ([`crate::dedup`]) decides what the
+    /// owner hears: the warning, or nothing and a digest count as the next
+    /// kind. Decided by the ledger, as the next two are.
+    FirewallDeleteHeld = 60,
+    /// Such a delete, or one on any host, with the add that answers it in the
+    /// same post: counted, never alerted. The add is a
+    /// [`Kind::FirewallRestored`], or the next kind, which warns for both.
+    FirewallUndone = 61,
+    /// A firewall rule added as SYSTEM by the program that deleted one of the
+    /// same name at most ten minutes before, of which kvakk had no report, so
+    /// that nothing says what it was (kvakk#75): one warning for the two.
+    FirewallReplaced = 62,
 }
 }
 
@@ -380,6 +394,7 @@ impl Kind {
             | Self::IpBanRewrite
             | Self::CollectionGapHeld
             | Self::SqlServerStopHeld
+            | Self::FirewallDeleteHeld
             | Self::SqlServerShutdown
             | Self::SqlServerRunning
             | Self::FirewallNetworkProfile
@@ -401,6 +416,7 @@ impl Kind {
             | Self::PackageRuleDeleted
             | Self::FirewallNarrowed
             | Self::FirewallRestored
+            | Self::FirewallUndone
             | Self::SqlServerRestarted
             | Self::OfficeRule
             | Self::DefenderStrengthened
@@ -410,6 +426,7 @@ impl Kind {
             | Self::SqlServerStopped
             | Self::DefenderChanged
             | Self::FirewallChanged
+            | Self::FirewallReplaced
             | Self::IpBanRuleChanged
             | Self::LogTailLost
             | Self::SmartWarning => Disposition::Alert(Severity::Warning),

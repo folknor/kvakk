@@ -50,6 +50,17 @@ All notable changes to kvakk are recorded here. The format follows
   and services when they start (kvakk#53). A rule kvakk has not seen reported
   yet warns as before. New kinds 52 and 53; an older kvakk cannot read a
   store holding them. No sender change.
+- A product that replaces its own firewall rules as it updates no longer
+  warns for the rules kvakk knows (kvakk#75): the delete of an outbound allow
+  rule is counted in the digest when the same program, as SYSTEM, puts the
+  rule back within 10 minutes. On a server the delete waits up to 15 minutes
+  for that, and then warns. A rule kvakk had no report of, deleted and
+  replaced by one of its name, is one warning for the two instead of one
+  each, and not none: a delete does not say whether the rule blocked
+  something. So the first update of a product can still warn, once for each
+  rule. A block rule's delete, a rule for something new, and an outbound rule
+  deleted by a user warn at once as before. New kinds 60 to 62; an older kvakk cannot
+  read a store holding them. No sender change.
 - `after_boot_minutes` in a `[[host.known_lsass_access]]`: the entry then
   counts only blocks in the first 1 to 15 minutes after the host booted, for
   a Windows service that opens LSASS at every boot from `svchost.exe`

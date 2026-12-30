@@ -110,6 +110,15 @@
 //! post is stored: the first held, and the rest page at once. That bounds what one post can end, so one frame always
 //! holds it all, also in a store that an older kvakk let grow past it.
 //!
+//! And a firewall rule's delete that a later add may answer (kvakk#75,
+//! [`crate::firewall`]), stored as [`crate::rules::Kind::FirewallDeleteHeld`]
+//! and held on its warning's key for [`FIREWALL_HOLD`]. Each is of exactly one
+//! delete ([`Pending::place`]), and the add that answers that one resolves
+//! it. Another event of its rule's ID, or a warning under its key, ends it
+//! early as a stop's is. Replay checks that the post has an add of a rule at
+//! the stored offset, each for one hold; that this add answers that delete is
+//! the writer's to have judged. A host has at most [`FIREWALL_HOLDS`].
+//!
 //! Episodes, like windows, are keyed by host name and outlive a host's
 //! removal from the config: a name enrolled again is the same name to the
 //! owner, and its first current heartbeat that shows the condition gone
@@ -151,12 +160,15 @@ use std::{
 
 use crate::{
     body::Body,
-    content::Endpoint,
+    content::{Endpoint, EventFacts},
+    contract::channels::{FIREWALL_CHANNEL, FIREWALL_PROVIDER},
+    firewall::Place,
     record::{
         Clearing, Dedup, Detail, Frame, Held, Hold, Key, Mark, Page, Principal, Record, Resolved,
         Uncleared, Verdict, What, Window, key_bytes, unreadable_report, window_size,
     },
     rules::{Class, Kind},
+    settings::{FirewallOperation, RuleOperation},
     sqlstop::{Open as Stopped, Wait},
     time::Ticks,
 };
@@ -322,6 +334,8 @@ pub(crate) struct Pending {
     pub(crate) last: Ticks,
     /// For a SQL Server stop's hold, what it waits for.
     wait: Option<Wait>,
+    /// The event that opened it.
+    pub(crate) place: Place,
 }
 
 /// How long a network sensor flag set is held for its platform update
@@ -341,16 +355,32 @@ pub(crate) const SQL_HOLD: Ticks = 15 * crate::time::TICKS_PER_MINUTE;
 /// instances on a machine, so one restart never meets it. Judged as holds are settled only, never on replay.
 pub(crate) const SQL_HOLDS: usize = 64;
 
-/// The most a page of a SQL Server stop and its opening mark take: the key
-/// in each (its host, its threat, and the literals of System 7036), their
-/// fixed fields, and the error a hold keeps.
+/// How long a firewall rule's delete is held for the rule to be added again
+/// (kvakk#75): the ten minutes in which an add can answer it, and a 5-minute
+/// periodic sender run to carry it. Fixed at each hold's opening, as
+/// [`FLAG_HOLD`].
+pub(crate) const FIREWALL_HOLD: Ticks = 15 * crate::time::TICKS_PER_MINUTE;
+
+/// How many firewall rule deletes of one host may be held at once, as
+/// [`SQL_HOLDS`]. A product has a handful of rules.
+pub(crate) const FIREWALL_HOLDS: usize = 64;
+
+/// The most a page that a post can end and its opening mark take: the key in
+/// each (its host, its threat, and the literals of its event), their fixed
+/// fields, and the error a hold keeps.
 const ENDED_BYTES: usize = 2
-    * (crate::contract::HOST_NAME_MAX + crate::rules::THREAT_MAX_BYTES + 128)
+    * (crate::contract::HOST_NAME_MAX + crate::rules::THREAT_MAX_BYTES + 256)
     + MAX_WINDOW_OVERHEAD
-    + 4 * (crate::text::SHOWN + 1);
+    + ERROR_BYTES;
+
+/// The most bytes of [`Pending::error`].
+const ERROR_BYTES: usize = 1024;
+const _: () = assert!(
+    4 * (crate::text::SHOWN + 1) <= ERROR_BYTES && crate::text::FIREWALL_DETAIL <= ERROR_BYTES
+);
 
 /// The most the holds one post ends add to its frame ([`Dedup::ended`]).
-pub(crate) const ENDED_MAX_BYTES: usize = SQL_HOLDS * ENDED_BYTES;
+pub(crate) const ENDED_MAX_BYTES: usize = (SQL_HOLDS + FIREWALL_HOLDS) * ENDED_BYTES;
 
 /// How close, by the sender's event times, a network sensor flag set must
 /// be to a platform update on its host to be Defender's own: a platform
@@ -384,8 +414,8 @@ pub(crate) fn event_time(events: &[serde_json::Value], i: usize) -> Option<Ticks
 }
 
 /// Whether `key` may stand under a hold: a `kvakk-sender` 2 naming a
-/// channel, or the warning of a network sensor flag set or of a SQL Server
-/// stop.
+/// channel, or the warning of a network sensor flag set, of a SQL Server stop
+/// or of a firewall rule's delete.
 fn holdable(key: &Key) -> bool {
     key.what().unreadable_channel().is_some() || key.what().is_held_warning()
 }
@@ -403,6 +433,25 @@ fn running_times(verdicts: &[Verdict], body: &Body) -> Vec<(String, Ticks)> {
         .collect();
     at.into_iter()
         .filter_map(|(i, name)| Some((name.clone(), event_time(body.events(), i)?)))
+        .collect()
+}
+
+/// The sender `time` of each new add of a firewall rule in a stored post.
+fn added_times(verdicts: &[Verdict], body: &Body) -> Vec<Ticks> {
+    let added = |f: &EventFacts| {
+        f.channel == FIREWALL_CHANNEL
+            && f.provider == FIREWALL_PROVIDER
+            && FirewallOperation::from_id(f.id)
+                == Some(FirewallOperation::Rule(RuleOperation::Added))
+    };
+    let at: Vec<usize> = verdicts
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| matches!(v, Verdict::New(f) if added(f)))
+        .map(|(i, _)| i)
+        .collect();
+    at.into_iter()
+        .filter_map(|i| event_time(body.events(), i))
         .collect()
 }
 
@@ -584,8 +633,8 @@ impl Windows {
                 && !self.open.get(bytes).is_some_and(|(_, o)| o.holds(at)))
     }
 
-    /// Whether a warning that may wait, a network sensor flag set or a SQL
-    /// Server stop, can be held under `key` arriving at `at`: a hold is
+    /// Whether a warning that may wait, a network sensor flag set, a SQL
+    /// Server stop or a firewall rule's delete, can be held under `key` arriving at `at`: a hold is
     /// pending for it, or no window holds at `at`. One under an open window
     /// is counted in it like any repeat. True also with no hold pending, so
     /// it is no answer to whether an event that may only join one is held:
@@ -608,6 +657,19 @@ impl Windows {
         self.holds.values().filter_map(move |(k, p)| {
             (k.what().is_update_flag() && *k.subject() == Principal::Host(host.to_owned()))
                 .then_some((k, p))
+        })
+    }
+
+    /// The firewall rule deletes held and pending for `host`, each with its
+    /// key.
+    pub(crate) fn firewall_holds<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> impl Iterator<Item = (&'a Key, &'a Pending)> + 'a {
+        self.holds.values().filter_map(move |(k, p)| {
+            (k.what().is_firewall_delete()
+                && matches!(k.subject(), Principal::Host(h) if h == host))
+            .then_some((k, p))
         })
     }
 
@@ -793,7 +855,12 @@ impl Windows {
             Some(Detail::Events(verdicts)) => running_times(verdicts, &post.body),
             _ => Vec::new(),
         };
-        if !heartbeat && updates.is_empty() && running.is_empty() {
+        // A held delete's: a firewall rule added, each add for one of them.
+        let mut added = match post.outcome.detail() {
+            Some(Detail::Events(verdicts)) => added_times(verdicts, &post.body),
+            _ => Vec::new(),
+        };
+        if !heartbeat && updates.is_empty() && running.is_empty() && added.is_empty() {
             return Err(ReplayError::for_frame(
                 frame,
                 None,
@@ -819,6 +886,13 @@ impl Windows {
                             .checked_add(r.after)
                             .is_some_and(|t| running.iter().any(|(n, at)| n == name && *at == t))
                     })
+            } else if r.key.what().is_firewall_delete() {
+                delta
+                    .hold(self, bytes)
+                    .and_then(|(_, p)| p.since.checked_add(r.after))
+                    .and_then(|t| added.iter().position(|&a| a == t))
+                    .map(|i| added.swap_remove(i))
+                    .is_some()
             } else {
                 r.key.what().is_update_flag()
                     && delta.hold(self, bytes).is_some_and(|(_, p)| {
@@ -874,7 +948,7 @@ impl Windows {
     }
 
     /// Stages the holds a post ended before their deadline: SQL Server stops
-    /// of its own host, each opening its window here. Why the post ends them
+    /// and firewall rule deletes of its own host, each opening its window here. Why the post ends them
     /// is not judged again.
     fn stage_ended(&self, frame: &Frame, delta: &mut Delta) -> Result<(), ReplayError> {
         if frame.dedup.ended.is_empty() {
@@ -893,7 +967,8 @@ impl Windows {
             let ours = matches!(page.key.subject(), Principal::Host(h) if h == host);
             // One past its grace has paged in the settling before the post.
             let early = runs(page.start, page.deadline, frame.arrival);
-            if !page.key.what().is_sql_stop() || !ours || !opens || !early {
+            let kind = page.key.what().is_sql_stop() || page.key.what().is_firewall_delete();
+            if !kind || !ours || !opens || !early {
                 return Err(ReplayError::for_frame(
                     frame,
                     Some(at),
@@ -1015,7 +1090,9 @@ fn held_keys(frame: &Frame) -> Result<Vec<(usize, Key)>, ReplayError> {
                         Verdict::New(f)
                             if matches!(
                                 f.kind,
-                                Kind::DefenderUpdateFlagHeld | Kind::SqlServerStopHeld
+                                Kind::DefenderUpdateFlagHeld
+                                    | Kind::SqlServerStopHeld
+                                    | Kind::FirewallDeleteHeld
                             ) =>
                         {
                             // Held only on a server, and only as its warning's
@@ -1100,10 +1177,14 @@ impl Windows {
                 ));
             }
             let posted = event.and_then(|&i| events().get(i));
-            let error = posted
-                .and_then(|event| crate::rules::field(event, "error"))
-                .filter(|error| !error.is_empty())
-                .map(|error| error.chars().take(crate::text::SHOWN + 1).collect());
+            let error = if h.key.what().is_firewall_delete() {
+                posted.map(crate::text::firewall_delete_detail)
+            } else {
+                posted
+                    .and_then(|event| crate::rules::field(event, "error"))
+                    .filter(|error| !error.is_empty())
+                    .map(|error| error.chars().take(crate::text::SHOWN + 1).collect())
+            };
             let pending = Pending {
                 start: at,
                 deadline: h.deadline,
@@ -1113,6 +1194,7 @@ impl Windows {
                 first: h.since,
                 last: h.since,
                 wait: h.key.what().is_sql_stop().then(|| Wait::of(posted)),
+                place: (frame.seq, event.copied().unwrap_or(usize::MAX)),
             };
             delta
                 .holds
@@ -1132,6 +1214,13 @@ impl Windows {
                     frame,
                     None,
                     "held warning joining a hold past its deadline",
+                ));
+            }
+            if key.what().is_firewall_delete() && p.count > 0 {
+                return Err(ReplayError::for_frame(
+                    frame,
+                    None,
+                    "firewall rule delete joining another's hold",
                 ));
             }
             p.count = p.count.saturating_add(1);
@@ -1448,6 +1537,8 @@ impl Windows {
                 FLAG_HOLD
             } else if key.what().is_sql_stop() {
                 SQL_HOLD
+            } else if key.what().is_firewall_delete() {
+                FIREWALL_HOLD
             } else {
                 self.grace
             };
@@ -1460,7 +1551,8 @@ impl Windows {
     }
 
     /// The pending holds whose grace has ended at `at`, the SQL Server stops
-    /// beyond the first [`SQL_HOLDS`] of a host, and, while the watch is
+    /// beyond the first [`SQL_HOLDS`] of a host and its firewall rule deletes
+    /// beyond the first [`FIREWALL_HOLDS`], and, while the watch is
     /// about to change, every hold of a host not in `retained`, the hosts
     /// that stay the same host in it. Earliest deadline first, at most one
     /// batch. A scan: a pending hold is a rarer thing than a window
@@ -1493,24 +1585,27 @@ impl Windows {
     }
 
     /// The SQL Server stops still in their grace at `at` beyond the first
-    /// [`SQL_HOLDS`] of their host. One whose grace is over takes none of
+    /// [`SQL_HOLDS`] of their host, and its firewall rule deletes beyond the
+    /// first [`FIREWALL_HOLDS`]. One whose grace is over takes none of
     /// those places: it pages anyway, and must not cost another its wait.
     fn excess(&self, at: Ticks) -> BTreeSet<&[u8]> {
-        let mut held: BTreeMap<&[u8], Vec<(Ticks, &[u8])>> = BTreeMap::new();
-        for (bytes, (key, p)) in &self.holds {
-            if key.what().is_sql_stop()
-                && p.holds(at)
-                && let Principal::Host(host) = key.subject()
-            {
-                held.entry(host.as_bytes())
-                    .or_default()
-                    .push((p.start, bytes));
-            }
-        }
-        held.into_values()
-            .flat_map(|mut of| {
-                of.sort_unstable();
-                of.into_iter().skip(SQL_HOLDS).map(|(_, bytes)| bytes)
+        let sql: fn(&What) -> bool = What::is_sql_stop;
+        [(sql, SQL_HOLDS), (What::is_firewall_delete, FIREWALL_HOLDS)]
+            .into_iter()
+            .flat_map(|(of_kind, most)| {
+                let mut held: BTreeMap<&str, Vec<(Ticks, &[u8])>> = BTreeMap::new();
+                for (bytes, (key, p)) in &self.holds {
+                    if of_kind(key.what())
+                        && p.holds(at)
+                        && let Principal::Host(host) = key.subject()
+                    {
+                        held.entry(host).or_default().push((p.start, bytes));
+                    }
+                }
+                held.into_values().flat_map(move |mut of| {
+                    of.sort_unstable();
+                    of.into_iter().skip(most).map(|(_, bytes)| bytes)
+                })
             })
             .collect()
     }

@@ -1773,6 +1773,9 @@ kvakk decides:
 | Firewall rule events, IPBan's other rules, a property hash already stored for that rule (below) | stored only | none (no R5 key) | nothing |
 | Firewall rule events, an inbound allow rule only disabled or deleted (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing |
 | Firewall rule events, a rule put back as it was (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing |
+| Firewall rule events, a delete whose rule is added again in the same post (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing |
+| Firewall rule events, such a delete on a server with no add yet (below) | held 15 minutes; a warning if no add follows | as for other | nothing until the hold ends; then one warning line, or the digest count |
+| Firewall rule events, an add that replaces a rule kvakk had no report of (below) | warning, for the delete too | as for other | one line, as for other, that says so |
 | Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | one line (below): `RuleName` (or `rule <RuleId>` where the name is missing, empty or repeated), how the rule was left (below), `program <ApplicationPath>`, `ports <LocalPorts>`, `remote <RemoteAddresses>`, `by <ModifyingApplication>`, `as <ModifyingUser>` |
 
 A rule event's line shows each of those fields that is present once and
@@ -2056,9 +2059,10 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   - *Closed*, kind 52: the rule was last reported inbound with `Action`
     exactly `3`, and is deleted; or it was enabled too and a change leaves it
     disabled, every other reported property as it was. Whoever does it. An
-    outbound allow rule warns: where outbound traffic is restricted,
-    closing one can cut off a protection. So does a block rule deleted,
-    disabled, or turned into a disabled allow rule.
+    outbound allow rule is not counted so: where outbound traffic is
+    restricted, closing one can cut off a protection. It warns, unless it is
+    put back (next bullets). So does a block rule deleted, disabled, or turned
+    into a disabled allow rule, put back or not.
   - *Put back*, kind 53: an add of a rule equal in every reported property,
     enabled or not included, to one deleted at most 10 minutes before by the
     events' own times, both by the same `ModifyingApplication`, present once
@@ -2073,6 +2077,45 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
     the reported rule is the same, not that nobody meant to close it: a rule
     that one SYSTEM job deletes, the same program run as SYSTEM can put back
     unseen within those minutes. A rule deleted by a user is never matched.
+  - *Replaced*, kind 62 (kvakk#75), a warning: the same for a rule kvakk has
+    no report of, so that only its name can be compared. An add that puts back
+    no known rule, by the same `ModifyingApplication` as SYSTEM and within the
+    same 10 minutes as the delete of a rule of the same `RuleName`, present
+    once and not empty. A delete whose ID is the add's comes first, otherwise
+    the first in record order; one delete explains one add. An add under the ID of a
+    known rule just deleted is an ordinary one, since that rule came back as
+    another. This is never counted: a delete does not say what the rule was,
+    and it may have blocked something. But the two make one warning instead of
+    two, the add's: `firewall rule deleted and one of its name added, what the
+    old one did is not known, `, then what an add's line shows.
+  - *Its delete*, kinds 60 and 61 (kvakk#75). The delete of a rule last
+    reported outbound with `Action` exactly `3`, or of one kvakk has no report
+    of, both as SYSTEM, is counted as kind 61 when the add that puts the
+    rule back or replaces it is in the same post. With no such add in its
+    post, it is held on a server (kind 60) and nothing is said yet, if the rule was
+    known, or if the program that deleted it is one that installs or was
+    installed: `msiexec.exe` directly in `C:\Windows\System32` or
+    `C:\Windows\SysWOW64`, or any program below `C:\Program Files` or
+    `C:\Program Files (x86)`. A path is no signature, so this only lets a
+    warning wait. A delete of an unknown rule by any other program, `netsh.exe`
+    for one, warns at once, and so does every delete on a client, where a
+    warning is counted.
+
+  A held delete waits 15 minutes from its arrival: the 10 in which an add can
+  answer it, and a sender run to carry that. The add that answers this very
+  delete resolves the hold, and the digest counts the delete as kind 61 in the
+  window of the post that brought the add. Otherwise it pages as the warning it
+  would have been: `firewall rule deleted, <RuleName>, by
+  <ModifyingApplication>, at <time>, not reported put back within 15 minutes`.
+  It pages at once, ending in `and nothing shows that it was put back`, when
+  another event names its `RuleId` without answering it, or when a warning
+  comes under its R5 key in a post that does not answer it. That page is stored in the post's own record and comes
+  before the post's own alerts, whose repeats of it count in the window it
+  opens. Under a window already open nothing is held, nor where a post deletes
+  one rule twice. At most 64 deletes of a host wait at once, the first held; the
+  rest page at once with the same words, and so does one whose host is removed,
+  renamed or its name given to another node ("Collection gaps"). A hole in the
+  history (below) leaves a held delete unanswered: it pages at its deadline.
 
   A state is known only if the event repeats no field, gives `Direction` and
   `Action`, and gives `Active` as 0 or 1 in step with the lowest bit of
@@ -2083,8 +2126,11 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   a `RuleName` starting with `IPBan_` gets neither until it has been
   deleted, by an event of a post that lost nothing: those are judged by their own rules above.
 
-  A rule kvakk holds no such report of still warns when it is closed, and
-  when it comes back. kvakk
+  A rule kvakk holds no such report of still warns when it is closed or comes
+  back, once for both if it is replaced as above. So the first update of a
+  product after kvakk began to hear of its rules warns once for each rule it
+  replaces, and later ones, which put back what kvakk knows by then, not at
+  all. kvakk
   forgets what it knows of all the host's rules, and counts nothing of the
   same post this way, when its history may have a hole: a `kvakk-sender` 1
   or 5 or a System 104 about this channel or about none it names, an event
@@ -2620,7 +2666,8 @@ rightly: it was built by a running sender within those two minutes.
   a Defender bookkeeping update, a Defender platform update and
   Defender's network sensor flag near one are counted, not
   alerted (see "Security settings"), and that flag on a server with no
-  update yet is held 7 minutes for one to follow (same section); an id
+  update yet is held 7 minutes for one to follow (same section), as a firewall
+  rule's delete is 15 for the rule to be put back; an id
   2 naming a channel is held under the collection-gap grace (see
   "Collection gaps");
   every other event is critical.

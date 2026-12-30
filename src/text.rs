@@ -307,6 +307,9 @@ fn page_text(p: &Page, arrival: Ticks) -> String {
     if p.key.what().is_sql_stop() {
         return sql_page_text(p, arrival);
     }
+    if p.key.what().is_firewall_delete() {
+        return firewall_page_text(p, arrival);
+    }
     let channel = p
         .key
         .what()
@@ -358,6 +361,50 @@ fn sql_page_text(p: &Page, arrival: Ticks) -> String {
         "SQL Server stopped, {name}, by a shutdown of the host at {}, {why}",
         time::show(p.since)
     )
+}
+
+/// What a page of a firewall rule's delete shows, which its key does not
+/// hold: the rule's name and the program that deleted it, as a JSON pair, each
+/// cut where [`named`] shows it cut. It is a stored page's error, which replay
+/// compares, so its form never changes.
+pub(crate) fn firewall_delete_detail(event: &Value) -> String {
+    let field = |name| -> String {
+        let value = rules::field(event, name).unwrap_or_default();
+        value.chars().take(PLAIN + 1).collect()
+    };
+    serde_json::json!([field("RuleName"), field("ModifyingApplication")]).to_string()
+}
+
+/// The most bytes [`firewall_delete_detail`] makes: JSON spells a character
+/// in at most six.
+pub(crate) const FIREWALL_DETAIL: usize = 2 * 6 * (PLAIN + 1) + 7;
+
+/// A firewall rule deleted and not seen back: which, by what, when, by the
+/// host's clock, and why it is told now.
+fn firewall_page_text(p: &Page, arrival: Ticks) -> String {
+    let [name, writer] = p
+        .error
+        .as_deref()
+        .and_then(|e| serde_json::from_str::<[String; 2]>(e).ok())
+        .unwrap_or_default();
+    let mut text = "firewall rule deleted".to_owned();
+    for (label, value) in [("", name), ("by ", writer)] {
+        if !value.is_empty() {
+            text.push_str(&format!(", {label}{}", named(&value)));
+        }
+    }
+    let why = if arrival > p.deadline {
+        format!(
+            "not reported put back within {}",
+            duration_text(p.deadline.abs_diff(p.start))
+        )
+    } else {
+        // Its ID named again, more such deletes than a host may have held, a
+        // watch about to end, or a clock set back.
+        "and nothing shows that it was put back".to_owned()
+    };
+    text.push_str(&format!(", at {}, {why}", time::show(p.since)));
+    text
 }
 
 /// A network sensor flag hold that ended with no platform update matching
@@ -724,6 +771,9 @@ const fn label(kind: Kind) -> &'static str {
         Kind::PackageRuleDeleted => "app package firewall rules deleted by a system service",
         Kind::FirewallNarrowed => "inbound allow rules disabled or deleted",
         Kind::FirewallRestored => "firewall rules deleted and put back unchanged",
+        Kind::FirewallDeleteHeld => "firewall rule deletes held for the rule's return",
+        Kind::FirewallUndone => "firewall rule deletes followed by the rule's return",
+        Kind::FirewallReplaced => "firewall rules replaced, the old rule not known",
         Kind::SqlServerStopHeld => "SQL Server stops held for the host's boot",
         Kind::SqlServerRestarted => "SQL Server stops by a restart of the host",
         Kind::SqlServerShutdown => "SQL Server notes of a shutdown of Windows",
@@ -789,6 +839,9 @@ const fn label_one(kind: Kind) -> &'static str {
         Kind::PackageRuleDeleted => "app package firewall rule deleted by a system service",
         Kind::FirewallNarrowed => "inbound allow rule disabled or deleted",
         Kind::FirewallRestored => "firewall rule deleted and put back unchanged",
+        Kind::FirewallDeleteHeld => "firewall rule delete held for the rule's return",
+        Kind::FirewallUndone => "firewall rule delete followed by the rule's return",
+        Kind::FirewallReplaced => "firewall rule replaced, the old rule not known",
         Kind::SqlServerStopHeld => "SQL Server stop held for the host's boot",
         Kind::SqlServerRestarted => "SQL Server stop by a restart of the host",
         Kind::SqlServerShutdown => "SQL Server note of a shutdown of Windows",
@@ -905,6 +958,7 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         // and ASR blocks have their own words (`asr_block`);
         // counted and stored-only kinds never make an alert.
         Kind::FirewallChanged
+        | Kind::FirewallReplaced
         | Kind::AsrBlock
         | Kind::KnownLsassAccess
         | Kind::IpBanRuleChanged
@@ -923,6 +977,8 @@ const fn shown_fields(kind: Kind, id: u64) -> &'static [&'static str] {
         | Kind::PackageRuleDeleted
         | Kind::FirewallNarrowed
         | Kind::FirewallRestored
+        | Kind::FirewallDeleteHeld
+        | Kind::FirewallUndone
         | Kind::SqlServerStopHeld
         | Kind::SqlServerRestarted
         | Kind::SqlServerShutdown
@@ -999,7 +1055,7 @@ fn event_headline(
         // owner reads the id, and two hashes of one rule are two windows
         // whose summaries read alike (kvakk#11). A profile threat, a
         // defect, or a threat already cut to `sha256:` shows as it is.
-        (Kind::FirewallChanged | Kind::IpBanRuleChanged, Some(t))
+        (Kind::FirewallChanged | Kind::FirewallReplaced | Kind::IpBanRuleChanged, Some(t))
             if let Some(rule) = rule_id_of_threat(number, t) =>
         {
             text.push_str(&format!(", rule {}", named(rule)));
@@ -1139,6 +1195,7 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
             | Kind::TamperBlocked
             | Kind::AuditPolicyChanged
             | Kind::FirewallChanged
+            | Kind::FirewallReplaced
             | Kind::IpBanRuleChanged
     );
     // A readable report leads with what it counted and within what window.
@@ -1147,10 +1204,12 @@ fn event_text(facts: &EventFacts, event: Option<&Value>) -> String {
     {
         text.push_str(&format!(", {what}"));
     }
-    let firewall = matches!(kind, Kind::FirewallChanged | Kind::IpBanRuleChanged)
-        .then(|| FirewallOperation::from_id(facts.id))
-        .flatten();
-    let names: &[&str] = if matches!(kind, Kind::FirewallChanged | Kind::IpBanRuleChanged) {
+    let of_firewall = matches!(
+        kind,
+        Kind::FirewallChanged | Kind::FirewallReplaced | Kind::IpBanRuleChanged
+    );
+    let firewall = FirewallOperation::from_id(facts.id).filter(|_| of_firewall);
+    let names: &[&str] = if of_firewall {
         match firewall {
             Some(FirewallOperation::Profile) => &[
                 "Profiles",
@@ -1496,6 +1555,7 @@ fn shown_field(kind: Kind, name: &str, value: &str) -> String {
             | Kind::ProgramLogon
             | Kind::LogonUnexpected
             | Kind::FirewallChanged
+            | Kind::FirewallReplaced
             | Kind::IpBanRuleChanged,
             _,
         ) => named(value),
@@ -1522,6 +1582,9 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         Kind::DefenderChangeUnreadable => "Defender setting changed, unreadable",
         Kind::FirewallChanged | Kind::IpBanRuleChanged => {
             FirewallOperation::from_id(id).map_or(label_one(kind), FirewallOperation::description)
+        }
+        Kind::FirewallReplaced => {
+            "firewall rule deleted and one of its name added, what the old one did is not known"
         }
         Kind::Logon if id == RECONNECT => "session reconnected",
         Kind::Logon => "interactive logon",
@@ -1554,6 +1617,8 @@ fn description(kind: Kind, channel: &str, provider: &str, id: u64) -> &'static s
         | Kind::KnownLsassAccess
         | Kind::FirewallNarrowed
         | Kind::FirewallRestored
+        | Kind::FirewallDeleteHeld
+        | Kind::FirewallUndone
         | Kind::SqlServerStopHeld
         | Kind::SqlServerRestarted
         | Kind::SqlServerShutdown

@@ -88,7 +88,8 @@ receiver: missing heartbeats, which alert.
     5013 and Security 4719 are critical, except a 4719 that only adds
     auditing, which the digest lists. Windows Firewall setting and rule
     changes, a reset and the deletion of all rules are warnings, with
-    exceptions for network changes and for routine service, updater,
+    exceptions for network changes, for rules a program puts back as they
+    were, and for routine service, updater,
     Office, app package and IPBan rule activity. The protocol describes which changes count in the digest
     or are stored only.
   - Interactive logons (4624 types 2, 10, 11) and session reconnects (4778)

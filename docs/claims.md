@@ -131,18 +131,27 @@ next. Nothing you wrote is lost.
 `kvakk claims` shows everything that still waits for an answer, and
 `kvakk claims --all` also the claims the receiver refused or didn't know.
 
-## Read what was decided
+## Read what came before
 
-On the receiver, in its directory and as its user:
+`kvakk history` prints every message so far, oldest first: alerts whether open
+or not, good news, the daily digest, and the notes other machines sent. `kvakk
+verdicts` prints what alerts turned out to be, and what was said of them. Both
+can fill many screens, so give a time to start from, in Unix seconds:
 
 ```
-$ kvakk --verdicts
+$ kvakk verdicts $(date -d yesterday +%s)
 2026-12-23 15:28 UTC  harmless, by kim on ops
   | Our own test file
   NSt90AskaNZx-a31d13e563c0a304  2026-12-23 15:28 UTC  qa: critical
       | malware detected, Threat Name "Trojan:Win32/Session.0", Path "file:_C:\\
       | Users\\alice\\Downloads\\0.exe"
+What comes after this: kvakk verdicts --after 311.0-9c51d27be4860f3a
 ```
+
+Run what the last line says later, and you get only what is new since.
+
+On the receiver, in its directory and as its user, `kvakk --history` and `kvakk
+--verdicts` print the same.
 
 ## Set up a machine
 
@@ -171,8 +180,9 @@ to it.
 
 4. Run `kvakk open`.
 
-Only allow a machine you trust: whoever uses it can read every alert, and
-resolve it. The list starts with the first alert after you allowed the first
+Only allow a machine you trust: whoever uses it can read every message kvakk has
+ever made, the notes of your other machines and what was said of resolved
+alerts, and can resolve every open alert. The list starts with the first alert after you allowed the first
 machine. Older ones are not on it.
 
 ## In a script
@@ -181,6 +191,16 @@ Every command takes `--json`. They exit with 0 when it is done, 1 when kvakk
 said no, 2 when the command was typed wrong, 74 when something could not be
 read or written on this machine, and 75 when it is not known to be done or
 should be tried later.
+
+Each alert in `kvakk open --json` has an `about` beside its `message`: which host
+it is about, or what else, so a script need not read it out of the title.
+
+To follow what is new, a script runs `kvakk history --json` again and again. The last line
+is `{"through": "..."}`: save what it holds, and give it as `--after` the next time, or leave `--after`
+out if it is `null`. If
+that line is missing, something broke off, and the rows you got are only a
+part. An exit status of 1 means that the receiver's store or ledger has been
+replaced since: start over.
 
 `kvakk --help` lists the commands, and each explains itself, as in
 `kvakk claim --help`. The exact rules are in

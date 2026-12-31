@@ -18,7 +18,10 @@ use super::{
     show::{left, who},
 };
 use crate::{
-    claims::{Kvakk, Verdict},
+    claims::{
+        Kvakk, Verdict,
+        past::{Cursor, Feed, Span},
+    },
     client::Client,
     contract::API_PREFIX,
     text::visible,
@@ -67,6 +70,38 @@ pub(super) enum Open {
     Done,
     Refused(Why),
     Later(Why),
+}
+
+/// What reading what has been came to.
+pub(super) enum Read {
+    /// All of it, and where to go on from later; none if there is nothing yet.
+    Done(Option<Cursor>),
+    /// Nobody reads the output any more.
+    Left,
+    /// A place it went by is of a past the receiver no longer has.
+    Replaced,
+    Refused(Why),
+    Later(Why),
+}
+
+/// A row of what has been.
+pub(super) struct Told {
+    pub(super) cursor: Cursor,
+    pub(super) kvakk: Option<String>,
+    /// Unix seconds, title and text; none for an alert the store lacks.
+    pub(super) message: Option<(i64, String, String)>,
+    /// How it was resolved, of a row of the verdicts.
+    pub(super) resolved: Option<Resolved>,
+}
+
+pub(super) struct Resolved {
+    /// The same for all that were resolved together.
+    pub(super) resolution: u64,
+    pub(super) at: crate::time::Ticks,
+    pub(super) verdict: String,
+    pub(super) by: Option<String>,
+    pub(super) machine: String,
+    pub(super) said: String,
 }
 
 /// Why something was not done, for a person.
@@ -139,7 +174,7 @@ pub(super) struct Blocked {
 }
 
 /// One answer, before matching any alerts it names to the request.
-enum Told {
+enum Outcome {
     Yes(Map<String, Value>),
     /// 400, 409 or 413 with the refusal body.
     No(u16, Map<String, Value>),
@@ -150,7 +185,7 @@ enum Told {
 }
 
 struct Sent {
-    told: Told,
+    told: Outcome,
     /// When the attempt was sent that `told` answers, or a moment before.
     at: Option<Moment>,
     /// The same, where [`Moment`] cannot be told.
@@ -193,14 +228,14 @@ impl Receiver {
             let (at, began) = (Moment::now(), Instant::now());
             let read = |status| matches!(status, 200 | 400 | 409 | 413 | 429);
             let told = match self.client.once(&url, body, ANSWER_MAX, read) {
-                Err(why) => Told::Unsure(None, (&*why).into()),
+                Err(why) => Outcome::Unsure(None, (&*why).into()),
                 Ok((status, text)) => told(path, status, text.as_deref(), secret, &yes),
             };
             let pause = match &told {
-                Told::Unsure(..) => pauses.next(),
+                Outcome::Unsure(..) => pauses.next(),
                 _ => None,
             };
-            let (Told::Unsure(_, why), Some(pause)) = (&told, pause) else {
+            let (Outcome::Unsure(_, why), Some(pause)) = (&told, pause) else {
                 return Sent {
                     told,
                     at,
@@ -233,9 +268,9 @@ impl Receiver {
             let first = seen.is_empty();
             let sent = self.send(&path, None, None, |m| page(m, None, first).is_some(), tell);
             let m = match sent.told {
-                Told::Yes(m) => m,
-                Told::No(status, m) => return Open::Refused(refusal_of(status, &m)),
-                Told::Later(_, _, why) | Told::Unsure(_, why) => return Open::Later(why),
+                Outcome::Yes(m) => m,
+                Outcome::No(status, m) => return Open::Refused(refusal_of(status, &m)),
+                Outcome::Later(_, _, why) | Outcome::Unsure(_, why) => return Open::Later(why),
             };
             let Some(Page { rows, whole, more }) = page(&m, sent.at.as_ref(), first) else {
                 return Open::Later("the receiver's list could not be read".into());
@@ -257,6 +292,52 @@ impl Receiver {
             if !more {
                 return Open::Done;
             }
+        }
+    }
+
+    /// Visits the rows of `feed` in `span`, oldest first, as far as the feed
+    /// went when it was first asked, until `visit` says that nobody reads on.
+    pub(super) fn past(
+        &self,
+        (feed, mut span): (Feed, Span),
+        tell: &mut dyn FnMut(&str),
+        mut visit: impl FnMut(&Told, &Value) -> Result<bool, super::Stop>,
+    ) -> Result<Read, super::Stop> {
+        loop {
+            let mut path = match feed {
+                Feed::History => "history".to_owned(),
+                Feed::Verdicts => "verdicts".to_owned(),
+            };
+            path.push_str(&format!("?since={}", span.since));
+            for (name, cursor) in [("after", span.after), ("through", span.through)] {
+                if let Some(c) = cursor {
+                    path.push_str(&format!("&{name}={c}"));
+                }
+            }
+            let yes = |m: &Map<String, Value>| past(m, feed, &span).is_some();
+            let m = match self.send(&path, None, None, yes, tell).told {
+                Outcome::Yes(m) => m,
+                Outcome::No(409, m) if text(&m, "why").as_deref() == Some("no-cursor") => {
+                    return Ok(Read::Replaced);
+                }
+                Outcome::No(status, m) => return Ok(Read::Refused(refusal_of(status, &m))),
+                Outcome::Later(_, _, why) | Outcome::Unsure(_, why) => return Ok(Read::Later(why)),
+            };
+            let Some(page) = past(&m, feed, &span) else {
+                return Ok(Read::Later(
+                    "the receiver's answer could not be read".into(),
+                ));
+            };
+            for (row, whole) in page.rows.iter().zip(page.whole) {
+                if !visit(row, whole)? {
+                    return Ok(Read::Left);
+                }
+            }
+            if !page.more {
+                return Ok(Read::Done(page.through));
+            }
+            span.after = page.rows.last().map(|r| r.cursor);
+            span.through = page.through;
         }
     }
 
@@ -293,18 +374,18 @@ impl Receiver {
             unsure,
         } = self.send(path, Some(&bytes), body["claim"].as_str(), yes, tell);
         match told {
-            Told::Yes(m) => Asked::Done {
+            Outcome::Yes(m) => Asked::Done {
                 standing: standing(&m, at.as_ref()).map(|s| Standing { began, ..s }),
                 answer: Value::Object(m),
             },
-            Told::No(409, m) if !refusal(path, &m, &asked) => Asked::Later {
+            Outcome::No(409, m) if !refusal(path, &m, &asked) => Asked::Later {
                 status: Some(409),
                 answer: Value::Object(m),
                 why: "something answered 409, but not as kvakk does".into(),
                 turned: false,
                 unsure,
             },
-            Told::No(status, m) => Asked::Refused {
+            Outcome::No(status, m) => Asked::Refused {
                 status,
                 told: refusal_of(status, &m),
                 why: text(&m, "why")
@@ -318,14 +399,14 @@ impl Receiver {
                 unsure,
                 answer: Value::Object(m),
             },
-            Told::Later(status, m, why) => Asked::Later {
+            Outcome::Later(status, m, why) => Asked::Later {
                 status: Some(status),
                 turned: status == 403 || (status == 429 && m.is_some()),
                 answer: m.map_or(Value::Null, Value::Object),
                 why,
                 unsure,
             },
-            Told::Unsure(status, why) => Asked::Later {
+            Outcome::Unsure(status, why) => Asked::Later {
                 status,
                 answer: Value::Null,
                 why,
@@ -343,7 +424,7 @@ fn told(
     text: Option<&[u8]>,
     secret: Option<&str>,
     yes: &impl Fn(&Map<String, Value>) -> bool,
-) -> Told {
+) -> Outcome {
     let body = text
         .and_then(|t| crate::json::parse_object(t).ok())
         .filter(|m| {
@@ -357,15 +438,15 @@ fn told(
     let refusal = ok(false).filter(|m| m.get("refused").is_some_and(Value::is_string));
     match status {
         200 => match ok(true).filter(yes) {
-            Some(m) => Told::Yes(m),
-            None => Told::Unsure(
+            Some(m) => Outcome::Yes(m),
+            None => Outcome::Unsure(
                 Some(200),
                 "something answered 200, but not as kvakk does".into(),
             ),
         },
         400 | 409 | 413 => match refusal {
-            Some(m) => Told::No(status, m),
-            None => Told::Later(
+            Some(m) => Outcome::No(status, m),
+            None => Outcome::Later(
                 status,
                 None,
                 (&*format!("something other than kvakk answered HTTP {status}")).into(),
@@ -385,18 +466,18 @@ fn told(
                 },
                 None => "something answered 429, but not as kvakk does".into(),
             };
-            Told::Later(status, refusal, why)
+            Outcome::Later(status, refusal, why)
         }
-        403 => Told::Later(
+        403 => Outcome::Later(
             status,
             None,
             "the receiver does not let this machine share out alerts (403), and normally tells its owner that it was asked. Its owner can allow it, with claims = true for this machine in kvakk's config".into(),
         ),
-        503 => Told::Unsure(
+        503 => Outcome::Unsure(
             Some(503),
             "the receiver cannot serve claims now (503)".into(),
         ),
-        _ => Told::Later(
+        _ => Outcome::Later(
             status,
             None,
             (&*format!("the receiver answered HTTP {status}, which kvakk does not")).into(),
@@ -522,6 +603,91 @@ fn page<'a>(m: &'a Map<String, Value>, sent: Option<&Moment>, first: bool) -> Op
     })
 }
 
+struct Past<'a> {
+    rows: Vec<Told>,
+    whole: &'a [Value],
+    through: Option<Cursor>,
+    more: bool,
+}
+
+/// A page of `feed` as asked for by `span`. Its rows go on from there and never
+/// past an end that stays where it was first, so there is one to reading.
+fn past<'a>(m: &'a Map<String, Value>, feed: Feed, span: &Span) -> Option<Past<'a>> {
+    let whole = m.get("rows")?.as_array()?;
+    let more = m.get("more")?.as_bool()?;
+    let through = match m.get("through")? {
+        Value::Null => None,
+        v => Some(Cursor::parse(v.as_str()?)?),
+    };
+    let rows: Vec<Told> = whole
+        .iter()
+        .map(|v| past_row(v, feed))
+        .collect::<Option<_>>()?;
+    let mut last = span.after.map(|c| c.at());
+    for row in &rows {
+        if last.is_some_and(|l| row.cursor.at() <= l) {
+            return None;
+        }
+        last = Some(row.cursor.at());
+    }
+    // At the end itself it is that very row, and the last.
+    let ends = rows.last().map(|r| r.cursor);
+    let at_end = last.is_some() && last == through.map(|t| t.at());
+    if rows.len() > 100
+        || (more && (rows.is_empty() || at_end))
+        || (at_end && ends.is_some() && ends != through)
+        || (span.through.is_some() && span.through != through)
+        || last > through.map(|t| t.at())
+    {
+        return None;
+    }
+    Some(Past {
+        rows,
+        whole,
+        through,
+        more,
+    })
+}
+
+fn past_row(v: &Value, feed: Feed) -> Option<Told> {
+    let row = v.as_object()?;
+    let resolved = match feed {
+        Feed::History => None,
+        Feed::Verdicts => Some(Resolved {
+            resolution: row.get("resolution")?.as_u64()?,
+            at: crate::time::parse(row.get("at")?.as_str()?)?,
+            verdict: text(row, "verdict")?,
+            by: text(row, "by"),
+            machine: text(row, "machine")?,
+            said: text(row, "said")?,
+        }),
+    };
+    let kvakk = match row.get("kvakk") {
+        Some(name) => Some(kvakk(name)?),
+        None if resolved.is_some() => return None,
+        None => None,
+    };
+    let message = match row.get("message")? {
+        Value::Null if resolved.is_some() => None,
+        m => {
+            let m = m.as_object()?;
+            Some((sent_at(m)?, text(m, "title")?, text(m, "message")?))
+        }
+    };
+    Some(Told {
+        cursor: Cursor::parse(row.get("cursor")?.as_str()?)?,
+        kvakk,
+        message,
+        resolved,
+    })
+}
+
+/// A message's time, if a date can be made of it.
+fn sent_at(message: &Map<String, Value>) -> Option<i64> {
+    let time = message.get("time")?.as_i64()?;
+    (time.unsigned_abs() < 1 << 38).then_some(time)
+}
+
 fn open_row(v: &Value, sent: Option<&Moment>) -> Option<Row> {
     let row = v.as_object()?;
     let name = kvakk(row.get("kvakk")?)?;
@@ -541,11 +707,7 @@ fn open_row(v: &Value, sent: Option<&Moment>) -> Option<Row> {
         kvakk: name,
         title: text(message, "title")?,
         message: text(message, "message")?,
-        // What a date can be made of.
-        time: message
-            .get("time")?
-            .as_i64()
-            .filter(|t| t.unsigned_abs() < 1 << 38)?,
+        time: sent_at(message)?,
         holder: match text(row, "state")?.as_str() {
             "free"
                 if ["machine", "by", "at", "lapses_in"]
@@ -726,13 +888,57 @@ mod tests {
         assert!(footer.contains("kvakk claim 0f3a9c51d27b"));
     }
 
+    /// Reading ends: rows only go on, and never past an end that moves.
+    #[test]
+    fn a_page_of_the_past_goes_on_and_ends() {
+        let row = |c: &str| {
+            json!({"cursor": c, "type": "alert", "future": 1,
+            "about": {"kind": "host", "name": "qa"},
+            "message": {"time": 1_800_000_000, "title": "t", "message": "m"}})
+        };
+        let at = |n: u64| format!("{n}.0-00000000000000aa");
+        let body = |rows: &[u64], through: Option<u64>, more| {
+            json!({"ok": true, "more": more, "through": through.map(at),
+                "rows": rows.iter().map(|n| row(&at(*n))).collect::<Vec<_>>()})
+        };
+        let span = |after: Option<u64>, through: Option<u64>| Span {
+            since: 0,
+            after: after.and_then(|n| Cursor::parse(&at(n))),
+            through: through.and_then(|n| Cursor::parse(&at(n))),
+        };
+        let reads =
+            |v: &Value, s: &Span| past(v.as_object().expect("object"), Feed::History, s).is_some();
+        let first = span(None, None);
+        assert!(reads(&body(&[1, 2], Some(9), true), &first));
+        assert!(reads(&body(&[], None, false), &first));
+        assert!(reads(
+            &body(&[3, 9], Some(9), false),
+            &span(Some(2), Some(9))
+        ));
+        let mut other = body(&[9], Some(9), false);
+        other["through"] = json!("9.0-00000000000000bb");
+        for (bad, s) in [
+            (body(&[2, 2], Some(9), false), first),
+            (body(&[2, 1], Some(9), false), first),
+            (body(&[1], None, false), first),
+            (body(&[1, 10], Some(9), false), first),
+            (body(&[], Some(9), true), first),
+            (body(&[2], Some(9), false), span(Some(2), Some(9))),
+            (body(&[3], Some(10), false), span(Some(2), Some(9))),
+            (body(&[9], Some(9), true), first),
+            (other, first),
+        ] {
+            assert!(!reads(&bad, &s), "{bad}");
+        }
+    }
+
     #[test]
     fn only_the_limit_for_this_path_counts() {
         for path in ["claim", "renew", "release", "resolve", "open"] {
             for why in ["budget", "live", "over", ""] {
                 let body = json!({"ok": false, "refused": "no", "why": why}).to_string();
                 let answer = told(path, 429, Some(body.as_bytes()), None, &|_| true);
-                let known = matches!(answer, Told::Later(429, Some(_), _));
+                let known = matches!(answer, Outcome::Later(429, Some(_), _));
                 let expected = match why {
                     "budget" => path == "claim",
                     "live" => path == "claim" || path == "renew",
@@ -783,7 +989,7 @@ mod tests {
         assert!(!of(&["x".to_owned()], &names));
     }
 
-    fn answered(status: u16, body: &str) -> Told {
+    fn answered(status: u16, body: &str) -> Outcome {
         told("claim", status, Some(body.as_bytes()), Some("0f0f"), &|m| {
             standing(m, None).is_some()
         })
@@ -792,7 +998,10 @@ mod tests {
     #[test]
     fn answers_read_as_the_contract_gives_them() {
         let stands = json!({"ok": true, "kvakks": [K], "renewals": 2, "lapses_in": 900});
-        assert!(matches!(answered(200, &stands.to_string()), Told::Yes(_)));
+        assert!(matches!(
+            answered(200, &stands.to_string()),
+            Outcome::Yes(_)
+        ));
         // A 200 that is not the one asked for says nothing of what was done.
         for (field, bad) in [
             ("ok", json!(false)),
@@ -804,35 +1013,41 @@ mod tests {
             body[field] = bad;
             assert!(matches!(
                 answered(200, &body.to_string()),
-                Told::Unsure(Some(200), _)
+                Outcome::Unsure(Some(200), _)
             ));
         }
         // Nor one that has the claim's id in it, however it is spelled.
         let mut body = stands;
         body["later"] = json!("x0f0f");
         let body = body.to_string().replace("x0f", "x\\u0030f");
-        assert!(matches!(answered(200, &body), Told::Unsure(Some(200), _)));
+        assert!(matches!(
+            answered(200, &body),
+            Outcome::Unsure(Some(200), _)
+        ));
         let refusal = r#"{"ok":false,"refused":"no\u001b[2J","why":"over"}"#;
         for status in [400, 409, 413] {
-            let Told::No(got, m) = answered(status, refusal) else {
+            let Outcome::No(got, m) = answered(status, refusal) else {
                 panic!("{status}");
             };
             assert_eq!((got, words(&m).as_str()), (status, "no\u{1b}[2J"));
             assert!(matches!(
                 answered(status, "<html>"),
-                Told::Later(_, None, _)
+                Outcome::Later(_, None, _)
             ));
         }
-        assert!(matches!(answered(429, refusal), Told::Later(429, None, _)));
+        assert!(matches!(
+            answered(429, refusal),
+            Outcome::Later(429, None, _)
+        ));
         for status in [403, 404, 502] {
             assert!(matches!(
                 told("claim", status, None, None, &|_| true),
-                Told::Later(..)
+                Outcome::Later(..)
             ));
         }
         assert!(matches!(
             told("claim", 503, None, None, &|_| true),
-            Told::Unsure(..)
+            Outcome::Unsure(..)
         ));
     }
 

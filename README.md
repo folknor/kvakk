@@ -263,7 +263,7 @@ defender = false
 # [[machine]]
 # name = "ops"
 # node = "<its node's stable ID>"
-# claims = true   # may also read, claim and resolve open alerts; default false
+# claims = true   # may also claim and resolve open alerts, and read all messages; default false
 
 [ntfy]
 token = "<the phone's read-only token>"
@@ -398,6 +398,9 @@ kvakk renew k7m2qx                  # 15 minutes from now
 kvakk resolve k7m2qx fixed "Removed the task and changed the password"
 ```
 
+`kvakk history` prints what kvakk has told so far, the daily digest and every
+machine's notes too, and `kvakk verdicts` how alerts were resolved, without a login on
+the receiver.
 `kvakk release` gives a claim up, `kvakk claims` lists those made here, and `kvakk
 retry` sends again what got no answer. `kvakk --help` lists them all and each explains
 itself with `--help`. [Sharing out the alerts](docs/claims.md) is the guide, and

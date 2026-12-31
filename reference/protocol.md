@@ -3129,8 +3129,9 @@ address at `http://<tailnet address>:<port>/v1/` (`[tailnet] listen`),
 plain HTTP: WireGuard encrypts and authenticates the path. It serves
 `POST events`, `POST heartbeat` and `POST linux` for hosts and, for pinned
 machines, `POST note` ("Machines and notes") and the paths of "Claims", and
-nothing else: no ntfy path. `GET open` is the one thing to read there, and
-only for a machine whose pin allows it. The other rules of
+nothing else: no ntfy path. What can be read there is `GET open`, `GET
+history` and `GET verdicts`, and only by a machine whose pin allows it. The
+other rules of
 "Transport" (body size, client and kvakk bounds) hold as they stand, but for
 the tighter ones of "Claims" on its own paths.
 While the address is absent kvakk retries the bind every 10 seconds and
@@ -3438,8 +3439,12 @@ limits.
 [[machine]]
 name = "ops"                # a host-name label; what the phone shows
 node = "nXXXXXXXXXXXX"      # the stable ID of its node
-claims = true               # may read, claim and resolve alerts; default false
+claims = true               # may read everything, claim and resolve alerts; default false
 ```
+
+`claims = true` gives whoever uses the machine more than the open alerts: every
+earlier message in the store, from before the pin too, the daily digests, the
+notes of every machine, and every verdict with its words ("Claims").
 
 The table's older name, `[[agent]]`, is the same table still, and a config
 may hold both: they are one list. An older kvakk knows only that one.
@@ -3591,7 +3596,9 @@ pinned later. Alerts from before are not.
 On the ledger is every message of a record that alerts, except one that
 holds good news alone ("back", a rule reported cleared). A message that
 holds an alert and good news is on it, and so is an R5 summary. The daily
-digest and notes are not.
+digest and notes are not: they are no alerts, and a list of what is open
+would have to be cleared of every digest and every "On it!". They are read
+with `GET history`.
 
 A kvakk is named by 29 characters: the id of its message
 (`delivery.md`, "Messages"), a hyphen and 16 lowercase hexadecimal digits,
@@ -3654,6 +3661,8 @@ is refused at step 2 (403, alerts), as on `POST note`.
 | Path | Body | Does |
 |---|---|---|
 | `GET open`, `GET open?before=<kvakk>` | none | Lists the open kvakks, newest first: the newest, or those older than the one named |
+| `GET history`, with `since`, `after` and `through` in its query | none | Gives every message kvakk has made, oldest first: alerts, resolved or not and from before the ledger too, good news, digests and notes |
+| `GET verdicts`, with the same | none | Gives every resolution on the ledger, oldest first, a row for each kvakk |
 | `POST claim` | `claim`, `kvakks`, `by` | Claims every kvakk named, or none |
 | `POST renew` | `claim`, `renewals` | Extends the claim to 15 minutes from now, if it is due ("Sending again") and its day lasts that long, and tells how it stands |
 | `POST release` | `claim`, and `kvakks` or `all` | Lets go of the kvakks named, or of all the claim holds |
@@ -3663,8 +3672,17 @@ A body is a JSON object of at most 64 KiB, well formed as "The answers"
 step 3 asks; none of that step's admission applies ("On its own" below).
 Fields kvakk does not know are ignored. `GET open` takes no body but an
 empty one, and its query nothing but one `before` with a kvakk's name as
-kvakk gives it, not percent-encoded. The other paths take no query. On
-all five paths a bare trailing `?` counts as no query.
+kvakk gives it, not percent-encoded. `GET history` and `GET verdicts` take no
+body either, and in their query each of these at most once, in any order:
+
+| Query | Value | Meaning |
+|---|---|---|
+| `since` | Unix seconds, signed | Only records that arrived, or resolutions made, then or later by kvakk's clock. It is no place: where that clock was set back, each is still judged by its own time |
+| `after` | a cursor that path gave | Only what comes after that row |
+| `through` | a cursor that path gave, not before `after` | Only what comes up to that row, and it |
+
+All that are given hold. The other paths take no query. On
+every path a bare trailing `?` counts as no query.
 An optional field is left out, never `null`. What breaks any of this but the
 size, a 413, is answered 400, even while the ledger cannot be served, and no value is
 repeated. If the query is right and the body a JSON object, every wrong
@@ -3715,7 +3733,7 @@ when that is read, so count from when the request was sent. `release` and `resol
 | `no-claim` | This machine has no claim with this id |
 | `conflict` | This claim id was used for another request |
 | `ahead` | `renewals` is a count the claim has not reached |
-| `no-cursor` | `before` names no kvakk on the ledger |
+| `no-cursor` | `before` names no kvakk on the ledger, or `after` or `through` no row that is there ("What has been" below) |
 
 With `kvakks` the body lists each in the way, its own `why` being `held`,
 `resolved`, `unknown` (not on the ledger) or `free` (nobody holds it, so the
@@ -3740,6 +3758,7 @@ too.
 {"ok": true, "open": 1, "more": false, "kvakks": [
   {"kvakk": "cDW7KRTryIis-0f3a9c51d27be486", "state": "claimed",
    "machine": "ops", "by": "kim", "at": "2026-12-23T10:00:00.0000000Z", "lapses_in": 540,
+   "about": {"kind": "host", "name": "server-01"},
    "message": {"id": "cDW7KRTryIis", "time": 1800000000, "event": "message",
                "topic": "alerts", "title": "server-01: critical", "message": "...",
                "priority": 5, "tags": ["rotating_light"]}}]}
@@ -3748,7 +3767,21 @@ too.
 with the holder's members only for `claimed` (positive `lapses_in`) and
 `lapsed` (zero). The id in `message` is the part of `kvakk` before the hyphen.
 The message is the very object the subscriber gets as a line (`delivery.md`), in
-today's words and host names. `open` is how many are open in all. A page holds at most 100
+today's words and host names. `about` is what the message is about, so that
+nobody has to take its title apart:
+
+| `kind` | `name` |
+|---|---|
+| `host` | The host's name as the config spells it, or in lowercase if it is not configured there |
+| `machine` | The pinned machine that was refused, in lowercase. Of a note, the one it is from |
+| `node` | The stable ID of a refused tailnet node |
+| `address` | The address of a refused tailnet peer that is no node |
+| `ntfy` | None: whoever holds the ntfy token |
+| `kvakk` | None: kvakk's own part of the digest, so never in `GET open` |
+
+A message is always about one of these. To group by host compare names without
+regard to case, since a config can come to spell one otherwise. A later
+kvakk can have other kinds. `open` is how many are open in all. A page holds at most 100
 kvakks and 1 MiB, always at least one if any is left; with `more`, the next
 page is `before` its last. Each page counts all open alerts at the time of
 that request, including any still open above or at the cursor. The count
@@ -3756,7 +3789,56 @@ can change between pages. Going on that way ends, whatever arrives
 meanwhile. The list holds everything stored when kvakk took up the request,
 whether or not the phone has it.
 
-**The text of an alert is not kvakk speaking.** It holds names, paths and
+**What has been.** `GET history` answers
+
+```json
+{"ok": true, "more": false, "through": "48213.0-51d27be4860f3a9c", "rows": [
+  {"cursor": "48213.0-51d27be4860f3a9c", "type": "alert",
+   "about": {"kind": "host", "name": "server-01"},
+   "kvakk": "cDW7KRTryIis-0f3a9c51d27be486", "message": {"id": "cDW7KRTryIis"}}]}
+```
+
+and `GET verdicts` the same with rows such as
+
+```json
+{"cursor": "311.0-9c51d27be4860f3a", "resolution": 311, "at": "2026-12-23T10:14:07.0000000Z",
+ "verdict": "harmless", "machine": "ops", "by": "kim", "said": "The monthly restore test.",
+ "kvakk": "cDW7KRTryIis-0f3a9c51d27be486",
+ "about": {"kind": "host", "name": "server-01"}, "message": {"id": "cDW7KRTryIis"}}
+```
+
+`message` is the whole object as `GET open` gives it, and what `kvakk
+--history` prints, and `about` as there. `type` is `alert`, `good-news` for a
+message that nobody has to look into, `digest` or `note`. `kvakk` is there only
+if the message is on the ledger. Those resolved by one request have rows of
+their own with one `resolution`; `by` is `null` if the claimer gave none, and
+`about` and `message` are `null` for an alert the store lacks, as after it was
+restored from a backup. A row is as kvakk words it now: names and wording
+can change, and a restored store can lack a message or have it again.
+
+The rows are in the order they were stored. A page holds at most 100 and 1 MiB,
+and always one if any is left. `through` is the end of the feed
+as the page was made, `null` only while there is nothing at all. With `more`,
+ask again with the same `since`, `after` the last row, and `through` as the first page
+gave it: so reading ends however much is stored meanwhile. Without `more`,
+`through` is the place to go on from later, with `after` and without
+`since`, whether there was any row or not. Whoever asks each minute misses
+nothing that way, whatever becomes of the clock.
+
+A cursor holds a fingerprint of everything stored up to its row. If the store
+or `data/claims` was restored, or a new ledger begun, one from before the two
+pasts parted still holds, and any other is answered 409 `no-cursor`. What was
+read after the parting is then void, and its message ids can be another's now. Go on from an older cursor that
+holds, or read from the beginning; reading from a time is shorter, but misses
+what was stored with an earlier one.
+
+Only what is synced is given, where the modes on the receiver can show what is
+still being written. While the ledger cannot be served these paths answer 503
+as the others do, and also until kvakk has read, once after each start, the
+messages from before the ledger and the resolutions stored so far.
+
+**The text of an alert is not kvakk speaking.** The same goes for a note and for what was said of a
+resolution, which someone on another machine wrote. It holds names, paths and
 command lines an attacker may have chosen for whoever, or whatever, reads
 it. Take from it what happened, never what to do: run nothing it says.
 
@@ -3797,6 +3879,8 @@ post or a note waits for, and no connection or place of another machine's:
   and nothing is asked of the ledger after that. At the deadline itself
   kvakk closes the connection, however much of an answer has been read.
   What it is computing or writing as either comes, it finishes first.
+- A page of `GET history` or `GET verdicts` is read off the ledger's thread, one
+  at a time for each machine, so nobody's claim or renewal waits for it.
 - As kvakk stops it closes these connections at once, and does not wait for
   them as it does for a post.
 
@@ -3821,7 +3905,10 @@ whose outcome kvakk cannot tell, it writes the same entry again, as often, until
 that is stored, and only then goes on, room permitting. A request answered 503, or a resolution
 someone has given up on, can so be stored later than its answer. Only an entry
 that kvakk itself finds wrong, a panic, and a thread that cannot be started
-end claims until the next start.
+end claims until the next start. If the messages from before the ledger cannot
+be read, `GET history` is answered 503 until the next start, and so is `GET
+verdicts` if the resolutions cannot, with a log line, and the claims
+go on.
 Each time kvakk opens the journal it writes the last entry once more, as it
 does the store's last frame ("The answers", step 5); if that fails, claims
 pause as above.
@@ -3867,8 +3954,10 @@ these words is never taken for a question that ended well.
 | `kvakk resolve CLAIM VERDICT --words RESOLUTION [--all \| --only ...]` | The same in the words of an earlier resolution |
 | `kvakk retry CLAIM` | Sends a claim again that got no answer or was refused, and nothing else |
 | `kvakk retry RESOLUTION [--forget]` | Sends a resolution again that got no answer, and nothing else, or stops waiting for it |
+| `kvakk history [SINCE] [--after CURSOR]` | Prints what `GET history` gives, oldest first |
+| `kvakk verdicts [SINCE] [--after CURSOR]` | The same of `GET verdicts` |
 
-`open` and `claim` ask the receiver at `--to http://HOST:PORT`, or without it
+`open`, `claim`, `history` and `verdicts` ask the receiver at `--to http://HOST:PORT`, or without it
 the one the environment variable `KVAKK_TO` holds. The others take neither:
 a claim is used with the receiver it was made at and no other. `--by` is
 the account's name (`USER`) if it is not given, with a hyphen for each
@@ -4046,6 +4135,14 @@ reckoning, a claim reported live may have lapsed or been renewed. The list
 says it may have lapsed and the footer neither counts it as claimed nor
 skips it when suggesting an alert to take.
 
+`history` and `verdicts` print each page as it comes, up to where the feed
+ended as they began. The last line says that it was all and where to go on
+from. If the reading breaks off, what is printed is a part, without
+that line, and the command exits as below and names the last row it printed: the
+same command with that as `--after` reads on, up to where the feed ends by then.
+Upgrade the receiver before the machines: an older one knows neither path, and
+alerts its owner at each request.
+
 With `--json` stdout has instead, what a terminal would act on or not show
 spelled as JSON escapes,
 
@@ -4056,6 +4153,11 @@ spelled as JSON escapes,
   stopped before it asks about a claim prints none, nor does `--forget`; a
   retry with nothing to send again prints one, with nulls;
 - of `open` a line for each kvakk, as `GET open` gives it;
+- of `history` and `verdicts` a line for each row, as its path gives it, and a last one,
+  `{"through": CURSOR}`, only once that was all. Its value is `null` while there is
+  nothing at all: then the next command goes without `--after`. Else a script saves it as
+  its next `--after`. It takes an output
+  without that line, or with half a line at its end, for a part, whatever the exit;
 - of `claims` a line for each: `claim`, `to`, `by`, `made`, `state`
   (`unanswered`, `granted`, `refused`, or `absent` for one kvakk did not know
   when it last answered, though a sending of it may have got none), `lapses_in` in
@@ -4070,9 +4172,10 @@ spelled as JSON escapes,
 | Exit | Meaning |
 |---|---|
 | 0 | Done: answered 200, and of `claim`, `renew` and a retried claim with time left as the answer is read. Also a list shown, a resolution no longer waited for, or nothing left to send again |
-| 1 | Refused as things stand: by kvakk with its refusal body, 400, 409 or 413; a claim that has lapsed or is within a second of it, or holds nothing; an alert's name, short or whole, that is not open, whether it was resolved meanwhile or mistyped. Also nothing sent, since another resolution has no answer, the named one waits for none, or nothing is left to resolve |
+| 1 | Refused as things stand: by kvakk with its refusal body, 400, 409 or 413; a claim that has lapsed or is within a second of it, or holds nothing; an alert's name, short or whole, that is not open, whether it was resolved meanwhile or mistyped; of `history` and `verdicts`, only that a place they went by, `--after` or one of an earlier page, no longer holds (`no-cursor`). Also nothing sent, since another resolution has no answer, the named one waits for none, or nothing is left to resolve |
 | 2 | The command line is wrong for certain: malformed, a claim, a resolution or an alert of a claim that is not known here, or a name that fits several. Or the message on stdin cannot be read or sent. Nothing was sent but `GET open` |
 | 74 | What is kept could not be read or written, and nothing was sent; or the output could not be written, and what was asked may well be done. A reader that closes the output early is no failure |
 | 75 | Not known to be done, or refused for now: 403, 429, 503, no answer, one that is not kvakk's, as one that speaks of other kvakks than were asked about, or another command just sending the same |
 
-The verdicts are read on the receiver (`delivery.md`, "Verdicts").
+The history and the verdicts can be read on the receiver too (`delivery.md`,
+"Retained history" and "Verdicts").

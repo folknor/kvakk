@@ -44,6 +44,7 @@ use super::{
     board::{Board, Decision, Listed},
     entry::{Begun, Entry, Event},
     host::{self, Reading},
+    past::{Feed, History, Plan, Span, Trail, Verdicts, Words},
 };
 use crate::{
     journal::{AppendError, Framed, Prefix, Raw},
@@ -69,7 +70,7 @@ pub(super) const ROWS: usize = 100;
 /// take at most this.
 pub(super) const PAGE_BYTES: usize = publish::POLL_BYTES;
 /// What a row takes beside its publication's line.
-pub(super) const ROW_ROOM: usize = 512;
+pub(super) const ROW_ROOM: usize = 640;
 /// The most of the store read for one page, its last frame aside.
 const PAGE_READ: usize = 64 << 20;
 
@@ -94,6 +95,12 @@ pub(crate) enum Command {
     List {
         before: Option<Kvakk>,
         reply: oneshot::Sender<Listing>,
+    },
+    /// Where a page of what has been is; whoever asks reads it.
+    Past {
+        feed: Feed,
+        span: Box<Span>,
+        reply: oneshot::Sender<Listing<Plan>>,
     },
 }
 
@@ -120,6 +127,21 @@ impl Handle {
     /// [`Self::ask`] otherwise.
     pub(crate) async fn list(&self, before: Option<Kvakk>, until: Instant) -> Option<Listing> {
         let command = |reply| Command::List { before, reply };
+        self.send(command, until, Listing::Unavailable).await
+    }
+
+    /// The plan of a page of `feed`; as [`Self::ask`] otherwise.
+    pub(crate) async fn past(
+        &self,
+        feed: Feed,
+        span: Span,
+        until: Instant,
+    ) -> Option<Listing<Plan>> {
+        let command = |reply| Command::Past {
+            feed,
+            span: Box::new(span),
+            reply,
+        };
         self.send(command, until, Listing::Unavailable).await
     }
 
@@ -209,6 +231,8 @@ pub(super) struct Service {
     paused: Option<String>,
     /// The same for [`Fault::Full`], until something is stored.
     full: Option<String>,
+    /// Why the verdicts could not be read last, as [`Self::paused`].
+    unread: Option<String>,
     /// The entry that [`Framed::settle`] has yet to settle.
     doubt: Option<Entry>,
     /// Bytes free on a file's filesystem.
@@ -228,6 +252,8 @@ struct Running {
     journal: Framed<Entry>,
     board: Board,
     store: Prefix,
+    history: History,
+    verdicts: Verdicts,
     identity: [u8; 16],
     /// What [`Event::Begun`] would say, until one is stored.
     begin: Begun,
@@ -252,6 +278,7 @@ impl Service {
             ended: false,
             paused: None,
             full: None,
+            unread: None,
             doubt: None,
             room: Box::new(host::room),
             reserve: RESERVE,
@@ -277,6 +304,10 @@ impl Service {
                 // not for someone who has gone.
                 Command::List { reply, .. } if reply.is_closed() => {}
                 Command::List { before, reply } => drop(reply.send(self.list(before))),
+                Command::Past { reply, .. } if reply.is_closed() => {}
+                Command::Past { feed, span, reply } => {
+                    drop(reply.send(self.past(feed, &span)));
+                }
             }
         }
     }
@@ -296,6 +327,11 @@ impl Service {
 
     pub(super) fn list(&mut self, before: Option<Kvakk>) -> Listing {
         self.serve(|s, r| s.page(before.as_ref(), r))
+            .unwrap_or(Listing::Unavailable)
+    }
+
+    pub(super) fn past(&mut self, feed: Feed, span: &Span) -> Listing<Plan> {
+        self.serve(|s, _| Ok(s.plan(feed, span)))
             .unwrap_or(Listing::Unavailable)
     }
 
@@ -387,6 +423,8 @@ impl Service {
         if let Some(s) = &mut self.running {
             s.follow(end)?;
         }
+        // Each time, so that it is most often an entry or two.
+        self.keep_up();
         // Read again: following can take long, and a decision counts from
         // when it is made.
         self.read_clocks()
@@ -568,7 +606,7 @@ impl Service {
                     (name(stored, at, &p.id) == Some(kvakk)).then_some(p)
                 })
                 .ok_or_else(|| format!("no message at store offset {offset} is the one listed"))?;
-            let size = publication.line().len() + ROW_ROOM + spelled(&state);
+            let size = publication.line().len() + ROW_ROOM + spelled(&state, &publication.about);
             if !page.rows.is_empty() && bytes + size > self.page_bytes {
                 page.more = true;
                 break;
@@ -584,21 +622,70 @@ impl Service {
     }
 }
 
-fn decode(raw: &Raw) -> Result<Frame, String> {
+impl Service {
+    /// Says where the rows of a page are, reading none of them. What it
+    /// cannot say of the past is no fault of the claims, which go on.
+    fn plan(&mut self, feed: Feed, span: &Span) -> Listing<Plan> {
+        let end = self.setup.synced.load(Ordering::Acquire);
+        let Some(s) = &mut self.running else {
+            return Listing::Unavailable;
+        };
+        let planned = match feed {
+            Feed::History => Ok(s.history.plan(s.begin.from, span)),
+            Feed::Verdicts if self.unread.is_some() => return Listing::Unavailable,
+            Feed::Verdicts => s.verdicts.plan(&s.board, s.journal.end(), span),
+        };
+        let store = s.store.again();
+        let (planned, store) = match planned.and_then(|p| Ok((p, store?))) {
+            Ok(both) => both,
+            Err(why) => {
+                crate::log::error!("claims", "a page of the past: {why}; claims go on");
+                return Listing::Unavailable;
+            }
+        };
+        match planned {
+            None => Listing::Unavailable,
+            Some(None) => Listing::NoCursor,
+            Some(Some((rows, ends))) => Listing::Page(Plan {
+                rows,
+                ends,
+                words: Words::new(store, end, s.identity, self.setup.names.clone()),
+                page_bytes: self.page_bytes,
+                page_read: self.page_read,
+            }),
+        }
+    }
+
+    /// Takes the resolutions stored since into the verdicts. A failure is
+    /// theirs alone, and tried again at the next request.
+    fn keep_up(&mut self) {
+        let Some(s) = &mut self.running else {
+            return;
+        };
+        let why = s.verdicts.follow(s.journal.end()).err();
+        if let Some(why) = why.as_ref().filter(|w| self.unread.as_ref() != Some(w)) {
+            crate::log::error!("claims", "the verdicts cannot be read: {why}; claims go on");
+        }
+        self.unread = why;
+    }
+}
+
+pub(super) fn decode(raw: &Raw) -> Result<Frame, String> {
     Frame::decode(&raw.payload)
         .ok_or_else(|| format!("unreadable store frame at offset {}", raw.offset))
 }
 
-/// The most a row's holder can take beyond [`ROW_ROOM`]: a journal can hold
-/// longer names than are given today.
-fn spelled(state: &State) -> usize {
-    match state {
+/// The most a row's names can take beyond [`ROW_ROOM`], its holder's and of
+/// what it is about: a journal can hold longer ones than are given today.
+fn spelled(state: &State, about: &publish::About) -> usize {
+    let holder = match state {
         State::Free => 0,
         State::Claimed(h) | State::Lapsed(h) => {
-            // Six bytes for one, where JSON escapes it.
-            6 * (h.machine.len() + h.by.as_ref().map_or(0, |b| b.as_str().len()))
+            h.machine.len() + h.by.as_ref().map_or(0, |b| b.as_str().len())
         }
-    }
+    };
+    // Six bytes for one, where JSON escapes it.
+    6 * (holder + about.name_len())
 }
 
 fn open(setup: &Setup, end: u64, boot: [u8; 16]) -> Result<Running, Fault> {
@@ -612,11 +699,11 @@ fn open(setup: &Setup, end: u64, boot: [u8; 16]) -> Result<Running, Fault> {
     })?;
     let identity = identity(&setup.store, end)?;
     let from = board.begun().map_or(setup.from, |b| b.from);
-    let (store, before) = walk(&setup.store, from, end)?;
+    let (store, trail) = walk(&setup.store, from, end)?;
     let begin = Begun {
         identity,
         from,
-        before,
+        before: trail.all(),
     };
     if board.begun().is_some_and(|b| *b != begin) || store.next_seq() != from {
         return Err(Fault::Ended(format!(
@@ -625,7 +712,13 @@ fn open(setup: &Setup, end: u64, boot: [u8; 16]) -> Result<Running, Fault> {
             setup.store.display()
         )));
     }
+    let again = journal.file().try_clone();
+    let again = again
+        .map(|file| Prefix::over(file, "claims journal"))
+        .map_err(|e| format!("cannot read the claims journal again: {e}"));
     Ok(Running {
+        verdicts: Verdicts::new(again, journal.end()),
+        history: History::new(&store, from, trail, end),
         journal,
         board,
         store,
@@ -647,20 +740,19 @@ fn identity(store: &std::path::Path, end: u64) -> Result<[u8; 16], String> {
 }
 
 /// The store at frame `from`, or at its end if it is shorter, with a
-/// fingerprint of every frame before that: SHA-256 over their headers, each
-/// of which holds its payload's length and CRC. It tells a store restored
+/// fingerprint of every frame before that ([`Trail`]). It tells a store restored
 /// from a backup and written to again from the one a ledger began on, which
 /// is a matter of accident and not of forgery, and reads no payload.
-fn walk(store: &std::path::Path, from: u64, end: u64) -> Result<(Prefix, [u8; 32]), String> {
+fn walk(store: &std::path::Path, from: u64, end: u64) -> Result<(Prefix, Trail), String> {
     let mut frames = Prefix::open(store)?;
-    let mut h = Sha256::new();
+    let mut trail = Trail::default();
     while frames.next_seq() < from {
         let Some(header) = frames.skip(end)? else {
             break;
         };
-        h.update(header);
+        trail.pass(&header);
     }
-    Ok((frames, h.finalize().into()))
+    Ok((frames, trail))
 }
 
 impl Running {
@@ -670,16 +762,17 @@ impl Running {
     fn follow(&mut self, end: u64) -> Result<(), String> {
         while let Some(raw) = self.store.peek(end)? {
             let seq = self.store.next_seq();
-            let made: Option<Vec<(usize, Kvakk)>> =
-                names(&raw.payload, &decode(&raw)?, &self.identity)
-                    .into_iter()
-                    .map(|(at, kvakk)| Some((at, kvakk?)))
-                    .collect();
+            let frame = decode(&raw)?;
+            let made: Option<Vec<(usize, Kvakk)>> = names(&raw.payload, &frame, &self.identity)
+                .into_iter()
+                .map(|(at, kvakk)| Some((at, kvakk?)))
+                .collect();
             if !made.is_some_and(|m| self.board.publications(&m, seq, raw.offset)) {
                 return Err(format!(
                     "store frame {seq} makes a message with no name of its own"
                 ));
             }
+            self.history.take(&raw, &frame);
             self.store.pass(&raw);
         }
         Ok(())

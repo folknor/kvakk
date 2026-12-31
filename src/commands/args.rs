@@ -1,7 +1,10 @@
 //! The command lines of the claim commands.
 
 use super::{kept, show};
-use crate::claims::{Kvakk, Verdict};
+use crate::claims::{
+    Kvakk, Verdict,
+    past::{Cursor, Feed, Span},
+};
 
 /// An alert as someone names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +52,12 @@ pub(super) enum Args {
         to: Option<String>,
         by: Option<String>,
         picks: Vec<Pick>,
+        json: bool,
+    },
+    Past {
+        to: Option<String>,
+        feed: Feed,
+        span: Box<Span>,
         json: bool,
     },
     Claims {
@@ -140,6 +149,27 @@ Says for good what became of a claim's alerts, and takes them off the open list.
   --only   these alone. A claim made for one alert needs neither
   --words  the message of an earlier resolution that was not stored, by its name:
            kvakk claims lists them
+"
+        }
+        "history" => {
+            "\
+usage: kvakk history [--to http://HOST:PORT] [--json] [SINCE] [--after CURSOR]
+Prints the messages kvakk has made, oldest first: alerts, whether open or not, good
+news, the daily digest and every machine's notes.
+  SINCE    only what the receiver stored then or later, in Unix seconds
+  --after  only what comes after this place, which the last line gives
+  --to     the receiver; can be left out if KVAKK_TO holds it
+  --json   one line of JSON for each, and a last one when that was all
+"
+        }
+        "verdicts" => {
+            "\
+usage: kvakk verdicts [--to http://HOST:PORT] [--json] [SINCE] [--after CURSOR]
+Prints how alerts were resolved, by whom and with what words, oldest first.
+  SINCE    only what was resolved then or later, in Unix seconds
+  --after  only what comes after this place, which the last line gives
+  --to     the receiver; can be left out if KVAKK_TO holds it
+  --json   one line of JSON for each alert, and a last one when that was all
 "
         }
         _ => {
@@ -311,6 +341,7 @@ pub(super) fn read(name: &str, args: &[String]) -> Result<Args, String> {
     let (valued, plain): (&[&str], &[&str]) = match name {
         "open" => (&["--to"], &["--json"]),
         "claim" => (&["--to", "--by"], &["--json"]),
+        "history" | "verdicts" => (&["--to", "--after"], &["--json"]),
         "claims" => (&[], &["--all", "--json"]),
         "release" => (&["--only"], &["--all", "--json"]),
         "resolve" => (&["--only", "--words"], &["--all", "--json"]),
@@ -326,6 +357,8 @@ pub(super) fn read(name: &str, args: &[String]) -> Result<Args, String> {
             json,
         },
         "claim" => claiming(&w, json)?,
+        "history" => reading(&w, Feed::History, json)?,
+        "verdicts" => reading(&w, Feed::Verdicts, json)?,
         "claims" => {
             w.exactly([])?;
             Args::Claims {
@@ -368,6 +401,33 @@ pub(super) fn read(name: &str, args: &[String]) -> Result<Args, String> {
             w.exactly(["CLAIM"])?;
             Args::Renew { claim, json }
         }
+    })
+}
+
+fn reading(w: &Line, feed: Feed, json: bool) -> Result<Args, String> {
+    let since = match w.rest.as_slice() {
+        [] => None,
+        [one] => Some(one.as_str()),
+        [_, more, ..] => return Err(format!("{} is one too many", given(more))),
+    };
+    let since = crate::history::since(since)
+        .ok_or("SINCE is Unix seconds, and -- goes before one that begins with a hyphen")?;
+    let after = w
+        .option("--after")
+        .map(|c| {
+            Cursor::parse(&c)
+                .ok_or_else(|| format!("{} is no place that this command gave", given(&c)))
+        })
+        .transpose()?;
+    Ok(Args::Past {
+        to: w.option("--to"),
+        feed,
+        span: Box::new(Span {
+            since,
+            after,
+            through: None,
+        }),
+        json,
     })
 }
 

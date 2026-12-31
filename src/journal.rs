@@ -554,11 +554,7 @@ impl<F: Stored> Snapshot<F> {
             .file
             .try_clone()
             .map_err(|e| format!("cannot read the store again: {e}"))?;
-        let mut frames = Prefix {
-            file,
-            at: 0,
-            next_seq: 1,
-        };
+        let mut frames = Prefix::over(file, F::JOURNAL);
         while let Some(raw) = frames.next(self.end)? {
             each(&raw.payload)?;
         }
@@ -572,6 +568,8 @@ impl<F: Stored> Snapshot<F> {
 /// alone: nothing past the end is ever read, not even into a buffer.
 pub(crate) struct Prefix {
     file: File,
+    /// What it is called in errors ([`Stored::JOURNAL`]).
+    of: &'static str,
     at: u64,
     next_seq: u64,
 }
@@ -580,6 +578,7 @@ pub(crate) struct Prefix {
 pub(crate) struct Raw {
     /// Where it starts, for [`Prefix::read_at`].
     pub(crate) offset: u64,
+    pub(crate) header: [u8; HEADER],
     pub(crate) payload: Vec<u8>,
 }
 
@@ -588,11 +587,27 @@ impl Prefix {
     /// its own.
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("cannot open the store: {e}"))?;
-        Ok(Self {
+        Ok(Self::over(file, Frame::JOURNAL))
+    }
+
+    /// The journal `of` in `file`, from its start. Reads are positional, so
+    /// `file` can be shared with its writer.
+    pub(crate) const fn over(file: File, of: &'static str) -> Self {
+        Self {
             file,
+            of,
             at: 0,
             next_seq: 1,
-        })
+        }
+    }
+
+    /// Another reader of the very same file, from its start.
+    pub(crate) fn again(&self) -> Result<Self, String> {
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|e| format!("cannot read the {} again: {e}", self.of))?;
+        Ok(Self::over(file, self.of))
     }
 
     /// The sequence number of the next frame.
@@ -600,15 +615,20 @@ impl Prefix {
         self.next_seq
     }
 
+    /// Where the next frame starts.
+    pub(crate) const fn at(&self) -> u64 {
+        self.at
+    }
+
     fn header(&self, at: u64, end: u64) -> Result<([u8; HEADER], u32, u32), String> {
-        let damaged = || format!("the store is damaged at offset {at}");
+        let damaged = || format!("the {} is damaged at offset {at}", self.of);
         let mut header = [0u8; HEADER];
         if at.saturating_add(HEADER as u64) > end {
             return Err(damaged());
         }
         self.file
             .read_exact_at(&mut header, at)
-            .map_err(|e| format!("cannot read the store at offset {at}: {e}"))?;
+            .map_err(|e| format!("cannot read the {} at offset {at}: {e}", self.of))?;
         let [len, len_crc, crc] = words(header);
         if crc32fast::hash(&len.to_le_bytes()) != len_crc
             || len == 0
@@ -662,15 +682,19 @@ impl Prefix {
 
     /// Reads the frame that starts at `offset`, below `end`.
     pub(crate) fn read_at(&self, offset: u64, end: u64) -> Result<Raw, String> {
-        let (_, len, crc) = self.header(offset, end)?;
+        let (header, len, crc) = self.header(offset, end)?;
         let mut payload = vec![0u8; len as usize];
         self.file
             .read_exact_at(&mut payload, offset + HEADER as u64)
-            .map_err(|e| format!("cannot read the store at offset {offset}: {e}"))?;
+            .map_err(|e| format!("cannot read the {} at offset {offset}: {e}", self.of))?;
         if crc32fast::hash(&payload) != crc {
-            return Err(format!("the store is damaged at offset {offset}"));
+            return Err(format!("the {} is damaged at offset {offset}", self.of));
         }
-        Ok(Raw { offset, payload })
+        Ok(Raw {
+            offset,
+            header,
+            payload,
+        })
     }
 }
 

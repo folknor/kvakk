@@ -158,8 +158,9 @@ pub(super) struct Board {
     /// renewal, that one included: all that can be live now, so counting
     /// those does not go through every claim ever left to lapse.
     recent: HashMap<String, Vec<ClaimId>>,
-    /// Every kvakk on the ledger, resolved ones included.
-    known: HashMap<Kvakk, Place>,
+    /// Every kvakk on the ledger, resolved ones included, each with its
+    /// frame's offset in the store.
+    known: HashMap<Kvakk, (Place, u64)>,
     /// The unresolved ones, each with its frame's offset in the store.
     open: BTreeMap<Place, (Kvakk, u64)>,
 }
@@ -312,7 +313,7 @@ impl Board {
                             at: e.at,
                         },
                     );
-                    if let Some(place) = self.known.get(k) {
+                    if let Some((place, _)) = self.known.get(k) {
                         self.open.remove(place);
                     }
                 }
@@ -427,7 +428,7 @@ impl Board {
             return false;
         }
         for &(at, kvakk) in made {
-            self.known.insert(kvakk, (seq, at));
+            self.known.insert(kvakk, ((seq, at), offset));
             if !self.resolved.contains_key(&kvakk) {
                 self.open.insert((seq, at), (kvakk, offset));
             }
@@ -720,6 +721,12 @@ impl Board {
         self.open.len()
     }
 
+    /// Where a kvakk on the ledger is in the store, with its frame's offset;
+    /// none for one the store lacks.
+    pub(super) fn found(&self, k: &Kvakk) -> Option<(Place, u64)> {
+        self.known.get(k).copied()
+    }
+
     /// The open kvakks, newest first, those older than `before` if given;
     /// none if `before` is not on the ledger. It may have been resolved
     /// since the page that ended with it.
@@ -731,7 +738,7 @@ impl Board {
         let now = self.now(r);
         let end = match before {
             None => (u64::MAX, usize::MAX),
-            Some(k) => *self.known.get(k)?,
+            Some(k) => self.known.get(k)?.0,
         };
         Some(self.open.range(..end).rev().map(move |(place, (k, at))| {
             let state = match self.holder(k) {

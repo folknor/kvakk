@@ -222,6 +222,8 @@ On a machine that may share out the alerts:
   kvakk release   lets go of a claim, for others to take
   kvakk resolve   says what became of alerts and takes them off the list
   kvakk retry     sends again what got no answer
+  kvakk history   prints earlier messages, the digest and notes too
+  kvakk verdicts  prints how alerts were resolved
 On a machine that may write to the owner's phone:
   kvakk note      sends a message there
 Each of these explains itself: kvakk open --help
@@ -229,7 +231,7 @@ Each of these explains itself: kvakk open --help
 On the receiver, in its directory:
   kvakk                                 runs the receiver
   kvakk --status                        its config, and whether it runs
-  kvakk --history [SINCE]               every message to the phone so far
+  kvakk --history [SINCE]               every message so far, the digest too
   kvakk --hosts                         the hosts it watches
   kvakk --check [CONFIG]                whether a config fits its store
   kvakk --verdicts [SINCE] [--json]     how alerts were resolved

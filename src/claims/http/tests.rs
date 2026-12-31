@@ -20,7 +20,7 @@ fn claim() -> ClaimId {
 fn change(route: Route, body: &Value) -> Result<Request, String> {
     match read(route, None, body.to_string().as_bytes())? {
         Ask::Change(r) => Ok(*r),
-        Ask::List(_) => panic!("a list"),
+        Ask::List(_) | Ask::Past(..) => panic!("a list"),
     }
 }
 
@@ -28,6 +28,8 @@ fn change(route: Route, body: &Value) -> Result<Request, String> {
 fn a_path_is_a_route_with_its_method_only() {
     for (method, name, want) in [
         (Method::GET, "open", Route::Open),
+        (Method::GET, "history", Route::History),
+        (Method::GET, "verdicts", Route::Verdicts),
         (Method::POST, "claim", Route::Claim),
         (Method::POST, "renew", Route::Renew),
         (Method::POST, "release", Route::Release),
@@ -243,6 +245,43 @@ fn only_open_takes_a_query_and_only_the_others_a_body() {
     assert!(read(Route::Release, Some(""), body.as_bytes()).is_ok());
 }
 
+#[test]
+fn a_span_is_said_once_and_forwards() {
+    let ask = |q: Option<&str>| read(Route::History, q, b"");
+    let (one, two) = ("7.0-00000000000000aa", "7.1-00000000000000bb");
+    let at = |c| Cursor::parse(c);
+    assert_eq!(ask(None), Ok(Ask::Past(Feed::History, Span::ALL)));
+    assert_eq!(
+        read(Route::Verdicts, Some(""), b""),
+        Ok(Ask::Past(Feed::Verdicts, Span::ALL))
+    );
+    let all = Span {
+        since: -5,
+        after: at(one),
+        through: at(two),
+    };
+    for q in [
+        format!("since=-5&after={one}&through={two}"),
+        format!("through={two}&since=-5&after={one}"),
+    ] {
+        assert_eq!(ask(Some(&q)), Ok(Ask::Past(Feed::History, all)));
+    }
+    assert!(ask(Some(&format!("after={one}&through={one}"))).is_ok());
+    for bad in [
+        "since=".to_owned(),
+        "since=1e9".to_owned(),
+        "since=1&since=1".to_owned(),
+        "limit=5".to_owned(),
+        "since=1&".to_owned(),
+        format!("after={}", one.replace('-', "%2D")),
+        format!("before={one}"),
+        format!("after={two}&through={one}"),
+    ] {
+        assert!(ask(Some(&bad)).is_err(), "{bad}");
+    }
+    assert!(read(Route::History, None, b"{}").is_err());
+}
+
 fn holder(by: Option<&str>) -> Holder {
     Holder {
         machine: "Ops".to_owned(),
@@ -349,6 +388,7 @@ fn a_row_keeps_to_its_room() {
         title: "t\u{1}".repeat(9),
         message: "\u{1}\"\\\u{e9}\n".repeat(999),
         presentation: Presentation::Digest,
+        about: crate::publish::About::Address("a".repeat(63)),
         origin: Default::default(),
     };
     let line = publication.line().len();
@@ -373,6 +413,7 @@ async fn a_page_shows_each_message_as_the_phone_gets_it() {
         title: "server-01: critical".to_owned(),
         message: "a \"quoted\"\nline".to_owned(),
         presentation: Presentation::alert(crate::rules::Severity::Critical, false),
+        about: crate::publish::About::Host("server-01".to_owned()),
         origin: Default::default(),
     };
     let row = |state| super::super::Row {
@@ -391,16 +432,17 @@ async fn a_page_shows_each_message_as_the_phone_gets_it() {
     })))
     .await;
     let message: Value = serde_json::from_str(&publication.line()).expect("line");
+    let about = json!({"kind": "host", "name": "server-01"});
     let at = rfc3339(0);
     assert_eq!(code, 200);
     assert_eq!(
         body,
         json!({"ok": true, "open": 12, "more": true, "kvakks": [
-            {"kvakk": K, "state": "free", "message": message},
+            {"kvakk": K, "state": "free", "about": about, "message": message},
             {"kvakk": K, "state": "claimed", "machine": "Ops", "by": "x", "at": at,
-             "lapses_in": 540, "message": message},
+             "lapses_in": 540, "about": about, "message": message},
             {"kvakk": K, "state": "lapsed", "machine": "Ops", "at": at,
-             "lapses_in": 540, "message": message},
+             "lapses_in": 540, "about": about, "message": message},
         ]})
     );
     let (code, body) = told(listing(Listing::NoCursor)).await;

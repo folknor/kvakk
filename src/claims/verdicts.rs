@@ -15,7 +15,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write as _,
     process::ExitCode,
 };
 
@@ -227,7 +226,13 @@ fn told<'a>(
 fn line(r: &Resolution, alerts: &HashMap<Kvakk, Publication>) -> Value {
     let kvakks: Vec<Value> = told(r, alerts)
         .into_iter()
-        .map(|(k, p)| json!({"kvakk": k.to_string(), "message": p.map(Publication::value)}))
+        .map(|(k, p)| {
+            json!({
+                "kvakk": k.to_string(),
+                "about": p.map(|p| p.about.value()),
+                "message": p.map(Publication::value),
+            })
+        })
         .collect();
     json!({
         "at": rfc3339(r.at),
@@ -242,32 +247,49 @@ fn line(r: &Resolution, alerts: &HashMap<Kvakk, Publication>) -> Value {
 /// A resolution for a person: what was said first, behind a bar like
 /// everything someone else wrote, then the alerts.
 fn text(r: &Resolution, alerts: &HashMap<Kvakk, Publication>, width: usize) -> String {
-    let first = format!(
-        "{}  {}, by {} on {}",
-        show(r.at),
-        r.verdict.wire(),
-        visible(r.by.as_ref().map_or("someone", Label::as_str)),
-        visible(&r.machine)
-    );
-    let mut out = crate::commands::lines(&first, 6, width);
-    out.push_str(&crate::commands::quoted(&r.message, 2, width));
+    let by = r.by.as_ref().map(Label::as_str);
+    let mut out = heading((r.at, r.verdict.wire()), by, &r.machine, &r.message, width);
     for (k, p) in told(r, alerts) {
-        match p {
-            Some(p) => {
-                let line = format!(
-                    "  {k}  {}  {}",
-                    show(ticks_from_seconds(p.time)),
-                    visible(&p.title)
-                );
-                out.push_str(&crate::commands::lines(&line, 6, width));
-                out.push_str(&crate::commands::quoted(&p.message, 6, width));
-            }
-            None => {
-                writeln!(out, "  {k}  (not in the store any more)").ok();
-            }
-        }
+        let p = p.map(|p| (p.time, p.title.as_str(), p.message.as_str()));
+        out.push_str(&resolved(&k.to_string(), p, width));
     }
     out.push('\n');
+    out
+}
+
+/// What was said of a resolution's alerts, when, by whom and as what verdict.
+pub(crate) fn heading(
+    (at, verdict): (Ticks, &str),
+    by: Option<&str>,
+    machine: &str,
+    said: &str,
+    width: usize,
+) -> String {
+    let first = format!(
+        "{}  {}, by {} on {}",
+        show(at),
+        visible(verdict),
+        visible(by.unwrap_or("someone")),
+        visible(machine)
+    );
+    let mut out = crate::commands::lines(&first, 6, width);
+    out.push_str(&crate::commands::quoted(said, 2, width));
+    out
+}
+
+/// One of its alerts: its message's time in Unix seconds, title and text, if
+/// the store has it.
+pub(crate) fn resolved(kvakk: &str, message: Option<(i64, &str, &str)>, width: usize) -> String {
+    let Some((time, title, text)) = message else {
+        return format!("  {kvakk}  (not in the store any more)\n");
+    };
+    let line = format!(
+        "  {kvakk}  {}  {}",
+        show(ticks_from_seconds(time)),
+        visible(title)
+    );
+    let mut out = crate::commands::lines(&line, 6, width);
+    out.push_str(&crate::commands::quoted(text, 6, width));
     out
 }
 

@@ -12,8 +12,9 @@
 //! Membership is fixed by counts, never by rendered length, so a later
 //! kvakk that words an alert differently still puts it under the same id.
 //! A digest renders as one publication per host plus one for kvakk itself,
-//! cut the same way, but only for `kvakk --history`: it never enters the
-//! outbox ([`render`]).
+//! cut the same way, but only for `kvakk --history` and the machines that
+//! read the history ([`crate::claims::past`]): it never enters the outbox
+//! ([`render`]).
 //!
 //! An id is 12 base62 characters of SHA-256 over the store's identity
 //! ([`crate::record::Record::Identity`]), the frame's sequence number, the
@@ -272,7 +273,65 @@ pub(crate) struct Publication<Id = String> {
     pub(crate) title: String,
     pub(crate) message: String,
     pub(crate) presentation: Presentation,
+    pub(crate) about: About,
     pub(crate) origin: Origin,
+}
+
+/// What a publication is about, for whoever reads it as data: what its title
+/// says in words, made of the same principal. The phone is not sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) enum About {
+    /// A host, by its name as its title spells it.
+    Host(String),
+    /// A machine, by its key: one that was refused, or whose note it is.
+    Machine(String),
+    /// A refused tailnet node, by its stable ID.
+    Node(String),
+    /// A refused tailnet peer that is no node.
+    Address(String),
+    /// Whoever holds the ntfy token.
+    Ntfy,
+    /// kvakk itself, in its part of the digest.
+    #[cfg_attr(test, default)]
+    Kvakk,
+}
+
+impl About {
+    fn of(subject: &Principal, name: &impl Fn(&str) -> String) -> Self {
+        match subject {
+            Principal::Host(h) => Self::Host(name(h)),
+            Principal::Ntfy => Self::Ntfy,
+            Principal::Node(id) => Self::Node(id.clone()),
+            Principal::Address(ip) => Self::Address(ip.to_string()),
+            Principal::Machine(key) => Self::Machine(key.clone()),
+        }
+    }
+
+    const fn parts(&self) -> (&'static str, Option<&String>) {
+        match self {
+            Self::Host(n) => ("host", Some(n)),
+            Self::Machine(n) => ("machine", Some(n)),
+            Self::Node(n) => ("node", Some(n)),
+            Self::Address(n) => ("address", Some(n)),
+            Self::Ntfy => ("ntfy", None),
+            Self::Kvakk => ("kvakk", None),
+        }
+    }
+
+    /// Bytes of its name, before any escape.
+    pub(crate) fn name_len(&self) -> usize {
+        self.parts().1.map_or(0, String::len)
+    }
+
+    /// As the claims' answers have it (`reference/protocol.md`, "What is
+    /// answered").
+    pub(crate) fn value(&self) -> serde_json::Value {
+        match self.parts() {
+            (kind, Some(name)) => json!({"kind": kind, "name": name}),
+            (kind, None) => json!({"kind": kind}),
+        }
+    }
 }
 
 /// The single ntfy mapping used for alerts, logons and digests.
@@ -310,6 +369,20 @@ impl Presentation {
         Self::Alert {
             severity,
             priority: Self::priority(severity, summary),
+        }
+    }
+
+    /// What sort of message it is, as `GET history` says it. Good news is
+    /// what [`claimable`] leaves out of an alerting frame, by the same test.
+    pub(crate) const fn sort(self) -> &'static str {
+        match self {
+            Self::Alert {
+                severity: Severity::Info,
+                ..
+            } => "good-news",
+            Self::Alert { .. } => "alert",
+            Self::Digest => "digest",
+            Self::Note { .. } => "note",
         }
     }
 
@@ -396,6 +469,7 @@ impl Draft {
             title: p.title,
             message: p.message,
             presentation: p.presentation,
+            about: p.about,
             origin: p.origin,
         }
     }
@@ -502,8 +576,8 @@ impl Replay {
 }
 
 /// What of a frame goes to the phone: its publications, except a digest's.
-/// The owner's ruling (kvakk#34): the daily digest is stored and read with
-/// `kvakk --history`, never pushed, so it takes no place in the outbox,
+/// The owner's ruling (kvakk#34): the daily digest is stored and read as
+/// history, never pushed, so it takes no place in the outbox,
 /// live or replayed, and no subscriber is ever served it.
 fn phone_drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft> {
     if matches!(frame.record, Record::Digest(_)) {
@@ -538,6 +612,7 @@ fn note_draft(frame: &Frame, n: &crate::record::Note) -> Draft {
             presentation: Presentation::Note {
                 priority: n.note.priority,
             },
+            about: About::Machine(n.machine.clone()),
             origin: Origin {
                 seq: frame.seq,
                 subject: format!("note {}", n.machine),
@@ -551,13 +626,14 @@ fn note_draft(frame: &Frame, n: &crate::record::Note) -> Draft {
 /// `kvakk --history` prints. The outbox takes [`phone_drafts`].
 pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft> {
     let time = unix_seconds(frame.arrival);
-    let draft = |subject, chunk, title, message, presentation| Draft {
+    let draft = |subject, chunk, about, title, message, presentation| Draft {
         p: Publication {
             id: (),
             time,
             title,
             message,
             presentation,
+            about,
             origin: Origin {
                 seq: frame.seq,
                 subject,
@@ -567,13 +643,19 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
     };
     if let Record::Digest(d) = &frame.record {
         let mut out = Vec::new();
-        for (subject, title, lines) in text::digest(d, frame.arrival, name) {
+        for (host, title, lines) in text::digest(d, frame.arrival, name) {
+            let about = host
+                .as_deref()
+                .map_or(About::Kvakk, |h| About::Host(name(h)));
+            // Nothing after the space for kvakk's own part: ids are made of it.
+            let subject = host.unwrap_or_default();
             let lines: Vec<String> = lines.into_iter().map(capped).collect();
             let chunks = lines.chunks(PER).count();
             for (i, chunk) in lines.chunks(PER).enumerate() {
                 out.push(draft(
                     format!("digest {subject}"),
                     i,
+                    about.clone(),
                     text::part(&title, i, chunks),
                     chunk.join("\n"),
                     Presentation::Digest,
@@ -591,11 +673,13 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
         .map(|slot| {
             let chunk: Vec<&text::Alert> = slot.members.iter().map(|&i| &alerts[i]).collect();
             let who = text::who(&chunk[0].subject, name);
+            let about = About::of(&chunk[0].subject, name);
             if slot.alone {
                 let a = chunk[0];
                 return draft(
                     slot.subject,
                     slot.chunk,
+                    about,
                     text::logon_title(&who),
                     capped(a.text.clone()),
                     Presentation::alert(a.severity, a.summary),
@@ -620,6 +704,7 @@ pub(crate) fn drafts(frame: &Frame, name: &impl Fn(&str) -> String) -> Vec<Draft
             draft(
                 slot.subject,
                 slot.chunk,
+                about,
                 text::part(&text::group_title(&who, worst), slot.chunk, slot.chunks),
                 lines.join("\n"),
                 Presentation::Alert {
@@ -712,6 +797,19 @@ pub(crate) fn claimable(frame: &Frame, identity: &[u8; 16]) -> Vec<(usize, Strin
         .filter(|(_, s)| worst(s.members.iter().map(|&i| alerts[i].severity)) != Severity::Info)
         .map(|(at, s)| (at, publication_id(identity, frame.seq, &s.subject, s.chunk)))
         .collect()
+}
+
+/// How many publications `frame` makes, a digest's included: as many as
+/// [`drafts`] gives.
+pub(crate) fn count(frame: &Frame) -> usize {
+    match &frame.record {
+        Record::Digest(_) => drafts(frame, &str::to_owned).len(),
+        Record::Note(_) => 1,
+        _ => {
+            let alerts = crate::rules::shown(frame);
+            layout(alerts.iter().map(|o| (&o.subject, o.alone, o.event))).len()
+        }
+    }
 }
 
 /// The post events each publication of `frame` is about, in order.
@@ -1574,6 +1672,7 @@ mod tests {
             title: String::new(),
             message: String::new(),
             presentation: Presentation::Digest,
+            about: About::default(),
             origin: Origin::default(),
         }
     }
@@ -1821,6 +1920,7 @@ mod tests {
                 title: String::new(),
                 message: String::new(),
                 presentation: Presentation::Digest,
+                about: About::default(),
                 origin: Origin {
                     seq,
                     ..Origin::default()

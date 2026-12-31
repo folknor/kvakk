@@ -1111,3 +1111,222 @@ fn stored_frames_of_every_kind_keep_their_kvakks() {
     }
     assert_eq!(lines.next(), None);
 }
+
+/// A page of what has been, once the messages from before the ledger are
+/// marked.
+fn past(s: &mut Service, feed: Feed, span: &Span) -> Option<crate::claims::past::Sheet> {
+    for _ in 0..2_000 {
+        match s.past(feed, span) {
+            Listing::Page(plan) => return Some(plan.render().expect("read")),
+            Listing::NoCursor => return None,
+            Listing::Unavailable => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    panic!("no history");
+}
+
+/// Every row, however small the pages.
+fn walked(s: &mut Service, feed: Feed) -> Vec<serde_json::Value> {
+    let mut span = Span::ALL;
+    let mut all = Vec::new();
+    loop {
+        let page = past(s, feed, &span).expect("cursors that hold");
+        all.extend(page.rows);
+        if !page.more {
+            return all;
+        }
+        let last = all.last().expect("a row")["cursor"].as_str();
+        span.after = crate::claims::past::Cursor::parse(last.expect("cursor"));
+        span.through = page.through;
+    }
+}
+
+fn cursor(row: &serde_json::Value) -> Option<crate::claims::past::Cursor> {
+    crate::claims::past::Cursor::parse(row["cursor"].as_str()?)
+}
+
+/// The history has what is from before the ledger, in one order with what
+/// came after, and the same after a restart; only what is on the ledger has a
+/// name to claim it by.
+#[test]
+fn the_history_is_of_the_whole_store() {
+    use base64::Engine as _;
+    let mut b = Bench::new("claims-history-feed");
+    b.put(silence("before"));
+    let mut s = b.start();
+    b.put(silence("qa"));
+    let stored = base64::engine::general_purpose::STANDARD
+        .decode(STORED)
+        .expect("base64");
+    // Whole, with the decisions that say which of its alerts show.
+    let mut stored = Frame::decode(&stored).expect("frame");
+    stored.seq = b.store.next_seq();
+    b.store.append(&stored).expect("append");
+    let whole = past(&mut s, Feed::History, &Span::ALL).expect("page");
+    assert!(!whole.more);
+    let titles: Vec<&str> = whole
+        .rows
+        .iter()
+        .map(|r| r["message"]["title"].as_str().expect("title"))
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "before: critical",
+            "QA: critical",
+            "QA: logon",
+            "QA: critical (1 of 2)",
+            "QA: critical (2 of 2)"
+        ]
+    );
+    assert!(whole.rows[0].get("kvakk").is_none());
+    let mut named: Vec<&str> = whole.rows[1..]
+        .iter()
+        .map(|r| r["kvakk"].as_str().expect("name"))
+        .collect();
+    named.reverse();
+    let open: Vec<String> = open(&mut s).iter().map(Kvakk::to_string).collect();
+    assert_eq!(named, open);
+    assert_eq!(
+        whole.rows[1]["about"],
+        serde_json::json!({"kind": "host", "name": "QA"})
+    );
+    assert_eq!(whole.rows[1]["type"], "alert");
+    // In pages of one row, which end within a record too.
+    s.page_bytes = 1;
+    let one = past(&mut s, Feed::History, &Span::ALL).expect("page");
+    assert_eq!((one.rows.len(), one.more), (1, true));
+    assert_eq!(walked(&mut s, Feed::History), whole.rows);
+    s.page_bytes = PAGE_BYTES;
+    s.page_read = 1;
+    let one = past(&mut s, Feed::History, &Span::ALL).expect("page");
+    assert_eq!((one.rows.len(), one.more), (1, true));
+    assert_eq!(walked(&mut s, Feed::History), whole.rows);
+    drop(s);
+    let mut s = b.start();
+    assert_eq!(walked(&mut s, Feed::History), whole.rows);
+    let end = whole.through;
+    assert_eq!(end, cursor(&whole.rows[4]));
+    let none = Span {
+        after: end,
+        ..Span::ALL
+    };
+    let page = past(&mut s, Feed::History, &none).expect("page");
+    assert_eq!((page.rows.len(), page.more, page.through), (0, false, end));
+}
+
+/// A store restored to before a message and written to again has another past:
+/// a cursor from after the two parted holds no longer, even at a record that
+/// is the same in both, and one from before it still does.
+#[test]
+fn a_cursor_ends_with_the_past_it_was_of() {
+    let mut b = Bench::new("claims-history-fork");
+    b.put(silence("qa"));
+    let backup = std::fs::read(in_dir(&b.dir, DataFile::Store)).expect("read");
+    b.put(silence("one"));
+    b.put(silence("same"));
+    let mut s = b.start();
+    let was = past(&mut s, Feed::History, &Span::ALL).expect("page").rows;
+    drop(s);
+    std::fs::write(in_dir(&b.dir, DataFile::Store), &backup).expect("restore");
+    std::fs::remove_file(in_dir(&b.dir, DataFile::Claims)).expect("remove");
+    b.store = open_store(&b.dir);
+    b.put(silence("two"));
+    b.put(silence("same"));
+    let mut s = b.start();
+    let now = past(&mut s, Feed::History, &Span::ALL).expect("page").rows;
+    assert_eq!(now[2]["message"], was[2]["message"]);
+    let after = |row| Span {
+        after: cursor(row),
+        ..Span::ALL
+    };
+    assert!(past(&mut s, Feed::History, &after(&was[2])).is_none());
+    assert!(past(&mut s, Feed::History, &after(&was[1])).is_none());
+    let rest = past(&mut s, Feed::History, &after(&was[0])).expect("common");
+    assert_eq!(rest.rows, now[1..]);
+}
+
+/// A resolution has a row for each alert it was of, all under its number,
+/// with whose it was though the claim is over; one the store lacks has no
+/// message.
+#[test]
+fn a_verdict_has_a_row_for_each_alert() {
+    let mut b = Bench::new("claims-verdict-feed");
+    let mut s = b.start();
+    assert!(past(&mut s, Feed::Verdicts, &Span::ALL).is_some_and(|p| p.through.is_none()));
+    for host in ["qa", "dc", "qa"] {
+        b.put(silence(host));
+    }
+    let backup = std::fs::read(in_dir(&b.dir, DataFile::Store)).expect("read");
+    b.put(silence("late"));
+    let all = open(&mut s);
+    s.ask(&who(1), &claim(1, &all));
+    assert_eq!(s.ask(&who(1), &resolve(1, &all[1..])), Answer::Done);
+    let first = past(&mut s, Feed::Verdicts, &Span::ALL).expect("page");
+    assert_eq!(first.rows.len(), 3);
+    assert_eq!(s.ask(&who(1), &resolve(1, &all[..1])), Answer::Done);
+    let after = Span {
+        after: first.through,
+        ..Span::ALL
+    };
+    let second = past(&mut s, Feed::Verdicts, &after).expect("page").rows;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["about"]["name"], "late");
+    assert_eq!(second[0]["kvakk"], all[0].to_string());
+    for row in &first.rows {
+        assert_eq!(row["resolution"], first.rows[0]["resolution"]);
+        assert_ne!(row["resolution"], second[0]["resolution"]);
+        assert_eq!(
+            (&row["machine"], &row["by"], &row["verdict"], &row["said"]),
+            (
+                &serde_json::json!("ops-1"),
+                &serde_json::json!("s1"),
+                &serde_json::json!("harmless"),
+                &serde_json::json!("a test")
+            )
+        );
+        let id = row["message"]["id"].as_str().expect("id");
+        assert!(row["kvakk"].as_str().is_some_and(|k| k.starts_with(id)));
+    }
+    let whole = [first.rows, second].concat();
+    s.page_bytes = 1;
+    let one = past(&mut s, Feed::Verdicts, &Span::ALL).expect("page");
+    assert_eq!((one.rows.len(), one.more), (1, true));
+    assert_eq!(walked(&mut s, Feed::Verdicts), whole);
+    drop(s);
+    std::fs::write(in_dir(&b.dir, DataFile::Store), &backup).expect("restore");
+    b.store = open_store(&b.dir);
+    let mut s = b.start();
+    let lacks = walked(&mut s, Feed::Verdicts);
+    assert_eq!(lacks[..3], whole[..3]);
+    assert_eq!(lacks[3]["cursor"], whole[3]["cursor"]);
+    assert!(lacks[3]["message"].is_null() && lacks[3]["about"].is_null());
+}
+
+/// What cannot be read of the past before the ledger costs the history alone.
+#[test]
+fn claims_go_on_without_a_history() {
+    let mut b = Bench::new("claims-history-damaged");
+    let at = std::fs::metadata(in_dir(&b.dir, DataFile::Store))
+        .expect("store")
+        .len();
+    b.put(silence("before"));
+    let path = in_dir(&b.dir, DataFile::Store);
+    let mut bytes = std::fs::read(&path).expect("read");
+    let in_payload = usize::try_from(at).expect("small") + 14;
+    bytes[in_payload] ^= 1;
+    std::fs::write(&path, &bytes).expect("write");
+    let mut s = b.start();
+    b.put(silence("qa"));
+    let all = open(&mut s);
+    assert!(matches!(s.ask(&who(1), &claim(1, &all)), Answer::Holds(_)));
+    assert_eq!(s.ask(&who(1), &resolve(1, &all)), Answer::Done);
+    let verdicts = past(&mut s, Feed::Verdicts, &Span::ALL).expect("page");
+    assert_eq!(verdicts.rows.len(), 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(matches!(
+        s.past(Feed::History, &Span::ALL),
+        Listing::Unavailable
+    ));
+    assert!(s.paused.is_none());
+}

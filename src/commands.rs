@@ -38,8 +38,12 @@ use std::{
 
 use serde_json::{Value, json};
 
+use crate::claims::{
+    past::{Feed, Span},
+    verdicts::{heading, resolved},
+};
 use args::{Again, Args, Pick, Scope, Words};
-use ask::{Asked, Open, Receiver, Row, Why};
+use ask::{Asked, Open, Read as Reading, Receiver, Row, Told, Why};
 use kept::{Kept, Moment, Named, News, Remains, Resolution, Said, Secret, Sending, Shelf, State};
 
 /// Refused as things stand, or nothing left to do it to.
@@ -65,8 +69,8 @@ const INPUT_MAX: u64 = 1 << 20;
 /// no answer.
 const AGAIN: &str = "Nothing was done this time, but it was sent before without an answer, and that one may have been stored";
 
-const COMMANDS: [&str; 7] = [
-    "open", "claim", "claims", "renew", "release", "resolve", "retry",
+const COMMANDS: [&str; 9] = [
+    "open", "claim", "claims", "renew", "release", "resolve", "retry", "history", "verdicts",
 ];
 
 /// Whether `name` is one of these commands.
@@ -369,6 +373,12 @@ impl Command<'_, '_> {
         match args {
             Args::Help => Ok(()),
             Args::Open { to, picks, json } => self.open(to.as_deref(), &picks, json),
+            Args::Past {
+                to,
+                feed,
+                span,
+                json,
+            } => self.past(to.as_deref(), (feed, *span), json),
             Args::Claim {
                 to,
                 by,
@@ -535,6 +545,76 @@ impl Command<'_, '_> {
             self.say(&footer(&rows, &counts, self.host.terminal, up.as_ref()))?;
         }
         Ok(())
+    }
+
+    /// What has been, printed as it comes: there can be years of it. That it
+    /// was all is said in a last line, which also says where to go on from.
+    fn past(
+        &mut self,
+        to: Option<&str>,
+        (feed, span): (Feed, Span),
+        json: bool,
+    ) -> Result<(), Stop> {
+        let to = self.origin(to)?;
+        let receiver = self.receiver(&to);
+        let width = self.host.width;
+        let (out, tell) = (&mut *self.host.out, &mut *self.host.tell);
+        let (mut last, mut together) = (None, None);
+        let read = receiver.past((feed, span), tell, |row, whole| {
+            let text = if json {
+                format!("{}\n", crate::text::json(whole))
+            } else {
+                past_row(row, together, width)
+            };
+            together = row.resolved.as_ref().map(|r| r.resolution);
+            last = Some(row.cursor);
+            put(out, &text)
+        })?;
+        let (code, why) = match read {
+            Reading::Left => return Ok(()),
+            Reading::Done(through) => {
+                let through = through.map(|c| c.to_string());
+                let nothing = if last.is_none() {
+                    "Nothing there.\n"
+                } else {
+                    ""
+                };
+                return self.say(&match through {
+                    _ if json => format!("{}\n", json!({"through": through})),
+                    Some(c) => format!(
+                        "{nothing}What comes after this: kvakk {} --after {c}{}\n",
+                        self.name,
+                        self.at(&to)
+                    ),
+                    None => nothing.to_owned(),
+                });
+            }
+            Reading::Replaced => {
+                let void = if last.is_some() {
+                    " What was printed may be void too."
+                } else {
+                    ""
+                };
+                return Err(Stop::new(
+                    REFUSED,
+                    &format!(
+                        "the receiver's store or claims were replaced, by an older copy or new ones, and a place this went by is not there any more.{void} Go on with --after an older place, if one still holds, or read from the beginning"
+                    ),
+                ));
+            }
+            Reading::Refused(why) => (REFUSED, why),
+            Reading::Later(why) => (LATER, why),
+        };
+        let rest = match last {
+            Some(c) => format!(
+                "What was printed is not all. For the rest, the same command with --after {c}"
+            ),
+            None => format!("Nothing was read. The receiver asked was {to}"),
+        };
+        Err(Stop {
+            code,
+            text: format!("{}{rest}", self.told(&why)),
+        })
     }
 
     /// One open alert: a line of its own, and its text behind a bar.
@@ -1361,11 +1441,16 @@ impl Command<'_, '_> {
         {
             text.push_str(&format!(" --by={by}"));
         }
-        match self.origin(None) {
-            Ok(to) if to == claim.to => {}
-            _ => text.push_str(&format!(" --to {}", claim.to)),
-        }
+        text.push_str(&self.at(&claim.to));
         text
+    }
+
+    /// What a command has to add to ask the receiver at `to`.
+    fn at(&self, to: &str) -> String {
+        match self.origin(None) {
+            Ok(default) if default == to => String::new(),
+            _ => format!(" --to {to}"),
+        }
     }
 
     /// After a claim was refused: what of it is still to be had, and which
@@ -1531,6 +1616,31 @@ impl Command<'_, '_> {
         }
         text
     }
+}
+
+/// A row of what has been, for a person. `together` is the resolution the row
+/// before it was of: what is resolved together stands under one heading.
+fn past_row(row: &Told, together: Option<u64>, width: usize) -> String {
+    let message = row
+        .message
+        .as_ref()
+        .map(|(time, title, text)| (*time, title.as_str(), text.as_str()));
+    let kvakk = row.kvakk.as_deref();
+    if let Some(r) = &row.resolved {
+        let mut out = String::new();
+        if together != Some(r.resolution) {
+            let when = (r.at, r.verdict.as_str());
+            out = heading(when, r.by.as_deref(), &r.machine, &r.said, width);
+        }
+        out.push_str(&resolved(kvakk.unwrap_or_default(), message, width));
+        return out;
+    }
+    let (time, title, text) = message.unwrap_or_default();
+    let name = kvakk.map(|k| format!("{k}  ")).unwrap_or_default();
+    let line = format!("{name}{}  {}", stamp(time), crate::text::visible(title));
+    let mut out = show::lines(&line, 2, width);
+    out.push_str(&show::quoted(text, 4, width, true));
+    out
 }
 
 fn blocked_of(asked: &Asked) -> &[ask::Blocked] {

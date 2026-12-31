@@ -51,7 +51,7 @@ src/
   commands.rs, commands/                             # kvakk open, claim, resolve and the rest, and what they keep
   identity.rs                                        # tailnet node classes, bindings and names
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
-  claims.rs, claims/                                 # who has which alert: a journal, thread and HTTP paths of its own, and kvakk --verdicts
+  claims.rs, claims/                                 # who has which alert: a journal, thread and HTTP paths of its own, and kvakk --verdicts, and what machines read of the past
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
   rules/loss.rs                                      # where a host's history has a hole, for sqlstop.rs and firewall.rs
   rules/tail.rs                                      # which collection gaps an unclean stop explains
@@ -134,7 +134,8 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
   note`. It is stored before it is published, and one that does not
   conform is refused unstored.
 - A pinned machine may post notes and nothing else, unless its pin says
-  `claims = true`: it may then also list, claim and resolve open alerts.
+  `claims = true`: it may then also list, claim and resolve open alerts, and
+  read every message and verdict kvakk has stored.
 - kvakk knows which machine is allowed what, never who uses it: nothing in
   it depends on, or speaks of, that being a person or a program.
 - Claims never touch an alert. They read the store's synced frames and have
@@ -147,8 +148,8 @@ The deploy.toml entry wants `config_files = ["config.toml"]`,
   never change: claims name them. A new grouping is for later frames only.
 - Every accepted post is stored append-only before anything acts on it.
 - The only other API reachable from outside is the ntfy subscription the
-  owner's phone reads, behind its own read-only token. Claims are on the
-  tailnet listener only.
+  owner's phone reads, behind its own read-only token. Claims, and what
+  machines read, are on the tailnet listener only.
 
 ## Rules
 

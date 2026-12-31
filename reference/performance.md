@@ -30,7 +30,9 @@ note budget stops at the latest 100 notes per machine.
 
 With `claims = true` in the config the claims keep, beside the index, every
 message on their ledger and every claim and resolution (`Board` in
-`src/claims/board.rs`), for good as well.
+`src/claims/board.rs`), for good as well. So they do about 40 bytes for each
+record of the store that makes a message, and once more whose each claim is and
+what each resolution resolved (`src/claims/past.rs`).
 
 ### Method
 
@@ -140,6 +142,11 @@ Timed in a test that ran the service's own start on that store. Until it is
 over a request waits, for up to 13 s, and a command sends it four times. The
 receiver's own replay takes twice as long and has to end within 30 s, so nothing was
 done about it: an index kept for claims would be one more thing to fit to the store.
+
+That was before `GET history`. The records from before the ledger are since
+read whole too, by a thread of their own that no claim waits for; only their
+headers are read before claims are served. How long that takes was not measured. It
+decodes each of those records, as the claims' own start does from the ledger on.
 
 ### What the generated stores do not hold
 

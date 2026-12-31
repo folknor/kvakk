@@ -104,6 +104,17 @@ All notable changes to kvakk are recorded here. The format follows
   The commands reject inconsistent open lists and keep a resolution ready
   to retry if a 429 takes the place of its answer. Even a message that
   cannot be saved comes back on stderr, escaped byte by byte up to 1 MiB.
+- `about` beside `message` in `GET open` and `kvakk open --json`, and in `kvakk
+  --verdicts --json`: the host an alert is about, or that it is about a machine, a
+  refused node or address, or the ntfy token (kvakk#73).
+- `GET history` and `GET verdicts` on the tailnet listener, and `kvakk history`
+  and `kvakk verdicts` on a machine with `claims = true`: every message kvakk
+  has made, the daily digest and all machines' notes included, and how alerts
+  were resolved, without a login on the receiver (kvakk#74). Each gives a place
+  to go on from, so a script that asks every minute gets each once. "What is
+  answered" in `reference/protocol.md` has the rules. `claims = true` so
+  allows reading everything, from before the pin too. Upgrade the receiver
+  first: an older one alerts at critical when a machine asks for these paths.
 - `kvakk --help` lists every command and exits 0, and `kvakk note --help`
   explains that one.
 - `kvakk --verdicts [SINCE] [--json]`, run on the receiver beside the running

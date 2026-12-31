@@ -291,8 +291,8 @@ Requirements, not design; how it's built is this project's business.
    owner's phone reads alerts through (point 6), behind its own token,
    which can read and nothing else. (On the tailnet a node's identity
    takes a token's place, point 14, and a pinned machine may publish
-   notes, point 20, and with the owner's leave read and claim open
-   alerts, point 21.)
+   notes, point 20, and with the owner's leave read what kvakk has told
+   and claim open alerts, point 21.)
 2. **Alert at once** on the events the senders send. Severity at least
    two levels: critical (1006, 1015, 1116-1119, protection disabled, log
    cleared, point 12's process and file events, a service change the
@@ -734,6 +734,14 @@ that report to it.
       rule that cleared) asks for nothing and is not on the ledger; a
       summary of repeats is. The digest and notes are no alerts
       and cannot be claimed.
+    - Such a machine can also read every message kvakk has made, resolved
+      alerts, digests and all machines' notes included and from before it was
+      pinned, and every resolution (kvakk#74), so that nobody needs a login on
+      the receiver to learn what came before an alert, or to act on a note or a
+      digest. Whoever asks again and again learns of each once and misses none,
+      though the clock is set back, and is told when a restored store or
+      ledger makes that impossible. Each message says as data what it is about
+      (kvakk#73).
     - Nothing here silences, delays or changes an alert, its dedup or its
       priority. Claims depend on the store and the store on no claim: they
       have a journal, a thread and limits of their own, nothing kvakk
@@ -745,11 +753,11 @@ that report to it.
       an allowed one for these paths.
     - Resolving takes a kvakk off the open list and nothing more. A machine
       allowed to claim is trusted with that: one that is compromised, or
-      whose user is talked into it by text in an alert, can resolve what it
-      likes. The phone has every alert all the same, and each resolution is
+      whose user is talked into it by text in an alert, can read all that and
+      resolve what it likes. The phone has every alert all the same, and each resolution is
       stored for good with its machine, when it was, the verdict and what
-      was said. The owner reads them on the receiver with `kvakk
-      --verdicts` (`delivery.md`, "Verdicts").
+      was said. The owner reads them on such a machine, or on the receiver
+      with `kvakk --verdicts` (`delivery.md`, "Verdicts").
     - Commands on the machine do all of this (`protocol.md`, "The claim
       commands"), for a person at a terminal and for a script. A claim whose
       answer was lost can still be used, what someone wrote about an alert is

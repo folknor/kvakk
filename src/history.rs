@@ -3,8 +3,9 @@
 //! in store order, one per line on stdout. `SINCE` is Unix seconds: only
 //! records that arrived at or after it are printed. Run in the receiver's
 //! root as its user, alongside the running receiver or without it. The
-//! daily digest is printed here and nowhere else: it is never pushed to the
-//! phone ([`crate::publish::render`]).
+//! daily digest is printed here too, though it is never pushed to the phone
+//! ([`crate::publish::render`]). A machine that may claim reads the same over
+//! the tailnet ([`crate::claims::past`]).
 //!
 //! The phone's replay keeps only the outbox's retention; the store keeps
 //! every record for good (R7), and a record's publications are a function

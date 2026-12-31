@@ -18,12 +18,14 @@
 //! two competing claims win. That thread's state is [`board::Board`], a
 //! pure fold of the claims journal ([`entry`]) and of which publications
 //! the store's frames make ([`crate::publish::claimable`]). What is asked
-//! and answered over the tailnet is [`http`].
+//! and answered over the tailnet is [`http`], and what a machine reads there of
+//! what has been, [`past`].
 
 mod board;
 mod entry;
 mod host;
 pub(crate) mod http;
+pub(crate) mod past;
 mod service;
 pub(crate) mod verdicts;
 
@@ -352,11 +354,12 @@ pub(crate) struct Row {
     pub(crate) publication: crate::publish::Publication,
 }
 
-/// What a listing is answered.
+/// What a listing is answered: with a page, or with the [`past::Plan`] of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Listing {
-    Page(Page),
-    /// The page was asked to start after a kvakk not on the ledger.
+pub(crate) enum Listing<T = Page> {
+    Page(T),
+    /// The page was asked to start after a kvakk not on the ledger, or by a
+    /// cursor of nothing that is there.
     NoCursor,
     Unavailable,
 }

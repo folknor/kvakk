@@ -1921,13 +1921,13 @@ pub(crate) fn digest(
     d: &Digest,
     at: Ticks,
     name: &impl Fn(&str) -> String,
-) -> Vec<(String, String, Vec<String>)> {
-    let mut out: Vec<(String, String, Vec<String>)> = d
+) -> Vec<(Option<String>, String, Vec<String>)> {
+    let mut out: Vec<(Option<String>, String, Vec<String>)> = d
         .hosts
         .iter()
         .map(|h| {
             let title = format!("kvakk daily digest: {}", name(&h.host));
-            (h.host.clone(), title, host_lines(h, at))
+            (Some(h.host.clone()), title, host_lines(h, at))
         })
         .collect();
     let mut own = vec![format!(
@@ -1946,7 +1946,7 @@ pub(crate) fn digest(
             counted(u64::from(d.skipped), "daily slot", "daily slots")
         ));
     }
-    out.push((String::new(), "kvakk daily digest".to_owned(), own));
+    out.push((None, "kvakk daily digest".to_owned(), own));
     out
 }
 

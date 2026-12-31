@@ -35,6 +35,7 @@ use super::{
     Actor, Answer, ClaimId, Handle, Holder, Kvakk, Kvakks, Label, Limit, Listing, Message, Page,
     Request, State, Verdict, Why,
     board::{BUDGET, LIVE},
+    past::{Cursor, Feed, Plan, Sheet, Span},
 };
 use crate::{
     conn::Conn,
@@ -49,14 +50,20 @@ use crate::{
 const CONNECTIONS: usize = 16;
 /// Requests of one machine at once whose body, decision or answer kvakk holds.
 const PLACES: usize = 4;
+/// Pages of what has been that are read for one machine at once.
+const READERS: usize = 1;
 /// The most bytes of a request's body.
 const BODY_MAX: usize = 64 * 1024;
+/// How often a page that could not be read is logged.
+const UNREAD_EVERY: Duration = Duration::from_secs(60);
 /// What the waits leave of the request budget for the answer.
 const ANSWER_ROOM: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
     Open,
+    History,
+    Verdicts,
     Claim,
     Renew,
     Release,
@@ -64,8 +71,10 @@ pub(crate) enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Open,
+        Self::History,
+        Self::Verdicts,
         Self::Claim,
         Self::Renew,
         Self::Release,
@@ -76,6 +85,8 @@ impl Route {
     const fn name(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::History => "history",
+            Self::Verdicts => "verdicts",
             Self::Claim => "claim",
             Self::Renew => "renew",
             Self::Release => "release",
@@ -85,7 +96,7 @@ impl Route {
 
     const fn method(self) -> Method {
         match self {
-            Self::Open => Method::GET,
+            Self::Open | Self::History | Self::Verdicts => Method::GET,
             Self::Claim | Self::Renew | Self::Release | Self::Resolve => Method::POST,
         }
     }
@@ -106,6 +117,7 @@ pub(crate) fn named(path: &str) -> Option<Route> {
 #[derive(Debug, PartialEq, Eq)]
 enum Ask {
     List(Option<Kvakk>),
+    Past(Feed, Span),
     Change(Box<Request>),
 }
 
@@ -114,11 +126,15 @@ fn read(route: Route, query: Option<&str>, body: &[u8]) -> Result<Ask, String> {
     // An empty query says nothing, and so cannot be taken for a limit on
     // what is asked.
     let query = query.filter(|q| !q.is_empty());
-    if route == Route::Open {
+    if route.method() == Method::GET {
         if !body.is_empty() {
-            return Err("GET open takes no body".to_owned());
+            return Err(format!("GET {} takes no body", route.name()));
         }
-        return cursor(query).map(Ask::List);
+        return match route {
+            Route::History => span(query).map(|s| Ask::Past(Feed::History, s)),
+            Route::Verdicts => span(query).map(|s| Ask::Past(Feed::Verdicts, s)),
+            _ => cursor(query).map(Ask::List),
+        };
     }
     if query.is_some() {
         return Err("this path takes no query, only a body".to_owned());
@@ -130,7 +146,7 @@ fn read(route: Route, query: Option<&str>, body: &[u8]) -> Result<Ask, String> {
     };
     let claim = f.claim();
     let request = match route {
-        Route::Open => None,
+        Route::Open | Route::History | Route::Verdicts => None,
         Route::Claim => {
             let (kvakks, by) = (f.kvakks(), f.by());
             (|| {
@@ -202,6 +218,35 @@ fn cursor(query: Option<&str>) -> Result<Option<Kvakk>, String> {
         .ok_or_else(|| {
             "the query is not one before= with a kvakk's name, as GET open gave it".to_owned()
         })
+}
+
+/// `since`, `after` and `through` from a query, each at most once, in any
+/// order. None of their values needs percent-encoding.
+fn span(query: Option<&str>) -> Result<Span, String> {
+    let read = || {
+        let (mut since, mut after, mut through) = (None, None, None);
+        for part in query.into_iter().flat_map(|q| q.split('&')) {
+            let (name, value) = part.split_once('=')?;
+            let again = match name {
+                "since" => since.replace(crate::history::since(Some(value))?).is_some(),
+                "after" => after.replace(Cursor::parse(value)?).is_some(),
+                "through" => through.replace(Cursor::parse(value)?).is_some(),
+                _ => true,
+            };
+            if again {
+                return None;
+            }
+        }
+        let backwards = matches!((&after, &through), (Some(a), Some(t)) if a.at() > t.at());
+        (!backwards).then(|| Span {
+            since: since.unwrap_or(Span::ALL.since),
+            after,
+            through,
+        })
+    };
+    read().ok_or_else(|| {
+        "the query is not since= with Unix seconds, after= and through= with a cursor this path gave, each at most once and after no later than through".to_owned()
+    })
 }
 
 /// A body's fields, and what was wrong with those asked for.
@@ -402,6 +447,7 @@ fn page(p: Page) -> Value {
                 State::Claimed(h) => with_holder(named("claimed"), h),
                 State::Lapsed(h) => with_holder(named("lapsed"), h),
             };
+            v["about"] = r.publication.about.value();
             v["message"] = r.publication.value();
             v
         })
@@ -409,10 +455,20 @@ fn page(p: Page) -> Value {
     json!({"ok": true, "open": p.open, "more": p.more, "kvakks": rows})
 }
 
+fn sheet(s: &Sheet) -> Response {
+    let through = s.through.map(|c| c.to_string());
+    respond(
+        StatusCode::OK,
+        &json!({"ok": true, "more": s.more, "through": through, "rows": s.rows}),
+    )
+}
+
 /// What the requests of one machine may hold.
 struct Pool {
     connections: Arc<Semaphore>,
     places: Arc<Semaphore>,
+    /// Held by whoever reads a page, even once its request is gone.
+    readers: Arc<Semaphore>,
 }
 
 /// Where the claims' requests come in: the ledger's thread, if it started,
@@ -423,6 +479,8 @@ pub(crate) struct Desk {
     pools: HashMap<String, Pool>,
     /// Requests answered 503 for a wait that ran out, since the last report.
     late: AtomicU64,
+    /// At most one line a minute for pages that could not be read.
+    unread: crate::log::Throttle,
 }
 
 impl Desk {
@@ -430,11 +488,13 @@ impl Desk {
         let pool = || Pool {
             connections: Arc::new(Semaphore::new(CONNECTIONS)),
             places: Arc::new(Semaphore::new(PLACES)),
+            readers: Arc::new(Semaphore::new(READERS)),
         };
         Self {
             handle,
             pools: nodes.map(|n| (n, pool())).collect(),
             late: AtomicU64::new(0),
+            unread: crate::log::Throttle::new(UNREAD_EVERY),
         }
     }
 
@@ -492,9 +552,53 @@ impl Desk {
         };
         let answered = match ask {
             Ask::List(before) => handle.list(before, until).await.map(listing),
+            Ask::Past(feed, span) => self.past(handle, pool, (feed, span), until).await,
             Ask::Change(request) => handle.ask(who, *request, until).await.map(|a| answer(&a)),
         };
         Ok(answered.unwrap_or_else(|| self.late()))
+    }
+
+    /// A page of what has been: planned by the claims' thread, then read
+    /// here, off it, so that a claim waits for no disk. The reader's place is
+    /// taken first and goes with the reading itself: nobody can have more under
+    /// way by asking again and again and leaving. None if a wait ran out.
+    async fn past(
+        &self,
+        handle: &Handle,
+        pool: &Pool,
+        (feed, span): (Feed, Span),
+        until: Instant,
+    ) -> Option<Response> {
+        let reader = Arc::clone(&pool.readers).acquire_owned();
+        let reader = timeout_at(until, reader).await.ok()?.ok()?;
+        let plan: Plan = match handle.past(feed, span, until).await? {
+            Listing::Page(plan) => plan,
+            Listing::NoCursor => {
+                return Some(conflict(
+                    "a cursor names nothing that is there: what it was given for has been replaced",
+                    "no-cursor",
+                ));
+            }
+            Listing::Unavailable => return Some(status(StatusCode::SERVICE_UNAVAILABLE)),
+        };
+        let read = tokio::task::spawn_blocking(move || {
+            let page = plan.render();
+            drop(reader);
+            page
+        });
+        let why = match timeout_at(until, read).await.ok()? {
+            Ok(Ok(page)) => return Some(sheet(&page)),
+            Ok(Err(why)) => why,
+            Err(_) => "the reading panicked".to_owned(),
+        };
+        if let Some(held) = self.unread.admit() {
+            let count = held + 1;
+            crate::log::error!(
+                "claims",
+                "{count} pages of the past could not be read (latest: {why}); answered 503"
+            );
+        }
+        Some(status(StatusCode::SERVICE_UNAVAILABLE))
     }
 
     /// 503 for a wait that ran out. Counted, not logged here: a write to
@@ -509,6 +613,7 @@ impl Desk {
         self.pools.values().all(|p| {
             p.connections.available_permits() == CONNECTIONS
                 && p.places.available_permits() == PLACES
+                && p.readers.available_permits() == READERS
         })
     }
 

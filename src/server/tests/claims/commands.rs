@@ -1795,3 +1795,116 @@ async fn an_answer_that_is_not_kvakks_settles_nothing() {
     assert_eq!(office.live.open().await, all[1..]);
     office.live.finish().await;
 }
+
+/// A script that reads what is new each time, as it would each minute: notes of
+/// other machines and alerts, each once, and the verdicts beside them. None of
+/// it alerts, and a place from another past is told apart from a receiver that
+/// cannot answer now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_has_been_is_read_on_from_where_it_ended() {
+    let office = Office::new("commands-past", 2).await;
+    let kim = office.person("kim");
+    let read = async |line: &[&str]| {
+        let ran = kim.types(line).await;
+        assert_eq!((ran.code, ran.told.as_str()), (0, ""), "{line:?}");
+        let mut rows: Vec<Value> = ran
+            .out
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a line of JSON"))
+            .collect();
+        let end = rows.pop().expect("a last line");
+        assert_eq!(end.as_object().expect("object").len(), 1);
+        (rows, end["through"].as_str().map(str::to_owned))
+    };
+    // A ledger with nothing resolved has no place to give.
+    assert_eq!(read(&["verdicts", "--json"]).await, (Vec::new(), None));
+    let (alerts, end) = read(&["history", "--json"]).await;
+    assert_eq!(alerts.len(), 2);
+    for row in &alerts {
+        assert_eq!(row["type"], "alert");
+        assert_eq!(row["about"], json!({"kind": "host", "name": "H0"}));
+        assert!(row["kvakk"].is_string());
+    }
+    let end = end.expect("a place");
+    let later = ["history", "--json", "--after", &end];
+    assert_eq!(read(&later).await, (Vec::new(), Some(end.clone())));
+    // A start in the future finds nothing, and still says from where.
+    let (none, same) = read(&["history", "--json", "99999999999"]).await;
+    assert_eq!((none.len(), same.as_ref()), (0, Some(&end)));
+
+    let note = json!({"id": "n1", "sent": crate::time::rfc3339(crate::time::now()),
+        "sender": "x 1", "message": "Help", "priority": 5});
+    assert_eq!(office.live.post(3, "note", &note).await.0, 200);
+    let (new, _) = read(&later).await;
+    let [note] = new.as_slice() else {
+        panic!("{new:?}");
+    };
+    assert_eq!(
+        (&note["type"], &note["about"]),
+        (&json!("note"), &json!({"kind": "machine", "name": "notes"}))
+    );
+    assert_eq!(note["message"]["priority"], 5);
+    assert!(note.get("kvakk").is_none());
+
+    let all = office.live.open().await;
+    let claim = kim.claims(&[&all[0], &all[1]]).await;
+    let line = ["resolve", &claim, "harmless", "A drill", "--all"];
+    assert_eq!(kim.types(&line).await.code, 0);
+    let (rows, _) = read(&["verdicts", "--json"]).await;
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(
+            (&row["said"], &row["by"]),
+            (&json!("A drill"), &json!("kim"))
+        );
+        // The very message the history has under that name.
+        let told = alerts.iter().find(|a| a["kvakk"] == row["kvakk"]);
+        assert_eq!(told.expect("told")["message"], row["message"]);
+    }
+    let text = kim.types(&["verdicts"]).await.out;
+    assert_eq!(text.matches("harmless, by kim on Ops").count(), 1, "{text}");
+    assert_eq!(text.matches("H0: critical").count(), 2, "{text}");
+    let text = kim.types(&["history"]).await.out;
+    assert!(text.contains("note from notes\n    | Help\n"), "{text}");
+    assert!(text.contains("\nWhat comes after this: kvakk history --after "));
+
+    let elsewhere = format!(
+        "{}{}",
+        &end[..end.len() - 1],
+        if end.ends_with('0') { '1' } else { '0' }
+    );
+    let ran = kim
+        .types(&["history", "--after", &elsewhere, "--json"])
+        .await;
+    assert_eq!((ran.code, ran.out.as_str()), (1, ""), "{}", ran.told);
+    assert!(ran.told.contains("were replaced"), "{}", ran.told);
+    // Asked elsewhere than usual, it goes on there.
+    let direct = format!("http://{}", office.live.address);
+    let text = kim.types(&["history", "--to", &direct]).await.out;
+    assert!(text.ends_with(&format!(" --to {direct}\n")), "{text}");
+    assert_eq!(kim.types(&["history", "--after", "x"]).await.code, 2);
+    let away = ["history", "--to", "http://127.0.0.1:1"];
+    assert_eq!(kim.types(&away).await.code, 75);
+    let records = office.live.finish().await;
+    assert!(!records.iter().any(|r| matches!(r, Record::PathRefused(..))));
+}
+
+/// More than a page of it, none missing or twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_page_of_the_past_is_read() {
+    let office = Office::new("commands-past-pages", 203).await;
+    let ran = office.person("kim").types(&["history", "--json"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.told);
+    let rows: Vec<Value> = ran
+        .out
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a line of JSON"))
+        .collect();
+    assert_eq!(rows.len(), 204);
+    for (n, row) in rows[..203].iter().enumerate() {
+        let text = row["message"]["message"].as_str().expect("text");
+        assert!(text.contains(&format!("other-{n}\"")), "{n}: {text}");
+    }
+    assert_eq!(rows[203]["through"], rows[202]["cursor"]);
+    office.live.finish().await;
+}

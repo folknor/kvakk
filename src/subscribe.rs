@@ -766,6 +766,7 @@ mod tests {
                 crate::rules::Severity::Critical,
                 false,
             ),
+            about: crate::publish::About::default(),
             origin: crate::publish::Origin::default(),
         }
     }

@@ -344,8 +344,9 @@ is kept in three places, each with its own readers:
   address (and, for a logon, the event's place in its post), not alert
   text.
 
-A machine whose pin says `claims = true` can read the messages of the alerts
-that are open, over the tailnet (`protocol.md`, "Claims"). `data/claims`
+A machine whose pin says `claims = true` can read all that `--history` prints,
+over the tailnet with `kvakk history`, and what `--verdicts` prints with `kvakk
+verdicts` (`protocol.md`, "Claims"). `data/claims`
 holds no alert text, but what was said of the alerts as they were resolved.
 `kvakk --history` does not print it; `kvakk --verdicts` does.
 
@@ -379,10 +380,12 @@ With `--json` it is one line for each resolution:
 ```json
 {"at": "2026-12-23T10:14:07.0000000Z", "verdict": "harmless", "machine": "ops",
  "by": "kim", "message": "The monthly restore test. The task is ours.",
- "kvakks": [{"kvakk": "cDW7KRTryIis-0f3a9c51d27be486", "message": {"id": "cDW7KRTryIis"}}]}
+ "kvakks": [{"kvakk": "cDW7KRTryIis-0f3a9c51d27be486",
+             "about": {"kind": "host", "name": "server-01"}, "message": {"id": "cDW7KRTryIis"}}]}
 ```
 
-`message` in a kvakk is the whole object the subscriber gets, or `null` for an
+`message` in a kvakk is the whole object the subscriber gets and `about` what it
+is about, as `GET open` has it (`protocol.md`, "What is answered"). Both are `null` for an
 alert the store lacks, and `by` is `null` if none was given.
 
 It shows whole entries as recovery would keep them, and so perhaps one whose
@@ -511,7 +514,8 @@ hosts. A host added back starts with empty digest history.
 
 The digest is never pushed to the phone (kvakk#34): it takes no place in
 the retained log, live or after a restart, and no subscription or poll
-is ever served it. `kvakk --history` renders it, as one or more messages
+is ever served it. `kvakk --history` renders it, and `kvakk history` on a machine
+that may claim, as one or more messages
 per watched host (the host's summary, then its alerts not cleared, then its staff, known logon,
 brief gap and version lines, then its log clears, then its audit policy additions, then its
 strengthened Defender settings, then its known LSASS accesses, eight lines to a

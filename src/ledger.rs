@@ -6742,7 +6742,7 @@ mod tests {
         let (digest, _) = w.digest(slot, 0, at, false);
         crate::text::digest(&digest, at, &str::to_owned)
             .into_iter()
-            .find(|(host, ..)| host == "qa")
+            .find(|(host, ..)| host.as_deref() == Some("qa"))
             .expect("qa")
             .2
     }

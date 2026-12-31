@@ -356,7 +356,9 @@ account = "x\u2028" """
 if __name__ == "__main__":
     if "--workspace-bin" in sys.argv:
         sys.argv.remove("--workspace-bin")
-        directory = HERE.parent / (os.environ.get("CARGO_TARGET_DIR") or "target") / "debug"
+        target = HERE.parent / (os.environ.get("CARGO_TARGET_DIR") or "target")
+        directory = Path(os.environ.get("BROKKR_TEST_BIN_DIR") or
+                         target / ".brokkr-build" / "target" / "debug")
         if not (directory / "kvakk").is_file():
             sys.exit(f"missing receiver in {directory}")
         os.environ["PATH"] = os.pathsep.join([str(directory), os.environ["PATH"]])

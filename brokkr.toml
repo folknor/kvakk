@@ -26,6 +26,7 @@ install_feature_check = "always"
 # the receiver and compiled sender built here.
 [[check]]
 name = "workspace"
+resolve = "workspace"
 packages = ["kvakk", "kvakk-sender", "wmi-bindgen"]
 build_packages = ["kvakk", "kvakk-sender"]
 harness = "nextest"
@@ -44,6 +45,7 @@ document_private_items = true
 # receiver refuses to build off Linux, so the sweep names the sender alone.
 [[lint_sweep]]
 name = "windows-msvc"
+resolve = "group"
 packages = ["kvakk-sender"]
 target = "x86_64-pc-windows-msvc"
 

@@ -537,7 +537,9 @@ Requirements, not design; how it's built is this project's business.
     allow rule that such an add undoes (kvakk#75). A delete of one that is not
     put back warns, on a server after 15 minutes, a block rule's at once. A
     rule kvakk had no report of, replaced by one of its name, is one warning
-    for the two, never none, since nothing says what the old one did,
+    for the two, never none, since nothing says what the old one did, and two
+    where the delete came in an earlier post and was not held
+    (`protocol.md`, "Security settings"),
     Defender writing its own
     housekeeping values (its configuration hash, toast flag, diagnostics,
     feature controls, cloud-pushed configuration, install and data

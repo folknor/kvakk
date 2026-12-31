@@ -129,7 +129,7 @@ $ErrorActionPreference = 'Stop'
 # by number, since a name such as localhost is looked up and could be another's.
 $PublicUrl = '\A(?:(?i:https)://[^/]|(?i:http)://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?/)'
 $ReporterName = 'kvakk-sender'
-$ReporterVersion = '3.22.1'
+$ReporterVersion = '3.23.0'
 $Version = "$ReporterName $ReporterVersion"
 $SysmonChannel = 'Microsoft-Windows-Sysmon/Operational'
 $ToleranceMs = 60000                             # contract "File activity reports": T, 1 minute
@@ -330,9 +330,10 @@ function Get-BootTime {
     Get-StubBootTime
 }
 
-# An events post's envelope.
-function New-EventEnvelope([string]$HostName, $boot) {
+# An events post's envelope. -Firewall: there are firewall events in it.
+function New-EventEnvelope([string]$HostName, $boot, [switch]$Firewall) {
     $env = New-Envelope $HostName
+    if ($Firewall) { $env.id = $FirewallId + $env.id }
     if ($boot) { $env.boot = [string]$boot }
     $env
 }
@@ -484,7 +485,16 @@ function Open-Claim([IO.FileInfo]$f) {
 $Staying = @('retry', 'forbidden', 'unconfirmed')
 $QueueName = '^\d{12}-(events|heartbeat)-([A-Za-z0-9_-]{1,64})\.json$'
 
-# The mark beside a queued events post that says that a try of it failed.
+# What the id of a post of firewall events begins with, before its GUID. Its
+# file's name so tells that it keeps its place among the others of its kind
+# (contract "Order on the wire"), to an older sender too, which only sends it.
+$FirewallChannel = 'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall'
+$FirewallId = 'firewall-'
+function Test-FirewallPost([string]$path) { [IO.Path]::GetFileName($path).IndexOf("-events-$FirewallId", [StringComparison]::Ordinal) -eq 12 }
+
+# The mark beside a queued events post that says that a try of it failed: empty
+# after the first and not after another. An older sender looks only at whether
+# there is one.
 function Get-TriedMark([string]$path) { [IO.Path]::ChangeExtension($path, '.tried') }
 
 # Send one queued file, holding the claim until its transition is done, or until
@@ -516,7 +526,7 @@ function Send-QueuedFile([string]$path, [switch]$New) {
                 $events = $parent['events']; $count = $events.Count
                 $half = [int][math]::Floor($count / 2)
                 foreach ($part in @(, $events[0..($half - 1)]) + @(, $events[$half..($count - 1)])) {
-                    $env = New-EventEnvelope $parent['host'] $parent['boot']; $env.events = @($part)
+                    $env = New-EventEnvelope $parent['host'] $parent['boot'] -Firewall:(Test-FirewallPost $path); $env.events = @($part)
                     $null = Add-ToQueue 'events' { @{ id = $env.id; bytes = (ConvertTo-Byte $env) } }
                 }
                 [IO.File]::Delete($f.FullName)                 # after both halves are durable
@@ -527,13 +537,13 @@ function Send-QueuedFile([string]$path, [switch]$New) {
             # stays without its post is deleted by a later listing.
             if ($result -in 'forbidden', 'unconfirmed') { $null = $AsidePosts.Add($path) }
             if ($result -notin $Staying) { [IO.File]::Delete($mark) }
-            elseif ($kind -eq 'events') { [IO.File]::Create($mark).Dispose() }
+            elseif ($kind -eq 'events') { [IO.File]::WriteAllText($mark, ([IO.File]::Exists($mark) ? 'again' : '')) }
         } catch { Write-SenderLog "mark of ${id}: $($_.Exception.Message)" }
         $result
     } finally { $fs.Dispose() }
 }
 
-# What the queue holds: posts, its posts, oldest first; new, the oldest events post no
+# What the queue holds: posts, its posts, oldest first; new, the events posts no
 # run has tried yet and neither $picked nor $AsidePosts has; unexpected, the *.json files that
 # are none of the sender's. A heartbeat is queued only once its first try has
 # failed, so it is never new. A mark whose post is gone, as after an older sender
@@ -544,14 +554,14 @@ function Get-Queued([Collections.Generic.HashSet[string]]$picked) {
     # After the posts: a mark made meanwhile is seen, and one of a post that is
     # not in the list is no use to it.
     $tried = [Collections.Generic.HashSet[string]]::new([IO.Directory]::GetFiles($QueueDir, '*.tried'), [StringComparer]::Ordinal)
-    $queue = @{ posts = [Collections.Generic.List[string]]::new(); new = $null; unexpected = @() }
+    $queue = @{ posts = [Collections.Generic.List[string]]::new(); new = [Collections.Generic.List[string]]::new(); unexpected = @() }
     foreach ($p in $paths) {
         $name = [IO.Path]::GetFileName($p)
         if ($name -notmatch $QueueName) { $queue.unexpected += $name; continue }
         $queue.posts.Add($p)
         # The mark as Get-TriedMark names it, without a call for each post.
         if ($tried.Remove($p.Substring(0, $p.Length - 5) + '.tried')) { continue }
-        if (-not $queue.new -and $Matches[1] -eq 'events' -and -not $picked.Contains($p) -and -not $AsidePosts.Contains($p)) { $queue.new = $p }
+        if ($Matches[1] -eq 'events' -and -not $picked.Contains($p) -and -not $AsidePosts.Contains($p)) { $queue.new.Add($p) }
     }
     foreach ($mark in $tried) {
         # Its post may have come after the list was made, so it is asked for, and
@@ -573,28 +583,65 @@ function Send-Ahead([string[]]$paths) {
     foreach ($p in $paths) { if ($NoSend -or (Send-QueuedFile $p -New) -in ($Staying + 'busy')) { return } }
 }
 
+# The post to send before the rest: the first of the queue's new ones, but for
+# one of firewall events with an older one in the queue that has not failed
+# twice, and where only such are left, that older one. $order is how a drain keeps
+# those posts in order: the oldest goes first, unless order.waits, one did not go
+# at its first try or another run has it, and the newer ones are left to the next
+# drain or to that run, since the network of a host that starts often comes up
+# between two requests. Those in order.exempt did not go again or cannot be read,
+# and must not keep the newer ones back for good. The first are marked, so that no
+# later drain tries them ahead either and spends its time on that.
+function Test-FailedTwice([string]$path) {
+    $mark = [IO.FileInfo]::new((Get-TriedMark $path))
+    $mark.Exists -and $mark.Length -gt 0
+}
+function Get-NextNew([hashtable]$queue, [hashtable]$order) {
+    $first = $null
+    if (-not $order.waits) {
+        foreach ($p in $queue.posts) {
+            if ((Test-FirewallPost $p) -and -not $AsidePosts.Contains($p) -and -not $order.exempt.Contains($p) -and -not (Test-FailedTwice $p)) { $first = $p; break }
+        }
+    }
+    $behind = $false
+    foreach ($p in $queue.new) {
+        if (-not (Test-FirewallPost $p) -or $p -ceq $first) { return $p }
+        $behind = $true
+    }
+    if ($behind) { $first }
+}
+
 # Send the queue until the run is $until old: the events posts nobody has tried
 # yet, by number, then the oldest post there is that is not set aside
 # ($AsideNames). The folder is listed again after each request, so a post any run
 # captures meanwhile goes before the backlog, and no run has to live to send what
 # it captured. A new post that must wait, that another run holds or that cannot be
 # read keeps no other new one back. Among the rest order holds: they end at the
-# first such post, but for those set aside. Throws the first failure in the end.
+# first such post, but for those set aside. Posts of firewall events keep their
+# order as far as Get-NextNew says, since kvakk judges each by what the ones before
+# it held. Throws the first failure in the end.
 function Invoke-Drain([TimeSpan]$until = (Get-LastUntil)) {
     $picked = [Collections.Generic.HashSet[string]]::new()   # new posts had here, so that none is picked as new twice
     $passed = [Collections.Generic.HashSet[string]]::new()   # posts had here that the rest end at if they are still there
     $more = $true; $failed = $null; $listed = $false
+    $order = @{ waits = $false; exempt = [Collections.Generic.HashSet[string]]::new() }
     while ($more -and -not $NoSend -and $Clock.Elapsed -le $until) {
         try { $queue = Get-Queued $picked } catch { if (-not $failed) { $failed = $_ }; break }
         if (-not $listed) {
             $listed = $true
             foreach ($name in $queue.unexpected) { Write-SenderLog "queue: unexpected file $name, left alone" }
         }
-        if ($queue.new) {
-            try { $r = Send-QueuedFile $queue.new -New }
+        $next = Get-NextNew $queue $order
+        if ($next) {
+            $new = $queue.new.Contains($next)
+            try { $r = Send-QueuedFile $next -New:$new }
             catch { $r = 'failed'; if (-not $failed) { $failed = $_ } }
-            $null = $picked.Add($queue.new)
-            if ($r -ne 'busy') { $null = $passed.Add($queue.new) }
+            if (Test-FirewallPost $next) {
+                if ($r -eq 'busy' -or ($new -and $r -eq 'retry')) { $order.waits = $true }
+                elseif ($r -in 'retry', 'failed') { $null = $order.exempt.Add($next) }
+            }
+            if ($new) { $null = $picked.Add($next) }
+            if ($r -ne 'busy') { $null = $passed.Add($next) }
             continue
         }
         $more = $false
@@ -1279,8 +1326,8 @@ function New-UnreadableRecord([string]$ch, [long]$number, $id, [string]$time, [s
 
 # A post body built from already-serialised events: the envelope's JSON with
 # "events":[...] spliced in, so each event is serialised once.
-function New-EventPostBytes([string]$name, [string[]]$eventJson, $boot = (Get-BootTime)) {
-    $env = New-EventEnvelope $name $boot
+function New-EventPostBytes([string]$name, [string[]]$eventJson, $boot = (Get-BootTime), [switch]$Firewall) {
+    $env = New-EventEnvelope $name $boot -Firewall:$Firewall
     $head = ($env | ConvertTo-Json -Compress)
     $text = $head.Substring(0, $head.Length - 1) + ',"events":[' + ($eventJson -join ',') + ']}'
     @{ id = $env.id; bytes = $Utf8.GetBytes($text) }
@@ -1294,9 +1341,12 @@ function Add-EventPost([object[]]$records) {
     # Fixed-width id and sent, and the longest the host can be. Keep the same
     # boot as the measured envelope.
     $boot = Get-BootTime
-    $overhead = (New-EventPostBytes $(if (Test-Settled) { $script:HostName } else { 'x' * 63 }) @() $boot).bytes.Length
+    # They are of one channel, but for the sender's own reports.
+    $firewall = $false
+    foreach ($r in $records) { if (Test-Same $r.channel $FirewallChannel) { $firewall = $true; break } }
+    $overhead = (New-EventPostBytes $(if (Test-Settled) { $script:HostName } else { 'x' * 63 }) @() $boot -Firewall:$firewall).bytes.Length
     $batch = [Collections.Generic.List[string]]::new(); $size = $overhead
-    $post = { param($name) New-EventPostBytes $name $batch.ToArray() $boot }
+    $post = { param($name) New-EventPostBytes $name $batch.ToArray() $boot -Firewall:$firewall }
     foreach ($r in $records) {
         $j = $r | ConvertTo-Json -Depth 12 -Compress
         if ($Utf8.GetByteCount($j) + $overhead -gt $MaxPostBytes -and $r.Contains('message')) {
@@ -1304,7 +1354,7 @@ function Add-EventPost([object[]]$records) {
         }
         $b = $Utf8.GetByteCount($j)
         if ($b + $overhead -gt $MaxPostBytes) {
-            $q = New-EventPostBytes (Get-HostName) @($j) $boot
+            $q = New-EventPostBytes (Get-HostName) @($j) $boot -Firewall:$firewall
             Write-Durable (Join-Path $RejectDir ('000000000000-events-{0}.json' -f $q.id)) $q.bytes
             Write-SenderLog "event $($r.channel)/$($r.record) too large ($b bytes): to rejected\"
             continue

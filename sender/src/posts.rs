@@ -18,7 +18,7 @@ use crate::{
     root::Root,
     tailnet::Host,
     time,
-    wire::EVENTS_MAX,
+    wire::{EVENTS_MAX, channels::FIREWALL_CHANNEL},
 };
 
 /// The reporter's name, in every post's `sender` and the heartbeat's
@@ -31,6 +31,11 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POST_MAX: usize = 512 * 1024;
 /// How long a run waits for queue.lock.
 const QUEUE_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// What the id of a post of firewall events begins with, before its GUID. Its
+/// file's name so tells that it keeps its place among the others of its kind
+/// (contract "Order on the wire"), to an older sender too, which only sends it.
+const FIREWALL_ID: &str = "firewall-";
 
 /// `<name> <version>`, the envelope's `sender`.
 pub(crate) fn sender() -> String {
@@ -59,13 +64,18 @@ impl Envelope {
 /// An events post for `host` from events already serialised: the
 /// envelope's JSON with `"events":[...]` spliced in, so each event is
 /// serialised once. `boot` is the host's last boot when the events were read
-/// ([`crate::boot`]). Returns the post's id and its bytes.
+/// ([`crate::boot`]), and `firewall` whether there are firewall events among
+/// them. Returns the post's id and its bytes.
 pub(crate) fn event_post<S: AsRef<str>>(
     host: &str,
     boot: Option<&str>,
+    firewall: bool,
     events: &[S],
 ) -> Result<(String, Vec<u8>)> {
-    let env = Envelope::new(host)?;
+    let mut env = Envelope::new(host)?;
+    if firewall {
+        env.id.insert_str(0, FIREWALL_ID);
+    }
     let mut text = serde_json::to_string(&env)?;
     text.pop();
     if let Some(boot) = boot {
@@ -137,7 +147,11 @@ pub(crate) fn queue_events(
     // host can be once, and use that boot throughout this capture slice.
     let boot = crate::boot::time();
     let boot = boot.as_deref();
-    let overhead = event_post::<String>(&host.longest(), boot, &[])?.1.len();
+    // They are of one channel, but for the sender's own reports.
+    let firewall = (events.iter()).any(|e| e.channel.as_deref() == Some(FIREWALL_CHANNEL));
+    let overhead = event_post::<String>(&host.longest(), boot, firewall, &[])?
+        .1
+        .len();
     let mut size = overhead;
     for mut e in events {
         let mut j = serde_json::to_string(&e)?;
@@ -147,7 +161,7 @@ pub(crate) fn queue_events(
         }
         let b = j.len();
         if b + overhead > POST_MAX {
-            let (id, bytes) = event_post(&host.now(root)?, boot, &[j])?;
+            let (id, bytes) = event_post(&host.now(root)?, boot, firewall, &[j])?;
             files::write_durable(&root.rejected().join(queue_name(0, "events", &id)), &bytes)?;
             let ch = e.channel.as_deref().unwrap_or_default();
             log!(
@@ -157,22 +171,28 @@ pub(crate) fn queue_events(
             continue;
         }
         if !batch.is_empty() && (batch.len() >= EVENTS_MAX || size + 1 + b > POST_MAX) {
-            paths.push(flush(root, host, boot, &mut batch)?);
+            paths.push(flush(root, host, boot, firewall, &mut batch)?);
             size = overhead;
         }
         size += usize::from(!batch.is_empty()) + b;
         batch.push(j);
     }
     if !batch.is_empty() {
-        paths.push(flush(root, host, boot, &mut batch)?);
+        paths.push(flush(root, host, boot, firewall, &mut batch)?);
     }
     Ok(())
 }
 
-fn flush(root: &Root, host: &Host, boot: Option<&str>, batch: &mut Vec<String>) -> Result<PathBuf> {
+fn flush(
+    root: &Root,
+    host: &Host,
+    boot: Option<&str>,
+    firewall: bool,
+    batch: &mut Vec<String>,
+) -> Result<PathBuf> {
     let events = std::mem::take(batch);
     enqueue(root, "events", |held| {
-        event_post(&host.name(held)?, boot, &events)
+        event_post(&host.name(held)?, boot, firewall, &events)
     })
 }
 
@@ -191,6 +211,16 @@ pub(crate) struct Queued {
     /// An events post no run has tried yet. A heartbeat is queued only once
     /// its first try has failed, so it is never new.
     pub(crate) new: bool,
+    /// It holds firewall events ([`is_firewall`]) and has not failed twice, so
+    /// it goes before the newer ones that do.
+    pub(crate) leads: bool,
+    /// It holds firewall events.
+    pub(crate) firewall: bool,
+}
+
+/// Whether a post's id is one of firewall events.
+pub(crate) fn is_firewall(id: &str) -> bool {
+    id.starts_with(FIREWALL_ID)
 }
 
 /// What the queue folder holds.
@@ -201,11 +231,19 @@ pub(crate) struct Queue {
     pub(crate) unexpected: Vec<PathBuf>,
 }
 
-/// The empty file beside a queued events post that says that a try of it
-/// failed. A file of its own and not part of the post's name, which an older
-/// sender would then not know and leave in the queue for good.
+/// The file beside a queued events post that says that a try of it failed, empty
+/// after the first and not after another ([`mark_tried`]). A file of its own and
+/// not part of the post's name, which an older sender would then not know and
+/// leave in the queue for good; that one looks only at whether there is a mark.
 pub(crate) fn tried_mark(post: &Path) -> PathBuf {
     post.with_extension("tried")
+}
+
+/// Marks a post as tried, or as tried again where it is marked. Not flushed: a
+/// mark that is lost costs one more early try.
+pub(crate) fn mark_tried(mark: &Path) -> Result<()> {
+    let again: &[u8] = if mark.is_file() { b"again" } else { b"" };
+    Ok(std::fs::write(mark, again)?)
 }
 
 /// Lists the queue. A mark whose post is gone, as after an older sender sent
@@ -231,10 +269,19 @@ pub(crate) fn queued(dir: &Path) -> Result<Queue> {
     }
     let posts = posts
         .into_iter()
-        .map(|path| Queued {
-            new: !tried.remove(&tried_mark(&path))
-                && matches!(parse_name(&path), Some(("events", _))),
-            path,
+        .map(|path| {
+            let id = parse_name(&path).and_then(|(kind, id)| (kind == "events").then_some(id));
+            let firewall = id.as_deref().is_some_and(is_firewall);
+            let mark = tried_mark(&path);
+            let marked = tried.remove(&mark);
+            // A mark gone since is of a post that is gone too.
+            let again = firewall && marked && mark.metadata().is_ok_and(|m| m.len() > 0);
+            Queued {
+                new: !marked && id.is_some(),
+                leads: firewall && !again,
+                firewall,
+                path,
+            }
         })
         .collect();
     for mark in tried {
@@ -292,7 +339,7 @@ mod tests {
     #[test]
     fn event_post_splices_events_into_the_envelope() -> Result<()> {
         let events = ["{\"a\":1}", "{\"b\":2}"];
-        let (id, bytes) = event_post("h", Some("t"), &events)?;
+        let (id, bytes) = event_post("h", Some("t"), false, &events)?;
         let v: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(v["id"], id.as_str());
         assert_eq!(v["host"], "h");

@@ -238,6 +238,19 @@ All notable changes to kvakk are recorded here. The format follows
 
 ### Fixed
 
+- Installed programs that put their firewall rules back as a server starts
+  warn less because their posts came in the wrong order (kvakk#77). Where the
+  post with the deletes failed and the next one, with the adds, went through,
+  all of them warned, and kvakk forgot every rule of the host, so the next
+  restart warned again. kvakk-sender 3.23.0 (PowerShell) and 4.19.0 (compiled)
+  send posts of firewall events in order: a newer one waits for the older ones,
+  behind all other new posts, and for the next drain where one fails at its
+  first try. Order can still be lost where one fails twice. The receiver,
+  where such a post comes late, warns as before, but forgets only the rules it
+  names if the records it has around it show that it only came late. A rule
+  kvakk has no report of still warns when it is replaced, and twice where its
+  delete was in an earlier post and was not held. Either side can be upgraded
+  first. No new stored code.
 - kvakk-sender 3.22.1 (PowerShell) and 4.18.1 (compiled) no longer take a
   record number from an event log's metadata. Its oldest number is not an
   `EventRecordID`: Windows gave 1 for a log that began at 5755. Where a record

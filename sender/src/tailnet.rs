@@ -138,7 +138,7 @@ pub(crate) enum Host {
     /// config.json's.
     Given(String),
     /// The automatic tailnet name.
-    Automatic(Automatic),
+    Automatic(Box<Automatic>),
 }
 
 pub(crate) struct Automatic {
@@ -165,7 +165,7 @@ impl Host {
             asked: Cell::new(false),
             unwritten: RefCell::default(),
         };
-        Ok(Self::Automatic(match files::patiently(|| auto.kept())? {
+        let auto = match files::patiently(|| auto.kept())? {
             Some(_) => auto,
             None => Automatic {
                 derived: Some(derive().ok_or_else(|| {
@@ -175,7 +175,8 @@ impl Host {
                 })?),
                 ..auto
             },
-        }))
+        };
+        Ok(Self::Automatic(Box::new(auto)))
     }
 
     /// The name, if no other run can change it any more.

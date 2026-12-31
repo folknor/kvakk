@@ -22,11 +22,14 @@
 //! one that cannot be read, forgets every state of the host and grants
 //! nothing in its own post, so the events after it warn until the rules are
 //! reported again, by events dated after the hole ([`crate::rules::loss`]).
+//! Only an event that is late and nothing else, its place shown by the records
+//! and times on both sides of it, puts no other rule in doubt (kvakk#77): its
+//! post is granted nothing either, but what later events reported stays known.
 //! It judges by what is stored: a correction that arrives
 //! after a verdict cannot change it (`reference/protocol.md`, "Security
 //! settings").
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
 
@@ -48,6 +51,10 @@ const RESTORE: Ticks = 10 * TICKS_PER_MINUTE;
 /// stamps records written at once slightly out of order. Any more, and the
 /// record numbers may be from before and after a clear.
 const SLACK: Ticks = ticks_from_seconds(1);
+
+/// How many events' places are kept to tell a late event by: more than two
+/// full posts hold.
+const PLACES: usize = 1024;
 
 /// The `Flags` bit that follows `Active`.
 const FLAG_ACTIVE: u64 = 1;
@@ -74,6 +81,8 @@ struct Rule {
     /// Outlives the state: only a delete ends it, in a post that lost
     /// nothing.
     protected: bool,
+    /// The record that last reported it.
+    record: u64,
 }
 
 /// Which stored event is meant: its frame's sequence number and its place in
@@ -140,6 +149,21 @@ pub(crate) struct Firewall {
     /// The highest record taken in since the channel was last known to have
     /// been cleared or to have a gap.
     record: Option<u64>,
+    /// The highest [`PLACES`] records of the rule events taken in since the
+    /// last hole, late ones too, with their times.
+    places: BTreeMap<u64, Ticks>,
+    /// The latest time of those below them that are no longer kept.
+    below: Option<Ticks>,
+}
+
+/// Where a rule event stands among those taken in before it.
+enum Order {
+    /// After them all, as record and time.
+    Next(u64, Ticks),
+    /// Between them: its post came late, and nothing else is wrong.
+    Late(u64),
+    /// Neither can be told.
+    Broken,
 }
 
 /// What one event of a post means to the memory.
@@ -240,6 +264,7 @@ struct Event<'a> {
     operation: RuleOperation,
     fields: Fields<'a>,
     time: Ticks,
+    record: u64,
     place: Place,
     warns: bool,
 }
@@ -342,6 +367,7 @@ impl Firewall {
             hole = hole.max(time.or(post.undated));
         };
         let mut marked: Vec<String> = Vec::new();
+        let mut late = false;
         for r in post.reports {
             let fields = Fields(&r.fields);
             match r.step {
@@ -362,14 +388,25 @@ impl Firewall {
                         ids.filter(|&id| named || self.rules.get(id).is_some_and(|r| r.protected))
                             .map(str::to_owned),
                     );
-                    let (true, Some(time)) = (self.follows(r.time, r.record), r.time) else {
-                        lose(r.time);
-                        continue;
+                    let (record, time) = match self.order(r.time, r.record) {
+                        Order::Next(record, time) => (record, time),
+                        Order::Late(record) => {
+                            late = true;
+                            if self.late(operation, fields, record).is_err() {
+                                lose(r.time);
+                            }
+                            continue;
+                        }
+                        Order::Broken => {
+                            lose(r.time);
+                            continue;
+                        }
                     };
                     let event = Event {
                         operation,
                         fields,
                         time,
+                        record,
                         place: (seq, r.at),
                         warns: r.warns,
                     };
@@ -386,6 +423,10 @@ impl Firewall {
             self.forget(marked);
             return Judged::default();
         }
+        if late {
+            // What came before it was judged without it.
+            return Judged::default();
+        }
         let waits = self.deleted.iter().filter(|d| d.place.0 == seq);
         out.waits = waits.filter(|d| d.waits()).map(|d| d.place.1).collect();
         out
@@ -395,6 +436,8 @@ impl Firewall {
     /// so do those `marked`.
     fn forget(&mut self, marked: Vec<String>) {
         self.deleted.clear();
+        self.places.clear();
+        self.below = None;
         self.rules.retain(|_, r| {
             r.state = None;
             r.protected
@@ -403,25 +446,86 @@ impl Firewall {
             let rule = Rule {
                 state: None,
                 protected: true,
+                record: 0,
             };
             (id, rule)
         }));
     }
 
-    /// Whether an event is later than all before it, by its record and,
-    /// within [`SLACK`], its time, which must be later than the last hole
-    /// without any; the marks move on either way.
-    fn follows(&mut self, time: Option<Ticks>, record: Option<u64>) -> bool {
-        let in_time = time.is_some_and(|t| {
-            Some(t) > self.floor
-                && self
-                    .time
-                    .is_none_or(|latest| t >= latest.saturating_sub(SLACK))
-        });
-        let in_order = record.is_some_and(|r| self.record.is_none_or(|last| r > last));
-        self.record = self.record.max(record);
-        self.time = self.time.max(time);
-        in_time && in_order
+    /// Where an event stands. The next one is later than all before it by its
+    /// record and, within [`SLACK`], its time, which must be later than the
+    /// last hole without any; the marks move on either way. A late one has
+    /// records on both sides, and with it in its place every time is still as
+    /// it would have to be had all come in order: a log that began again, or a
+    /// clock set back, does not pass for a post that came late.
+    fn order(&mut self, time: Option<Ticks>, record: Option<u64>) -> Order {
+        let last = self.record;
+        let latest = self.time;
+        self.record = last.max(record);
+        self.time = latest.max(time);
+        let (Some(time), Some(record)) = (time, record) else {
+            return Order::Broken;
+        };
+        if Some(time) <= self.floor {
+            return Order::Broken;
+        }
+        let follows = |t: Ticks, before: Ticks| t >= before.saturating_sub(SLACK);
+        let order = if last.is_none_or(|last| record > last) {
+            if latest.is_some_and(|latest| !follows(time, latest)) {
+                return Order::Broken;
+            }
+            Order::Next(record, time)
+        } else {
+            let before = self.places.range(..record).map(|p| *p.1).max();
+            let after = self.places.range(record..).map(|p| *p.1).min();
+            let between = before.is_some_and(|t| follows(time, t))
+                && self.below.is_none_or(|t| follows(time, t))
+                && after.is_some_and(|t| follows(t, time));
+            if !between || self.places.contains_key(&record) {
+                return Order::Broken;
+            }
+            Order::Late(record)
+        };
+        self.places.insert(record, time);
+        if self.places.len() > PLACES {
+            self.below = self.below.max(self.places.pop_first().map(|p| p.1));
+        }
+        order
+    }
+
+    /// Takes in a late rule event. It says nothing of a rule reported since,
+    /// and of any other only that what is known of it is out of date. No
+    /// deletion of the rule is answered any more, since it may not have been
+    /// of the rule remembered. An error if it does not say which rule it is
+    /// about.
+    fn late(
+        &mut self,
+        operation: RuleOperation,
+        fields: Fields<'_>,
+        record: u64,
+    ) -> Result<(), ()> {
+        let id = rule_id(fields)?;
+        self.deleted.retain(|d| d.rule != id);
+        let named = settings::protected_rule(fields);
+        if let Some(rule) = self.rules.get_mut(id) {
+            rule.protected |= named;
+            if rule.record > record {
+                return Ok(());
+            }
+            rule.state = None;
+            rule.record = record;
+            if operation == RuleOperation::Deleted && !rule.protected {
+                self.rules.remove(id);
+            }
+        } else if operation != RuleOperation::Deleted {
+            let rule = Rule {
+                state: None,
+                protected: named,
+                record,
+            };
+            self.rules.insert(id.to_owned(), rule);
+        }
+        Ok(())
     }
 
     /// Drops the deletions of `rule`, whose ID is named again, noting those
@@ -472,15 +576,12 @@ impl Firewall {
             operation,
             fields,
             time,
+            record,
             place,
             ..
         } = event;
         let (seq, at) = place;
-        let id = fields
-            .one("RuleId")
-            .ok()
-            .filter(|r| !r.is_empty())
-            .ok_or(())?;
+        let id = rule_id(fields)?;
         // The next record may be earlier by SLACK. Keep the deletion
         // that much longer. The add itself must still be within RESTORE.
         self.deleted
@@ -542,9 +643,20 @@ impl Firewall {
         out.kinds.extend(kind.map(|k| (at, k)));
         // Reuse voids the old deletion even when another rule matched.
         self.void(id, seq, out);
-        self.rules.insert(id.to_owned(), Rule { state, protected });
+        let rule = Rule {
+            state,
+            protected,
+            record,
+        };
+        self.rules.insert(id.to_owned(), rule);
         Ok(())
     }
+}
+
+/// The one rule a rule event is about; an error if it does not name one.
+fn rule_id(fields: Fields<'_>) -> Result<&str, ()> {
+    let id = fields.one("RuleId").ok();
+    id.filter(|r| !r.is_empty()).ok_or(())
 }
 
 /// The one program that says it wrote a rule event as SYSTEM.
@@ -1321,5 +1433,169 @@ mod tests {
         assert!(one.undone.is_empty() && one.voided.is_empty());
         let later = judged(&mut memory, 3, vec![fw(ADD, 4, 4, rule("d", &msi))]);
         assert!(later.kinds.is_empty() && later.undone.is_empty());
+    }
+
+    /// A reboot whose first post fails and comes after the next one: the late
+    /// post is granted nothing, but the rules reported since stay known, so
+    /// the reboot after it is routine.
+    #[test]
+    fn a_late_post_forgets_only_the_rules_it_names() {
+        let known = || {
+            let mut memory = Firewall::default();
+            let first = vec![fw(ADD, 1, 0, rule("a", &[])), fw(ADD, 2, 0, rule("z", &[]))];
+            assert_eq!(post(&mut memory, first), vec![]);
+            memory
+        };
+        // Back under a new ID, and under its own.
+        for id in ["b", "a"] {
+            let mut memory = known();
+            assert_eq!(
+                post(&mut memory, vec![fw(ADD, 11, 61, rule(id, &[]))]),
+                vec![]
+            );
+            assert_eq!(
+                post(&mut memory, vec![fw(DELETE, 10, 60, gone("a"))]),
+                vec![]
+            );
+            let next = vec![
+                fw(DELETE, 20, 120, gone(id)),
+                fw(ADD, 21, 121, rule("c", &[])),
+                fw(DELETE, 22, 122, gone("z")),
+            ];
+            assert_eq!(
+                post(&mut memory, next),
+                vec![
+                    (0, Kind::FirewallNarrowed),
+                    (1, Kind::FirewallRestored),
+                    (2, Kind::FirewallNarrowed)
+                ],
+                "{id}"
+            );
+        }
+        // What a late event says of a rule is not taken for its state, and one
+        // it deletes is known no more.
+        for late in [
+            fw(CHANGE, 10, 60, rule("a", &[("Action", "2")])),
+            fw(CHANGE, 10, 60, rule("a", &[])),
+            fw(DELETE, 10, 60, gone("a")),
+        ] {
+            let mut memory = known();
+            post(&mut memory, vec![fw(ADD, 11, 61, rule("y", &[]))]);
+            // Beside one in order, which it leaves to warn too.
+            let both = vec![late, fw(DELETE, 12, 62, gone("y"))];
+            assert_eq!(post(&mut memory, both), vec![]);
+            assert_eq!(
+                post(&mut memory, vec![fw(DELETE, 20, 120, gone("a"))]),
+                vec![]
+            );
+        }
+        // A deletion of the rule it names is answered no more.
+        let mut memory = known();
+        post(&mut memory, vec![fw(DELETE, 11, 61, gone("a"))]);
+        let late = fw(CHANGE, 10, 60, rule("a", &[("Action", "2")]));
+        assert_eq!(post(&mut memory, vec![late]), vec![]);
+        assert_eq!(
+            post(&mut memory, vec![fw(ADD, 12, 62, rule("b", &[]))]),
+            vec![]
+        );
+        // A protected rule is one from a late event on, and a late delete does
+        // not end it.
+        let mut memory = known();
+        post(&mut memory, vec![fw(ADD, 12, 62, rule("y", &[]))]);
+        let guard = rule("a", &[("ServiceName", "WinDefend")]);
+        post(&mut memory, vec![fw(CHANGE, 10, 60, guard)]);
+        post(&mut memory, vec![fw(DELETE, 11, 61, gone("a"))]);
+        post(&mut memory, vec![fw(CHANGE, 13, 63, rule("a", &[]))]);
+        assert_eq!(
+            post(&mut memory, vec![fw(DELETE, 14, 64, gone("a"))]),
+            vec![]
+        );
+    }
+
+    /// Late is only what stands between two events as it would have in order.
+    #[test]
+    fn a_restarted_log_or_a_clock_set_back_is_no_late_post() {
+        let add = |record, at, id| fw(ADD, record, at, rule(id, &[]));
+        let counted = |events: Vec<Event>| {
+            let mut memory = Firewall::default();
+            for e in events {
+                assert_eq!(post(&mut memory, vec![e]), vec![]);
+            }
+            let last = post(&mut memory, vec![fw(DELETE, 900, 900, gone("a"))]);
+            !last.is_empty()
+        };
+        let first = || add(100, 0, "a");
+        assert!(counted(vec![
+            first(),
+            add(130, 240, "b"),
+            add(110, 180, "c")
+        ]));
+        // Within the second that records written at once may be out of order.
+        assert!(counted(vec![
+            first(),
+            add(130, 240, "b"),
+            add(110, 241, "c")
+        ]));
+        // No record before it is known, as after an unreported clear.
+        assert!(!counted(vec![first(), add(12, -1, "b")]));
+        assert!(!counted(vec![
+            first(),
+            add(130, 240, "b"),
+            add(12, 60, "c")
+        ]));
+        // Its time is not one between theirs.
+        assert!(!counted(vec![
+            first(),
+            add(130, 240, "b"),
+            add(110, 242, "c")
+        ]));
+        assert!(!counted(vec![
+            first(),
+            add(130, 240, "b"),
+            add(110, -2, "c")
+        ]));
+        // A record taken in before, as another event.
+        assert!(!counted(vec![
+            first(),
+            add(130, 240, "b"),
+            add(100, 0, "c")
+        ]));
+        // Two late ones show between them that the clock was set back,
+        // whichever comes first.
+        for (one, other) in [((110, 180), (120, 60)), ((120, 60), (110, 180))] {
+            let late = |(record, at), id| add(record, at, id);
+            let events = vec![
+                first(),
+                add(130, 240, "b"),
+                late(one, "c"),
+                late(other, "d"),
+            ];
+            assert!(!counted(events));
+        }
+        // Too many since: no record before it is kept.
+        let mut events = vec![first()];
+        events.extend((0..PLACES as u64).map(|i| add(200 + 2 * i, 10, "b")));
+        let last = PLACES as u64 * 2 + 200;
+        events.push(add(150, 5, "c"));
+        let mut memory = Firewall::default();
+        for e in events {
+            post(&mut memory, vec![e]);
+        }
+        let delete = fw(DELETE, last, 900, gone("a"));
+        assert_eq!(post(&mut memory, vec![delete]), vec![]);
+        // Those no longer kept still say how late it was by then.
+        for (at, expected) in [(0, vec![]), (1, vec![(0, Kind::FirewallNarrowed)])] {
+            let mut memory = Firewall::default();
+            for e in [add(100, 2, "a"), add(101, 1, "b")] {
+                post(&mut memory, vec![e]);
+            }
+            for i in 1..PLACES as u64 {
+                post(&mut memory, vec![add(102 + i, 3, "d")]);
+            }
+            assert!(!memory.places.contains_key(&100) && memory.places.contains_key(&101));
+            post(&mut memory, vec![add(102, at, "c")]);
+            let delete = fw(DELETE, last, 900, gone("a"));
+            assert_eq!(post(&mut memory, vec![delete]), expected, "{at}");
+        }
     }
 }

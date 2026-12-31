@@ -69,7 +69,7 @@ TAILSCALE = os.path.join(HERE, "test", "tailscale")
 PWSH = "/opt/microsoft/powershell/7/pwsh"
 ANALYZER_VERSION = "1.25.0"
 TOKEN = "cd" * 32
-PS_VERSION = "3.22.1"
+PS_VERSION = "3.23.0"
 EXE = "--exe" in sys.argv[1:]
 ABSENT = object()        # a config.json key left out
 
@@ -2971,8 +2971,8 @@ class Sysmon(Base):
 
 
 class Queue(Base):
-    def queue_post(self, n_events, name_no=1, host="server-01"):
-        post = {"id": f"post-{uuid.uuid4().hex}", "host": host, "sent": rtime(0),
+    def queue_post(self, n_events, name_no=1, host="server-01", kind="post"):
+        post = {"id": f"{kind}-{uuid.uuid4().hex}", "host": host, "sent": rtime(0),
                 "sender": "test", "events": [{"n": i} for i in range(n_events)]}
         path = os.path.join(self.state, "queue", f"{name_no:012d}-events-{post['id']}.json")
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -3287,6 +3287,120 @@ class Queue(Base):
         for _ in range(2):
             self.run_sender("events")
         self.assertEqual(self.order(), [a["id"], b["id"], a["id"]])
+
+    def firewall_post(self, name_no, **kw):
+        return self.queue_post(1, name_no, kind="firewall", **kw)
+
+    def ids(self, *posts):
+        return [p["id"] for p in posts]
+
+    def test_firewall_events_are_queued_as_such(self):
+        self.channels = {FIREWALL: [2097], "Security": [1102]}
+        self.config()
+        self.write_state({"anchors": {ch: {"record": 1, "time": rtime(1)} for ch in self.channels}, "read": {}})
+        self.records(FIREWALL, [event(FIREWALL, r, 2097) for r in (1, 2)])
+        self.records("Security", [event("Security", r, 1102) for r in (1, 2)])
+        self.run_sender("events")
+        self.assertEqual({b["events"][0]["channel"]: b["id"].startswith("firewall-") for b in self.rx.bodies("events")},
+                         {FIREWALL: True, "Security": False})
+
+    def test_firewall_posts_keep_their_order_when_the_first_fails(self):
+        # The network comes up between two requests: the newer firewall post is
+        # left, and nothing else is.
+        a, b, c = self.firewall_post(1), self.firewall_post(2), self.queue_post(1, 3)
+        self.rx.answer = lambda e, p: (503, b"") if p["id"] == a["id"] else stored(e, p["id"])
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(a, c))
+        self.assertEqual(len(self.marks()), 1, "the newer one is not tried")
+        # The next run sends the older one first, though it was tried, after
+        # every other new post.
+        self.rx.requests.clear()
+        d, e = self.firewall_post(4), self.queue_post(1, 5)
+        self.rx.answer = lambda e, p: stored(e, p["id"])
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(e, a, b, d))
+        self.assertEqual((self.queued(), self.marks()), ([], []))
+
+    def test_a_firewall_post_never_taken_keeps_no_newer_one_back_for_good(self):
+        a, b = self.firewall_post(1), self.firewall_post(2)
+        self.rx.answer = lambda e, p: (503, b"") if p["id"] == a["id"] else stored(e, p["id"])
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(a))
+        self.rx.requests.clear()
+        c = self.firewall_post(3)
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(a, b, c))
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_a_firewall_post_never_taken_leaves_the_newer_ones_in_order(self):
+        a = self.firewall_post(1)
+        self.rx.answer = lambda e, p: (503, b"")
+        self.run_sender("events")
+        self.rx.requests.clear()
+        b, c = self.firewall_post(2), self.firewall_post(3)
+        self.rx.answer = lambda e, p: stored(e, p["id"]) if p["id"] == c["id"] else (503, b"")
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(a, b), "the last waits for the second")
+        self.rx.requests.clear()
+        self.rx.answer = lambda e, p: (503, b"") if p["id"] == a["id"] else stored(e, p["id"])
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(b, c, a), "it is tried ahead of newer ones once")
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_a_firewall_post_without_an_older_one_goes_by_its_number(self):
+        posts = self.firewall_post(1), self.queue_post(1, 2), self.firewall_post(3), self.queue_post(1, 4)
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(*posts))
+
+    def test_another_new_post_goes_before_a_firewall_backlog(self):
+        old = [self.firewall_post(n) for n in (1, 2)]
+        for name in self.queued():
+            open(os.path.join(self.state, "queue", name.replace(".json", ".tried")), "w").close()
+        fresh, new = self.firewall_post(3), []
+
+        def answer(e, p):
+            if p["id"] == old[0]["id"]:
+                new.append(self.queue_post(1, 4))
+            return stored(e, p["id"])
+        self.rx.answer = answer
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(old[0], new[0], old[1], fresh))
+
+    def test_a_firewall_post_another_run_sends_goes_first(self):
+        a, b, c = self.firewall_post(1), self.firewall_post(2), self.queue_post(1, 3)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def answer(e, p):
+            if p["id"] == a["id"]:
+                gate.wait(60)
+            return stored(e, p["id"])
+        self.rx.answer = answer
+        holder = self.start("events")
+        self.wait_for("the first is on its way", lambda: self.order() == self.ids(a))
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(a, c))
+        gate.set()
+        self.assertEqual(holder.wait(timeout=120), 0, self.log())
+        self.assertEqual(self.order(), self.ids(a, c, b), "the run that had the first sends the second")
+
+    def test_a_firewall_post_refused_or_unreadable_keeps_no_newer_one_back(self):
+        a, b = self.firewall_post(1, host="old"), self.firewall_post(2)
+        self.rx.answer = lambda e, p: (403, b"") if p["host"] == "old" else stored(e, p["id"])
+        self.run_sender("events")
+        self.assertEqual(self.order(), self.ids(a, b))
+        self.rx.requests.clear()
+        os.chmod(os.path.join(self.state, "queue", self.queued()[0]), 0)
+        c = self.firewall_post(3)
+        self.run_sender("events", code=1)
+        self.assertEqual(self.order(), self.ids(c))
+
+    def test_the_halves_of_a_firewall_post_are_firewall_posts(self):
+        post = self.queue_post(2, 1, kind="firewall")
+        self.rx.answer = lambda e, p: refused(413) if p["id"] == post["id"] else stored(e, p["id"])
+        self.run_sender("events")
+        self.assertEqual([i.startswith("firewall-") for i in self.order()], [True] * 3)
+        self.assertEqual(self.queued(), [])
 
     def test_a_post_that_cannot_be_read_keeps_no_newer_one_back(self):
         self.queue_post(1, 1)

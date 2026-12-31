@@ -2087,7 +2087,9 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
     known rule just deleted is an ordinary one, since that rule came back as
     another. This is never counted: a delete does not say what the rule was,
     and it may have blocked something. But the two make one warning instead of
-    two, the add's: `firewall rule deleted and one of its name added, what the
+    two where the delete is in the same post or was held (next bullet). A delete
+    that warned at once has warned, and the add then warns as well. The add's
+    text is: `firewall rule deleted and one of its name added, what the
     old one did is not known, `, then what an add's line shows.
   - *Its delete*, kinds 60 and 61 (kvakk#75). The delete of a rule last
     reported outbound with `Action` exactly `3`, or of one kvakk has no report
@@ -2144,10 +2146,26 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   arrival. From then on a rule event tells what a rule is only if it is dated
   later than the cutoff ("Sysmon and services", under **The cutoff of a
   loss**), without the one second; one that is not is such a hole itself.
-  Warnings go on until the rules are reported again. Everything is
-  decided by what is stored when the post is: a post that arrives out of its
-  order can so make kvakk forget, but not take back a count. Warnings stored
-  before keep their decision, but their events are evidence.
+  Warnings go on until the rules are reported again.
+
+  A post that only came late is not such a hole (kvakk#77). It is late when its
+  records stand between records kvakk took in since the last hole, one lower
+  and one higher at least, and all their times are, but for the one second, as
+  they would have to be had everything come in order. For this kvakk keeps the
+  1024 highest records of rule events since the hole, late ones included, with
+  their times, and the latest time of those below them. Nothing of a
+  post with a late event is counted or held either, since what came
+  before it was judged without it, so its deletes warn. But kvakk forgets
+  only the rules its late events name, and of those not one reported since.
+  A record below all it knows of, as after a clear nobody reported, stays a
+  hole.
+
+  Everything is decided by what is stored when the post is: a post that
+  arrives out of its order takes no count back, and no warning. So the adds
+  of a program that put its rules back warn if they arrive before the deletes,
+  and then the deletes do; the sender keeps such posts in order ("Order on the
+  wire"). Warnings stored before keep their decision, but their events are
+  evidence.
 - **A 4719 only adding auditing** (kvakk#20): what an attacker does to
   audit policy is turn it off, so a change that only adds auditing makes
   the host more visible, and paging it would teach the owner to dismiss
@@ -2691,12 +2709,40 @@ queue order, whichever run captured them, and then the oldest post there is
 (kvakk-sender 3.18.0, PowerShell, and 4.14.0, compiled). It looks at the queue
 again before each post, so what any run captures meanwhile goes before the
 backlog, and what a run captured before it was killed goes first in the next. A
-try kvakk does not acknowledge leaves an empty file beside the post, named as
+try kvakk does not acknowledge leaves a file beside the post, named as
 the post with `.tried` for `.json`, and the post then waits its turn among the
 rest. So each has one such early try, or one more where the mark could not be
 written or was lost. A new post that is not acknowledged, that another run is
-sending or that cannot be read keeps no other new one back. A queued heartbeat
+sending or that cannot be read keeps no other new one back, but for posts of
+firewall events (below). A queued heartbeat
 has had its try and is never new. The halves of a split post are.
+
+**Firewall events stay in order** (kvakk#77; kvakk-sender 3.23.0, PowerShell,
+and 4.19.0, compiled). kvakk judges a firewall rule's add by the delete before
+it, and at a host's start, when programs rebuild their rules, the first post
+can fail and the next go through. So the posts that hold events of the
+firewall's channel are sent in queue order among themselves. Their `id` begins
+with `firewall-`, before the GUID, by which a sender knows them; to kvakk it is
+an `id` like any other. A new one with no older one queued goes by its number,
+as any new post. While an older one is queued, tried or not, it goes after
+all other new posts, and the older ones go before it, oldest first, the
+queue being looked at again after each. If one of them is not acknowledged
+at its first try, or another run is sending it, the newer ones are left to the
+next drain, or to that run. If it had been tried before, no drain sends it
+ahead of the newer ones again, for which its mark, empty after the first try, is
+given a content; one that cannot be read is passed over for the rest of the
+drain. The order goes on with the next. So a post kvakk never acknowledges costs
+the newer ones one drain and one request, one more for each drain that picked it
+at the same moment, and does not keep them back for good. One whose name was
+refused in the run keeps none back. No other new post waits for a firewall post
+but one with a lower number and none of its kind before it, as for any new post.
+
+The order is not kept where an older post fails again and the next one goes
+through, among the halves of a split post and what was queued before them (a
+sender's posts are smaller than what kvakk refuses, so that takes a changed
+limit), and for posts an older sender queued. While other new posts come without
+a break for whole drains, a firewall post with an older one before it waits, as
+the backlog does.
 
 **A refused name holds up no other** (kvakk-sender 3.20.0, PowerShell, and
 4.16.0, compiled). Among the posts that have had their early try, a drain ends

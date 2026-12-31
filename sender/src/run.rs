@@ -289,7 +289,7 @@ impl Run {
             .collect::<Result<Vec<_>>>()
             .and_then(|events| {
                 let host = self.host.now(&self.root)?;
-                posts::event_post(&host, crate::boot::time().as_deref(), &events)
+                posts::event_post(&host, crate::boot::time().as_deref(), false, &events)
             });
         match post {
             Ok((id, bytes)) => {
@@ -329,12 +329,18 @@ impl Run {
     /// A new post that must wait, that another run holds or that cannot be read
     /// keeps no other new one back. Among the rest order holds: they end at the
     /// first such post, but for those set aside.
+    ///
+    /// Posts of firewall events keep their order as far as [`FirewallOrder`]
+    /// says, since kvakk judges each by what the ones before it held: a new one
+    /// with an older one of its kind in the queue goes after that one, and both
+    /// after every other new post.
     fn drain(&self, until: Duration) -> Result<()> {
         let mut result = Ok(());
         // New posts had here, so that none is picked as new twice.
         let mut picked = HashSet::new();
         // Posts had here that the rest end at if they are still there.
         let mut passed = HashSet::new();
+        let mut order = FirewallOrder::default();
         let mut listed = false;
         while self.client.is_some() && self.started.elapsed() <= until {
             let queue = match posts::queued(&self.root.queue()) {
@@ -347,14 +353,15 @@ impl Run {
                     log!("queue: unexpected file {}, left alone", path.display());
                 }
             }
-            // One set aside had its early try in this run, though its mark could
-            // not be made.
-            let new = queue.posts.iter().find(|p| {
-                p.new && !picked.contains(&p.path) && !self.aside.borrow().posts.contains(&p.path)
-            });
-            if let Some(Queued { path, .. }) = new {
-                let sent = self.send_queued(path, true);
-                picked.insert(path.clone());
+            if let Some(post) = self.next_new(&queue.posts, &picked, &order) {
+                let path = &post.path;
+                let sent = self.send_queued(path, post.new);
+                if post.firewall {
+                    order.had(post, &sent);
+                }
+                if post.new {
+                    picked.insert(path.clone());
+                }
                 if !matches!(sent, Ok(Sent::Held)) {
                     passed.insert(path.clone());
                 }
@@ -368,6 +375,27 @@ impl Run {
             }
         }
         result
+    }
+
+    /// The post to send before the rest: the first that nobody has tried, but
+    /// for one of firewall events with an older one in the queue that leads
+    /// ([`Queued::leads`]), and where only such are left, that older one.
+    fn next_new<'a>(
+        &self,
+        posts: &'a [Queued],
+        picked: &HashSet<PathBuf>,
+        order: &FirewallOrder,
+    ) -> Option<&'a Queued> {
+        // One set aside had its early try in this run, though its mark could
+        // not be made.
+        let aside = &self.aside.borrow().posts;
+        let new = |p: &&Queued| p.new && !picked.contains(&p.path) && !aside.contains(&p.path);
+        let first = (posts.iter()).find(|p| {
+            p.leads && !order.waits && !aside.contains(&p.path) && !order.exempt.contains(&p.path)
+        });
+        let goes = |p: &&Queued| !p.firewall || first.is_some_and(|f| f.path == p.path);
+        (posts.iter().filter(new).find(goes))
+            .or_else(|| first.filter(|_| posts.iter().any(|p| p.firewall && new(&p))))
     }
 
     /// Sends the oldest of these posts that is not set aside. Whether to go on
@@ -439,14 +467,13 @@ impl Run {
             }
             Outcome::Split => {
                 let post = post.ok_or_else(|| Error::new("a split post that does not parse"))?;
-                self.split(&post)?;
+                self.split(&post, posts::is_firewall(&id))?;
                 // After both halves are durable.
                 std::fs::remove_file(path)?;
             }
             Outcome::Unconfirmed | Outcome::Forbidden | Outcome::Retry => {
-                // Not flushed: a mark that is lost costs one more early try.
                 if kind == "events"
-                    && let Err(e) = std::fs::File::create(&mark)
+                    && let Err(e) = posts::mark_tried(&mark)
                 {
                     log!("{id} not marked as tried: {e}");
                 }
@@ -465,13 +492,14 @@ impl Run {
 
     /// Splits a post kvakk refused as too large into two new posts with new
     /// ids, under the parent's host and boot, not today's: the events stay
-    /// with the name and the boot they were queued under.
-    fn split(&self, post: &QueuedPost) -> Result<()> {
+    /// with the name and the boot they were queued under, and with `firewall`,
+    /// the kind.
+    fn split(&self, post: &QueuedPost, firewall: bool) -> Result<()> {
         let (a, b) = post.events.split_at(post.events.len() / 2);
         for half in [a, b] {
             let raw: Vec<&str> = half.iter().map(|e| e.get()).collect();
             posts::enqueue(&self.root, "events", |_| {
-                posts::event_post(&post.host, post.boot.as_deref(), &raw)
+                posts::event_post(&post.host, post.boot.as_deref(), firewall, &raw)
             })?;
         }
         Ok(())
@@ -544,6 +572,35 @@ impl Run {
         };
         drop(lock);
         Ok(text)
+    }
+}
+
+/// How a drain keeps the posts of firewall events in order: the oldest goes
+/// first, but for these.
+#[derive(Default)]
+struct FirewallOrder {
+    /// One did not go at its first try, or another run has it: the newer ones
+    /// are left to the next drain, or to that run. The network of a host that
+    /// starts often comes up between two requests.
+    waits: bool,
+    /// Those that did not go again or cannot be read, which must not keep the
+    /// newer ones back for good. The first are marked, so that no later drain
+    /// tries them ahead either and spends its time on that.
+    exempt: HashSet<PathBuf>,
+}
+
+impl FirewallOrder {
+    /// Takes in what came of sending `post`, the oldest.
+    fn had(&mut self, post: &Queued, sent: &Result<Sent>) {
+        match sent {
+            // Out of the queue, or set aside and no longer counted.
+            Ok(Sent::Done | Sent::Aside | Sent::Skipped) => {}
+            Ok(Sent::Held) => self.waits = true,
+            Ok(Sent::Waits) if post.new => self.waits = true,
+            Ok(Sent::Waits) | Err(_) => {
+                self.exempt.insert(post.path.clone());
+            }
+        }
     }
 }
 

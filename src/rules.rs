@@ -323,7 +323,8 @@ enum Kind: u8, inventory KINDS {
     /// it. Stored only, as evidence.
     SqlServerShutdown = 56,
     /// `kvakk-sender` 6: SQL Server reached the running state. Stored only,
-    /// as evidence. Its threat is the service's display name, as a stop's.
+    /// as evidence. Its threat is the name Windows logged the start under,
+    /// which need not be the stop's.
     SqlServerRunning = 57,
     /// The Windows Firewall service saying that the profile in use is
     /// another, as when a network comes or goes

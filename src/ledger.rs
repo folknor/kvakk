@@ -6009,6 +6009,31 @@ mod tests {
         assert_eq!(shown, vec![0, 0, 1, 0]);
     }
 
+    /// Windows can log the start by the service's own name (kvakk#62): the
+    /// hold is resolved all the same, and the frame replays.
+    #[test]
+    fn a_held_stop_is_resolved_by_a_start_under_another_name() {
+        let d = dir("ledger-sql-renamed");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        watch_qa(&mut w);
+        let down = sql_post("a", &[(17147, 9), (7036, 10)]);
+        send(&mut w, Endpoint::Events, &down);
+        let renamed = sql_post("b", &[(6, 34)]).replace("SQL Server (X)", "MSSQL$X");
+        send(&mut w, Endpoint::Events, &renamed);
+        assert!(!w.health.is_poisoned());
+        assert_eq!(sql_counts(&w), (0, 1));
+        drop(w);
+        let w = timed(&d, crate::timing::DEFAULT, &clock);
+        assert_eq!(sql_counts(&w), (0, 1));
+        assert!(w.index.windows.stopped("qa").is_empty(), "nothing to page");
+        let f = frames(&d);
+        let last = f.last().expect("a frame");
+        assert_eq!(new_kinds(last), vec![Kind::SqlServerRunning]);
+        assert_eq!(last.dedup.resolved.len(), 1);
+        assert!(f.iter().all(|f| crate::text::alerts(f).is_empty()));
+    }
+
     #[test]
     fn a_held_stop_whose_service_does_not_come_back_warns() {
         let line = |f: &Frame| -> Vec<String> {
@@ -6056,14 +6081,6 @@ mod tests {
         assert_eq!(f[1].dedup.marks.len(), 1);
         assert!(f[1].dedup.marks[0].opened.is_some());
         assert_eq!(f[1].dedup.marks[0].counted, 1);
-        // Back under another display name, which is not the hold's key.
-        let (d, _, mut w) = start("ledger-sql-renamed");
-        let renamed = sql_post("b", &[(6, 155)]).replace("(X)", "(Y)");
-        send(&mut w, Endpoint::Events, &renamed);
-        assert!(!w.health.is_poisoned());
-        let f = frames(&d);
-        assert_eq!(f[1].dedup.ended.len(), 1);
-        assert_eq!(new_kinds(&f[1]), vec![Kind::SqlServerRunning]);
         // Held where a warning of the same stop has a window: never.
         let (d, _, mut w) = start("ledger-sql-window");
         send(&mut w, Endpoint::Events, &sql_post("b", &[(7036, 200)]));

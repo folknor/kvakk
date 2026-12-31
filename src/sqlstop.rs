@@ -14,9 +14,10 @@
 //!
 //! Every doubt leaves a stop its warning: a stop explained by nothing, by a
 //! 17147 another transition came after, or whose service another open stop's
-//! name hides; a service that starts before the boot, under another name, or
-//! only after a second boot that is told from the first; a record the sender lost; a time that goes backwards
-//! (`reference/protocol.md`, "Sysmon and services").
+//! name hides; a service that starts before the boot, or only after a second
+//! boot that is told from the first; a record the sender lost; a time that
+//! goes backwards (`reference/protocol.md`, "Sysmon and services"). The name
+//! a start shows is none: its `service` says whose it is.
 
 use std::{cell::LazyCell, collections::HashMap};
 
@@ -80,6 +81,11 @@ impl Wait {
             service: service(Fields(&pairs)),
             boot: None,
         }
+    }
+
+    /// Whether both are of one known service.
+    pub(crate) fn same_service(&self, other: &Self) -> bool {
+        self.service.is_some() && self.service == other.service
     }
 
     /// Takes in a boot a post states, for a stop at `stop`.
@@ -355,9 +361,10 @@ impl SqlServers {
         let same = |o: &Open| o.wait.service.as_ref() == Some(&t.service);
         if !t.stop {
             for o in open.extract_if(.., |o| same(o)) {
-                // Under the name it stopped under, which is its hold's key.
+                // Under whatever name: soon after a boot Windows can log a
+                // start by the service's own name, where the stop had the
+                // display name. The hold's key is the stop's.
                 let again = ordered
-                    && o.threat == t.threat
                     && t.time - o.time <= RECOVERS
                     && boot.is_some_and(|b| o.time < b && b <= t.time);
                 match (o.at, again) {
@@ -594,6 +601,41 @@ mod tests {
         assert_eq!(judge(vec![(Some(BOOT), all)]), vec![counted]);
     }
 
+    /// As a default instance's restart was logged: the stop by the display
+    /// name, the start 11 seconds after the boot by the service's own.
+    #[test]
+    fn a_start_under_the_service_name_is_the_stops() {
+        const DEFAULT: &str = "MSSQLSERVER";
+        const SHOWN: &str = "SQL Server (MSSQLSERVER)";
+        let down = || {
+            vec![
+                shutdown(DEFAULT, STOP - 17 * S),
+                change(true, DEFAULT, SHOWN, STOP),
+            ]
+        };
+        let start = || change(false, DEFAULT, DEFAULT, BOOT + 11 * S);
+        let back = Judged {
+            recovered: vec![(SHOWN.to_owned(), BOOT + 11 * S)],
+            ..Judged::default()
+        };
+        assert_eq!(
+            judge(vec![(None, down()), (Some(BOOT), vec![start()])]),
+            vec![held(1), back]
+        );
+        // The 17147 before, the stop and the start in one post.
+        let mut all = down();
+        all.push(start());
+        let first = all.remove(0);
+        let counted = Judged {
+            kinds: vec![(0, Kind::SqlServerRestarted)],
+            ..Judged::default()
+        };
+        assert_eq!(
+            judge(vec![(None, vec![first]), (Some(BOOT), all)]),
+            vec![Judged::default(), counted]
+        );
+    }
+
     #[test]
     fn a_stop_nothing_explains_warns() {
         for before in [
@@ -638,8 +680,6 @@ mod tests {
             (Some(STOP - S), vec![runs(RUN)]),
             (Some(BOOT), vec![runs(BOOT - S)]),
             (Some(BOOT), vec![runs(STOP + 15 * M + S)]),
-            // Under another name than its hold's.
-            (Some(BOOT), vec![change(false, EXPRESS, "Other", RUN)]),
             // Stopped again, explained or not, or under another name.
             (Some(BOOT), vec![stop(RUN)]),
             (Some(BOOT), vec![shutdown(EXPRESS, RUN - S), stop(RUN)]),
@@ -693,11 +733,14 @@ mod tests {
             judge(vec![down("MSSQLSERVER", "A"), down(EXPRESS, "B"), clash])[2],
             named(&["A", "B"])
         );
-        // Its start under that name ends only its own.
+        // Its start under that name is only its own.
         let start = (Some(BOOT), vec![change(false, "MSSQLSERVER", "B", RUN)]);
         assert_eq!(
             judge(vec![down("MSSQLSERVER", "A"), down(EXPRESS, "B"), start])[2],
-            named(&["A"])
+            Judged {
+                recovered: vec![("A".to_owned(), RUN)],
+                ..Judged::default()
+            }
         );
         // Explained twice, then back, in one post: a start went unseen, so
         // neither stop is held or counted.

@@ -429,8 +429,9 @@ fn holdable(key: &Key) -> bool {
 }
 
 /// The sender `time` of each new report in a stored post that SQL Server
-/// runs, with the service's stored threat.
-fn running_times(verdicts: &[Verdict], body: &Body) -> Vec<(String, Ticks)> {
+/// runs, with the service's stored threat and what a stop of that service
+/// would wait for.
+fn running_times(verdicts: &[Verdict], body: &Body) -> Vec<(String, Wait, Ticks)> {
     let at: Vec<(usize, &String)> = verdicts
         .iter()
         .enumerate()
@@ -440,7 +441,11 @@ fn running_times(verdicts: &[Verdict], body: &Body) -> Vec<(String, Ticks)> {
         })
         .collect();
     at.into_iter()
-        .filter_map(|(i, name)| Some((name.clone(), event_time(body.events(), i)?)))
+        .filter_map(|(i, name)| {
+            let events = body.events();
+            let time = event_time(events, i)?;
+            Some((name.clone(), Wait::of(events.get(i)), time))
+        })
         .collect()
 }
 
@@ -902,11 +907,17 @@ impl Windows {
             } = r.key.what()
                 && r.key.what().is_sql_stop()
             {
+                // By its service, whatever name Windows logged the start
+                // under. The name is taken too: an older kvakk checked that
+                // alone, and what it stored must replay.
                 r.after >= 0
                     && delta.hold(self, bytes).is_some_and(|(_, p)| {
-                        p.since
-                            .checked_add(r.after)
-                            .is_some_and(|t| running.iter().any(|(n, at)| n == name && *at == t))
+                        let ours = |n: &String, w: &Wait| {
+                            n == name || p.wait.as_ref().is_some_and(|p| p.same_service(w))
+                        };
+                        p.since.checked_add(r.after).is_some_and(|t| {
+                            running.iter().any(|(n, w, at)| ours(n, w) && *at == t)
+                        })
                     })
             } else if r.key.what().is_firewall_delete() {
                 delta

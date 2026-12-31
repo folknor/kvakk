@@ -1406,8 +1406,12 @@ a server kvakk counts a stop when all of this is stored:
 
 - its instance's own word for it: an Application 17147 whose provider is the
   stop's `service`, ASCII case-insensitively, at most 2 minutes before it;
-- the same service running again (`kvakk-sender` 6), under the same `param1`,
-  at most 15 minutes after the stop, in a post whose `boot` is after the stop and not after that start.
+- the same service running again (`kvakk-sender` 6), by `service`, ASCII
+  case-insensitively, at most 15 minutes after the stop, in a post whose
+  `boot` is after the stop and not after that start. Its `param1` need not be
+  the stop's: soon after a boot Windows can log a start with the service's
+  own name there (`MSSQLSERVER`) where the stop had the display name
+  (`SQL Server (MSSQLSERVER)`).
 
 All times are the events' own. With the 17147 in the stop's post or an
 earlier one and the start in the stop's post, the stop is counted at once
@@ -1418,7 +1422,7 @@ the digest then counting the stop in the window of the post that brought it.
 would have been: `SQL Server stopped, "<param1>", by a shutdown of the host
 at <time>, not reported running again within 15 minutes`. It pages at once
 when a post shows that it cannot be resolved: the service starts without such
-a boot, under another name or too late, stops once more, or a second boot,
+a boot or too late, stops once more, or a second boot,
 more than 30 seconds from the first one stated, comes with no start stored before it. That page
 ends in `and nothing shows that it came back with the host`. It is stored in
 the post's own record, so either both are stored or neither is, and comes

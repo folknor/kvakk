@@ -36,3 +36,9 @@ On recurrence, check the assertion output for the report about record 3 in the q
 ## HYGIENE-311 - make-watcher-config.py can stop halfway and then block its own rerun
 
 `scripts/make-watcher-config.py` writes `.secrets/watcher-config.toml` and then `.secrets/kvakk.service`, each with `O_EXCL`, and looks for neither beforehand. If only the unit exists, as when the config alone was removed to be generated anew, the config is written and the script ends in a `FileExistsError` traceback without saying what it wrote. A second run fails on the config the first one left. Read, not run.
+
+## HYGIENE-315 - A panic of the compiled sender leaves no word in sender.log
+
+`main` in `sender/src/main.rs` logs a run that returns an error, but installs no panic hook and catches no unwind. The message of a panic goes only to the stderr of a scheduled task, and `sender.log` just stops. Exit code 101 in Task Scheduler is what is left, unless the task's action keeps stderr.
+
+The owner learns only what follows from it: a turn that never ended (`kvakk-sender` 2), a queue that stays above 0, or silence where the heartbeat itself panicked. A panic while sending from the queue comes after a good heartbeat, so the word is that posts are waiting, not that the sender crashed. Release builds now panic on integer overflow too, on the premise that a panic shows. No panic that input can reach is known. Read, not run.

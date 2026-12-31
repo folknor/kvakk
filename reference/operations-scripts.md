@@ -8,18 +8,38 @@ including differences in ASCII case, before creating any output. This
 reservation belongs to the generator alone.
 
 `scripts/rename-host.py`, `scripts/set-staff.py` and
-`scripts/set-site-rules.py` require Python 3.11 or later with `tomlkit`
-installed and a matching receiver binary named `kvakk` on PATH.
+`scripts/set-site-rules.py` require Python 3.11 or later, with nothing beyond
+its standard library, and a matching receiver binary named `kvakk` on PATH.
 Run `python3 -B scripts/test_ops.py` with the same prerequisites.
 `brokkr check` runs this suite with the receiver it builds. Its
-`python3` needs Python 3.11 or later and `tomlkit`.
+`python3` needs Python 3.11 or later.
 
 The editors take an exclusive advisory lock on the config's directory
 before reading. It remains held across replacement, so concurrent editors
 read the preceding edit. Other writers must cooperate for this to hold.
 Only a host can match, by the ASCII case-insensitive key in
 `protocol.md` "Authentication". Machine and legacy agent names are separate.
-A known process with the same decoded command line is left alone.
+A known process with the same decoded command line is left alone, and a
+value that is already set leaves the file as it is.
+
+An edit replaces, removes or adds one statement or table in the text and
+leaves everything else as it was, comments and line endings included.
+`tomllib` alone reads TOML, also to tell where a statement ends, so any
+spelling of a key or a header is recognised. A replaced value keeps the
+comment behind it. Comments inside a `staff` list go when it is replaced, and
+the one behind it too when it is removed. Hosts must be `[[host]]` tables, and
+known processes `[[host.known_process]]` tables for one to be added: with an
+inline array, an empty one included, the script refuses and leaves the file
+alone.
+
+A new known process goes behind the host's last one, or else behind the last
+table of that host. Comments that follow there can hold settings that are
+commented out. The new table goes behind them, but before the first header that is
+commented out, so that a setting still belongs to its table when it is
+uncommented. If no `=` stands in those comments, the ones right above a
+header, set off by a blank line, are taken as its heading and stay with it. This is a
+convention: a comment does not say whether it is a disabled header or, say,
+a line of a disabled string.
 
 The editor compares the parsed result with the expected change to that
 host. It runs `kvakk --status` against the candidate and an empty data

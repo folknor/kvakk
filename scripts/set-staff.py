@@ -4,7 +4,7 @@
 Usage: set-staff.py CONFIG HOST [DOMAIN\\name ...]
 
 With no accounts, removes the staff list.
-Rewrites CONFIG in place (mode kept). Requires Python 3.11+, tomlkit and
+Rewrites CONFIG in place (mode kept). Requires Python 3.11+ and
 kvakk on PATH to validate the result.
 """
 

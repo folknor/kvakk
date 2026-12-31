@@ -14,6 +14,8 @@ import os
 import sys
 from pathlib import Path
 
+from host_config import toml_string
+
 UNIT = """[Unit]
 Description=kvakk watcher
 
@@ -28,11 +30,6 @@ TimeoutStopSec=10
 [Install]
 WantedBy=default.target
 """
-
-
-def toml_string(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
 
 
 def write_new(path: Path, text: str) -> None:

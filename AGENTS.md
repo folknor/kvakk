@@ -98,6 +98,13 @@ package-mode feature unification.
 Rust edition 2024. Strict lints, as in the owner's other tools: see
 `[workspace.lints]` in Cargo.toml. Every deny stays a deny.
 
+The actual testing of kvakk, on real hosts with a real receiver, senders and
+tailnet, happens outside this project. Work here is done when it is committed
+with `brokkr check` green. That it has not run for real is the normal state:
+do not report it as a caveat or a gap in reports or commit messages. A ticket
+whose change is to be tested for real stays open after the commit, with a
+comment that says what to test: the open tickets are the list of that.
+
 ## Running under deploy
 
 The deploy.toml entry wants `config_files = ["config.toml"]`,

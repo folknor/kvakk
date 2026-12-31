@@ -1,4 +1,4 @@
-"""Run with python3 -B scripts/test_ops.py with tomlkit installed and kvakk on PATH."""
+"""Run with python3 -B scripts/test_ops.py with kvakk on PATH."""
 
 import contextlib
 import importlib
@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import check_doc_links
 import edit_host
+from host_config import toml_string
 from store_posts import envelopes
 
 HERE = Path(__file__).resolve().parent
@@ -110,6 +111,121 @@ class Operations(unittest.TestCase):
         self.assertIn("# keep this", self.path.read_text())
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
         self.command("rename-host", "qa", "new", code=1)
+
+    def test_toml_strings(self):
+        for value in ["", "plain", "D\\u", 'say "x"', "it's", "'\\\"", "a\tb\r\n\0\x1f\x7f", "\u2028\x85", "\U0001f986"]:
+            self.assertEqual(tomllib.loads(f"x = {toml_string(value)}"), {"x": value})
+        self.assertEqual(toml_string("C:\\a b"), "'C:\\a b'")
+
+    def test_only_the_edited_statement_changes(self):
+        head = """note = '''
+[[host]]
+name = "qa"
+'''
+[[ "host" ]] # = first
+'staff' = [ "a", # one ]
+  'b#', # = [[host]]
+] # after "it" = ]
+"na\\u006de"='Qa' # "name" = '#'
+token = "t"
+"""
+        tail = """
+# the box = nas
+[[host]]
+name = "nas"
+token = "u"
+[ntfy]
+token = "n"
+[[host.known_logon]]
+account = "x\u2028" """
+        source = head + tail
+        old_list = head[head.index("[ \"a\""):head.index("] # after") + 1]
+        edits = [
+            ("qa", "name", "box", "='Qa' #", '="box" #'),
+            ("qa", "staff", ["D\\u", "v"], old_list, "['D\\u', \"v\"]"),
+            ("qa", "staff", [], f"'staff' = {old_list} # after \"it\" = ]\n", ""),
+            ("qa", "ipban", "C:\\i.exe", 'token = "t"', "ipban = 'C:\\i.exe'\ntoken = \"t\""),
+            ("nas", "staff", ["v"], 'name = "nas"\n', 'name = "nas"\nstaff = ["v"]\n'),
+        ]
+        for name, field, value, old, new in edits:
+            with self.subTest(name=name, field=field, value=value):
+                self.assertEqual(source.count(old), 1)
+                result = edit_host.render(source, name, field, value)
+                self.assertEqual(result, source.replace(old, new))
+                crlf = edit_host.render(source.replace("\n", "\r\n"), name, field, value)
+                self.assertEqual(crlf, result.replace("\n", "\r\n"))
+        self.assertEqual(edit_host.render(source, "qa", "staff", ["a", "b#"]), source)
+        self.assertEqual(edit_host.render(source, "nas", "staff", []), source)
+        empty = '[[host]]\nname = "qa"\nstaff = [] # old\n'
+        self.assertEqual(edit_host.render(empty, "qa", "staff", []), '[[host]]\nname = "qa"\n')
+        # The last host's tables may stand behind others and end the file.
+        rule = {"command_line": '"x" y'}
+        added = "\n\n[[host.known_process]]\ncommand_line = '\"x\" y'\n"
+        self.assertEqual(edit_host.render(source, "nas", "known_process", rule), source + added)
+
+    def test_new_table_keeps_what_comments_disable(self):
+        rule = {"parent_name": "p", "user": "u", "image": "i", "command_line": "c"}
+        table = "\n[[host.known_process]]\n" + "".join(f'{k} = "{v}"\n' for k, v in rule.items())
+        host = '[[host]]\nname = "qa"\n'
+        live = '[[host]]\nname = "nas"\n'
+        for before, after in [
+            # Keys commented out stay the host's, with or without blank lines.
+            ("# tamper = false\n", live),
+            ("\n# staff = [\n\n#   'a',\n# ]\n", live),
+            ("# tamper = false\n\n# the box\n", live),
+            # A table commented out keeps its own keys, and is no owner of the new one.
+            ("", '\n# [[host]]\n# name = "nas"\n'),
+            ("# tamper = false\n", "# [[host.known_logon]] # one\n# account = 'a'\n\n" + live),
+            # A heading stays with its table, where no key can be in the comments.
+            ("# of qa\n", "\n# the box\n# in the cellar\n" + live),
+            ("\n# Retired in December\n", ""),
+            ("", live),
+        ]:
+            with self.subTest(before=before, after=after):
+                result = edit_host.render(host + before + after, "qa", "known_process", rule)
+                self.assertEqual(result, host + before + table + after)
+        # The host commented out behind the live one comes back as itself.
+        result = edit_host.render(host + '\n# [[host]]\n# name = "nas"\n', "qa", "known_process", rule)
+        hosts = tomllib.loads(result.replace("# ", ""))["host"]
+        self.assertEqual(hosts, [{"name": "qa", "known_process": [rule]}, {"name": "nas"}])
+
+    def test_documented_config_can_be_edited(self):
+        readme = (HERE.parent / "README.md").read_text()
+        source = readme[readme.index("[[host]]\n"):]
+        source = source[:source.index("```")]
+        rule = {"parent_name": "p", "user": "D\\u", "image": "i", "command_line": '"c" d'}
+        for index, host in enumerate(tomllib.loads(source)["host"]):
+            for field, value in [("name", "new"), ("staff", ["D\\u"]), ("ipban", "i"), ("known_process", rule)]:
+                expected = tomllib.loads(source)
+                expected["host"][index][field] = [value] if field == "known_process" else value
+                result = edit_host.render(source, host["name"], field, value)
+                self.assertEqual(tomllib.loads(result), expected)
+                for line in source.split("\n"):
+                    if line.startswith("#"):
+                        self.assertIn(line + "\n", result)
+        result = edit_host.render(source, "server-01", "known_process", rule)
+        added = result.index("\n[[host.known_process]]")
+        self.assertLess(result.index("# ipban = "), added)
+        self.assertLess(added, result.index("# [[host.known_process]]"))
+
+    def test_other_spellings_are_refused(self):
+        token = f"token = '{'a' * 64}'"
+        ntfy = f"[ntfy]\ntoken = '{'c' * 64}'\n"
+        inline = f"host = [\n  {{name = 'qa', {token}}},\n]\n{ntfy}"
+        self.path.write_text(inline)
+        self.command("rename-host", "qa", "new", code=1)
+        self.command("set-staff", "qa", "D\\u", code=1)
+        self.assertEqual(self.path.read_text(), inline)
+        for rules in ("", "{parent_name='p', user='u', image='i', command_line='run'}"):
+            source = f"[[host]]\nname = 'qa'\n{token}\nknown_process = [{rules}]\n{ntfy}"
+            self.path.write_text(source)
+            self.command("set-site-rules", "known-process", "qa", "p", "u", "i", "other", code=1)
+            self.assertEqual(self.path.read_text(), source)
+        done = self.command("set-site-rules", "known-process", "qa", "p", "u", "i", "run")
+        self.assertIn("already present", done)
+        self.command("set-staff", "qa", "D\\u")
+        self.path.write_text(source + "bad = '" + "a" * 64)
+        self.command("set-staff", "qa", code=1)
 
     def test_pinned_rename_warns_of_replacement(self):
         data = self.root / "data"

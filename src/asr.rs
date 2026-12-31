@@ -34,21 +34,53 @@ pub(crate) const KNOWN_MAX: usize = 32;
 /// services that start with the host, not what runs on it afterwards.
 const AFTER_BOOT_MAX: u64 = 15;
 
-/// One known LSASS access of a host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The field with the command line of the process in `Path` (kvakk#61).
+/// Published events show that only for an LSASS block whose `Process Name` is
+/// [`LSASS`]. In the older order it might be LSASS's own, the same whoever
+/// opens it, so it is not read there.
+const COMMAND_LINE: &str = "Target Commandline";
+
+/// Hosts many services, so its path and user do not say who opened LSASS.
+const SVCHOST: &str = "svchost.exe";
+
+/// A known LSASS access as the config lists it.
+#[derive(Clone, Default)]
+pub(crate) struct Listed {
+    pub(crate) program: String,
+    pub(crate) user: String,
+    pub(crate) command_line: Option<String>,
+    pub(crate) after_boot_minutes: Option<u64>,
+}
+
+/// One known LSASS access of a host. It has no `Debug`: a command line can
+/// carry credentials.
+#[derive(Clone)]
 pub(crate) struct Known {
     /// The threat its blocks have.
     threat: String,
+    /// Only blocks with this command line are known, byte for byte
+    /// (kvakk#61); `None` for any. It can carry credentials, so nothing
+    /// shows it.
+    command_line: Option<String>,
     /// Only blocks this soon after the host's boot are known (kvakk#61);
     /// `None` for any.
     after_boot: Option<Ticks>,
 }
 
 impl Known {
-    /// Whether it lists a block with this threat, `since_boot` after the
-    /// boot its post states, if that is known.
-    pub(crate) fn covers(&self, threat: &str, since_boot: Option<Ticks>) -> bool {
+    /// Whether it lists the block with this threat and these fields,
+    /// `since_boot` after the boot its post states, if that is known.
+    pub(crate) fn covers(
+        &self,
+        threat: &str,
+        fields: Fields<'_>,
+        since_boot: Option<Ticks>,
+    ) -> bool {
         self.threat == threat
+            && self
+                .command_line
+                .as_deref()
+                .is_none_or(|line| command_line(fields) == Some(line))
             && self
                 .after_boot
                 .is_none_or(|span| since_boot.is_some_and(|t| (0..=span).contains(&t)))
@@ -201,15 +233,30 @@ fn opened(fields: Fields<'_>) -> Option<String> {
     access(program, user?)
 }
 
-/// One host's known LSASS accesses, `(program, user, after_boot_minutes)` as
-/// the config lists them. An error names the entry by its place, never its
-/// value.
-pub(crate) fn known(entries: &[(String, String, Option<u64>)]) -> Result<Vec<Known>, String> {
+/// The command line of the program an LSASS block names, where the event says
+/// it once and it is known to be that program's ([`COMMAND_LINE`]).
+fn command_line(fields: Fields<'_>) -> Option<&str> {
+    fields
+        .one("Process Name")
+        .is_ok_and(|p| p.eq_ignore_ascii_case(LSASS))
+        .then(|| fields.one(COMMAND_LINE).ok())
+        .flatten()
+}
+
+/// One host's known LSASS accesses. An error names the entry by its place,
+/// never its value.
+pub(crate) fn known(entries: &[Listed]) -> Result<Vec<Known>, String> {
     if entries.len() > KNOWN_MAX {
         return Err(format!("more than {KNOWN_MAX} known_lsass_access entries"));
     }
     let mut out: Vec<Known> = Vec::with_capacity(entries.len());
-    for (i, (program, user, minutes)) in entries.iter().enumerate() {
+    for (i, entry) in entries.iter().enumerate() {
+        let Listed {
+            program,
+            user,
+            command_line,
+            after_boot_minutes,
+        } = entry;
         let at = |why: &str| format!("known_lsass_access {}: {why}", i + 1);
         if !drive_path(program) {
             return Err(at(
@@ -218,10 +265,33 @@ pub(crate) fn known(entries: &[(String, String, Option<u64>)]) -> Result<Vec<Kno
         }
         let threat =
             access(program, user).ok_or_else(|| at("program and user can never match a block"))?;
-        if out.iter().any(|k| k.threat == threat) {
-            return Err(at("configured twice"));
+        if command_line
+            .as_ref()
+            .is_some_and(|c| matches!(c.trim(), "" | "-"))
+        {
+            return Err(at("command_line must not be blank or -"));
         }
-        let after_boot = match minutes {
+        let hosts_services = program
+            .rsplit('\\')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SVCHOST));
+        if hosts_services && (command_line.is_none() || after_boot_minutes.is_none()) {
+            return Err(at(
+                "svchost.exe runs many services: give command_line and after_boot_minutes",
+            ));
+        }
+        for other in out.iter().filter(|k| k.threat == threat) {
+            if other.command_line == *command_line {
+                return Err(at("configured twice"));
+            }
+            // It would take in all the narrower one leaves out.
+            if other.command_line.is_none() || command_line.is_none() {
+                return Err(at(
+                    "an entry without command_line must be the only one for its program and user",
+                ));
+            }
+        }
+        let after_boot = match after_boot_minutes {
             None => None,
             Some(n) => Some(
                 Ticks::try_from(*n)
@@ -235,7 +305,11 @@ pub(crate) fn known(entries: &[(String, String, Option<u64>)]) -> Result<Vec<Kno
                     })?,
             ),
         };
-        out.push(Known { threat, after_boot });
+        out.push(Known {
+            threat,
+            command_line: command_line.clone(),
+            after_boot,
+        });
     }
     Ok(out)
 }
@@ -270,7 +344,11 @@ pub(crate) mod tests {
     pub(crate) fn listing(entries: &[(&str, &str)]) -> Result<Vec<Known>, String> {
         let owned: Vec<_> = entries
             .iter()
-            .map(|&(p, u)| (p.to_owned(), u.to_owned(), None))
+            .map(|&(p, u)| Listed {
+                program: p.to_owned(),
+                user: u.to_owned(),
+                ..Listed::default()
+            })
             .collect();
         known(&owned)
     }
@@ -338,8 +416,15 @@ pub(crate) mod tests {
 
     #[test]
     fn an_entry_can_cover_only_the_minutes_after_a_boot() {
-        let entry = |minutes| known(&[(PROGRAM.to_owned(), USER.to_owned(), minutes)]);
-        let threat = threat(Fields(&BLOCK));
+        let listed = |minutes| Listed {
+            program: PROGRAM.to_owned(),
+            user: USER.to_owned(),
+            after_boot_minutes: minutes,
+            ..Listed::default()
+        };
+        let entry = |minutes| known(&[listed(minutes)]);
+        let block = Fields(&BLOCK);
+        let threat = threat(block);
         let five = &entry(Some(5)).expect("valid")[0];
         let any = &entry(None).expect("valid")[0];
         for (since, covered) in [
@@ -349,19 +434,102 @@ pub(crate) mod tests {
             (Some(-1), false),
             (None, false),
         ] {
-            assert_eq!(five.covers(&threat, since), covered, "{since:?}");
-            assert!(any.covers(&threat, since));
-            assert!(!five.covers("other", since));
+            assert_eq!(five.covers(&threat, block, since), covered, "{since:?}");
+            assert!(any.covers(&threat, block, since));
+            assert!(!five.covers("other", block, since));
         }
         for bad in [0, 16, u64::MAX] {
             assert_eq!(
-                entry(Some(bad)).expect_err("out of range"),
+                entry(Some(bad)).err().expect("out of range"),
                 "known_lsass_access 1: after_boot_minutes must be from 1 to 15"
             );
         }
         // One entry per access, limited or not.
-        let both = [None, Some(5)].map(|m| (PROGRAM.to_owned(), USER.to_owned(), m));
-        assert!(known(&both).is_err());
+        assert!(known(&[None, Some(5)].map(listed)).is_err());
+    }
+
+    /// Two services in svchost.exe under one user, as Defender gives them
+    /// (kvakk#61).
+    #[test]
+    fn an_entry_can_cover_only_one_command_line() {
+        const HOST: &str = "C:\\Windows\\System32\\svchost.exe";
+        const LINE: &str =
+            "C:\\Windows\\system32\\svchost.exe -k LocalSystemNetworkRestricted -p -s SysMain";
+        const GROUP: &str =
+            "C:\\Windows\\system32\\svchost.exe -k LocalServiceNoNetworkFirewall -p";
+        let listed = |line: Option<&str>, minutes| Listed {
+            program: HOST.to_owned(),
+            user: USER.to_owned(),
+            command_line: line.map(str::to_owned),
+            after_boot_minutes: minutes,
+        };
+        let one = known(&[listed(Some(LINE), Some(5))]).expect("valid");
+        let two = known(&[listed(Some(LINE), Some(5)), listed(Some(GROUP), Some(5))]);
+        let two = two.expect("one entry per command line");
+        let covered = |known: &[Known], rest: &[(&str, &str)]| {
+            let mut fields = vec![BLOCK[0], BLOCK[3]];
+            fields.extend(rest);
+            let block = Fields(&fields);
+            let threat = threat(block);
+            assert_eq!(access_parts(&threat), Some((HOST, USER)));
+            known.iter().any(|k| k.covers(&threat, block, Some(1)))
+        };
+        let newer = [("Path", HOST), ("Process Name", LSASS)];
+        let with = |more: &[(&'static str, &'static str)]| [&newer[..], more].concat();
+        assert!(covered(&one, &with(&[(COMMAND_LINE, LINE)])));
+        assert!(!covered(&one, &with(&[(COMMAND_LINE, GROUP)])));
+        assert!(covered(&two, &with(&[(COMMAND_LINE, GROUP)])));
+        for other in [
+            with(&[]),
+            with(&[(COMMAND_LINE, "")]),
+            with(&[(COMMAND_LINE, LINE), (COMMAND_LINE, LINE)]),
+            with(&[(COMMAND_LINE, &LINE[1..])]),
+            with(&[("Parent Commandline", LINE)]),
+            // The older order, where whose command line it is is not known.
+            vec![
+                ("Path", LSASS),
+                ("Process Name", HOST),
+                (COMMAND_LINE, LINE),
+            ],
+        ] {
+            assert!(!covered(&two, &other), "{other:?}");
+        }
+        let refused = |entries: &[Listed]| known(entries).err().expect("refused");
+        for bad in ["", " ", "-"] {
+            assert_eq!(
+                refused(&[listed(Some(bad), Some(5))]),
+                "known_lsass_access 1: command_line must not be blank or -"
+            );
+        }
+        for (line, minutes) in [(None, None), (Some(LINE), None), (None, Some(5))] {
+            let mut entry = listed(line, minutes);
+            for program in [HOST, "c:\\windows\\SysWOW64\\SVCHOST.EXE"] {
+                entry.program = program.to_owned();
+                assert_eq!(
+                    refused(&[entry.clone()]),
+                    "known_lsass_access 1: svchost.exe runs many services: give command_line \
+                     and after_boot_minutes"
+                );
+            }
+            // Any other program needs neither.
+            entry.program = PROGRAM.to_owned();
+            assert!(known(&[entry]).is_ok());
+        }
+        assert_eq!(
+            refused(&[listed(Some(LINE), Some(5)), listed(Some(LINE), Some(6))]),
+            "known_lsass_access 2: configured twice"
+        );
+        let own = |line| Listed {
+            program: PROGRAM.to_owned(),
+            ..listed(line, None)
+        };
+        for pair in [[own(None), own(Some("x"))], [own(Some("x")), own(None)]] {
+            assert_eq!(
+                refused(&pair),
+                "known_lsass_access 2: an entry without command_line must be the only one for \
+                 its program and user"
+            );
+        }
     }
 
     #[test]
@@ -409,12 +577,12 @@ pub(crate) mod tests {
             (PROGRAM, ""),
             (PROGRAM, "-"),
         ] {
-            let e = listing(&[good, (program, user)]).expect_err(program);
+            let e = listing(&[good, (program, user)]).err().expect(program);
             assert!(e.starts_with("known_lsass_access 2: "), "{e}");
             assert!(!e.contains(".exe") && !e.contains("SYSTEM"), "{e}");
         }
         assert_eq!(
-            listing(&[good, good]).expect_err("twice"),
+            listing(&[good, good]).err().expect("twice"),
             "known_lsass_access 2: configured twice"
         );
         let paths: Vec<String> = (0..=KNOWN_MAX).map(|i| format!("C:\\{i}.exe")).collect();

@@ -1181,7 +1181,8 @@ under this rule reads as a program opening LSASS when
 Its alert then says `"<program>" tried to open
 "C:\Windows\System32\lsass.exe" as "<user>"`, each value whole, with
 deceptive characters escaped (`delivery.md`, "Messages"), and the
-rule. Its threat is `<rule>|<program>|<user>`, the same in both orders, so
+rule. It does not show the event's command lines, which can carry
+credentials. Its threat is `<rule>|<program>|<user>`, the same in both orders, so
 on a server each program and user warns by itself, and a harmless
 program's block never hides another's within the window. A block under this
 rule that does not read so, such as one of another target, shows its fields
@@ -1194,8 +1195,9 @@ bound, so it has a bucket of its own too.
 logs many blocks that do no harm. Once such a program has been looked at,
 the receiver's config can list it for the host (`known_lsass_access` under
 a `[[host]]`, each with `program` and `user`, both required; at most 32 per
-host). A block that reads as a program opening LSASS, from that host, with
-both equal to one entry's byte for byte, letter case included, is kind 51:
+host; two optional keys, below, narrow an entry). A block that reads as a
+program opening LSASS, from that host, with both equal to one entry's byte for
+byte, letter case included, and all else that entry asks for, is kind 51:
 stored, never alerted, and counted in the digest per program and user. Any
 other block keeps the decision it has without the entry: the same program
 blocked by another rule, opening something else or run as another user,
@@ -1203,8 +1205,8 @@ another program, another host, or a field in doubt.
 
 A config is refused for a `program` or `user` that breaks the last two
 conditions above, a `program` that is `lsass.exe` itself, an entry whose
-threat would be stored as a hash, and a duplicate. Nothing else is
-checked: any other value loads, and one that differs from what Defender
+threat would be stored as a hash, a duplicate, and what the two optional keys
+rule out. Nothing else is checked: any other value loads, and one that differs from what Defender
 writes, if only by a space at the end, matches nothing, so the blocks go on
 warning.
 
@@ -1221,27 +1223,57 @@ Defender reports, not by its file or signature, so an entry also accepts a
 replaced executable at that path and code injected into that program.
 Therefore never list a program that runs what others give it, such as
 `powershell.exe`, `rundll32.exe` or `svchost.exe`, nor one in a folder
-ordinary users can write to, but for `svchost.exe` as the next paragraph
-says. Only the digest's count still shows a change,
+ordinary users can write to, but for `svchost.exe` as the next paragraphs
+say. Only the digest's count still shows a change,
 and the digest is never pushed to the phone: `kvakk --history` on the
 receiver prints it (`delivery.md`, "The daily digest").
 
-**Known only after a boot (kvakk#61).** On some hosts a Windows service in
-`C:\Windows\System32\svchost.exe` tries to open LSASS once at every boot, and
-no field says which service it is. An entry may therefore carry
-`after_boot_minutes`, 1 to 15: it then matches only a block whose post
-states `boot` and whose `time` is from that boot to so many minutes after
-it, and not after the post's `sent`. At any other time, or without `boot`,
-the block has the decision it has without the entry. One access has one
-entry, with or without the key. Such a block is kind 51 like any known
-access, and its count never touches a dedup window.
+**Known by command line, and only after a boot (kvakk#61).** On some hosts a
+Windows service in `C:\Windows\System32\svchost.exe` tries to open LSASS once
+at every boot. Many services run in that program as the same user, so an
+entry may carry two more keys, each of which narrows it. An entry whose
+program's file name is `svchost.exe`, in any letter case, must have both, or
+the config is refused.
 
-What this accepts: an attempt from inside any service run as that user in
-those minutes is counted too, and so are several. The boot stated is the
-last one when the block was read, so a block read only after another boot
-warns; of two reports of one block the first stored decides. An entry for
-`svchost.exe` without the key would hide such attempts at any time: give it
-the key.
+- `command_line`: it then matches only a block whose `Process Name` is
+  `lsass.exe` as above and that has `Target Commandline` once, equal byte for
+  byte. In published events of that order the field is the command line of the
+  program in `Path`. None was found of the older order with a command line:
+  there it could be that of LSASS, the same whoever opens it, so such a block
+  never matches an entry with this key. Nor does one whose field is missing or
+  empty, as in some published events. A blank value or `-` is refused.
+- `after_boot_minutes`, 1 to 15: it then matches only a block whose post
+  states `boot` and whose `time` is from that boot to so many minutes after
+  it, and not after the post's `sent`. The boot stated is the last one when
+  the block was read, so a block read only after another boot does not match;
+  of two reports of one block the first stored decides.
+
+A block that no entry matches has the decision it has without them. One
+that matches is kind 51 like any known access and never opens a dedup window
+or counts in one. Entries for one program and user must each have a
+`command_line` of their own: one without it would take in all the others
+leave out, so it must be the only one, and any other pair is refused.
+
+Read the command line in the event's XML on the host, or on the receiver
+with `scripts/show-event.py STORE RECORD "Target Commandline"`, and see that
+it is the service expected before listing it. The script prints a backslash
+doubled; in the config, in single quotes, it is written once, and a space at
+the end belongs to the value:
+
+```toml
+[[host.known_lsass_access]]
+program = 'C:\Windows\System32\svchost.exe'
+user = 'NT AUTHORITY\SYSTEM'
+command_line = 'C:\Windows\system32\svchost.exe -k LocalSystemNetworkRestricted -p -s SysMain'
+after_boot_minutes = 5
+```
+
+What this accepts: in those minutes, attempts by code inside that service,
+or by any process with that program, user and command line, however many.
+Without `-s` the line names only a group, and every service in it is
+accepted. The threat does not hold the command line, so two services in
+`svchost.exe` as one user share a digest row, and share a dedup window where
+neither block matches an entry: the second is then only counted.
 
 No other rule has such a list, since its blocks do not say which path did
 it.

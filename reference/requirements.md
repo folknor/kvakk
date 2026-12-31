@@ -304,7 +304,8 @@ Requirements, not design; how it's built is this project's business.
    counted in the digest and never alerted: staff and known logons (point 11),
    known processes (point 12), known programs an ASR rule blocked from
    opening LSASS (kvakk#56: the config lists each per host by program and
-   user, and can limit an entry to the first minutes after a boot, kvakk#61;
+   user, and can limit an entry to one command line and to the first minutes
+   after a boot, both of which one for `svchost.exe` must have, kvakk#61;
    any other block is judged as without the entry, `protocol.md`, "Attack surface
    reduction blocks") and point 13's routine families. Some are
    stored only, neither alerted nor counted: excluded logons and most unlocks (point 11)

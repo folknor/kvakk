@@ -70,7 +70,7 @@ receiver: missing heartbeats, which alert.
     disabled (5001, 5010, 5012) are critical. An attack surface reduction
     block (1121) is a warning, but counts in the digest where a host's
     `known_lsass_access` lists the program and user that tried to open
-    LSASS.
+    LSASS, if need be only with one command line or soon after a boot.
   - Log cleared (Security 1102, System 104) is always critical.
   - Sysmon and service events: a shell or `MSBuild.exe` started by IIS's
     `w3wp.exe`, `MSBuild.exe` started at all, `*.sorry` files, and one
@@ -240,7 +240,10 @@ token = "<64+ hex digits or 43+ base64url chars>"
 # [[host.known_lsass_access]]
 # program = 'C:\Program Files\Agent\service.exe' # both as the alert shows them,
 # user = 'NT AUTHORITY\SYSTEM'                   # byte for byte
-# after_boot_minutes = 5    # 1 to 15: only that soon after a boot; always for svchost.exe
+# These two narrow an entry further. One for svchost.exe must have both.
+# command_line = 'C:\Windows\system32\svchost.exe -k Group -p -s Service' # the
+#                           # event's "Target Commandline", whole, byte for byte
+# after_boot_minutes = 5    # 1 to 15: only that soon after a boot
 
 [[host]]
 name = "watcher-01"

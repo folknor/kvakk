@@ -14,6 +14,7 @@ use crate::{
     asr::Known,
     config::HostKey,
     logins::{LoginRules, Logins},
+    rules::Fields,
     sysmon::KnownProcess,
     time::Ticks,
 };
@@ -89,12 +90,18 @@ impl HostRules {
         self.ipban.as_deref()
     }
 
-    /// Whether an ASR block's threat is a known LSASS access on this host,
-    /// `since_boot` after its boot, where that is known.
-    pub(crate) fn knows_lsass_access(&self, threat: &str, since_boot: Option<Ticks>) -> bool {
+    /// Whether an ASR block with this threat and these fields is a known
+    /// LSASS access on this host, `since_boot` after its boot, where that is
+    /// known.
+    pub(crate) fn knows_lsass_access(
+        &self,
+        threat: &str,
+        fields: Fields<'_>,
+        since_boot: Option<Ticks>,
+    ) -> bool {
         self.lsass
             .iter()
-            .any(|known| known.covers(threat, since_boot))
+            .any(|known| known.covers(threat, fields, since_boot))
     }
 
     /// Test rules: these with these known LSASS accesses.

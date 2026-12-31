@@ -178,13 +178,20 @@ struct RawKnownProgramLogon {
 struct RawKnownLsassAccess {
     program: String,
     user: String,
+    /// Only with this command line (kvakk#61).
+    command_line: Option<String>,
     /// Only in the first minutes after a boot (kvakk#61).
     after_boot_minutes: Option<u64>,
 }
 
-impl From<RawKnownLsassAccess> for (String, String, Option<u64>) {
+impl From<RawKnownLsassAccess> for crate::asr::Listed {
     fn from(k: RawKnownLsassAccess) -> Self {
-        (k.program, k.user, k.after_boot_minutes)
+        Self {
+            program: k.program,
+            user: k.user,
+            command_line: k.command_line,
+            after_boot_minutes: k.after_boot_minutes,
+        }
     }
 }
 
@@ -1365,6 +1372,11 @@ mod tests {
         assert!(with(&format!("{entry}rule = \"x\"\n")).is_err());
         assert!(with(&format!("{entry}after_boot_minutes = 5\n")).is_ok());
         assert!(with(&format!("{entry}after_boot_minutes = 0\n")).is_err());
+        assert!(with(&format!("{entry}command_line = 'x.exe -k'\n")).is_ok());
+        assert_eq!(
+            with(&format!("{entry}command_line = ''\n")).expect_err("blank"),
+            "host 1: known_lsass_access 1: command_line must not be blank or -"
+        );
         let e = with(&entry.replace("C:\\Program Files", "sekrit")).expect_err("program");
         assert_eq!(
             e,

@@ -529,14 +529,16 @@ pub(crate) struct Recognised {
 
 /// Recognises an event (R2, the contract's "Log-cleared events" and
 /// "Logons") and decides its R5 threat, from the event itself and `rules`,
-/// what the config says of the host that sent it ([`crate::site`]). An
-/// LSASS access known only after a boot is [`after_boot`]'s.
+/// what the config says of the host that sent it ([`crate::site`]).
+/// `since_boot` is how long after that host's boot it was, where its post
+/// tells: an LSASS access may be known only then (kvakk#61).
 pub(crate) fn recognise(
     channel: &str,
     provider: &str,
     id: u64,
     fields: &[(&str, &str)],
     rules: &HostRules,
+    since_boot: Option<Ticks>,
 ) -> Recognised {
     let fields = Fields(fields);
     let (kind, threat, unmatched) = match FirewallOperation::from_id(id) {
@@ -546,7 +548,7 @@ pub(crate) fn recognise(
             (kind, Some(operation.threat(fields)), matched.is_none())
         }
         _ => {
-            let (kind, threat) = classify_fields(channel, provider, id, fields, rules);
+            let (kind, threat) = classify_fields(channel, provider, id, fields, rules, since_boot);
             (kind, threat, false)
         }
     };
@@ -569,7 +571,8 @@ pub(crate) fn recognise(
     }
 }
 
-/// [`recognise`], for what a test asks of it: what is stored.
+/// [`recognise`], for what a test asks of it: what is stored, of an event
+/// whose host's boot is not known.
 #[cfg(test)]
 pub(crate) fn classify(
     channel: &str,
@@ -578,25 +581,8 @@ pub(crate) fn classify(
     fields: &[(&str, &str)],
     rules: &HostRules,
 ) -> (Kind, Option<String>) {
-    let r = recognise(channel, provider, id, fields, rules);
+    let r = recognise(channel, provider, id, fields, rules, None);
     (r.kind, r.threat)
-}
-
-/// What [`recognise`] made of an event, now that it is known how long after
-/// the host's boot it was: a block the config knows only then is
-/// [`Kind::KnownLsassAccess`] (kvakk#61).
-pub(crate) fn after_boot(
-    kind: Kind,
-    threat: Option<&str>,
-    since_boot: Ticks,
-    rules: &HostRules,
-) -> Kind {
-    if kind == Kind::AsrBlock
-        && threat.is_some_and(|t| rules.knows_lsass_access(t, Some(since_boot)))
-    {
-        return Kind::KnownLsassAccess;
-    }
-    kind
 }
 
 pub(crate) const THREAT_MAX_BYTES: usize = 1024;
@@ -622,6 +608,7 @@ fn classify_fields(
     id: u64,
     fields: Fields<'_>,
     rules: &HostRules,
+    since_boot: Option<Ticks>,
 ) -> (Kind, Option<String>) {
     let logins = rules.logins();
     if (channel, provider, id) == (SECURITY, AUDITING_PROVIDER, 4624) {
@@ -658,7 +645,7 @@ fn classify_fields(
     if kind == Kind::AsrBlock
         && threat
             .as_deref()
-            .is_some_and(|t| rules.knows_lsass_access(t, None))
+            .is_some_and(|t| rules.knows_lsass_access(t, fields, since_boot))
     {
         return (Kind::KnownLsassAccess, threat);
     }
@@ -2086,11 +2073,18 @@ mod tests {
             (2032, Vec::new(), fw, false),
         ] {
             let site = HostRules::default();
-            let r = recognise(FIREWALL_CHANNEL, FIREWALL_PROVIDER, id, &fields, &site);
+            let r = recognise(
+                FIREWALL_CHANNEL,
+                FIREWALL_PROVIDER,
+                id,
+                &fields,
+                &site,
+                None,
+            );
             assert_eq!((r.kind, r.unmatched), (kind, unmatched), "{id} {fields:?}");
         }
         let site = HostRules::default();
-        assert!(!recognise("Other", FIREWALL_PROVIDER, 2097, &[], &site).unmatched);
+        assert!(!recognise("Other", FIREWALL_PROVIDER, 2097, &[], &site, None).unmatched);
     }
 
     #[test]

@@ -211,7 +211,6 @@ pub(crate) fn prepare(
     };
     match endpoint {
         Endpoint::Events => {
-            // Up to `sent`: a later event would be from a clock that is ahead.
             let boot = crate::sqlstop::boot(Some(body));
             events(body, &mut accepted, |e| facts(e, rules, boot, sent));
         }
@@ -314,16 +313,15 @@ fn facts(
         put(&mut h, name);
         put(&mut h, value);
     }
+    // Up to `sent`: a later event would be from a clock that is ahead.
+    let since_boot = boot
+        .and_then(|b| time.checked_sub(b))
+        .filter(|_| time <= sent);
     let rules::Recognised {
-        mut kind,
+        kind,
         threat,
         unmatched,
-    } = rules::recognise(channel, provider, id, &fields, host);
-    if let Some(since) = boot.and_then(|b| time.checked_sub(b))
-        && time <= sent
-    {
-        kind = rules::after_boot(kind, threat.as_deref(), since, host);
-    }
+    } = rules::recognise(channel, provider, id, &fields, host, since_boot);
     let facts = EventFacts {
         identity: h.finalize().into(),
         kind,
@@ -578,9 +576,16 @@ mod tests {
     fn a_block_after_the_stated_boot_is_known_where_the_config_says_so() {
         let user = "NT AUTHORITY\\SYSTEM";
         let svchost = "C:\\Windows\\System32\\svchost.exe";
-        let known = crate::asr::known(&[(svchost.to_owned(), user.to_owned(), Some(5))]);
+        let line =
+            "C:\\Windows\\system32\\svchost.exe -k LocalSystemNetworkRestricted -p -s SysMain";
+        let known = crate::asr::known(&[crate::asr::Listed {
+            program: svchost.to_owned(),
+            user: user.to_owned(),
+            command_line: Some(line.to_owned()),
+            after_boot_minutes: Some(5),
+        }]);
         let rules = HostRules::default().with_lsass(known.expect("valid"));
-        let kind = |boot: Option<&str>, time: &str| {
+        let judged = |boot: Option<&str>, time: &str, line: &str| {
             let mut body = serde_json::json!({
                 "id": "a", "host": "qa", "sender": "s", "sent": "2026-12-25T15:00:00Z",
                 "events": [{
@@ -590,6 +595,7 @@ mod tests {
                     "fields": [
                         ["ID", "9E6C4E1F-7D60-472F-BA1A-A39EF669E4B2"],
                         ["Path", svchost], ["Process Name", crate::asr::LSASS], ["User", user],
+                        ["Target Commandline", line],
                     ],
                 }],
             });
@@ -603,7 +609,13 @@ mod tests {
             };
             a.events[0].as_ref().expect("conforms").kind
         };
+        let kind = |boot, time| judged(boot, time, line);
         let boot = Some("2026-12-25T14:32:09Z");
+        // Another service as the same user, just as soon.
+        assert_eq!(
+            judged(boot, "2026-12-25T14:32:59Z", "svchost.exe -k netsvcs"),
+            Kind::AsrBlock
+        );
         assert_eq!(kind(boot, "2026-12-25T14:32:59Z"), Kind::KnownLsassAccess);
         for (boot, time) in [
             (None, "2026-12-25T14:32:59Z"),

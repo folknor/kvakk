@@ -64,10 +64,18 @@ All notable changes to kvakk are recorded here. The format follows
 - `after_boot_minutes` in a `[[host.known_lsass_access]]`: the entry then
   counts only blocks in the first 1 to 15 minutes after the host booted, for
   a Windows service that opens LSASS at every boot from `svchost.exe`
-  (kvakk#61). Give an entry for `svchost.exe` this key, since without it an
-  attempt at any time is hidden. It needs kvakk-sender 3.14.0 or 4.10.0; with
+  (kvakk#61). It needs kvakk-sender 3.14.0 or 4.10.0; with
   an older sender such a block warns. A kvakk without it refuses the key. No
   new stored code.
+- `command_line` in a `[[host.known_lsass_access]]`: the entry then counts
+  only blocks whose `Target Commandline` is that, and not every service in
+  `svchost.exe` that runs as the same user (kvakk#61). A command line without
+  `-s` names a group of services and covers them all. The
+  alert does not show the command line, since one can carry credentials;
+  "Attack surface reduction blocks" in `reference/protocol.md` says where to
+  read it. An entry for `svchost.exe` must now have both this key and
+  `after_boot_minutes`, and a config where one lacks either is refused. A
+  kvakk without it refuses the key. No new stored code and no sender change.
 - A SQL Server stop by a restart of its host is counted in the digest and no
   longer warns, once the service runs again after the boot (kvakk#62). Until
   then it is held, at most 15 minutes, and warns if the service does not come

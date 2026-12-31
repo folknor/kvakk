@@ -344,7 +344,8 @@ enum Kind: u8, inventory KINDS {
     FirewallUndone = 61,
     /// A firewall rule added as SYSTEM by the program that deleted one of the
     /// same name at most ten minutes before, of which kvakk had no report, so
-    /// that nothing says what it was (kvakk#75): one warning for the two.
+    /// that nothing says what it was (kvakk#75): the warning covers a same-post
+    /// or held delete. An earlier immediate warning stands separately.
     FirewallReplaced = 62,
 }
 }

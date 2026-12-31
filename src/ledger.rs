@@ -9858,9 +9858,9 @@ AAAAAAAAAAAAAAAA";
         }
     }
 
-    /// The two warnings that wait page the same way, each in its own words.
+    /// The three warnings that wait page the same way, each in its own words.
     #[test]
-    fn a_removed_host_warns_of_a_held_flag_and_stop() {
+    fn a_removed_host_warns_of_a_held_flag_stop_and_delete() {
         let d = dir("ledger-leave-warnings");
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
         let mut w = timed(&d, crate::timing::DEFAULT, &clock);
@@ -9871,6 +9871,8 @@ AAAAAAAAAAAAAAAA";
         send(&mut w, Endpoint::Events, &flag);
         let stop = sql_post("s", &[(17147, 9), (7036, 10)]);
         send(&mut w, Endpoint::Events, &stop);
+        let delete = fw_post(1, &[(1, deleted("{A}", "Agent", MSIEXEC))]);
+        send(&mut w, Endpoint::Events, &delete);
         drop(w);
         drop(with_pins(&d, &clock, &[]));
         // `with_pins` keeps qa, as a client: it is retained, and waits.
@@ -9880,9 +9882,10 @@ AAAAAAAAAAAAAAAA";
         let pages = page_lines(&d);
         assert_eq!(pages.len(), 1, "{pages:?}");
         let lines = &pages[0].1;
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         for part in [
             "no Defender platform update had explained it when kvakk was about to stop watching this host under this name",
+            "firewall rule deleted, Agent, by",
             "and nothing shows that it came back with the host",
         ] {
             assert!(lines.iter().any(|l| l.contains(part)), "{part}: {lines:?}");

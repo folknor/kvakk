@@ -5,7 +5,8 @@ Usage:
   set-site-rules.py CONFIG ipban HOST PATH
   set-site-rules.py CONFIG known-process HOST PARENT_NAME USER IMAGE COMMAND_LINE
 
-Sets ipban or appends a known process unless its command line already exists.
+Sets ipban or appends a known process unless all four fields match an entry
+(parent name ignores ASCII case).
 Refuses to append to known processes not written as [[host.known_process]].
 Rewrites CONFIG in place (mode kept). Requires Python 3.11+ and
 kvakk on PATH to validate the result.

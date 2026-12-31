@@ -21,20 +21,34 @@ In the PowerShell pass of `windows-senders`, the first assertion after the clear
 
 On recurrence, check the assertion output for the report about record 3 in the queue and its send attempt in `sender.log`. If neither is there, check `looks` and the Security anchor in `state.json` to see how far the second turn got. There is no evidence yet of permanent loss.
 
-## HYGIENE-302 - "Collection gaps" names two of the three warnings that wait
-
-`reference/protocol.md`, "Collection gaps", says that a hold ending with its host's watch "holds for the two warnings that wait", a network sensor flag and a SQL Server stop. Since kvakk#75 a firewall rule's delete waits too (`What::is_held_warning` in `src/record.rs`) and pages the same way when its host is removed, renamed or its name given to another node. "Security settings" in the same document says so and points at "Collection gaps", and `reference/requirements.md` point 2 counts three. The comment on `a_removed_host_warns_of_a_held_flag_and_stop` in `src/ledger.rs` also says two, and no test was found that removes a host with a firewall delete held.
-
-## HYGIENE-303 - Some texts still promise one warning for every replaced unknown firewall rule
-
-A rule kvakk had no report of, deleted and replaced by one of its name, gives one warning only where the delete is in the add's post or was held. Where the delete came in an earlier post and warned at once, as one through `netsh.exe` does, the add warns as well, so there are two. kvakk#77 corrected `reference/requirements.md` point 13 and the *Replaced* bullet in `reference/protocol.md`, "Security settings". Still without the exception: in that same section, the paragraph on a rule kvakk holds no report of ("once for both if it is replaced as above", and "warns once for each rule it replaces") and the table row "warning, for the delete too"; the kvakk#75 entry under Unreleased in `CHANGELOG.md`; the introduction of `src/firewall.rs`; and the comment on `Kind::FirewallReplaced` in `src/rules.rs`. The behaviour is decided and only the texts are off.
-
-## HYGIENE-304 - The layout in AGENTS.md lacks firewall.rs and sqlstop.rs
-
-`src/firewall.rs` (what each host's firewall rules were last reported to be) and `src/sqlstop.rs` (SQL Server stops around a boot) have no line in the layout list of `AGENTS.md`. They are named only in the line of `rules/loss.rs`, as its users, so the list does not say where either is judged. Every other module `src/main.rs` declares is there.
-
 ## HYGIENE-305 - Two services in svchost.exe share one LSASS warning
 
 The threat of an LSASS-rule 1121 (`asr::access` in `src/asr.rs`) is rule, program and user, and it is the R5 key. So two blocks of `C:\Windows\System32\svchost.exe` as the same user share a window though they come from different services, with different `Target Commandline`. If no `known_lsass_access` entry matches the first, such as SysMain's at boot on a host without the entry, another service's block as that user within the window (an hour by default) reaches the phone only as part of the count in the silent summary. The digest also adds up two listed services in one row. `reference/protocol.md`, "Attack surface reduction blocks", states both as accepted since kvakk#61.
 
 Not changed there because threats are shown in summaries and digests while a command line can carry credentials, and because a line with a random argument would give each block a window of its own. The command line must stay out of the threat. A way out would tell svchost services apart without storing the line, and leave the windows open at an upgrade to end by themselves.
+
+## HYGIENE-308 - A config edited as another user can become unreadable to kvakk
+
+`replace` in `scripts/edit_host.py` puts a new file in place of the config and restores its mode, not its owner. Run as root on a config of mode 0600, it leaves a file only root can read, and kvakk's user fails to load it at the next start. `reference/operations-scripts.md`, "Config edits", says to run as kvakk's user, but only of the rename and its store check. Read, not run.
+
+## HYGIENE-309 - The edited config is not synced before it replaces the old one
+
+`replace` in `scripts/edit_host.py` writes the candidate and calls `os.replace` with no `fsync` of the file or its directory. A power loss or kernel crash soon after can, depending on the filesystem, leave an empty or short config, or the old one after the script reported success. Read, not run.
+
+## HYGIENE-310 - A config editor can report failure after the edit is made
+
+`replace` in `scripts/edit_host.py` calls `os.replace` as the last statement inside a `tempfile.TemporaryDirectory`. If removing that directory then raises an `OSError`, `edit` prints "cannot edit config: ..." and exits 1 though the config already holds the edit, and the operator takes it as unchanged. It takes a removal that fails, as on a failing filesystem or when someone else deletes the directory's contents at that moment. Read, not provoked.
+
+## HYGIENE-311 - make-watcher-config.py can stop halfway and then block its own rerun
+
+`scripts/make-watcher-config.py` writes `.secrets/watcher-config.toml` and then `.secrets/kvakk.service`, each with `O_EXCL`, and looks for neither beforehand. If only the unit exists, as when the config alone was removed to be generated anew, the config is written and the script ends in a `FileExistsError` traceback without saying what it wrote. A second run fails on the config the first one left. Read, not run.
+
+## HYGIENE-313 - Undecided: should release builds check for integer overflow?
+
+`[profile.release]` in `Cargo.toml` does not set `overflow-checks`, so arithmetic that panics in the dev builds `brokkr check` tests wraps silently in the deployed receiver and the Windows sender. kvakk#60 settled the rest of the profile and left this open, as it is about behaviour and not build time. It takes an arithmetic bug that no test reaches. A look through grep output for the arithmetic in `src/` and `sender/src/` found no overflow that input can reach, which is no proof.
+
+- For: a wrong judgement in an alert service is silent, while a crash of the receiver is seen by the watcher.
+- Against: `Index::fold` in `src/ledger.rs` runs after the frame is appended, so a panic there would repeat at every replay and the receiver would not start again without a new build. One in rendering would repeat until the frame is past retention.
+- Cost: with the profile otherwise as it is, the start on a generated year was within noise, 0 to 3 percent. The figures are in kvakk#60.
+
+The owner decides.

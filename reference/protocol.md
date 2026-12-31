@@ -845,8 +845,8 @@ much of the grace is left: nothing that comes later under another name ends
 the hold, and a renamed token host cannot be told from one removed and
 another added. The page says that the channel was not reported read again when
 kvakk was about to stop watching the host under this name. The same holds for
-the two warnings that wait, a network sensor flag ("Security settings") and a
-SQL Server stop ("Sysmon and services"). A kvakk before this rule dropped such
+the three warnings that wait, a network sensor flag ("Security settings"), a
+SQL Server stop ("Sysmon and services") and a firewall rule delete ("Security settings"). A kvakk before this rule dropped such
 holds unpaged unless their deadline had passed.
 
 A gap paged in the digest counts as one collection gap; held reports count
@@ -1808,7 +1808,7 @@ kvakk decides:
 | Firewall rule events, a rule put back as it was (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing |
 | Firewall rule events, a delete whose rule is added again in the same post (below) | counted, not alerted | none (no R5 key); the stored threat is as for other | nothing |
 | Firewall rule events, such a delete on a server with no add yet (below) | held 15 minutes; a warning if no add follows | as for other | nothing until the hold ends; then one warning line, or the digest count |
-| Firewall rule events, an add that replaces a rule kvakk had no report of (below) | warning, for the delete too | as for other | one line, as for other, that says so |
+| Firewall rule events, an add that replaces a rule kvakk had no report of (below) | warning, covers a same-post or held delete too | as for other | one line, as for other, that says so |
 | Firewall rule events, other (IPBan's other rules with a new hash among them) | warning | `rule <RuleId> ` and the hex SHA-256 of the rule properties below | one line (below): `RuleName` (or `rule <RuleId>` where the name is missing, empty or repeated), how the rule was left (below), `program <ApplicationPath>`, `ports <LocalPorts>`, `remote <RemoteAddresses>`, `by <ModifyingApplication>`, `as <ModifyingUser>` |
 
 A rule event's line shows each of those fields that is present once and
@@ -2162,10 +2162,9 @@ and no R5 window, so neither it nor a later summary ever reaches the phone.
   deleted, by an event of a post that lost nothing: those are judged by their own rules above.
 
   A rule kvakk holds no such report of still warns when it is closed or comes
-  back, once for both if it is replaced as above. So the first update of a
-  product after kvakk began to hear of its rules warns once for each rule it
-  replaces, and later ones, which put back what kvakk knows by then, not at
-  all. kvakk
+  back, once for both if the replacement finds the delete in the same
+  post or held. If the delete already warned, the add warns separately.
+  Later updates that restore known rules can pass quietly. kvakk
   forgets what it knows of all the host's rules, and counts nothing of the
   same post this way, when its history may have a hole: a `kvakk-sender` 1
   or 5 or a System 104 about this channel or about none it names, an event

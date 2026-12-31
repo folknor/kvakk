@@ -55,10 +55,9 @@ All notable changes to kvakk are recorded here. The format follows
   rule is counted in the digest when the same program, as SYSTEM, puts the
   rule back within 10 minutes. On a server the delete waits up to 15 minutes
   for that, and then warns. A rule kvakk had no report of, deleted and
-  replaced by one of its name, is one warning for the two instead of one
-  each, and not none: a delete does not say whether the rule blocked
-  something. So the first update of a product can still warn, once for each
-  rule. A block rule's delete, a rule for something new, and an outbound rule
+  replaced by one of its name, gives one warning if the delete is in the
+  same post or was held. If the delete already warned, the add warns too.
+  A block rule's delete, a rule for something new, and an outbound rule
   deleted by a user warn at once as before. New kinds 60 to 62; an older kvakk cannot
   read a store holding them. No sender change.
 - `after_boot_minutes` in a `[[host.known_lsass_access]]`: the entry then

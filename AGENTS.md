@@ -53,6 +53,8 @@ src/
   journal.rs, record.rs, ledger.rs, time.rs          # store and the one commit path
   claims.rs, claims/                                 # who has which alert: a journal, thread and HTTP paths of its own, and kvakk --verdicts, and what machines read of the past
   rules.rs, logins.rs, sysmon.rs, settings.rs        # classification and severity
+  firewall.rs                                        # reported firewall rules and their changes
+  sqlstop.rs                                         # SQL Server stops around a boot
   rules/loss.rs                                      # where a host's history has a hole, for sqlstop.rs and firewall.rs
   rules/tail.rs                                      # which collection gaps an unclean stop explains
   unlocks.rs                                         # which session reconnects a known logon quiets

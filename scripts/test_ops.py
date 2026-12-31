@@ -91,6 +91,16 @@ class Operations(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertEqual(result.stdout, b"")
 
+    def test_case_only_rename(self):
+        self.command("rename-host", "qa", "QA")
+        self.assertEqual(tomllib.loads(self.path.read_text())["host"][0]["name"], "QA")
+
+    def test_same_command_with_different_process_fields(self):
+        for parent, user, image in [("P", "u", "i"), ("other", "u", "i"), ("p", "U", "i"), ("p", "u", "I")]:
+            self.command("set-site-rules", "known-process", "qa", parent, user, image, "run")
+        rules = tomllib.loads(self.path.read_text())["host"][0]["known_process"]
+        self.assertEqual(len(rules), 4)
+
     def test_host_only(self):
         self.path.chmod(0o640)
         self.command("rename-host", "lab", "new", code=1)

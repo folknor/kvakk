@@ -14,7 +14,7 @@ import os
 import sys
 from pathlib import Path
 
-from host_config import toml_string
+from host_config import host_key, toml_string
 
 UNIT = """[Unit]
 Description=kvakk watcher
@@ -43,12 +43,9 @@ def main() -> int:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     url, host, user, to = sys.argv[1:]
-    if (
-        not 1 <= len(host) <= 63
-        or host.startswith("-")
-        or host.endswith("-")
-        or not all(c.isascii() and (c.isalnum() or c == "-") for c in host)
-    ):
+    try:
+        host_key(host)
+    except ValueError:
         print("refusing: invalid watcher host name", file=sys.stderr)
         return 2
     secrets = Path(__file__).resolve().parent.parent / ".secrets"

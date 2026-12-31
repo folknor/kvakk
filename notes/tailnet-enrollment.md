@@ -44,11 +44,11 @@ Only the Windows acceptance run remains.
 
 - PowerShell 7 only, never Windows PowerShell 5.1: the servers run pwsh
   7.6.11, the task action is pwsh.exe 7, the sender starts with
-  `#Requires -Version 7`. The Linux gate tests the same runtime; the
+  `#Requires -Version 7`. The Linux gate tests supported PowerShell lines; the
   acceptance run repeats nothing under powershell.exe. Stated durably in
   reference/requirements.md "The sender" and AGENTS.md.
 - The gate calls pwsh at /opt/microsoft/powershell/7/pwsh and fails
-  unless it is exactly 7.6.11; PSScriptAnalyzer 1.25.0 must load. A
+  unless its release belongs to a line in reporters/windows/powershell-lines.psd1; PSScriptAnalyzer 1.25.0 must load. A
   missing tool fails, never skips.
 - Python-driven behaviour tests against a fake receiver, each case a
   fresh pwsh running the real script with the task's argument shape.

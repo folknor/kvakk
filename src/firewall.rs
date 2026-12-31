@@ -15,7 +15,8 @@
 //! later one ([`Judged::waits`], held by [`crate::dedup`]). A rule never
 //! reported here gives its delete no meaning: it may have blocked something.
 //! So the add of a rule of its name by the same program is never routine, but
-//! the two are one warning instead of two ([`Kind::FirewallReplaced`]).
+//! the add ([`Kind::FirewallReplaced`]) covers a same-post or held delete.
+//! If the delete already warned, the add warns separately.
 //!
 //! A remembered state is only as good as the history behind it. Whatever
 //! puts that in doubt, a record the sender lost, an event out of order or

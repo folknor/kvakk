@@ -19,7 +19,8 @@ before reading. It remains held across replacement, so concurrent editors
 read the preceding edit. Other writers must cooperate for this to hold.
 Only a host can match, by the ASCII case-insensitive key in
 `protocol.md` "Authentication". Machine and legacy agent names are separate.
-A known process with the same decoded command line is left alone, and a
+A known process matching all four decoded fields (parent name ignores ASCII
+case, user, image and command line match exactly) is left alone, and a
 value that is already set leaves the file as it is.
 
 An edit replaces, removes or adds one statement or table in the text and

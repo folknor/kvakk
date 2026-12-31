@@ -165,14 +165,20 @@ def render(source: str, name: str, field: str, value) -> str:
         raise ValueError("expected one matching host")
     index = keys.index(key)
     host = hosts[index]
-    if field == "name" and host_key(value) in keys:
+    if field == "name" and host_key(value) in keys and value.lower() != key:
         raise ValueError("host name already configured")
     if field == "known_process":
         rules = host.setdefault(field, [])
         if not isinstance(rules, list):
             raise ValueError("known_process is no array")
-        if any(rule["command_line"] == value["command_line"] for rule in rules):
-            return source
+        for rule in rules:
+            parent = rule["parent_name"]
+            if parent == value["parent_name"] or (
+                parent.isascii() and parent.lower() == value["parent_name"].lower()
+                and value["parent_name"].isascii()
+            ):
+                if all(rule[k] == value[k] for k in ("user", "image", "command_line")):
+                    return source
         rules.append(value)
     elif value == []:
         if field not in host:

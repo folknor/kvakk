@@ -124,5 +124,14 @@ too_many_lines = "deny"
 print_stderr = "deny"
 print_stdout = "deny"
 
+# The deployed receiver and the compiled sender. overflow-checks as in the
+# builds the tests run: a wrapped number is a wrong judgement nobody sees, and
+# can be stored as a decision that every replay keeps, while a panic shows, as
+# an outage the watcher mails, a silent host or a queue that stays. The price:
+# a panic after a frame is stored comes again at every start, also for a frame
+# that an earlier build folded with a wrap, so the receiver stays down until a
+# build that mends it. The store and the senders' queues keep the posts
+# meanwhile.
 [profile.release]
 strip = true
+overflow-checks = true

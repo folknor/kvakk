@@ -70,7 +70,8 @@ All notable changes to kvakk are recorded here. The format follows
   only blocks whose `Target Commandline` is that, and not every service in
   `svchost.exe` that runs as the same user (kvakk#61). A command line without
   `-s` names a group of services and covers them all. The
-  alert does not show the command line, since one can carry credentials;
+  alert shows only the service's name of the command line, since one can carry
+  credentials;
   "Attack surface reduction blocks" in `reference/protocol.md` says where to
   read it. An entry for `svchost.exe` must now have both this key and
   `after_boot_minutes`, and a config where one lacks either is refused. A
@@ -226,6 +227,17 @@ All notable changes to kvakk are recorded here. The format follows
   where its fields tell (kvakk#56). Warnings under that rule now have a
   dedup window per program and user, where one program's block hid every
   other's. No sender change.
+- Two Windows services in `svchost.exe` that the LSASS rule blocks as the same
+  user each warn, where the second was only counted in a silent summary, and
+  each has a digest line. The alert names the service, or the group where the
+  command line names no service. Nothing else of the command line is shown. At
+  the upgrade a service can warn once more beside a window already open. No new
+  stored code: an older kvakk reads the store, but shows such a threat raw and
+  cut at 200 characters, which can hide the service. No sender change.
+- Release builds check for integer overflow, as the tested ones do. A
+  number out of range now stops what computes it, which shows, instead of giving a
+  wrong judgement that nobody sees. None is known. For the compiled sender this
+  comes with the next build.
 - Characters that show as nothing, look like a space or turn the text
   around, such as U+202E and zero-width ones, are escaped (`\u{202e}`) in
   the values alerts, summaries and the digest show, so they cannot make a

@@ -617,7 +617,9 @@ impl Index {
     }
 
     /// Takes in a frame [`Self::check`] passed, with the delta it returned
-    /// against this same state. Never fails.
+    /// against this same state. Never fails: the frame is on disk by now, so
+    /// a panic here, an integer overflow included, would come again at every
+    /// start.
     fn fold(&mut self, frame: &Frame, delta: Delta) {
         // First, whatever the record: the writer decided a current heartbeat
         // in this frame against what is left, and it takes its place after.
@@ -3259,7 +3261,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].count, 2);
         assert_eq!(
-            crate::asr::access_parts(&rows[0].access),
+            crate::asr::access_parts(&rows[0].access).map(|(p, u, _)| (p, u)),
             Some((PROGRAM, USER))
         );
     }
@@ -3363,6 +3365,104 @@ mod tests {
             "{summaries:?}"
         );
         assert!(summaries[1].contains(PROGRAM), "{summaries:?}");
+    }
+
+    /// Two services in svchost.exe as one user each warn by themselves, beside
+    /// a window from when their threat did not tell them apart, which ends on
+    /// its own. Listed, each has a digest row.
+    #[test]
+    fn services_in_svchost_neither_share_a_window_nor_a_digest_row() {
+        use crate::asr::tests::block_with;
+        const HOST: &str = "C:\\Windows\\System32\\svchost.exe";
+        let line = |service: &str| format!("{HOST} -k netsvcs -p -s {service}");
+        let (one, two) = (line("SysMain"), line("Schedule"));
+        let block = |line| {
+            let mut fields = block_with("Path", HOST);
+            fields.push(("Target Commandline", line));
+            vec![fields]
+        };
+        let (mut w, d) = server_01_writer("ledger-lsass-services");
+        w.start(|| Ok([1; 16])).expect("start");
+        drop(w);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(noon()));
+        let rules = crate::site::HostRules::default();
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        // The first as a kvakk before the change stored it.
+        let (body, mut prepared) = asr_post(0, &block(&one), &rules);
+        let Prepared::Accepted(a) = &mut prepared else {
+            panic!("accepted expected");
+        };
+        let bare = crate::asr::threat(rules::Fields(&block_with("Path", HOST)));
+        a.events[0].as_mut().expect("conforms").threat = Some(bare);
+        post_asr(&mut w, (body, prepared));
+        drop(w);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        for (record, line) in [(1, &one), (2, &two), (3, &one), (4, &two)] {
+            post_asr(&mut w, asr_post(record, &block(line), &rules));
+        }
+        let entry = |line: &String| crate::asr::Listed {
+            program: HOST.to_owned(),
+            user: crate::asr::tests::USER.to_owned(),
+            command_line: Some(line.clone()),
+            after_boot_minutes: Some(5),
+        };
+        let known = crate::asr::known(&[entry(&one), entry(&two)]).expect("valid");
+        let listed = crate::site::HostRules::default().with_lsass(known);
+        for (record, line) in [(5, &one), (6, &two), (7, &two)] {
+            let (body, _) = asr_post(record, &block(line), &listed);
+            let mut object = parse_object(&body).expect("object");
+            object.insert("boot".to_owned(), "2026-12-14T11:59:00Z".into());
+            let body = serde_json::to_vec(&object).expect("JSON");
+            let prepared = content::prepare(Endpoint::Events, &object, &listed);
+            post_asr(&mut w, (body, prepared));
+        }
+        drop(w);
+        let heard: Vec<Vec<String>> = frames(&d)
+            .iter()
+            .filter(|f| matches!(f.record, Record::Post(_)))
+            .map(|f| crate::text::alerts(f).into_iter().map(|a| a.text).collect())
+            .collect();
+        let counts: Vec<usize> = heard.iter().map(Vec::len).collect();
+        assert_eq!(counts, [1, 1, 1, 0, 0, 0, 0, 0], "{heard:?}");
+        assert!(heard[1][0].contains("(service SysMain by"), "{heard:?}");
+        assert!(heard[2][0].contains("(service Schedule by"), "{heard:?}");
+
+        clock.store(noon() + TICKS_PER_DAY, Ordering::Relaxed);
+        let mut w = timed(&d, crate::timing::DEFAULT, &clock);
+        w.settle();
+        drop(w);
+        let f = frames(&d);
+        let summaries: Vec<String> = f
+            .iter()
+            .filter(|f| matches!(f.record, Record::Summaries(_)))
+            .flat_map(crate::text::alerts)
+            .map(|a| a.text)
+            .collect();
+        // One repeat each; the older window counted nothing and lapsed.
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        assert!(
+            summaries.iter().all(|s| s.starts_with("1 more")),
+            "{summaries:?}"
+        );
+        let rows: Vec<(String, u32)> = f
+            .iter()
+            .filter_map(|f| match &f.record {
+                Record::Digest(d) => Some(d.hosts.iter().flat_map(|h| h.lsass.clone())),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|r| {
+                let (_, _, service) = crate::asr::access_parts(&r.access)?;
+                Some((service?.to_owned(), r.count))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("service Schedule".to_owned(), 2),
+                ("service SysMain".to_owned(), 1)
+            ]
+        );
     }
 
     /// kvakk#76: a program blocked twice within a minute sounds once. The

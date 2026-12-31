@@ -21,12 +21,6 @@ In the PowerShell pass of `windows-senders`, the first assertion after the clear
 
 On recurrence, check the assertion output for the report about record 3 in the queue and its send attempt in `sender.log`. If neither is there, check `looks` and the Security anchor in `state.json` to see how far the second turn got. There is no evidence yet of permanent loss.
 
-## HYGIENE-305 - Two services in svchost.exe share one LSASS warning
-
-The threat of an LSASS-rule 1121 (`asr::access` in `src/asr.rs`) is rule, program and user, and it is the R5 key. So two blocks of `C:\Windows\System32\svchost.exe` as the same user share a window though they come from different services, with different `Target Commandline`. If no `known_lsass_access` entry matches the first, such as SysMain's at boot on a host without the entry, another service's block as that user within the window (an hour by default) reaches the phone only as part of the count in the silent summary. The digest also adds up two listed services in one row. `reference/protocol.md`, "Attack surface reduction blocks", states both as accepted since kvakk#61.
-
-Not changed there because threats are shown in summaries and digests while a command line can carry credentials, and because a line with a random argument would give each block a window of its own. The command line must stay out of the threat. A way out would tell svchost services apart without storing the line, and leave the windows open at an upgrade to end by themselves.
-
 ## HYGIENE-308 - A config edited as another user can become unreadable to kvakk
 
 `replace` in `scripts/edit_host.py` puts a new file in place of the config and restores its mode, not its owner. Run as root on a config of mode 0600, it leaves a file only root can read, and kvakk's user fails to load it at the next start. `reference/operations-scripts.md`, "Config edits", says to run as kvakk's user, but only of the rename and its store check. Read, not run.
@@ -42,13 +36,3 @@ Not changed there because threats are shown in summaries and digests while a com
 ## HYGIENE-311 - make-watcher-config.py can stop halfway and then block its own rerun
 
 `scripts/make-watcher-config.py` writes `.secrets/watcher-config.toml` and then `.secrets/kvakk.service`, each with `O_EXCL`, and looks for neither beforehand. If only the unit exists, as when the config alone was removed to be generated anew, the config is written and the script ends in a `FileExistsError` traceback without saying what it wrote. A second run fails on the config the first one left. Read, not run.
-
-## HYGIENE-313 - Undecided: should release builds check for integer overflow?
-
-`[profile.release]` in `Cargo.toml` does not set `overflow-checks`, so arithmetic that panics in the dev builds `brokkr check` tests wraps silently in the deployed receiver and the Windows sender. kvakk#60 settled the rest of the profile and left this open, as it is about behaviour and not build time. It takes an arithmetic bug that no test reaches. A look through grep output for the arithmetic in `src/` and `sender/src/` found no overflow that input can reach, which is no proof.
-
-- For: a wrong judgement in an alert service is silent, while a crash of the receiver is seen by the watcher.
-- Against: `Index::fold` in `src/ledger.rs` runs after the frame is appended, so a panic there would repeat at every replay and the receiver would not start again without a new build. One in rendering would repeat until the frame is past retention.
-- Cost: with the profile otherwise as it is, the start on a generated year was within noise, 0 to 3 percent. The figures are in kvakk#60.
-
-The owner decides.

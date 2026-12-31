@@ -27,7 +27,7 @@ pub(crate) const LSASS: &str = "C:\\Windows\\System32\\lsass.exe";
 pub(crate) const FIELDS: [&str; 3] = ["Path", "Process Name", "User"];
 
 /// The most known LSASS accesses one host may list, and how many a digest
-/// lists per host: each is a digest row, and the rest are counted.
+/// lists per host: each is at most one digest row, and the rest are counted.
 pub(crate) const KNOWN_MAX: usize = 32;
 
 /// The longest span after a boot an entry may be limited to, in minutes: the
@@ -42,6 +42,9 @@ const COMMAND_LINE: &str = "Target Commandline";
 
 /// Hosts many services, so its path and user do not say who opened LSASS.
 const SVCHOST: &str = "svchost.exe";
+
+/// The longest service or group name read from a command line.
+const NAME_MAX: usize = 64;
 
 /// A known LSASS access as the config lists it.
 #[derive(Clone, Default)]
@@ -180,9 +183,11 @@ pub(crate) fn rule_name(guid: &str) -> Option<&'static str> {
 }
 
 /// A program opening LSASS under a user, as an R5 threat and as a known
-/// access's stored threat. `None` where a part does not say who or what it
-/// is, or the whole would be stored as a hash.
-fn access(program: &str, user: &str) -> Option<String> {
+/// access's stored threat, with the [`service`] its command line names, if
+/// any. `None` where a part does not say who or what it is, or the whole
+/// would be stored as a hash; one that only the service makes too long goes
+/// without it.
+fn access(program: &str, user: &str, line: Option<&str>) -> Option<String> {
     let barred = [PART, '"'];
     let threat = format!("{LSASS_RULE}{PART}{program}{PART}{user}");
     (drive_path(program)
@@ -190,21 +195,71 @@ fn access(program: &str, user: &str) -> Option<String> {
         && readable(program, &barred)
         && readable(user, &barred)
         && stored_whole(&threat))
-    .then_some(threat)
+    .then(|| {
+        line.and_then(|line| service(program, line))
+            .map(|service| format!("{threat}{PART}{service}"))
+            .filter(|named| stored_whole(named))
+            .unwrap_or(threat)
+    })
 }
 
-/// The program and user of a threat [`access`] made.
-pub(crate) fn access_parts(threat: &str) -> Option<(&str, &str)> {
-    let (program, user) = threat
+/// Whether `program` is a `svchost.exe`, by its file name.
+fn hosts_services(program: &str) -> bool {
+    program
+        .rsplit('\\')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(SVCHOST))
+}
+
+/// Which of the services in `svchost.exe` a command line names: `service
+/// <name>`, or `group <name>` where it has no `-s`. A command line can carry
+/// credentials and changing arguments, so it is never in a threat itself.
+/// Only one that reads as Windows starts a service is used, and of it only
+/// this name: the program, then `-k <group>`, `-p` and `-s <service>`, each
+/// at most once and nothing else. It is what the line says, no proof of who
+/// opened LSASS.
+fn service(program: &str, line: &str) -> Option<String> {
+    let (image, rest) = line.split_at_checked(program.len())?;
+    if !hosts_services(program) || !image.eq_ignore_ascii_case(program) || !rest.starts_with(' ') {
+        return None;
+    }
+    let name = |word: Option<&str>| {
+        word.filter(|w| {
+            w.len() <= NAME_MAX
+                && !w.starts_with('-')
+                && w.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+        .map(str::to_owned)
+    };
+    let (mut group, mut service, mut policy) = (None, None, false);
+    let mut words = rest.split(' ').filter(|w| !w.is_empty());
+    while let Some(flag) = words.next() {
+        match flag {
+            "-k" if group.is_none() => group = Some(name(words.next())?),
+            "-s" if service.is_none() => service = Some(name(words.next())?),
+            "-p" if !policy => policy = true,
+            _ => return None,
+        }
+    }
+    let group = group?;
+    Some(service.map_or_else(|| format!("group {group}"), |s| format!("service {s}")))
+}
+
+/// The program, the user and any [`service`] of a threat [`access`] made.
+pub(crate) fn access_parts(threat: &str) -> Option<(&str, &str, Option<&str>)> {
+    let mut parts = threat
         .strip_prefix(LSASS_RULE)?
         .strip_prefix(PART)?
-        .split_once(PART)?;
-    (!user.contains(PART)).then_some((program, user))
+        .split(PART);
+    let (program, user, service) = (parts.next()?, parts.next()?, parts.next());
+    parts.next().is_none().then_some((program, user, service))
 }
 
 /// The R5 threat of a 1121. For the LSASS rule it is the program and the
-/// user, whichever way round Defender wrote the fields, so one program's
-/// block never hides another's; a block that does not read so has every
+/// user, whichever way round Defender wrote the fields, and for
+/// `svchost.exe` the [`service`] too, so one program's or service's block
+/// does not hide another's; a block that does not read so has every
 /// value of [`FIELDS`] instead, as JSON after the rule. For any other rule it
 /// is the rule (kvakk#46), and for an unreadable `ID` its defect.
 pub(crate) fn threat(fields: Fields<'_>) -> String {
@@ -230,7 +285,7 @@ fn opened(fields: Fields<'_>) -> Option<String> {
     } else {
         return None;
     };
-    access(program, user?)
+    access(program, user?, command_line(fields))
 }
 
 /// The command line of the program an LSASS block names, where the event says
@@ -263,19 +318,15 @@ pub(crate) fn known(entries: &[Listed]) -> Result<Vec<Known>, String> {
                 "program must be a full path from a drive letter, as the alert shows it",
             ));
         }
-        let threat =
-            access(program, user).ok_or_else(|| at("program and user can never match a block"))?;
+        let threat = access(program, user, command_line.as_deref())
+            .ok_or_else(|| at("program and user can never match a block"))?;
         if command_line
             .as_ref()
             .is_some_and(|c| matches!(c.trim(), "" | "-"))
         {
             return Err(at("command_line must not be blank or -"));
         }
-        let hosts_services = program
-            .rsplit('\\')
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SVCHOST));
-        if hosts_services && (command_line.is_none() || after_boot_minutes.is_none()) {
+        if hosts_services(program) && (command_line.is_none() || after_boot_minutes.is_none()) {
             return Err(at(
                 "svchost.exe runs many services: give command_line and after_boot_minutes",
             ));
@@ -365,7 +416,7 @@ pub(crate) mod tests {
         assert_eq!(known, Kind::KnownLsassAccess);
         assert_eq!(known.disposition(), Disposition::Count);
         let threat = threat.expect("a threat");
-        assert_eq!(access_parts(&threat), Some((PROGRAM, USER)));
+        assert_eq!(access_parts(&threat), Some((PROGRAM, USER, None)));
         // The same block as older Defender versions write it.
         let older = [
             BLOCK[0],
@@ -457,6 +508,8 @@ pub(crate) mod tests {
             "C:\\Windows\\system32\\svchost.exe -k LocalSystemNetworkRestricted -p -s SysMain";
         const GROUP: &str =
             "C:\\Windows\\system32\\svchost.exe -k LocalServiceNoNetworkFirewall -p";
+        const SPACED: &str =
+            "C:\\Windows\\system32\\svchost.exe -k LocalSystemNetworkRestricted -p -s SysMain ";
         let listed = |line: Option<&str>, minutes| Listed {
             program: HOST.to_owned(),
             user: USER.to_owned(),
@@ -471,7 +524,8 @@ pub(crate) mod tests {
             fields.extend(rest);
             let block = Fields(&fields);
             let threat = threat(block);
-            assert_eq!(access_parts(&threat), Some((HOST, USER)));
+            let (program, user, _) = access_parts(&threat).expect("an access");
+            assert_eq!((program, user), (HOST, USER));
             known.iter().any(|k| k.covers(&threat, block, Some(1)))
         };
         let newer = [("Path", HOST), ("Process Name", LSASS)];
@@ -479,6 +533,8 @@ pub(crate) mod tests {
         assert!(covered(&one, &with(&[(COMMAND_LINE, LINE)])));
         assert!(!covered(&one, &with(&[(COMMAND_LINE, GROUP)])));
         assert!(covered(&two, &with(&[(COMMAND_LINE, GROUP)])));
+        // The same service by the name in the threat, but another line.
+        assert!(!covered(&two, &with(&[(COMMAND_LINE, SPACED)])));
         for other in [
             with(&[]),
             with(&[(COMMAND_LINE, "")]),
@@ -530,6 +586,91 @@ pub(crate) mod tests {
                  its program and user"
             );
         }
+    }
+
+    #[test]
+    fn a_svchost_threat_names_the_service_and_never_holds_the_line() {
+        const HOST: &str = "C:\\Windows\\System32\\svchost.exe";
+        let of = |program: &str, line: &str| {
+            let mut fields = block_with("Path", program);
+            fields.push((COMMAND_LINE, line));
+            threat(Fields(&fields))
+        };
+        let named = |rest: &str| {
+            let line = format!("C:\\Windows\\system32\\svchost.exe{rest}");
+            let threat = of(HOST, &line);
+            let (program, user, service) = access_parts(&threat).expect("an access");
+            assert_eq!((program, user), (HOST, USER));
+            service.map(str::to_owned)
+        };
+        let long = "x".repeat(NAME_MAX);
+        for (rest, service) in [
+            (
+                " -k LocalSystemNetworkRestricted -p -s SysMain",
+                "service SysMain",
+            ),
+            (" -k netsvcs -s Schedule", "service Schedule"),
+            ("  -s a_b-c.1  -k g -p  ", "service a_b-c.1"),
+            (
+                " -k LocalServiceNoNetworkFirewall -p",
+                "group LocalServiceNoNetworkFirewall",
+            ),
+            (&format!(" -k {long}"), &format!("group {long}")),
+        ] {
+            assert_eq!(named(rest).as_deref(), Some(service), "{rest}");
+        }
+        for rest in [
+            "",
+            " ",
+            "-k g",
+            " -p",
+            " -s a",
+            " -k",
+            " -k -p",
+            " -k g -s",
+            " -k g -k h",
+            " -k g -s a -s b",
+            " -k g -p -p",
+            " -K g",
+            " -k g -s a password",
+            " -k g --token=x",
+            " -k g|h",
+            " -k \"g\"",
+            " -k gr\u{fc}n",
+            "\t-k g",
+            &format!(" -k {long}x"),
+        ] {
+            assert_eq!(named(rest), None, "{rest}");
+        }
+        // A line of another program, and a program that is no svchost.exe.
+        let bare = threat(Fields(&block_with("Path", HOST)));
+        for line in [
+            "svchost.exe -k g",
+            "D:\\Windows\\System32\\svchost.exe -k g",
+            "\u{fc}",
+        ] {
+            assert_eq!(of(HOST, line), bare, "{line}");
+        }
+        assert_eq!(
+            of(PROGRAM, &format!("{PROGRAM} -k g")),
+            threat(Fields(&BLOCK))
+        );
+        // The older order, where the line could be that of LSASS.
+        let older = [
+            BLOCK[0],
+            ("Path", LSASS),
+            ("Process Name", HOST),
+            BLOCK[3],
+            (COMMAND_LINE, "C:\\Windows\\System32\\svchost.exe -k g"),
+        ];
+        assert_eq!(threat(Fields(&older)), bare);
+        // Whole without the service only: kept, without it.
+        let fixed = access("C:\\x\\svchost.exe", USER, None);
+        let room = crate::rules::THREAT_MAX_BYTES - fixed.expect("an access").len();
+        let deep = format!("C:\\x{}\\svchost.exe", "y".repeat(room));
+        let threat = of(&deep, &format!("{deep} -k g"));
+        assert_eq!(threat.len(), crate::rules::THREAT_MAX_BYTES);
+        assert_eq!(access_parts(&threat), Some((deep.as_str(), USER, None)));
     }
 
     #[test]

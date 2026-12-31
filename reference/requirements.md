@@ -356,7 +356,8 @@ Requirements, not design; how it's built is this project's business.
    storm (e.g. a scanner tripping one ASR rule hundreds of times) becomes
    one alert plus a summary. An ASR block's threat is its rule, so each
    rule's first block notifies; under the rule that guards LSASS it is the
-   program and user too, so each one's first block does (kvakk#56). The summary gives the count, the stored
+   program and user too, and for `svchost.exe` the service its command line
+   names, so each one's first block does (kvakk#56). The summary gives the count, the stored
    window length and when kvakk received the last repeat. It comes when the
    window ends, long after an alert that has often been looked at, so a
    warning's makes no sound (kvakk#76), and the warning's next occurrence

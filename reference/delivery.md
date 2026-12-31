@@ -549,7 +549,8 @@ wording; `--history` shows every stored digest in this form.
   to more than one configuration allows. A digest with any known logons
   is stored in a layout of its own. So is one with known programs blocked from opening
   LSASS (`protocol.md`, "Attack surface reduction blocks"), which get a
-  line for each program and user, whole, with how many times, at most 32
+  line for each program and user, and each service in `svchost.exe`, whole, with
+  how many times, at most 32
   per host, the first 32 that host's window met, in byte order of the
   stored threat, and at most 256 across all hosts, allocated as log clears
   are, with a count of the attempts beyond the rows. A host whose Defender installed a new

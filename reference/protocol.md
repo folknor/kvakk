@@ -1182,13 +1182,41 @@ Its alert then says `"<program>" tried to open
 "C:\Windows\System32\lsass.exe" as "<user>"`, each value whole, with
 deceptive characters escaped (`delivery.md`, "Messages"), and the
 rule. It does not show the event's command lines, which can carry
-credentials. Its threat is `<rule>|<program>|<user>`, the same in both orders, so
+credentials, but for one name of a service (below). Its threat is
+`<rule>|<program>|<user>`, the same in both orders, so
 on a server each program and user warns by itself, and a harmless
 program's block never hides another's within the window. A block under this
 rule that does not read so, such as one of another target, shows its fields
 as any rule's does, and its threat is the rule, a space and every value of
 `Path`, `Process Name` and `User` as JSON, hashed if over the storage
 bound, so it has a bucket of its own too.
+
+**Services in `svchost.exe`.** Many services run in that program as one user,
+so there the threat has a fourth part, `|service <name>`, or `|group <name>`
+where the command line names no service, and the alert, the summary and the
+digest say it after the program: `(service SysMain by its command line)`.
+So each service warns by itself. It is read from `Target Commandline`, only
+where `Process Name` is `lsass.exe` and the field is there once (why is said
+under **Known by command line** below), and only from a line that reads as
+Windows starts a service:
+
+- the program of the block, whose file name is `svchost.exe`, both compared
+  ASCII case-insensitively;
+- then, each after one or more spaces, `-k <group>`, and at most once each
+  `-p` and `-s <service>`, in any order and nothing else, but for spaces at the end;
+- each name 1 to 64 ASCII letters, digits, `_`, `-` or `.`, not beginning with
+  `-`.
+
+Any other block of `svchost.exe`, and one whose threat would be too long with
+the part, has the threat without it, and all such as one user share a bucket.
+So do services of one group whose lines have no `-s`. The name is what the
+line says, no proof of which code opened LSASS. The form bounds what is shown
+of a command line to one word where a service's name stands, but cannot prove
+that word harmless. Whoever starts a
+`svchost.exe` with a line of this form chooses the name shown, and can get a
+warning for each new one, as for each new program. Blocks
+stored before this rule keep their threat of three parts. A window open under one
+takes in only blocks that still have it, and ends on its own.
 
 **Known LSASS accesses (kvakk#56).** Security and backup products open
 `lsass.exe` as a matter of course, and Microsoft documents that this rule
@@ -1198,7 +1226,8 @@ a `[[host]]`, each with `program` and `user`, both required; at most 32 per
 host; two optional keys, below, narrow an entry). A block that reads as a
 program opening LSASS, from that host, with both equal to one entry's byte for
 byte, letter case included, and all else that entry asks for, is kind 51:
-stored, never alerted, and counted in the digest per program and user. Any
+stored, never alerted, and counted in the digest by its threat, so per program
+and user, and per service in `svchost.exe`. Any
 other block keeps the decision it has without the entry: the same program
 blocked by another rule, opening something else or run as another user,
 another program, another host, or a field in doubt.
@@ -1271,9 +1300,9 @@ after_boot_minutes = 5
 What this accepts: in those minutes, attempts by code inside that service,
 or by any process with that program, user and command line, however many.
 Without `-s` the line names only a group, and every service in it is
-accepted. The threat does not hold the command line, so two services in
-`svchost.exe` as one user share a digest row, and share a dedup window where
-neither block matches an entry: the second is then only counted.
+accepted. The threat never holds the command line itself. Entries of a program
+other than `svchost.exe` that differ only in it share a digest row, and
+so do two lines that name one service.
 
 No other rule has such a list, since its blocks do not say which path did
 it.

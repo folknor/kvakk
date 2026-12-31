@@ -85,8 +85,9 @@ enum Kind: u8, inventory KINDS {
     CollectionGap = 4,
     /// Defender blocked an action under an attack surface reduction rule.
     /// Its stored threat is the rule (kvakk#46), and under the LSASS rule
-    /// the program and user too ([`crate::asr`], kvakk#56); blocks stored
-    /// before keep the threat they were stored with.
+    /// the program and user too, and a service in `svchost.exe`
+    /// ([`crate::asr`], kvakk#56); blocks stored before keep the threat they
+    /// were stored with.
     AsrBlock = 5,
     /// Anything else: critical, so a trigger added on the sender side is
     /// never quiet.
@@ -294,8 +295,9 @@ enum Kind: u8, inventory KINDS {
     /// A block under the ASR rule that guards LSASS, of a program and user
     /// the config lists for that host ([`crate::asr`], kvakk#56): counted in
     /// the digest, never alerted, with the threat its [`Kind::AsrBlock`]
-    /// would have. An entry may cover only the minutes after a boot
-    /// (kvakk#61). Any other block, and those stored before, stay that.
+    /// would have. An entry may cover only one command line, or only the
+    /// minutes after a boot (kvakk#61). Any other block, and those stored
+    /// before, stay that.
     KnownLsassAccess = 51,
     /// A firewall rule last reported as an inbound allow being deleted, or
     /// disabled with nothing else changed, by whatever program (kvakk#63):

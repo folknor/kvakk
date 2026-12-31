@@ -1098,11 +1098,15 @@ fn asr_threat(threat: &str) -> String {
 
 /// Who tried to open LSASS, each value whole and, unless a character in it
 /// had to be escaped, as written, so it can be copied into the config; none
-/// holds a quote. `None` for a threat that names no program.
+/// holds a quote. A service in `svchost.exe` is what the command line says,
+/// and reads so. `None` for a threat that names no program.
 fn lsass_access(threat: &str) -> Option<String> {
-    let (program, user) = asr::access_parts(threat)?;
+    let (program, user, service) = asr::access_parts(threat)?;
+    let service = service.map_or_else(String::new, |s| {
+        format!(" ({} by its command line)", visible(s))
+    });
     Some(format!(
-        "\"{}\" tried to open \"{}\" as \"{}\"",
+        "\"{}\"{service} tried to open \"{}\" as \"{}\"",
         visible(program),
         asr::LSASS,
         visible(user)
@@ -3755,6 +3759,15 @@ mod tests {
                     subsystem\"";
         assert_eq!(alert(&BLOCK), format!("{who}{rule}"));
         assert_eq!(summary(&BLOCK), who);
+        // A service is named, and nothing else of its command line.
+        let mut service = block_with("Path", "C:\\Windows\\System32\\svchost.exe");
+        service.push((
+            "Target Commandline",
+            "C:\\Windows\\system32\\svchost.exe -k LocalSystemNetworkRestricted -p -s SysMain",
+        ));
+        let who = r#": "C:\Windows\System32\svchost.exe" (service SysMain by its command line) tried to open "C:\Windows\System32\lsass.exe" as "NT AUTHORITY\SYSTEM""#;
+        assert_eq!(alert(&service), format!("{who}{rule}"));
+        assert_eq!(summary(&service), who);
         // Another target under the same rule claims nothing about who did it.
         let other = block_with("Process Name", "C:\\y.exe");
         assert_eq!(
